@@ -12,8 +12,8 @@
 //! treated as hostile: it is only counted, or parsed for an HTTP status code.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alpha_core::constants::{REKEY_TIMEOUT_SECS, X25519_KEY_LEN};
@@ -42,7 +42,7 @@ pub const DEFAULT_DOWNLOAD_WINDOW: Duration = Duration::from_secs(5);
 const INIT_ATTEMPTS: u32 = 2;
 
 /// Largest HTTP response head searched for the status line.
-const MAX_HTTP_HEAD: usize = 8192;
+pub const MAX_HTTP_HEAD: usize = 8192;
 
 /// The only peer of the diagnostic endpoint: the server.
 const SERVER: PeerId = PeerId(0);
@@ -685,8 +685,13 @@ struct HttpResponse {
 }
 
 /// Parses the status code from the start of an HTTP/1.x response.
-/// `Ok(None)` means the status line is not complete yet.
-fn parse_status_line(head: &[u8]) -> Result<Option<u16>, String> {
+///
+/// `head` comes from an untrusted server and may be anything; this never
+/// panics (fuzz target `diagnose_status_line`, `CLAUDE.md` §7). Returns
+/// `Ok(Some(code))` with `code` in `100..=999` for a status line
+/// `HTTP/1.x DDD ...\r\n`, `Ok(None)` while no `\r\n` has arrived and
+/// `head` is shorter than [`MAX_HTTP_HEAD`], and an error otherwise.
+pub fn parse_status_line(head: &[u8]) -> Result<Option<u16>, String> {
     let Some(end) = head.windows(2).position(|w| w == b"\r\n") else {
         return if head.len() >= MAX_HTTP_HEAD {
             Err("malformed HTTP response".to_owned())
@@ -698,13 +703,24 @@ fn parse_status_line(head: &[u8]) -> Result<Option<u16>, String> {
     let mut parts = line.split(|&b| b == b' ');
     let version = parts.next().unwrap_or_default();
     let code = parts.next().unwrap_or_default();
-    if !version.starts_with(b"HTTP/1.") || code.len() != 3 || !code.iter().all(u8::is_ascii_digit) {
+    let valid_code = matches!(code, [b'1'..=b'9', b'0'..=b'9', b'0'..=b'9']);
+    if !version.starts_with(b"HTTP/1.") || !valid_code {
         return Err("malformed HTTP response".to_owned());
     }
     let code = code
         .iter()
         .fold(0u16, |acc, d| acc * 10 + u16::from(d - b'0'));
     Ok(Some(code))
+}
+
+/// Appends one chunk read from an untrusted server to the response `head`
+/// (never past [`MAX_HTTP_HEAD`] bytes) and parses the status line so far
+/// with [`parse_status_line`]. Never panics (fuzz target
+/// `diagnose_status_line`).
+pub fn feed_status_head(head: &mut Vec<u8>, chunk: &[u8]) -> Result<Option<u16>, String> {
+    let room = MAX_HTTP_HEAD.saturating_sub(head.len());
+    head.extend_from_slice(chunk.get(..chunk.len().min(room)).unwrap_or_default());
+    parse_status_line(head)
 }
 
 /// Sends a minimal `GET` and reads the response until EOF, `deadline`, or
@@ -752,9 +768,7 @@ async fn http_get(
                 first_byte.get_or_insert_with(Instant::now);
                 bytes = bytes.saturating_add(n as u64);
                 if status.is_none() {
-                    let room = MAX_HTTP_HEAD.saturating_sub(head.len());
-                    head.extend_from_slice(buf.get(..n.min(room)).unwrap_or_default());
-                    status = parse_status_line(&head)?;
+                    status = feed_status_head(&mut head, buf.get(..n).unwrap_or_default())?;
                 }
             }
             // A missing TLS close_notify after the response is common.
@@ -841,12 +855,17 @@ fn fmt_rate(bytes_per_sec: f64) -> String {
     }
 }
 
+/// Messages the HTTPS client received: `(server address, bytes)`.
+type Inbound = Receiver<(SocketAddr, Vec<u8>)>;
+
 /// A transport for handshake messages.
 enum Link {
     Udp(UdpSocket),
     Https {
         client: Arc<HttpsClient>,
-        inbound: Receiver<(SocketAddr, Vec<u8>)>,
+        /// The HTTPS client delivers into a std channel; a blocking task
+        /// waits on it so `recv` needs no polling.
+        inbound: Arc<Mutex<Inbound>>,
     },
 }
 
@@ -892,21 +911,22 @@ impl Link {
                 }
                 Ok(Err(e)) => Received::Error(format!("udp receive failed: {e}")),
             },
-            Self::Https { inbound, .. } => loop {
-                match inbound.try_recv() {
-                    Ok((src, bytes)) => return Received::Message(PeerAddr::Https(src), bytes),
-                    Err(TryRecvError::Disconnected) => {
-                        return Received::Error("https client stopped".to_owned())
-                    }
-                    Err(TryRecvError::Empty) => {
-                        let now = Instant::now();
-                        if now >= until {
-                            return Received::Timeout;
-                        }
-                        tokio::time::sleep((until - now).min(Duration::from_millis(10))).await;
+            Self::Https { inbound, .. } => {
+                let wait = until.saturating_duration_since(Instant::now());
+                let inbound = Arc::clone(inbound);
+                let got = tokio::task::spawn_blocking(move || {
+                    let rx = inbound.lock().map_err(|_| RecvTimeoutError::Disconnected)?;
+                    rx.recv_timeout(wait)
+                })
+                .await;
+                match got {
+                    Ok(Ok((src, bytes))) => Received::Message(PeerAddr::Https(src), bytes),
+                    Ok(Err(RecvTimeoutError::Timeout)) => Received::Timeout,
+                    Ok(Err(RecvTimeoutError::Disconnected)) | Err(_) => {
+                        Received::Error("https client stopped".to_owned())
                     }
                 }
-            },
+            }
         }
     }
 }
@@ -1033,7 +1053,7 @@ async fn https_handshake(
     let connected_in = started.elapsed();
     let mut link = Link::Https {
         client: Arc::clone(&client),
-        inbound,
+        inbound: Arc::new(Mutex::new(inbound)),
     };
     let result = handshake(
         ep,
@@ -1252,8 +1272,24 @@ mod tests {
         assert_eq!(parse_status_line(b"HTTP/1.1 20").unwrap(), None);
         assert!(parse_status_line(b"SSH-2.0-x\r\n").is_err());
         assert!(parse_status_line(b"HTTP/1.1 2x0 OK\r\n").is_err());
+        assert!(parse_status_line(b"HTTP/1.1 099 Odd\r\n").is_err());
+        assert!(parse_status_line(b"HTTP/1.1 2000 OK\r\n").is_err());
+        assert_eq!(parse_status_line(b"HTTP/1.1 999\r\n").unwrap(), Some(999));
         assert!(parse_status_line(b"HTTP/1.1\r\n").is_err());
         assert!(parse_status_line(&[b'a'; MAX_HTTP_HEAD]).is_err());
+    }
+
+    #[test]
+    fn status_head_is_fed_in_chunks_and_capped() {
+        let mut head = Vec::new();
+        assert_eq!(feed_status_head(&mut head, b"HTTP/1.1 2").unwrap(), None);
+        assert_eq!(
+            feed_status_head(&mut head, b"04 No Content\r\nX").unwrap(),
+            Some(204)
+        );
+        let mut head = Vec::new();
+        assert!(feed_status_head(&mut head, &[b'a'; MAX_HTTP_HEAD + 100]).is_err());
+        assert_eq!(head.len(), MAX_HTTP_HEAD);
     }
 
     #[test]
@@ -1328,40 +1364,95 @@ mod tests {
         }
     }
 
+    /// Datagrams an endpoint asked to send.
+    type Outgoing = Vec<(PeerAddr, Vec<u8>)>;
+
+    /// A responder `Endpoint` that the UDP and HTTPS responder threads and
+    /// the test itself drive with one clock.
+    #[derive(Clone)]
+    struct SharedServer {
+        ep: Arc<std::sync::Mutex<Endpoint>>,
+        base: std::time::Instant,
+    }
+
+    impl SharedServer {
+        fn new(ep: Endpoint) -> Self {
+            Self {
+                ep: Arc::new(std::sync::Mutex::new(ep)),
+                base: std::time::Instant::now(),
+            }
+        }
+
+        /// Feeds one message to the endpoint and returns its datagrams to
+        /// send and the IP packets it delivered.
+        fn handle(&self, src: PeerAddr, bytes: &[u8]) -> (Outgoing, Vec<Vec<u8>>) {
+            let actions = self.ep.lock().unwrap().handle_datagram(
+                self.base.elapsed(),
+                unix_now(),
+                src,
+                bytes,
+                &mut OsRng,
+            );
+            split_actions(actions)
+        }
+    }
+
+    fn split_actions(actions: Vec<Action>) -> (Outgoing, Vec<Vec<u8>>) {
+        let mut send = Vec::new();
+        let mut delivered = Vec::new();
+        for a in actions {
+            match a {
+                Action::SendDatagram { addr, bytes } => send.push((addr, bytes)),
+                Action::DeliverIpPacket { bytes, .. } => delivered.push(bytes),
+                Action::ScheduleTick { .. } => {}
+            }
+        }
+        (send, delivered)
+    }
+
     /// A real responder `Endpoint` answering on a loopback UDP socket.
-    fn spawn_udp_responder(mut ep: Endpoint) -> (SocketAddr, StopOnDrop) {
+    fn spawn_udp_responder(ep: Endpoint) -> (SocketAddr, StopOnDrop) {
+        let (addr, _sock, _delivered, guard) = spawn_shared_udp_responder(&SharedServer::new(ep));
+        (addr, guard)
+    }
+
+    /// Like [`spawn_udp_responder`] for a shared endpoint. Also returns a
+    /// clone of the server socket and the IP packets the server delivered.
+    fn spawn_shared_udp_responder(
+        server: &SharedServer,
+    ) -> (
+        SocketAddr,
+        std::net::UdpSocket,
+        std::sync::mpsc::Receiver<Vec<u8>>,
+        StopOnDrop,
+    ) {
         let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         sock.set_read_timeout(Some(Duration::from_millis(20)))
             .unwrap();
         let addr = sock.local_addr().unwrap();
+        let sock_out = sock.try_clone().unwrap();
+        let (deliver_tx, deliver_rx) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
+        let server = server.clone();
         let handle = std::thread::spawn(move || {
-            let base = std::time::Instant::now();
             let mut buf = vec![0u8; 65_535];
             while !flag.load(Ordering::Relaxed) {
                 let Ok((n, src)) = sock.recv_from(&mut buf) else {
                     continue;
                 };
-                let actions = ep.handle_datagram(
-                    base.elapsed(),
-                    unix_now(),
-                    PeerAddr::Udp(src),
-                    &buf[..n],
-                    &mut OsRng,
-                );
-                for a in actions {
-                    if let Action::SendDatagram {
-                        addr: PeerAddr::Udp(to),
-                        bytes,
-                    } = a
-                    {
+                let (send, delivered) = server.handle(PeerAddr::Udp(src), &buf[..n]);
+                for (to, bytes) in send {
+                    if let PeerAddr::Udp(to) = to {
                         let _ = sock.send_to(&bytes, to);
                     }
                 }
+                for p in delivered {
+                    let _ = deliver_tx.send(p);
+                }
             }
         });
-        (addr, StopOnDrop(stop, Some(handle)))
+        (addr, sock_out, deliver_rx, StopOnDrop(stop, Some(handle)))
     }
 
     /// The HTTPS transport server with a self-signed `localhost` certificate
@@ -1381,7 +1472,11 @@ mod tests {
         }
     }
 
-    async fn spawn_https_server(mut ep: Endpoint, server_pub: [u8; 32]) -> HttpsServer {
+    async fn spawn_https_server(ep: Endpoint, server_pub: [u8; 32]) -> HttpsServer {
+        spawn_shared_https_server(&SharedServer::new(ep), server_pub).await
+    }
+
+    async fn spawn_shared_https_server(server: &SharedServer, server_pub: [u8; 32]) -> HttpsServer {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -1407,25 +1502,15 @@ mod tests {
 
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
+        let server = server.clone();
         let handle = std::thread::spawn(move || {
-            let base = std::time::Instant::now();
             while !flag.load(Ordering::Relaxed) {
                 let Ok((remote, bytes)) = rx.recv_timeout(Duration::from_millis(20)) else {
                     continue;
                 };
-                let actions = ep.handle_datagram(
-                    base.elapsed(),
-                    unix_now(),
-                    PeerAddr::Https(remote),
-                    &bytes,
-                    &mut OsRng,
-                );
-                for a in actions {
-                    if let Action::SendDatagram {
-                        addr: PeerAddr::Https(to),
-                        bytes,
-                    } = a
-                    {
+                let (send, _delivered) = server.handle(PeerAddr::Https(remote), &bytes);
+                for (to, bytes) in send {
+                    if let PeerAddr::Https(to) = to {
                         let _ = hub.send(to, &bytes);
                     }
                 }
@@ -1637,5 +1722,191 @@ mod tests {
         assert_eq!(s.udp, Status::Failed);
         assert_eq!(report.verdict(), Verdict::AddressBlocked);
         assert!(!report.success());
+    }
+
+    /// A running tunnel client: an initiator `Endpoint` on its own loopback
+    /// UDP socket, driven by hand.
+    struct TunnelClient {
+        ep: Endpoint,
+        sock: std::net::UdpSocket,
+        base: std::time::Instant,
+    }
+
+    impl TunnelClient {
+        fn new(local: StaticKeyPair, server_pub: [u8; 32], server: SocketAddr) -> Self {
+            let peer = PeerConfig {
+                public_key: server_pub,
+                psk: None,
+                endpoint: Some(PeerAddr::Udp(server)),
+                keepalive_secs: None,
+            };
+            let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            sock.set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            Self {
+                ep: Endpoint::new(
+                    EndpointConfig::new(EndpointRole::Initiator, local),
+                    vec![peer],
+                ),
+                sock,
+                base: std::time::Instant::now(),
+            }
+        }
+
+        fn addr(&self) -> PeerAddr {
+            PeerAddr::Udp(self.sock.local_addr().unwrap())
+        }
+
+        fn transmit(&self, send: Outgoing) {
+            for (to, bytes) in send {
+                if let PeerAddr::Udp(to) = to {
+                    self.sock.send_to(&bytes, to).unwrap();
+                }
+            }
+        }
+
+        /// Encrypts (or queues behind a handshake) and sends one IP packet.
+        fn send_ip(&mut self, packet: &[u8]) -> usize {
+            let actions =
+                self.ep
+                    .send_ip_packet(self.base.elapsed(), unix_now(), SERVER, packet, &mut OsRng);
+            let (send, _) = split_actions(actions);
+            let n = send.len();
+            self.transmit(send);
+            n
+        }
+
+        /// Handles datagrams from the server until `done` returns true for
+        /// the IP packets delivered so far, sending what the endpoint asks.
+        fn pump(&mut self, mut done: impl FnMut(&[Vec<u8>]) -> bool) -> Vec<Vec<u8>> {
+            let mut buf = vec![0u8; 65_535];
+            let mut delivered = Vec::new();
+            let until = std::time::Instant::now() + Duration::from_secs(3);
+            while !done(&delivered) {
+                assert!(std::time::Instant::now() < until, "server went silent");
+                let Ok((n, src)) = self.sock.recv_from(&mut buf) else {
+                    continue;
+                };
+                let actions = self.ep.handle_datagram(
+                    self.base.elapsed(),
+                    unix_now(),
+                    PeerAddr::Udp(src),
+                    &buf[..n],
+                    &mut OsRng,
+                );
+                let (send, got) = split_actions(actions);
+                self.transmit(send);
+                delivered.extend(got);
+            }
+            delivered
+        }
+    }
+
+    /// Sends one IP packet from the server to the client through the
+    /// server's confirmed session and returns where the endpoint sent it.
+    fn server_send(server: &SharedServer, sock: &std::net::UdpSocket, packet: &[u8]) -> PeerAddr {
+        let actions = server.ep.lock().unwrap().send_ip_packet(
+            server.base.elapsed(),
+            unix_now(),
+            PeerId(0),
+            packet,
+            &mut OsRng,
+        );
+        let (send, _) = split_actions(actions);
+        assert_eq!(send.len(), 1, "server has no confirmed session to send on");
+        let (to, bytes) = send.into_iter().next().unwrap();
+        if let PeerAddr::Udp(addr) = to {
+            sock.send_to(&bytes, addr).unwrap();
+        }
+        to
+    }
+
+    fn expect_delivered(rx: &std::sync::mpsc::Receiver<Vec<u8>>, want: &[u8]) {
+        let got = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("server delivered nothing");
+        assert_eq!(got, want);
+    }
+
+    /// `SPEC.md` §4.5: the server keeps the diagnose session unconfirmed
+    /// (diagnose never sends the confirming keepalive), so a tunnel already
+    /// running with the same client static key keeps its session and its
+    /// address on the server.
+    #[tokio::test]
+    async fn diagnose_does_not_disturb_running_tunnel_with_same_key() {
+        let mut client_secret = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut client_secret);
+        let tunnel_key = StaticKeyPair::from_secret_bytes(client_secret);
+        let diagnose_key = StaticKeyPair::from_secret_bytes(client_secret);
+        let server_key = StaticKeyPair::generate(&mut OsRng);
+        let server_pub = server_key.public_bytes();
+
+        let server = SharedServer::new(responder(server_key, tunnel_key.public_bytes()));
+        let (udp_addr, server_sock, delivered, _udp) = spawn_shared_udp_responder(&server);
+        let srv = spawn_shared_https_server(&server, server_pub).await;
+
+        // A working tunnel: handshake, then data both ways.
+        let mut tunnel = TunnelClient::new(tunnel_key, server_pub, udp_addr);
+        tunnel.send_ip(b"c2s before");
+        expect_delivered_while_pumping(&mut tunnel, &delivered, b"c2s before");
+        assert_eq!(
+            server_send(&server, &server_sock, b"s2c before"),
+            tunnel.addr()
+        );
+        assert_eq!(tunnel.pump(|d| !d.is_empty()), vec![b"s2c before".to_vec()]);
+        let tunnel_addr = tunnel.addr();
+        assert_eq!(
+            server.ep.lock().unwrap().peer_addr(PeerId(0)),
+            Some(tunnel_addr)
+        );
+
+        // Diagnose with the same client key, over UDP and over HTTPS.
+        let mut opts = fast_opts(Arc::clone(&srv.tls));
+        opts.https = Some(HttpsTarget {
+            host: "localhost".to_owned(),
+            port: srv.port,
+            path: None,
+        });
+        let report = run_collect(target(diagnose_key, server_pub, Some(udp_addr)), &opts).await;
+        assert_eq!(
+            (report.summary.udp, report.summary.https),
+            (Status::Ok, Status::Ok),
+            "{:?}",
+            report.rows
+        );
+
+        // The server still sends to the tunnel's socket, not to diagnose's.
+        assert_eq!(
+            server.ep.lock().unwrap().peer_addr(PeerId(0)),
+            Some(tunnel_addr)
+        );
+
+        // The old session still carries data both ways, with no new
+        // handshake: the client sends exactly one data packet.
+        assert_eq!(tunnel.send_ip(b"c2s after"), 1);
+        expect_delivered(&delivered, b"c2s after");
+        assert_eq!(
+            server_send(&server, &server_sock, b"s2c after"),
+            tunnel_addr
+        );
+        assert_eq!(tunnel.pump(|d| !d.is_empty()), vec![b"s2c after".to_vec()]);
+        assert_eq!(
+            server.ep.lock().unwrap().peer_addr(PeerId(0)),
+            Some(tunnel_addr)
+        );
+    }
+
+    /// Pumps the tunnel client until the server delivers `want`.
+    fn expect_delivered_while_pumping(
+        tunnel: &mut TunnelClient,
+        rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+        want: &[u8],
+    ) {
+        let mut got = None;
+        tunnel.pump(|_| {
+            got = got.take().or_else(|| rx.try_recv().ok());
+            got.is_some()
+        });
+        assert_eq!(got.as_deref(), Some(want));
     }
 }

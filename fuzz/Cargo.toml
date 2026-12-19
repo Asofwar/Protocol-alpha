@@ -66,3 +66,10 @@ path = "fuzz_targets/https_request_route.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "diagnose_status_line"
+path = "fuzz_targets/diagnose_status_line.rs"
+test = false
+doc = false
+bench = false
