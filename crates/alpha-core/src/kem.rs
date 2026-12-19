@@ -41,6 +41,19 @@ impl PqSeed {
         Self(bytes)
     }
 
+    /// Copies a seed straight out of `bytes`, so the caller can keep its
+    /// only other copy in a zeroizing buffer (`CLAUDE.md` §6.4). Returns
+    /// [`AlphaError::InvalidFrame`] unless `bytes` is `ML_KEM_SEED_LEN`
+    /// bytes long.
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, AlphaError> {
+        if bytes.len() != ML_KEM_SEED_LEN {
+            return Err(AlphaError::InvalidFrame);
+        }
+        let mut seed = Self([0u8; ML_KEM_SEED_LEN]);
+        seed.0.copy_from_slice(bytes);
+        Ok(seed)
+    }
+
     /// Borrows the raw seed bytes, for writing a key file.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8; ML_KEM_SEED_LEN] {
@@ -195,6 +208,14 @@ mod tests {
 
     #[test]
     fn different_seeds_give_different_keys() {
+        assert_eq!(
+            PqSeed::from_slice(&[1u8; ML_KEM_SEED_LEN])
+                .unwrap()
+                .as_bytes(),
+            &[1u8; ML_KEM_SEED_LEN]
+        );
+        assert!(PqSeed::from_slice(&[1u8; ML_KEM_SEED_LEN - 1]).is_err());
+        assert!(PqSeed::from_slice(&[1u8; ML_KEM_SEED_LEN + 1]).is_err());
         let a = PqStaticKeyPair::from_seed(&PqSeed::from_bytes([1u8; ML_KEM_SEED_LEN]));
         let b = PqStaticKeyPair::from_seed(&PqSeed::from_bytes([2u8; ML_KEM_SEED_LEN]));
         assert!(a.public_key() != b.public_key());

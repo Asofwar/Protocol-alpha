@@ -14,7 +14,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
-use alpha_core::constants::{ML_KEM_768_PUB_KEY_LEN, ML_KEM_SEED_LEN, PSK_LEN, X25519_KEY_LEN};
+use alpha_core::constants::{ML_KEM_768_PUB_KEY_LEN, PSK_LEN, X25519_KEY_LEN};
 use alpha_core::{PqPublicKey, PqSeed, PqStaticKeyPair, PresharedKey, StaticKeyPair};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -78,12 +78,7 @@ pub fn generate_pq_private_key_b64() -> Zeroizing<String> {
 pub fn parse_pq_private_key_b64(input: &str) -> Result<PqStaticKeyPair, KeyError> {
     let err = "invalid ML-KEM private key: expected 64-byte base64";
     let decoded = decode_b64(input, err)?;
-    if decoded.len() != ML_KEM_SEED_LEN {
-        return Err(KeyError::InvalidKeyFormat(err));
-    }
-    let mut bytes = Zeroizing::new([0u8; ML_KEM_SEED_LEN]);
-    bytes.copy_from_slice(&decoded);
-    let seed = PqSeed::from_bytes(*bytes);
+    let seed = PqSeed::from_slice(&decoded).map_err(|_| KeyError::InvalidKeyFormat(err))?;
     Ok(PqStaticKeyPair::from_seed(&seed))
 }
 
