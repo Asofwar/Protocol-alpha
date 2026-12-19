@@ -7,12 +7,12 @@
 mod rate_limit;
 
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rand_core::CryptoRngCore;
 
+pub use crate::addr::PeerAddr;
 use crate::constants::{
     DATA_PACKET_OVERHEAD, DEFAULT_TUN_MTU, HANDSHAKE_CLOCK_SKEW_SECS, HANDSHAKE_RATE_LIMIT_PER_IP,
     KEEPALIVE_SECS, OLD_SESSION_GRACE_SECS, REJECT_AFTER_SECS, REKEY_AFTER_SECS,
@@ -90,8 +90,8 @@ pub struct PeerConfig {
     pub public_key: [u8; X25519_KEY_LEN],
     /// Optional 32-byte preshared key for post-quantum authentication.
     pub psk: Option<PresharedKey>,
-    /// Initial remote UDP address (typically set on clients).
-    pub endpoint: Option<SocketAddr>,
+    /// Initial remote address (typically set on clients, `SPEC.md` §12.5).
+    pub endpoint: Option<PeerAddr>,
     /// Optional per-peer keepalive interval override in seconds.
     pub keepalive_secs: Option<u64>,
 }
@@ -99,10 +99,11 @@ pub struct PeerConfig {
 /// Output action produced by [`Endpoint`] event handlers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    /// Send a UDP datagram to `addr`.
+    /// Send a datagram to `addr` over the transport `addr` names
+    /// (`SPEC.md` §12.5).
     SendDatagram {
-        /// Destination socket address.
-        addr: SocketAddr,
+        /// Destination peer address.
+        addr: PeerAddr,
         /// Ready-to-transmit obfuscated packet bytes.
         bytes: Vec<u8>,
     },
@@ -130,7 +131,7 @@ pub enum Action {
 /// repeat (`SPEC.md` §5).
 pub struct PreparedSend {
     /// Destination address of the peer.
-    pub addr: SocketAddr,
+    pub addr: PeerAddr,
     /// Stateless send half of the current session.
     pub cipher: Arc<SendCipher>,
     /// `(counter, padding_len)` for each input packet, in input order.
@@ -185,7 +186,7 @@ struct PendingHandshake {
 struct Peer {
     public_key: [u8; X25519_KEY_LEN],
     psk: Option<PresharedKey>,
-    addr: Option<SocketAddr>,
+    addr: Option<PeerAddr>,
     keepalive_secs: u64,
     last_timestamp: Option<Tai64n>,
     current: Option<SessionSlot>,
@@ -209,7 +210,7 @@ pub struct Endpoint {
     max_pending_queue: usize,
     peers: Vec<Peer>,
     by_pubkey: HashMap<[u8; X25519_KEY_LEN], PeerId>,
-    by_addr: HashMap<SocketAddr, Vec<PeerId>>,
+    by_addr: HashMap<PeerAddr, Vec<PeerId>>,
     rate_limiter: HandshakeRateLimiter,
 }
 
@@ -231,7 +232,7 @@ impl Endpoint {
 
         let mut peers = Vec::with_capacity(peer_configs.len());
         let mut by_pubkey = HashMap::with_capacity(peer_configs.len());
-        let mut by_addr: HashMap<SocketAddr, Vec<PeerId>> = HashMap::new();
+        let mut by_addr: HashMap<PeerAddr, Vec<PeerId>> = HashMap::new();
 
         for (idx, pc) in peer_configs.into_iter().enumerate() {
             let id = PeerId(idx);
@@ -274,13 +275,15 @@ impl Endpoint {
         self.peers.len()
     }
 
-    /// Returns the current known UDP address of `peer_id`, if any.
+    /// Returns the current known address of `peer_id`, if any (`SPEC.md` §12.5).
     #[must_use]
-    pub fn peer_addr(&self, peer_id: PeerId) -> Option<SocketAddr> {
+    pub fn peer_addr(&self, peer_id: PeerId) -> Option<PeerAddr> {
         self.peers.get(peer_id.0).and_then(|p| p.addr)
     }
 
-    /// Processes an incoming UDP datagram strictly according to `SPEC.md` §6.5.
+    /// Processes an incoming datagram from `src_addr` strictly according to
+    /// `SPEC.md` §6.5. `src_addr` carries the transport it arrived on
+    /// (`SPEC.md` §12.5).
     ///
     /// Invalid packets, replays, and probes are dropped silently with zero
     /// `SendDatagram` actions (`SPEC.md` §6.6).
@@ -288,7 +291,7 @@ impl Endpoint {
         &mut self,
         now: Duration,
         unix_now: Tai64n,
-        src_addr: SocketAddr,
+        src_addr: PeerAddr,
         bytes: &[u8],
         rng: &mut impl CryptoRngCore,
     ) -> Vec<Action> {
@@ -340,7 +343,8 @@ impl Endpoint {
             if let Ok(unwrapped) = unwrap_handshake(&self.obfs_key, bytes) {
                 match (self.role, unwrapped) {
                     (EndpointRole::Responder, UnwrappedHandshake::Init(init_msg)) => {
-                        // Rate limit checked AFTER unwrap and BEFORE X25519/ML-KEM (`SPEC.md` §6.5, §8).
+                        // Rate limit checked AFTER unwrap and BEFORE X25519/ML-KEM (`SPEC.md` §6.5, §8),
+                        // keyed by IP address regardless of transport (`SPEC.md` §12.5).
                         if self.rate_limiter.allow(src_addr.ip(), now) {
                             self.handle_init(
                                 now,
@@ -493,7 +497,7 @@ impl Endpoint {
     /// Returns `None` when no session matches; the packet may then be a
     /// handshake message for [`Endpoint::handle_datagram`].
     #[must_use]
-    pub fn data_target(&self, now: Duration, src: SocketAddr, packet: &[u8]) -> Option<DataTarget> {
+    pub fn data_target(&self, now: Duration, src: PeerAddr, packet: &[u8]) -> Option<DataTarget> {
         if packet.len() < DATA_PACKET_OVERHEAD {
             return None;
         }
@@ -536,7 +540,7 @@ impl Endpoint {
         now: Duration,
         target: &DataTarget,
         counter: u64,
-        src: SocketAddr,
+        src: PeerAddr,
     ) -> bool {
         self.expire_sessions(now);
         let Some(peer) = self.peers.get_mut(target.peer_id.0) else {
@@ -661,7 +665,7 @@ impl Endpoint {
         &mut self,
         now: Duration,
         unix_now: Tai64n,
-        src_addr: SocketAddr,
+        src_addr: PeerAddr,
         init_bytes: &[u8],
         rng: &mut impl CryptoRngCore,
         actions: &mut Vec<Action>,
@@ -720,7 +724,7 @@ impl Endpoint {
     fn handle_resp(
         &mut self,
         now: Duration,
-        src_addr: SocketAddr,
+        src_addr: PeerAddr,
         resp_bytes: &[u8],
         rng: &mut impl CryptoRngCore,
         actions: &mut Vec<Action>,
@@ -798,7 +802,7 @@ impl Endpoint {
         &mut self,
         peer_id: PeerId,
         now: Duration,
-        src_addr: SocketAddr,
+        src_addr: PeerAddr,
         packet: &[u8],
     ) -> Option<Option<Vec<u8>>> {
         let mut plain = Vec::new();
@@ -960,7 +964,7 @@ impl Endpoint {
         });
     }
 
-    fn update_peer_addr(&mut self, peer_id: PeerId, new_addr: SocketAddr) {
+    fn update_peer_addr(&mut self, peer_id: PeerId, new_addr: PeerAddr) {
         let old_addr = self.peers[peer_id.0].addr;
         if old_addr == Some(new_addr) {
             return;

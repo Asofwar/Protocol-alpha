@@ -11,7 +11,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use alpha_core::constants::{INIT_LEN, KEY_LEN, MAX_HANDSHAKE_PAYLOAD, RESP_LEN};
-use alpha_core::endpoint::{Action, Endpoint, EndpointConfig, EndpointRole, PeerConfig};
+use alpha_core::endpoint::{Action, Endpoint, EndpointConfig, EndpointRole, PeerAddr, PeerConfig};
 use alpha_core::obfs::{
     derive_obfs_key, wrap_handshake, MIN_WRAPPED_INIT_LEN, MIN_WRAPPED_RESP_LEN, MSG_TYPE_INIT,
     MSG_TYPE_RESP,
@@ -55,6 +55,11 @@ impl RngCore for TestRng {
 }
 
 impl CryptoRng for TestRng {}
+
+/// Parses a UDP peer address.
+fn udp(addr: &str) -> PeerAddr {
+    PeerAddr::Udp(addr.parse::<SocketAddr>().unwrap())
+}
 
 /// Computes Pearson's chi-square statistic for uniform bins.
 fn chi_square_uniform(counts: &[u64], total: u64) -> f64 {
@@ -171,7 +176,7 @@ fn active_probing_10000_random_packets_elicit_zero_responses() {
         }],
     );
 
-    let probe_addr: SocketAddr = "198.51.100.42:40000".parse().unwrap();
+    let probe_addr = udp("198.51.100.42:40000");
     let now = Duration::from_secs(0);
     let unix_now = Tai64n::from_unix(1_700_000_000, 0).unwrap();
 

@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod addr;
 pub mod constants;
 pub mod data;
 pub mod endpoint;
@@ -17,6 +18,7 @@ pub mod obfs;
 pub mod padding;
 pub mod replay;
 
+pub use addr::PeerAddr;
 pub use data::{
     parse_header, RecvCipher, ReservedCounter, SendCipher, SendReservation, Session,
     DATA_HEADER_LEN,
