@@ -2,7 +2,8 @@ name: Claude
 
 # Lets the owner hand work to Claude by writing "@claude ..." in an issue, PR or review comment,
 # for example "@claude возьми следующую задачу из ROADMAP.md" or "@claude исправь замечания ревью".
-# Needs the repository secret CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY.
+# Needs workload identity federation (repository variables ANTHROPIC_FEDERATION_RULE_ID,
+# ANTHROPIC_ORGANIZATION_ID, ANTHROPIC_SERVICE_ACCOUNT_ID) or the secret CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_API_KEY.
 
 on:
   issue_comment:
@@ -32,6 +33,11 @@ jobs:
           fetch-depth: 0
       - uses: anthropics/claude-code-action@v1
         with:
+          # Workload identity federation (preferred, no stored secret). Identifiers live in repository variables.
+          # A static secret below, if set, takes precedence over federation.
+          anthropic_federation_rule_id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          anthropic_organization_id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          anthropic_service_account_id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           claude_args: |

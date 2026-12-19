@@ -29,7 +29,7 @@ jobs:
       R: ${{ github.repository }}
       RUN_ID: ${{ github.event.workflow_run.id }}
       SHA: ${{ github.event.workflow_run.head_sha }}
-      HAS_CLAUDE_KEY: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' || secrets.ANTHROPIC_API_KEY != '' }}
+      HAS_CLAUDE_KEY: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID != '' || secrets.CLAUDE_CODE_OAUTH_TOKEN != '' || secrets.ANTHROPIC_API_KEY != '' }}
     steps:
       - name: Find PR and collect the error
         id: info
@@ -86,6 +86,11 @@ jobs:
       - uses: anthropics/claude-code-action@v1
         if: steps.info.outputs.pr != '' && steps.info.outputs.stale == 'false' && steps.info.outputs.is_autofix == 'false' && env.HAS_CLAUDE_KEY == 'true'
         with:
+          # Workload identity federation (preferred, no stored secret). Identifiers live in repository variables.
+          # A static secret below, if set, takes precedence over federation.
+          anthropic_federation_rule_id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          anthropic_organization_id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          anthropic_service_account_id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           prompt: |
