@@ -9,8 +9,11 @@ pub mod constants;
 pub mod data;
 pub mod error;
 pub mod handshake;
+pub mod header;
 pub mod kdf;
 pub mod keys;
+pub mod obfs;
+pub mod padding;
 pub mod replay;
 
 pub use data::{parse_header, Session, DATA_HEADER_LEN};
@@ -18,5 +21,11 @@ pub use error::AlphaError;
 pub use handshake::{
     respond, HandshakeResult, Initiator, PeerHandshakeState, StaticKeyPair, Tai64n,
 };
+pub use header::{compute_header_mask, mask_header, peek_receiver_index, unmask_header};
 pub use keys::{ObfsKey, PresharedKey, SessionKey};
+pub use obfs::{
+    derive_obfs_key, unwrap_handshake, wrap_handshake, UnwrappedHandshake, MIN_WRAPPED_INIT_LEN,
+    MIN_WRAPPED_RESP_LEN, MSG_TYPE_INIT, MSG_TYPE_RESP,
+};
+pub use padding::{compute_padding_len, PaddingMode};
 pub use replay::ReplayWindow;

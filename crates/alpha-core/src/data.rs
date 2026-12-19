@@ -26,13 +26,14 @@ use crate::constants::{
     AEAD_TAG_LEN, COUNTER_LEN, DATA_PACKET_OVERHEAD, INNER_LEN_PREFIX_LEN, REKEY_AFTER_MESSAGES,
     SESSION_INDEX_LEN,
 };
+use crate::header::{mask_header, peek_receiver_index, unmask_header};
 use crate::{AlphaError, ReplayWindow, SessionKey};
 
 /// Length of the unmasked data packet header (`receiver_index || counter`).
 pub const DATA_HEADER_LEN: usize = SESSION_INDEX_LEN + COUNTER_LEN;
 
-/// An established bidirectional session holding symmetric send/receive keys
-/// and replay protection state (`SPEC.md` §2, §5).
+/// An established bidirectional session holding symmetric send/receive AEAD keys,
+/// header-protection mask keys, and replay protection state (`SPEC.md` §2, §5, §6.3).
 ///
 /// Deliberately omits `Debug`, `Display`, and `Clone` so secret keys are never
 /// logged or duplicated (`CLAUDE.md` §6.4, §6.6).
@@ -41,12 +42,14 @@ pub struct Session {
     remote_index: u32,
     send_key: SessionKey,
     recv_key: SessionKey,
+    send_hp: SessionKey,
+    recv_hp: SessionKey,
     send_counter: u64,
     replay: ReplayWindow,
 }
 
 impl Session {
-    /// Creates a new session from established directional keys.
+    /// Creates a new session from established directional AEAD and header-protection keys.
     ///
     /// Both `local_index` and `remote_index` are random 32-bit session
     /// identifiers exchanged during the handshake (`SPEC.md` §4.2–4.3).
@@ -56,12 +59,16 @@ impl Session {
         remote_index: u32,
         send_key: SessionKey,
         recv_key: SessionKey,
+        send_hp: SessionKey,
+        recv_hp: SessionKey,
     ) -> Self {
         Self {
             local_index,
             remote_index,
             send_key,
             recv_key,
+            send_hp,
+            recv_hp,
             send_counter: 0,
             replay: ReplayWindow::new(),
         }
@@ -91,9 +98,19 @@ impl Session {
         self.send_counter >= REKEY_AFTER_MESSAGES
     }
 
-    /// Encrypts an IP packet (or empty keepalive) with `padding_len` zero pad bytes.
+    /// Checks whether a masked incoming packet's `receiver_index` matches this
+    /// session without performing AEAD verification (`SPEC.md` §6.3, §9 #4).
+    #[must_use]
+    pub fn matches_receiver_index(&self, packet: &[u8]) -> bool {
+        peek_receiver_index(&self.recv_hp, packet)
+            .map(|idx| idx == self.local_index)
+            .unwrap_or(false)
+    }
+
+    /// Encrypts an IP packet (or empty keepalive) with `padding_len` zero pad bytes
+    /// and applies the header protection mask (`SPEC.md` §5, §6.3).
     ///
-    /// Writes `receiver_index || counter || ciphertext || tag` into `out`,
+    /// Writes `masked_header || ciphertext || tag` into `out`,
     /// replacing its previous contents.
     ///
     /// Callers are responsible for ensuring the inner frame
@@ -117,6 +134,7 @@ impl Session {
 
         let counter = self.send_counter;
         self.encrypt_with_counter(counter, ip_packet, padding_len, out)?;
+        mask_header(&self.send_hp, out)?;
 
         self.send_counter = counter.checked_add(1).ok_or(AlphaError::RekeyRequired)?;
 
@@ -172,13 +190,14 @@ impl Session {
         Ok(())
     }
 
-    /// Decrypts and authenticates an unmasked data packet into `out`.
+    /// Removes the header protection mask, decrypts, and authenticates a data
+    /// packet into `out` (`SPEC.md` §5, §6.3).
     ///
-    /// Verification order follows `SPEC.md` §5 and `CLAUDE.md` §6.9:
-    /// 1. Check packet length and parse header without panicking.
+    /// Verification order follows `SPEC.md` §5, §6.3, and `CLAUDE.md` §6.9:
+    /// 1. Check packet length and unmask header without panicking.
     /// 2. Verify `receiver_index` matches this session.
     /// 3. Check the replay window without mutating it.
-    /// 4. Authenticate and decrypt with ChaCha20-Poly1305 (AAD = header).
+    /// 4. Authenticate and decrypt with ChaCha20-Poly1305 (AAD = unmasked header).
     /// 5. Validate the inner frame length prefix.
     /// 6. Update the replay window only after all checks succeed.
     ///
@@ -188,9 +207,16 @@ impl Session {
             return Err(AlphaError::PacketTooShort);
         }
 
-        let header = packet
-            .get(..DATA_HEADER_LEN)
-            .ok_or(AlphaError::PacketTooShort)?;
+        let unmasked_header = unmask_header(&self.recv_hp, packet)?;
+        self.decrypt_with_unmasked_header(&unmasked_header, packet, out)
+    }
+
+    fn decrypt_with_unmasked_header(
+        &mut self,
+        header: &[u8; DATA_HEADER_LEN],
+        packet: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<u64, AlphaError> {
         let (receiver_index, counter) = parse_header(header)?;
 
         if receiver_index != self.local_index {
@@ -293,17 +319,23 @@ mod tests {
     fn make_pair() -> (Session, Session) {
         let i2r = [0x11u8; KEY_LEN];
         let r2i = [0x22u8; KEY_LEN];
+        let hp_i2r = [0x33u8; KEY_LEN];
+        let hp_r2i = [0x44u8; KEY_LEN];
         let initiator = Session::new(
             0x0102_0304,
             0xA1A2_A3A4,
             SessionKey::from_bytes(i2r),
             SessionKey::from_bytes(r2i),
+            SessionKey::from_bytes(hp_i2r),
+            SessionKey::from_bytes(hp_r2i),
         );
         let responder = Session::new(
             0xA1A2_A3A4,
             0x0102_0304,
             SessionKey::from_bytes(r2i),
             SessionKey::from_bytes(i2r),
+            SessionKey::from_bytes(hp_r2i),
+            SessionKey::from_bytes(hp_i2r),
         );
         (initiator, responder)
     }
@@ -313,14 +345,13 @@ mod tests {
         // Test vector with fixed keys, indices, counter, plaintext, and padding.
         let (mut initiator, mut responder) = make_pair();
         let ip_packet = b"alpha-ip";
-        let mut wire = Vec::new();
-        let ctr = initiator
-            .encrypt_packet(ip_packet, 2, &mut wire)
+        let mut unmasked = Vec::new();
+        initiator
+            .encrypt_with_counter(0, ip_packet, 2, &mut unmasked)
             .expect("encryption succeeds");
-        assert_eq!(ctr, 0);
 
         // Expected length: 4 (idx) + 8 (ctr) + 2 (len) + 8 (payload) + 2 (pad) + 16 (tag) = 40.
-        assert_eq!(wire.len(), 40);
+        assert_eq!(unmasked.len(), 40);
 
         // Independently computed with OpenSSL/Python `cryptography` ChaCha20Poly1305:
         // key = [0x11; 32], header = LE(0xA1A2A3A4) || LE(0u64), nonce = [0; 12],
@@ -330,9 +361,18 @@ mod tests {
             0xf6, 0xfa, 0x09, 0xf1, 0xf2, 0x74, 0xae, 0x32, 0x48, 0x02, 0xdc, 0x75, 0x41, 0x0c,
             0xb3, 0x0f, 0x4e, 0x14, 0xbf, 0xc9, 0xb2, 0x30, 0xbb, 0x81, 0xfa, 0x7b,
         ];
-        assert_eq!(wire.as_slice(), &expected);
+        assert_eq!(unmasked.as_slice(), &expected);
 
-        // Verify decryption recovers exact original payload (without padding).
+        // Verify masked wire packet hides the header and round-trips through Session.
+        let mut wire = Vec::new();
+        let ctr = initiator
+            .encrypt_packet(ip_packet, 2, &mut wire)
+            .expect("masked encryption succeeds");
+        assert_eq!(ctr, 0);
+        assert_ne!(&wire[..DATA_HEADER_LEN], &expected[..DATA_HEADER_LEN]);
+        assert_eq!(&wire[DATA_HEADER_LEN..], &expected[DATA_HEADER_LEN..]);
+        assert!(responder.matches_receiver_index(&wire));
+
         let mut plain = Vec::new();
         let rx_ctr = responder
             .decrypt_packet(&wire, &mut plain)
@@ -419,6 +459,33 @@ mod tests {
     }
 
     #[test]
+    fn negative_corrupted_masked_header_and_sample_preserve_replay_window() {
+        let (mut initiator, mut responder) = make_pair();
+        let mut wire = Vec::new();
+        initiator.encrypt_packet(b"masked", 0, &mut wire).unwrap();
+
+        let mut plain = Vec::new();
+        // Flip every byte of the 12-byte masked header.
+        for pos in 0..DATA_HEADER_LEN {
+            let mut tampered = wire.clone();
+            tampered[pos] ^= 0x01;
+            assert!(
+                responder.decrypt_packet(&tampered, &mut plain).is_err(),
+                "tampered masked header byte {pos} must fail"
+            );
+        }
+
+        // Flip a byte inside the header-protection sample (packet[12..28]).
+        let mut bad_sample = wire.clone();
+        bad_sample[DATA_HEADER_LEN] ^= 0x01;
+        assert!(responder.decrypt_packet(&bad_sample, &mut plain).is_err());
+
+        // Replay window must remain unchanged; the valid packet is still accepted.
+        assert_eq!(responder.decrypt_packet(&wire, &mut plain).unwrap(), 0);
+        assert_eq!(plain, b"masked");
+    }
+
+    #[test]
     fn negative_replay_rejected() {
         let (mut initiator, mut responder) = make_pair();
         let mut wire = Vec::new();
@@ -440,6 +507,8 @@ mod tests {
             0x0102_0304,
             SessionKey::from_bytes([0x22; KEY_LEN]),
             SessionKey::from_bytes([0x99; KEY_LEN]),
+            SessionKey::from_bytes([0x44; KEY_LEN]),
+            SessionKey::from_bytes([0x33; KEY_LEN]),
         );
 
         let mut wire = Vec::new();
@@ -502,6 +571,7 @@ mod tests {
         bad_wire.extend_from_slice(&header);
         bad_wire.extend_from_slice(&bad_plain);
         bad_wire.extend_from_slice(tag.as_slice());
+        mask_header(&initiator.send_hp, &mut bad_wire).unwrap();
 
         let mut out = Vec::new();
         assert_eq!(
@@ -513,6 +583,7 @@ mod tests {
         initiator
             .encrypt_with_counter(counter, b"ok", 0, &mut good_wire)
             .unwrap();
+        mask_header(&initiator.send_hp, &mut good_wire).unwrap();
         assert_eq!(
             responder.decrypt_packet(&good_wire, &mut out).unwrap(),
             counter
@@ -527,6 +598,8 @@ mod tests {
             2,
             SessionKey::from_bytes([0x11; KEY_LEN]),
             SessionKey::from_bytes([0x22; KEY_LEN]),
+            SessionKey::from_bytes([0x33; KEY_LEN]),
+            SessionKey::from_bytes([0x44; KEY_LEN]),
         );
         s.send_counter = REKEY_AFTER_MESSAGES;
         assert!(s.needs_rekey());

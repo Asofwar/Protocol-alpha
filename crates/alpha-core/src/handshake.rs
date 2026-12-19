@@ -182,7 +182,7 @@ pub struct HandshakeResult {
 }
 
 impl HandshakeResult {
-    /// Builds an initiator [`Session`] (sends with `key_i2r`, receives with `key_r2i`).
+    /// Builds an initiator [`Session`] (sends with `key_i2r`/`hp_i2r`, receives with `key_r2i`/`hp_r2i`).
     #[must_use]
     pub fn into_initiator_session(self) -> Session {
         Session::new(
@@ -190,10 +190,12 @@ impl HandshakeResult {
             self.remote_index,
             self.key_i2r,
             self.key_r2i,
+            self.hp_i2r,
+            self.hp_r2i,
         )
     }
 
-    /// Builds a responder [`Session`] (sends with `key_r2i`, receives with `key_i2r`).
+    /// Builds a responder [`Session`] (sends with `key_r2i`/`hp_r2i`, receives with `key_i2r`/`hp_i2r`).
     #[must_use]
     pub fn into_responder_session(self) -> Session {
         Session::new(
@@ -201,6 +203,8 @@ impl HandshakeResult {
             self.remote_index,
             self.key_r2i,
             self.key_i2r,
+            self.hp_r2i,
+            self.hp_i2r,
         )
     }
 }
