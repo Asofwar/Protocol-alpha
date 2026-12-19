@@ -232,6 +232,11 @@ fn install_client_routes_windows(
         .iter()
         .flatten()
         .any(|p| p.prefix_len() == 0 && matches!(p, IpNet::V4(_)));
+    let has_default_v6 = allowed_lists
+        .iter()
+        .flatten()
+        .any(|p| p.prefix_len() == 0 && matches!(p, IpNet::V6(_)));
+
     if has_default_v4 {
         let gw = detect_default_gateway_v4()
             .ok_or("full tunnel 0.0.0.0/0 requested, but no IPv4 default gateway found")?;
@@ -266,6 +271,58 @@ fn install_client_routes_windows(
                 vec![
                     "interface".to_owned(),
                     "ipv4".to_owned(),
+                    "delete".to_owned(),
+                    "route".to_owned(),
+                    dst.to_owned(),
+                    ifname.to_owned(),
+                ],
+            )?;
+        }
+    }
+
+    if has_default_v6 {
+        let gw = detect_default_gateway_v6()
+            .ok_or("full tunnel ::/0 requested, but no IPv6 default gateway found")?;
+        for ip in server_endpoints {
+            if let IpAddr::V6(v6) = ip {
+                let host = format!("{v6}/128");
+                installed.add_route(
+                    "netsh",
+                    vec![
+                        "interface".to_owned(),
+                        "ipv6".to_owned(),
+                        "add".to_owned(),
+                        "route".to_owned(),
+                        host.clone(),
+                        ifname.to_owned(),
+                        gw.clone(),
+                    ],
+                    vec![
+                        "interface".to_owned(),
+                        "ipv6".to_owned(),
+                        "delete".to_owned(),
+                        "route".to_owned(),
+                        host,
+                        ifname.to_owned(),
+                    ],
+                )?;
+            }
+        }
+        // Split /1 routes avoid overwriting the host's IPv6 default route.
+        for dst in ["::/1", "8000::/1"] {
+            installed.add_route(
+                "netsh",
+                vec![
+                    "interface".to_owned(),
+                    "ipv6".to_owned(),
+                    "add".to_owned(),
+                    "route".to_owned(),
+                    dst.to_owned(),
+                    ifname.to_owned(),
+                ],
+                vec![
+                    "interface".to_owned(),
+                    "ipv6".to_owned(),
                     "delete".to_owned(),
                     "route".to_owned(),
                     dst.to_owned(),
@@ -375,6 +432,22 @@ fn detect_default_gateway_v4() -> Option<String> {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() >= 3 && cols[0] == "0.0.0.0" && cols[1] == "0.0.0.0" {
             return Some(cols[2].to_owned());
+        }
+    }
+    None
+}
+
+fn detect_default_gateway_v6() -> Option<String> {
+    let out = Command::new("netsh")
+        .args(["interface", "ipv6", "show", "route"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        // Format: Publish Type Met Prefix Idx Gateway/Interface Name
+        if cols.len() >= 6 && cols[3] == "::/0" && cols[5].contains(':') {
+            return Some(cols[5].to_owned());
         }
     }
     None
