@@ -8,6 +8,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use alpha_cli::transport::select::TransportMode;
 use alpha_core::endpoint::{Action, Endpoint, EndpointConfig, EndpointRole, PeerAddr, PeerConfig};
 use alpha_core::Tai64n;
 use ipnet::IpNet;
@@ -64,6 +65,18 @@ pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>
     validate_ifname(ifname)?;
     if config.https.is_some() {
         return Err("the HTTPS transport server ([https]) runs on Linux only".into());
+    }
+    // SPEC §12.8: the HTTPS transport client is Linux-only for now.
+    if config
+        .peers
+        .iter()
+        .any(|p| p.effective_transport() != TransportMode::Udp)
+    {
+        return Err(
+            "the HTTPS transport client (transport = \"https\" or \"auto\", the default \
+             with https_endpoint) runs on Linux only; set transport = \"udp\""
+                .into(),
+        );
     }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

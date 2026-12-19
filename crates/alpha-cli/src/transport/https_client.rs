@@ -9,9 +9,6 @@
 //! received goes to the `inbound` channel together with the server's address,
 //! and the caller sends through [`HttpsClient::send`].
 
-// used from the T-13.3 client integration
-#![allow(dead_code)]
-
 use std::net::{IpAddr, SocketAddr};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -94,6 +91,11 @@ pub struct HttpsClientSettings {
     pub host: String,
     /// Server TCP port (usually 443).
     pub port: u16,
+    /// Addresses to connect to instead of resolving `host` on every
+    /// connection. The Linux client resolves the name once at start and
+    /// routes exactly these addresses around a full tunnel; a later DNS
+    /// answer could point into the tunnel itself. Empty: resolve `host`.
+    pub addrs: Vec<SocketAddr>,
     /// Secret WebSocket path including the leading `/`, see
     /// [`super::https::ws_path`].
     pub ws_path: String,
@@ -361,9 +363,14 @@ fn ws_url(host: &str, port: u16, ws_path: &str) -> String {
 async fn connect(settings: &HttpsClientSettings) -> Result<(Ws, SocketAddr), ConnectError> {
     let server_name =
         ServerName::try_from(settings.host.clone()).map_err(|_| ConnectError::BadHost)?;
-    let addrs = tokio::net::lookup_host((settings.host.as_str(), settings.port))
-        .await
-        .map_err(|_| ConnectError::Resolve)?;
+    let addrs: Vec<SocketAddr> = if settings.addrs.is_empty() {
+        tokio::net::lookup_host((settings.host.as_str(), settings.port))
+            .await
+            .map_err(|_| ConnectError::Resolve)?
+            .collect()
+    } else {
+        settings.addrs.clone()
+    };
 
     let mut found = None;
     let mut any = false;
@@ -588,6 +595,7 @@ mod tests {
         let settings = HttpsClientSettings {
             host: "localhost".to_string(),
             port: server.hub.local_addr().port(),
+            addrs: Vec::new(),
             ws_path: path.to_string(),
             tls,
         };
@@ -700,6 +708,7 @@ mod tests {
         let settings = HttpsClientSettings {
             host: "localhost".to_string(),
             port: 9,
+            addrs: Vec::new(),
             ws_path: "/x".to_string(),
             tls: client_tls_config(),
         };
@@ -843,6 +852,47 @@ mod tests {
         .await
         .expect("reconnection");
         assert_ne!(first, second);
+    }
+
+    #[tokio::test]
+    async fn fixed_addrs_replace_name_resolution() {
+        let server = start_server(Timeouts::default()).await;
+        let port = server.hub.local_addr().port();
+        let connect_with = |addrs: Vec<SocketAddr>| {
+            let (tx, rx) = sync_channel(64);
+            let settings = HttpsClientSettings {
+                host: "localhost".to_string(),
+                port,
+                addrs,
+                ws_path: server.ws_path.clone(),
+                tls: trusting(&server.cert_der),
+            };
+            Client {
+                client: start_client_with_timing(settings, tx, fast_timing()),
+                inbound: rx,
+            }
+        };
+        // The fixed address is used; the name still gives SNI and the
+        // certificate check.
+        let c = connect_with(vec![server.hub.local_addr()]);
+        c.client.set_enabled(true);
+        wait_for("connection", || c.client.is_connected()).await;
+        assert_eq!(c.client.remote_addr(), Some(server.hub.local_addr()));
+        c.client.set_enabled(false);
+        wait_for("server drop", || server.hub.connection_count() == 0).await;
+
+        // Negative: with a fixed address where nothing listens, the client
+        // does not fall back to resolving `localhost`, which would reach
+        // the server on `port`.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = closed.local_addr().unwrap();
+        drop(closed);
+        let c = connect_with(vec![dead]);
+        c.client.set_enabled(true);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!c.client.is_connected());
+        assert_eq!(server.hub.connection_count(), 0);
+        assert!(c.inbound.try_recv().is_err());
     }
 
     #[tokio::test]
