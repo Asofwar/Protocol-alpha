@@ -28,7 +28,7 @@
 | T-07 | Linux: UDP, TUN, клиент и сервер | T-05, T-06 | `crates/alpha-cli/*`, `scripts/*` | done (PR #12) |
 | T-08 | Windows-клиент через wintun | T-07 | `crates/alpha-cli/src/platform/windows*` | done (PR #13) |
 | T-09 | Сквозные тесты и проверка обфускации в CI | T-07 | `tests/e2e/*`, `scripts/*`, `.github/workflows/*` | done (PR #14) |
-| T-10 | Производительность и бенчмарки | T-09 | `crates/*/benches/*`, горячие пути | in progress (T-10.1) |
+| T-10 | Производительность и бенчмарки | T-09 | `crates/*/benches/*`, горячие пути | in progress (T-10.2) |
 | T-11 | Укрепление, документация, релизы | T-07 | `.github/workflows/*`, `README.md`, `docs/*` | todo |
 
 ## Задачи
@@ -154,13 +154,14 @@ keepalive = 25
 - Оптимизации: переиспользование экземпляров шифра и буферов, пакетная отправка (`sendmmsg`, GSO/GRO где доступно).
 - Сравнение с WireGuard в netns: пропускная способность и задержка. Результаты в `docs/benchmarks.md`. Цель: не хуже 70% от `wireguard-go`.
 
-Задача делится на три PR:
+Задача делится на четыре PR:
 
-- `[T-10.1]` бенчмарки `criterion` в `crates/alpha-core/benches/` и кэш экземпляров AEAD и буферов в `Session`.
-- `[T-10.2]` меньше аллокаций в `Endpoint` и пакетная отправка/приём в `alpha-cli` (`sendmmsg`/`recvmmsg`, GSO/GRO где доступно).
-- `[T-10.3]` сравнение с WireGuard в netns, `docs/benchmarks.md`, выбор бэкенда Poly1305 по замерам.
+- `[T-10.1]` бенчмарки `criterion` в `crates/alpha-core/benches/` и кэш экземпляров AEAD и буферов в `Session` (PR #15).
+- `[T-10.2]` пакетный цикл в Linux-клиенте: однопоточный runtime, вычерпывание сокета за одно пробуждение, TUN с offload (TSO/GRO), скрипт `scripts/bench-netns.sh`.
+- `[T-10.3]` шифрование на нескольких ядрах и пакетная отправка UDP (`sendmmsg`/GSO).
+- `[T-10.4]` `docs/benchmarks.md` со сравнением с `wireguard-go`, выбор бэкенда Poly1305 по замерам.
 
-Статус T-10 становится `done` в PR `[T-10.3]`.
+Статус T-10 становится `done` в PR `[T-10.4]`.
 
 ### T-11. Укрепление, документация, релизы
 
