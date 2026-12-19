@@ -37,11 +37,15 @@ pub const DATA_HEADER_LEN: usize = SESSION_INDEX_LEN + COUNTER_LEN;
 ///
 /// Deliberately omits `Debug`, `Display`, and `Clone` so secret keys are never
 /// logged or duplicated (`CLAUDE.md` §6.4, §6.6).
+///
+/// The AEAD instances are built once per session instead of once per packet.
+/// `ChaCha20Poly1305` zeroizes its key on drop (crate feature `zeroize`,
+/// enabled by default), so caching it keeps `CLAUDE.md` §6.4.
 pub struct Session {
     local_index: u32,
     remote_index: u32,
-    send_key: SessionKey,
-    recv_key: SessionKey,
+    send_aead: ChaCha20Poly1305,
+    recv_aead: ChaCha20Poly1305,
     send_hp: SessionKey,
     recv_hp: SessionKey,
     send_counter: u64,
@@ -65,8 +69,8 @@ impl Session {
         Self {
             local_index,
             remote_index,
-            send_key,
-            recv_key,
+            send_aead: ChaCha20Poly1305::new(send_key.as_bytes().into()),
+            recv_aead: ChaCha20Poly1305::new(recv_key.as_bytes().into()),
             send_hp,
             recv_hp,
             send_counter: 0,
@@ -165,28 +169,31 @@ impl Session {
         header[..SESSION_INDEX_LEN].copy_from_slice(&self.remote_index.to_le_bytes());
         header[SESSION_INDEX_LEN..].copy_from_slice(&counter.to_le_bytes());
 
-        let mut buffer = Vec::with_capacity(plaintext_len);
-        buffer.extend_from_slice(&payload_len.to_le_bytes());
-        buffer.extend_from_slice(ip_packet);
-        buffer.resize(plaintext_len, 0u8);
-
-        let nonce = counter_to_nonce(counter);
-        let cipher = ChaCha20Poly1305::new(self.send_key.as_bytes().into());
-        let tag = cipher
-            .encrypt_in_place_detached(&nonce, &header, &mut buffer)
-            .map_err(|_| {
-                buffer.zeroize();
-                AlphaError::AuthenticationFailed
-            })?;
-
+        // Build `header || len || ip_packet || padding` directly in `out` and
+        // encrypt the plaintext part in place: no per-packet allocation once
+        // `out` has grown to the path MTU.
         out.clear();
         out.reserve(total_len);
         out.extend_from_slice(&header);
-        out.extend_from_slice(&buffer);
-        out.extend_from_slice(tag.as_slice());
+        out.extend_from_slice(&payload_len.to_le_bytes());
+        out.extend_from_slice(ip_packet);
+        out.resize(DATA_HEADER_LEN + plaintext_len, 0u8);
 
-        // `buffer` already holds ciphertext here; zeroize anyway before drop.
-        buffer.zeroize();
+        let nonce = counter_to_nonce(counter);
+        let body = out
+            .get_mut(DATA_HEADER_LEN..)
+            .ok_or(AlphaError::PacketTooShort)?;
+        let tag = match self
+            .send_aead
+            .encrypt_in_place_detached(&nonce, &header, body)
+        {
+            Ok(tag) => tag,
+            Err(_) => {
+                out.zeroize();
+                return Err(AlphaError::AuthenticationFailed);
+            }
+        };
+        out.extend_from_slice(tag.as_slice());
         Ok(())
     }
 
@@ -237,35 +244,42 @@ impl Session {
         let tag_bytes = body.get(ct_len..).ok_or(AlphaError::PacketTooShort)?;
         let tag = Tag::from_slice(tag_bytes);
 
-        let mut plaintext = ciphertext.to_vec();
+        // Decrypt in place inside `out` to avoid a per-packet allocation.
+        // On any failure `out` is wiped so no unauthenticated or partial
+        // plaintext survives (`CLAUDE.md` §6.6).
+        out.clear();
+        out.extend_from_slice(ciphertext);
         let nonce = counter_to_nonce(counter);
-        let cipher = ChaCha20Poly1305::new(self.recv_key.as_bytes().into());
-        if cipher
-            .decrypt_in_place_detached(&nonce, header, &mut plaintext, tag)
+        if self
+            .recv_aead
+            .decrypt_in_place_detached(&nonce, header, out, tag)
             .is_err()
         {
-            plaintext.zeroize();
+            out.zeroize();
             return Err(AlphaError::AuthenticationFailed);
         }
 
-        let frame_res = parse_inner_frame(&plaintext);
-        let payload = match frame_res {
-            Ok(slice) => slice,
+        let payload_len = match parse_inner_frame(out) {
+            Ok(slice) => slice.len(),
             Err(err) => {
-                plaintext.zeroize();
+                out.zeroize();
                 return Err(err);
             }
         };
 
         // Commit replay window only after AEAD and frame validation succeed.
         if let Err(err) = self.replay.update(counter) {
-            plaintext.zeroize();
+            out.zeroize();
             return Err(err);
         }
 
-        out.clear();
-        out.extend_from_slice(payload);
-        plaintext.zeroize();
+        // Move the IP packet to the front and wipe the length prefix and padding.
+        let end = INNER_LEN_PREFIX_LEN + payload_len;
+        out.copy_within(INNER_LEN_PREFIX_LEN..end, 0);
+        if let Some(tail) = out.get_mut(payload_len..) {
+            tail.zeroize();
+        }
+        out.truncate(payload_len);
         Ok(counter)
     }
 }
@@ -561,7 +575,7 @@ mod tests {
         bad_plain.extend_from_slice(&100u16.to_le_bytes());
         bad_plain.extend_from_slice(b"hi");
 
-        let cipher = ChaCha20Poly1305::new(initiator.send_key.as_bytes().into());
+        let cipher = &initiator.send_aead;
         let nonce = counter_to_nonce(counter);
         let tag = cipher
             .encrypt_in_place_detached(&nonce, &header, &mut bad_plain)
@@ -589,6 +603,40 @@ mod tests {
             counter
         );
         assert_eq!(out, b"ok");
+    }
+
+    #[test]
+    fn reused_buffers_hold_only_the_current_packet() {
+        // The hot path reuses `wire` and `plain` between packets (T-10):
+        // a short packet after a long one must not carry leftover bytes.
+        let (mut initiator, mut responder) = make_pair();
+        let mut wire = Vec::new();
+        let mut plain = Vec::new();
+        let big = vec![0xA5u8; 1380];
+        initiator.encrypt_packet(&big, 7, &mut wire).unwrap();
+        assert_eq!(wire.len(), DATA_PACKET_OVERHEAD + big.len() + 7);
+        responder.decrypt_packet(&wire, &mut plain).unwrap();
+        assert_eq!(plain, big);
+
+        initiator.encrypt_packet(b"tiny", 0, &mut wire).unwrap();
+        assert_eq!(wire.len(), DATA_PACKET_OVERHEAD + 4);
+        responder.decrypt_packet(&wire, &mut plain).unwrap();
+        assert_eq!(plain, b"tiny");
+    }
+
+    #[test]
+    fn negative_failed_decrypt_leaves_no_plaintext_in_out() {
+        let (mut initiator, mut responder) = make_pair();
+        let mut wire = Vec::new();
+        let mut plain = b"stale".to_vec();
+        initiator.encrypt_packet(b"secret", 0, &mut wire).unwrap();
+        let last = wire.len() - 1;
+        wire[last] ^= 0x01; // break the tag
+        assert_eq!(
+            responder.decrypt_packet(&wire, &mut plain),
+            Err(AlphaError::AuthenticationFailed)
+        );
+        assert!(plain.is_empty());
     }
 
     #[test]

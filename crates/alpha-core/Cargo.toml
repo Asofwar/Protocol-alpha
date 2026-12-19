@@ -19,3 +19,11 @@ zeroize = { version = "1.8", features = ["derive"] }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+
+[[bench]]
+name = "core"
+harness = false

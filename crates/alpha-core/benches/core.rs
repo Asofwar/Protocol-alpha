@@ -1,0 +1,153 @@
+//! Criterion benchmarks for the hot paths of `alpha-core` (ROADMAP T-10).
+//!
+//! Run with `cargo bench -p alpha-core`. Keys are random per run and never
+//! leave the process.
+
+#![allow(missing_docs)]
+
+use std::hint::black_box;
+use std::time::{Duration, Instant};
+
+use alpha_core::constants::{HEADER_SAMPLE_LEN, KEY_LEN};
+use alpha_core::{
+    compute_header_mask, derive_obfs_key, respond, unwrap_handshake, wrap_handshake, Initiator,
+    PeerHandshakeState, Session, SessionKey, StaticKeyPair, Tai64n, MSG_TYPE_INIT,
+};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use rand_core::{OsRng, RngCore};
+
+/// IP packet sizes: a TCP ACK, a typical mixed packet and a full-MTU packet.
+const SIZES: [usize; 3] = [64, 512, 1380];
+
+/// Packets pre-encrypted per decrypt batch; each needs a fresh counter.
+const DECRYPT_BATCH: usize = 4096;
+
+/// Raw key material for one direction pair, so both ends can be rebuilt.
+struct KeyMaterial([[u8; KEY_LEN]; 4]);
+
+impl KeyMaterial {
+    fn random() -> Self {
+        let mut keys = [[0u8; KEY_LEN]; 4];
+        for key in &mut keys {
+            OsRng.fill_bytes(key);
+        }
+        Self(keys)
+    }
+
+    fn sender(&self) -> Session {
+        let [k_tx, k_rx, hp_tx, hp_rx] = self.0;
+        Session::new(
+            1,
+            2,
+            SessionKey::from_bytes(k_tx),
+            SessionKey::from_bytes(k_rx),
+            SessionKey::from_bytes(hp_tx),
+            SessionKey::from_bytes(hp_rx),
+        )
+    }
+
+    fn receiver(&self) -> Session {
+        let [k_tx, k_rx, hp_tx, hp_rx] = self.0;
+        Session::new(
+            2,
+            1,
+            SessionKey::from_bytes(k_rx),
+            SessionKey::from_bytes(k_tx),
+            SessionKey::from_bytes(hp_rx),
+            SessionKey::from_bytes(hp_tx),
+        )
+    }
+}
+
+fn bench_data(c: &mut Criterion) {
+    let mut group = c.benchmark_group("data");
+    for size in SIZES {
+        let packet = vec![0x42u8; size];
+        group.throughput(Throughput::Bytes(size as u64));
+
+        group.bench_with_input(BenchmarkId::new("encrypt", size), &packet, |b, packet| {
+            let mut tx = KeyMaterial::random().sender();
+            let mut wire = Vec::with_capacity(2048);
+            b.iter(|| {
+                tx.encrypt_packet(black_box(packet), 0, &mut wire).unwrap();
+                black_box(&wire);
+            });
+        });
+
+        group.bench_with_input(BenchmarkId::new("decrypt", size), &packet, |b, packet| {
+            let keys = KeyMaterial::random();
+            let mut tx = keys.sender();
+            let wires: Vec<Vec<u8>> = (0..DECRYPT_BATCH)
+                .map(|_| {
+                    let mut wire = Vec::new();
+                    tx.encrypt_packet(packet, 0, &mut wire).unwrap();
+                    wire
+                })
+                .collect();
+            let mut plain = Vec::with_capacity(2048);
+            b.iter_custom(|iters| {
+                let mut total = Duration::ZERO;
+                let mut left = iters;
+                while left > 0 {
+                    // A fresh receiver per batch keeps every counter new for
+                    // the replay window; building it is outside the timing.
+                    let mut rx = keys.receiver();
+                    let n = left.min(DECRYPT_BATCH as u64);
+                    let start = Instant::now();
+                    for wire in wires.iter().take(n as usize) {
+                        rx.decrypt_packet(black_box(wire), &mut plain).unwrap();
+                    }
+                    total += start.elapsed();
+                    left -= n;
+                }
+                total
+            });
+        });
+    }
+    group.finish();
+
+    let mut hp = [0u8; KEY_LEN];
+    OsRng.fill_bytes(&mut hp);
+    let hp = SessionKey::from_bytes(hp);
+    let mut sample = [0u8; HEADER_SAMPLE_LEN];
+    OsRng.fill_bytes(&mut sample);
+    c.bench_function("data/header_mask", |b| {
+        b.iter(|| black_box(compute_header_mask(&hp, black_box(&sample)).unwrap()));
+    });
+}
+
+fn bench_handshake(c: &mut Criterion) {
+    let s_i = StaticKeyPair::generate(&mut OsRng);
+    let s_r = StaticKeyPair::generate(&mut OsRng);
+    let s_i_pub = s_i.public_bytes();
+    let now = Tai64n::from_unix(1_700_000_000, 0).unwrap();
+
+    c.bench_function("handshake/full_round_trip", |b| {
+        b.iter(|| {
+            let (state, init) =
+                Initiator::initiate(&s_i, s_r.public_bytes(), None, 7, now, &mut OsRng).unwrap();
+            let (resp, _r_res, _) = respond(&s_r, &init, 9, now, 180, &mut OsRng, |pk| {
+                (pk == &s_i_pub).then_some(PeerHandshakeState {
+                    psk: None,
+                    last_timestamp: None,
+                })
+            })
+            .unwrap();
+            black_box(state.complete(&s_i, &resp).unwrap());
+        });
+    });
+
+    let (_, init) =
+        Initiator::initiate(&s_i, s_r.public_bytes(), None, 7, now, &mut OsRng).unwrap();
+    let obfs_key = derive_obfs_key(&s_r.public_bytes());
+    c.bench_function("handshake/wrap_init", |b| {
+        b.iter(|| black_box(wrap_handshake(&obfs_key, MSG_TYPE_INIT, &init, &mut OsRng).unwrap()));
+    });
+    let wrapped = wrap_handshake(&obfs_key, MSG_TYPE_INIT, &init, &mut OsRng).unwrap();
+    c.bench_function("handshake/unwrap_init", |b| {
+        b.iter(|| black_box(unwrap_handshake(&obfs_key, black_box(&wrapped)).is_ok()));
+    });
+}
+
+criterion_group!(benches, bench_data, bench_handshake);
+criterion_main!(benches);
