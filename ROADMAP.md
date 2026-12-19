@@ -264,9 +264,8 @@ keepalive = 25
 
 Задача делится на PR:
 
-- `[T-15.1]` `config`, `keys` и `routing` переходят из бинарника в библиотеку `alpha-cli`, чтобы их использовали другие клиенты. Поведение не меняется.
-- `[T-15.2]` `alpha_cli::client`: переносимый цикл клиента на основе цикла Windows из T-17 (UDP, HTTPS, `Supervisor::drive`), обобщённый по TUN-устройству. Windows переходит на него.
-- `[T-15.3]` macOS: `platform/macos.rs`, `docs/macos.md`, сборка, clippy и тесты на `macos-latest` в CI. Меняет `.github/`, сливает владелец.
+- `[T-15.1]` `config`, `keys` и `routing` переходят из бинарника в библиотеку `alpha-cli`. Новый модуль `alpha_cli::client`: переносимый цикл на основе цикла Windows из T-17 (UDP, HTTPS, `Supervisor::drive`), обобщённый по TUN-устройству, с остановкой, счётчиками и событиями для GUI (T-20). Windows переходит на него.
+- `[T-15.2]` macOS: `platform/macos.rs`, `docs/macos.md`, сборка, clippy и тесты на `macos-latest` в CI. Меняет `.github/`, сливает владелец.
 
 ### T-16. Клиент для Android: ядро и VpnService
 
