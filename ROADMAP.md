@@ -31,7 +31,7 @@
 | T-10 | Производительность и бенчмарки | T-09 | `crates/*/benches/*`, горячие пути | done (PR #15, #16, #17, #18) |
 | T-11 | Укрепление, документация, релизы | T-07 | `.github/workflows/*`, `README.md`, `docs/*` | done (PR #19, #20) |
 | T-12 | Скорость выше `wireguard-go` | T-10 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*` | done |
-| T-13 | Второй транспорт: настоящий HTTPS | T-12 | `SPEC.md`, `crates/alpha-cli/src/transport/*`, `scripts/*` | in progress |
+| T-13 | Второй транспорт: настоящий HTTPS | T-12 | `SPEC.md`, `crates/alpha-cli/src/transport/*`, `scripts/*` | done |
 | T-14 | Максимальная скорость | T-12 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*`, `docs/benchmarks.md` | in progress |
 | T-15 | Клиент для macOS и общий клиентский цикл | T-13 | `crates/alpha-cli/src/{lib,config,keys,routing,client}*`, `crates/alpha-cli/src/platform/{mod,windows,macos}.rs`, `docs/macos.md` | in progress |
 | T-16 | Клиент для Android: ядро и VpnService | T-13 | `crates/alpha-android/*`, `apps/{settings,build}.gradle.kts`, `apps/gradle/*`, `apps/tunnel-api/*`, `apps/tunnel/*`, `docs/android.md` | in progress |
@@ -254,6 +254,8 @@ keepalive = 25
   - `[T-13.6a]` SPEC 0.2.1: кадрирование HTTP/2, правила ALPN, поведение при зондировании по HTTP/2, настройки `[https] http2` и `https_framing`. Меняет SPEC, сливает владелец.
   - `[T-13.6b]` Сервер и клиент в `alpha-cli`: поток HTTP/2 через `hyper` рядом с WebSocket на том же TLS-листенере, выбор по ALPN, кодек записей, тесты на loopback (в том числе негативные: запись длины 0 и сверх `MAX_WS_MESSAGE`, обрезанная запись, второй поток в соединении), fuzz-цели для разбора записей и выбора маршрута запроса.
   - `[T-13.6c]` Конфиг (`[https] http2`, `https_framing` у `[[peer]]`), `alpha diagnose` (ALPN сервера и кадрирование рукопожатия), сквозной тест в netns для обоих кадрирований и сайта-заглушки по HTTP/2, документация, замер скорости WebSocket против HTTP/2 в `docs/benchmarks.md`.
+
+  T-13.6 выполнена (PR 52, 54 и `[T-13.6c]`): поток HTTP/2 работает рядом с WebSocket, клиент `auto` выбирает его по ALPN. Без задержки он почти вдвое быстрее WebSocket (2.2 против 1.3 Гбит/с), при RTT 50 и 100 мс вровень (`docs/benchmarks.md`). Вместе с T-13.6 закрыта и T-13.
 - `[T-13.7]` Быстрое обнаружение обрыва канала (решение владельца от 19.12.2026, SPEC 0.1.4, раздел 5): пассивный keepalive через 10 с после безответных данных и новое рукопожатие инициатора, если на отправленные данные 15 с нет ответа. Блокировка UDP посреди сеанса с данными переводит клиента `auto` на HTTPS примерно за 20–25 с вместо ожидания смены ключей (120 с). Сделано.
 
 ### T-15. Клиент для macOS и общий клиентский цикл
