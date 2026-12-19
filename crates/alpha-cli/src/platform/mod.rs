@@ -2,6 +2,8 @@
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "windows")]
+mod windows;
 
 use crate::config::Config;
 
@@ -14,13 +16,14 @@ pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>
     {
         linux::up(config, ifname)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::up(config, ifname)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = (config, ifname);
-        Err(
-            "`alpha up` is currently supported on Linux only (Windows support is planned in T-08)"
-                .into(),
-        )
+        Err("`alpha up` is currently supported on Linux and Windows only".into())
     }
 }
 
@@ -30,14 +33,18 @@ pub fn down(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     {
         linux::down(ifname)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::down(ifname)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = ifname;
-        Err("`alpha down` is currently supported on Linux only (Windows support is planned in T-08)".into())
+        Err("`alpha down` is currently supported on Linux and Windows only".into())
     }
 }
 
-/// Path to the PID file used by `alpha up` / `alpha down`.
+/// Path to the PID file used by `alpha up` / `alpha down` on Linux.
 #[cfg(target_os = "linux")]
 pub(crate) fn pid_file_path(ifname: &str) -> std::path::PathBuf {
     std::path::Path::new("/run").join(format!("alpha-{ifname}.pid"))
