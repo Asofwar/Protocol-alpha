@@ -75,3 +75,19 @@ class TunnelProfileTest {
         assertEquals(noPsk, noPsk.copy())
     }
 }
+
+class TunnelStateTest {
+    @Test
+    fun statesCarryTheTunnelName() {
+        val states = listOf(
+            TunnelState.Connecting("home"),
+            TunnelState.Up("home", Transport.HTTPS),
+            TunnelState.Error("home", "handshake timed out"),
+        )
+        for (state in states) {
+            assertTrue("home" in state.toString())
+        }
+        assertEquals(TunnelState.Error(null, "no profile").name, null)
+        assertEquals(null, TunnelStats.EMPTY.endpoint)
+    }
+}

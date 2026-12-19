@@ -2,19 +2,27 @@ package io.github.asofwar.protocolalpha.tunnel.api
 
 import kotlinx.coroutines.flow.StateFlow
 
-/** State of the tunnel as the UI shows it. */
+/**
+ * State of the tunnel as the UI shows it. [name] is the [TunnelProfile.name]
+ * of the tunnel, so the UI can tell which one runs even when the system
+ * (always-on VPN) or a quick settings tile started it.
+ */
 public sealed interface TunnelState {
     /** No tunnel. */
     public data object Down : TunnelState
 
     /** Starting: the interface is being set up or the first handshake is running. */
-    public data object Connecting : TunnelState
+    public data class Connecting(val name: String) : TunnelState
 
     /** A session with the server is established and carries traffic over [transport]. */
-    public data class Up(val transport: Transport) : TunnelState
+    public data class Up(val name: String, val transport: Transport) : TunnelState
 
-    /** The tunnel stopped or could not start; [message] is safe to show (no secrets). */
-    public data class Error(val message: String) : TunnelState
+    /**
+     * The tunnel stopped or could not start; [message] is safe to show (no
+     * secrets). [name] is `null` when no profile was known (a system start
+     * without a profile).
+     */
+    public data class Error(val name: String?, val message: String) : TunnelState
 }
 
 /** Counters of the running tunnel. */
@@ -27,10 +35,12 @@ public data class TunnelStats(
     val lastHandshakeMs: Long?,
     /** Transport in use, or `null` when there is no session. */
     val transport: Transport?,
+    /** Current server address (`ip:port`), or `null` when there is none. */
+    val endpoint: String?,
 ) {
     public companion object {
         /** Counters of a tunnel that is down. */
-        public val EMPTY: TunnelStats = TunnelStats(0, 0, null, null)
+        public val EMPTY: TunnelStats = TunnelStats(0, 0, null, null, null)
     }
 }
 
