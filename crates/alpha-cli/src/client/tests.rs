@@ -613,10 +613,11 @@ async fn start_https_server() -> HttpsServer {
 #[tokio::test]
 async fn client_runs_over_the_https_transport() {
     let mut server = start_https_server().await;
+    // A literal TOML string: Windows temp paths contain backslashes.
     let config = parse_and_validate_config(&format!(
         "[interface]\nprivate_key_file = \"/unused\"\naddress = [\"10.77.0.2/32\"]\n\n\
          [[peer]]\npublic_key = \"{server}\"\nhttps_endpoint = \"localhost:{port}\"\n\
-         https_ca_file = \"{ca}\"\ntransport = \"https\"\nallowed_ips = [\"10.77.0.0/24\"]\n",
+         https_ca_file = '{ca}'\ntransport = \"https\"\nallowed_ips = [\"10.77.0.0/24\"]\n",
         server = public_b64(SERVER_KEY),
         port = server.port,
         ca = server.ca_file.display(),
