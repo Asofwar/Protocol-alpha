@@ -12,6 +12,7 @@ use alpha_core::endpoint::{Action, Endpoint, EndpointConfig, EndpointRole, PeerC
 use alpha_core::Tai64n;
 use ipnet::IpNet;
 use rand_core::OsRng;
+use tokio::io::Interest;
 use tokio::net::UdpSocket;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::time::{sleep_until, Instant};
@@ -28,6 +29,17 @@ const MAX_UDP_BUF: usize = 2048;
 
 /// Upper bound on datagrams handled per UDP wakeup before yielding.
 const IO_BATCH: usize = 128;
+
+/// Requested UDP socket buffer size. With the kernel default (~208 KiB) the
+/// server's receive queue overflowed under one bulk TCP flow (7% of
+/// datagrams dropped in `scripts/bench-netns.sh`) and throughput fell.
+const UDP_SOCKET_BUFFER: usize = 4 << 20;
+
+/// Most datagrams the kernel accepts in one UDP GSO send (`UDP_MAX_SEGMENTS`).
+const GSO_MAX_SEGMENTS: usize = 64;
+
+/// Largest UDP GSO payload: one IPv4 datagram minus IP and UDP headers.
+const GSO_MAX_BYTES: usize = 65_507;
 
 /// Tracks routes added by this process and removes them on drop so even early
 /// errors leave the host routing table clean.
@@ -149,6 +161,7 @@ async fn run_async(config: Config, ifname: &str) -> Result<(), Box<dyn std::erro
         None => SocketAddr::from(([0, 0, 0, 0], 0)),
     };
     let udp = UdpSocket::bind(bind_addr).await?;
+    tune_udp_buffers(&udp);
     info!(ifname, bind = %udp.local_addr()?, "UDP socket bound");
 
     let dev = build_tun(ifname, mtu)?;
@@ -358,6 +371,8 @@ struct DataPlane {
     udp_out: Vec<(SocketAddr, Vec<u8>)>,
     tun_out: Vec<Vec<u8>>,
     gro: GROTable,
+    gso_buf: Vec<u8>,
+    udp_gso: bool,
 }
 
 impl DataPlane {
@@ -371,6 +386,8 @@ impl DataPlane {
             udp_out: Vec::with_capacity(IDEAL_BATCH_SIZE),
             tun_out: Vec::with_capacity(IO_BATCH),
             gro: GROTable::default(),
+            gso_buf: Vec::with_capacity(GSO_MAX_BYTES),
+            udp_gso: true,
         }
     }
 
@@ -406,25 +423,143 @@ impl DataPlane {
     }
 
     /// Writes everything queued by [`Self::queue`].
+    ///
+    /// Runs of equal-size datagrams to one address (a TSO burst after
+    /// encryption) go out with one UDP GSO `sendmsg`; the rest one by one.
     async fn flush(&mut self, udp: &UdpSocket, dev: &tun_rs::AsyncDevice) {
-        for (addr, bytes) in self.udp_out.drain(..) {
-            let sent = match udp.try_send_to(&bytes, addr) {
-                Err(err) if err.kind() == ErrorKind::WouldBlock => udp.send_to(&bytes, addr).await,
-                other => other,
+        let queued = std::mem::take(&mut self.udp_out);
+        let mut rest = queued.as_slice();
+        while let Some(((addr, first), _)) = rest.split_first() {
+            let run = if self.udp_gso {
+                gso_run_len(rest, *addr, first.len())
+            } else {
+                1
             };
-            if let Err(err) = sent {
-                warn!(%addr, %err, "failed to send UDP datagram");
+            let (now, later) = rest.split_at(run);
+            rest = later;
+            if run > 1 {
+                match self.send_gso(udp, *addr, now).await {
+                    Ok(()) => continue,
+                    Err(err) => {
+                        // EIO/EINVAL/ENOPROTOOPT when the kernel or path
+                        // cannot segment: stop trying, send one by one.
+                        warn!(%err, "UDP GSO send failed, disabling GSO");
+                        self.udp_gso = false;
+                    }
+                }
+            }
+            for (addr, bytes) in now {
+                if let Err(err) = send_one(udp, *addr, bytes).await {
+                    warn!(%addr, %err, "failed to send UDP datagram");
+                }
             }
         }
+        self.udp_out = queued;
+        self.udp_out.clear();
+
         if !self.tun_out.is_empty() {
             if let Err(err) = dev
                 .send_multiple(&mut self.gro, &mut self.tun_out, VIRTIO_NET_HDR_LEN)
                 .await
             {
-                warn!(%err, "failed to write IP packets to TUN");
+                let packets = self.tun_out.len();
+                warn!(%err, packets, "failed to write IP packets to TUN");
             }
             self.tun_out.clear();
         }
+    }
+
+    /// Sends a run of datagrams to one address with a single `sendmsg` and
+    /// `UDP_SEGMENT` (UDP GSO). The kernel cuts the buffer back into the
+    /// original datagrams, so what goes on the wire is unchanged.
+    async fn send_gso(
+        &mut self,
+        udp: &UdpSocket,
+        addr: SocketAddr,
+        run: &[(SocketAddr, Vec<u8>)],
+    ) -> std::io::Result<()> {
+        use nix::sys::socket::{sendmsg, ControlMessage, MsgFlags, SockaddrStorage};
+        use std::io::IoSlice;
+        use std::os::fd::AsRawFd;
+
+        let Some((_, first)) = run.first() else {
+            return Ok(());
+        };
+        let segment = u16::try_from(first.len()).map_err(|_| ErrorKind::InvalidInput)?;
+        self.gso_buf.clear();
+        for (_, bytes) in run {
+            self.gso_buf.extend_from_slice(bytes);
+        }
+        let dest = SockaddrStorage::from(addr);
+        let fd = udp.as_raw_fd();
+        loop {
+            udp.writable().await?;
+            let sent = udp.try_io(Interest::WRITABLE, || {
+                let iov = [IoSlice::new(&self.gso_buf)];
+                let cmsg = [ControlMessage::UdpGsoSegments(&segment)];
+                sendmsg(fd, &iov, &cmsg, MsgFlags::empty(), Some(&dest))
+                    .map_err(std::io::Error::from)
+            });
+            match sent {
+                Ok(_) => return Ok(()),
+                Err(err) if err.kind() == ErrorKind::WouldBlock => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+/// Sends one datagram, waiting for socket space if needed.
+async fn send_one(udp: &UdpSocket, addr: SocketAddr, bytes: &[u8]) -> std::io::Result<usize> {
+    match udp.try_send_to(bytes, addr) {
+        Err(err) if err.kind() == ErrorKind::WouldBlock => udp.send_to(bytes, addr).await,
+        other => other,
+    }
+}
+
+/// Length of the leading run of `queue` that one UDP GSO send can carry:
+/// same destination, every datagram `segment` bytes long except that the
+/// last may be shorter, at most [`GSO_MAX_SEGMENTS`] datagrams and
+/// [`GSO_MAX_BYTES`] in total. Always at least 1 for a non-empty queue.
+fn gso_run_len(queue: &[(SocketAddr, Vec<u8>)], addr: SocketAddr, segment: usize) -> usize {
+    let mut total = 0usize;
+    let mut run = 0usize;
+    for (dst, bytes) in queue.iter().take(GSO_MAX_SEGMENTS) {
+        if *dst != addr || bytes.len() > segment || bytes.is_empty() {
+            break;
+        }
+        total += bytes.len();
+        if total > GSO_MAX_BYTES {
+            break;
+        }
+        run += 1;
+        if bytes.len() < segment {
+            break; // a short datagram can only be the last segment
+        }
+    }
+    run.max(1)
+}
+
+/// Enlarges the UDP socket buffers to [`UDP_SOCKET_BUFFER`].
+///
+/// Tries `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` first (the runner already needs
+/// `CAP_NET_ADMIN` for the TUN device), then the plain options, which the
+/// kernel caps at `net.core.rmem_max`/`wmem_max`. Failure is only logged.
+fn tune_udp_buffers(udp: &UdpSocket) {
+    use nix::sys::socket::{getsockopt, setsockopt, sockopt};
+
+    if setsockopt(udp, sockopt::RcvBufForce, &UDP_SOCKET_BUFFER).is_err() {
+        let _ = setsockopt(udp, sockopt::RcvBuf, &UDP_SOCKET_BUFFER);
+    }
+    if setsockopt(udp, sockopt::SndBufForce, &UDP_SOCKET_BUFFER).is_err() {
+        let _ = setsockopt(udp, sockopt::SndBuf, &UDP_SOCKET_BUFFER);
+    }
+    match (
+        getsockopt(udp, sockopt::RcvBuf),
+        getsockopt(udp, sockopt::SndBuf),
+    ) {
+        (Ok(rcv), Ok(snd)) => info!(rcv, snd, "UDP socket buffers"),
+        _ => warn!("could not read UDP socket buffer sizes"),
     }
 }
 
@@ -582,5 +717,40 @@ mod tests {
         );
         assert_eq!(io.udp_out, vec![(addr, vec![1, 2, 3])]);
         assert_eq!(next_tick, start + Duration::from_secs(2));
+    }
+
+    fn dgrams(spec: &[(&str, usize)]) -> Vec<(SocketAddr, Vec<u8>)> {
+        spec.iter()
+            .map(|&(addr, len)| (addr.parse().unwrap(), vec![0xAA; len]))
+            .collect()
+    }
+
+    const A: &str = "198.51.100.1:51820";
+    const B: &str = "198.51.100.2:51820";
+
+    #[test]
+    fn gso_run_takes_equal_datagrams_and_a_short_tail() {
+        let q = dgrams(&[(A, 1400), (A, 1400), (A, 1400), (A, 700), (A, 1400)]);
+        assert_eq!(gso_run_len(&q, A.parse().unwrap(), 1400), 4);
+    }
+
+    #[test]
+    fn negative_gso_run_stops_at_other_peer_or_longer_datagram() {
+        let q = dgrams(&[(A, 1400), (B, 1400), (A, 1400)]);
+        assert_eq!(gso_run_len(&q, A.parse().unwrap(), 1400), 1);
+        let q = dgrams(&[(A, 700), (A, 1400)]);
+        assert_eq!(gso_run_len(&q, A.parse().unwrap(), 700), 1);
+        let q = dgrams(&[(A, 100), (A, 0)]);
+        assert_eq!(gso_run_len(&q, A.parse().unwrap(), 100), 1);
+    }
+
+    #[test]
+    fn gso_run_respects_kernel_limits() {
+        let q = dgrams(&[(A, 100); 100]);
+        assert_eq!(gso_run_len(&q, A.parse().unwrap(), 100), GSO_MAX_SEGMENTS);
+        let q = dgrams(&[(A, 1450); 64]);
+        let run = gso_run_len(&q, A.parse().unwrap(), 1450);
+        assert_eq!(run, GSO_MAX_BYTES / 1450);
+        assert!(run * 1450 <= GSO_MAX_BYTES);
     }
 }

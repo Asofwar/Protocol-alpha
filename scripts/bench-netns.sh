@@ -4,7 +4,7 @@
 # (wireguard-tools) and a wireguard-go binary. Not part of `cargo test`.
 #
 # Usage: sudo ALPHA_BIN=./target/release/alpha WG_GO_BIN=wireguard-go \
-#            scripts/bench-netns.sh [seconds]
+#            [IPERF_ARGS="-P 4"] scripts/bench-netns.sh [seconds]
 set -euo pipefail
 
 if [[ "$(id -u)" -ne 0 ]]; then
@@ -54,11 +54,15 @@ measure() {
     ip netns exec "$NS_SRV" iperf3 -s -1 -B "$dst" >/dev/null 2>&1 &
     PIDS+=($!)
     sleep 0.5
-    gbps="$(ip netns exec "$NS_CLI" iperf3 -c "$dst" -t "$DURATION" -J |
-        python3 -c 'import json,sys; print(f"{json.load(sys.stdin)["end"]["sum_received"]["bits_per_second"]/1e9:.3f}")')"
+    gbps="$(ip netns exec "$NS_CLI" iperf3 -c "$dst" -t "$DURATION" ${IPERF_ARGS:-} -J |
+        python3 -c 'import json, sys
+end = json.load(sys.stdin)["end"]
+gbps = end["sum_received"]["bits_per_second"] / 1e9
+retr = end["sum_sent"].get("retransmits", 0)
+print("%.3f Gbit/s, %d retransmits" % (gbps, retr))')"
     rtt="$(ip netns exec "$NS_CLI" ping -q -c 50 -i 0.02 "$dst" |
         awk -F'/' '/^rtt|^round-trip/ {print $5}')"
-    printf '%-14s throughput %s Gbit/s, avg RTT %s ms\n' "$label" "$gbps" "$rtt"
+    printf '%-14s throughput %s, avg RTT %s ms\n' "$label" "$gbps" "$rtt"
 }
 
 # Baseline: plain veth without any tunnel.
