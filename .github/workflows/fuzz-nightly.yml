@@ -43,13 +43,14 @@ jobs:
         # cargo-fuzz needs nightly; this overrides rust-toolchain.toml only here.
         run: |
           rustup toolchain install nightly --profile minimal
-          cargo +nightly install cargo-fuzz --locked
+          cargo +nightly install cargo-fuzz --version 0.13.2 --locked
       - name: Fuzz ${{ matrix.target }}
         env:
           SECONDS_PER_TARGET: ${{ github.event.inputs.seconds || '600' }}
+          FUZZ_TARGET: ${{ matrix.target }}
         run: |
           cd fuzz
-          cargo +nightly fuzz run "${{ matrix.target }}" -- \
+          cargo +nightly fuzz run "$FUZZ_TARGET" -- \
             -max_total_time="$SECONDS_PER_TARGET" -rss_limit_mb=2048
       - name: Upload crashing inputs
         if: failure()
