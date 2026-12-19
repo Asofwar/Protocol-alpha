@@ -1,0 +1,6 @@
+# Pinned so local builds and CI see the same compiler and the same clippy lints.
+# Bump deliberately in its own PR.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
