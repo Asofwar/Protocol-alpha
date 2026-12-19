@@ -1,0 +1,105 @@
+name: CI autofix
+
+# When CI fails on a PR:
+#   1. Always posts a PR comment with the failing step and the error lines, so the author agent can act on it.
+#   2. If a Claude secret is configured, asks Claude to fix the failure on the PR branch (one attempt per commit:
+#      it never runs on a commit that is itself an autofix, so it cannot loop).
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: read
+  checks: read
+  id-token: write
+
+jobs:
+  autofix:
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ci-autofix-${{ github.event.workflow_run.head_branch }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      R: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      SHA: ${{ github.event.workflow_run.head_sha }}
+      HAS_CLAUDE_KEY: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' || secrets.ANTHROPIC_API_KEY != '' }}
+    steps:
+      - name: Find PR and collect the error
+        id: info
+        run: |
+          set -euo pipefail
+          PR=$(gh api "repos/$R/commits/$SHA/pulls" --jq '[.[] | select(.state == "open" and .head.repo.full_name == .base.repo.full_name)][0].number // empty')
+          if [ -z "$PR" ]; then echo "pr=" >> "$GITHUB_OUTPUT"; exit 0; fi
+          BRANCH=$(gh api "repos/$R/pulls/$PR" --jq .head.ref)
+          HEAD=$(gh api "repos/$R/pulls/$PR" --jq .head.sha)
+          MSG=$(gh api "repos/$R/commits/$SHA" --jq .commit.message)
+          { echo "pr=$PR"; echo "branch=$BRANCH"; echo "stale=$([ "$HEAD" != "$SHA" ] && echo true || echo false)"; } >> "$GITHUB_OUTPUT"
+          if grep -q '\[autofix\]' <<<"$MSG"; then echo "is_autofix=true" >> "$GITHUB_OUTPUT"; else echo "is_autofix=false" >> "$GITHUB_OUTPUT"; fi
+
+          : > /tmp/errors.txt
+          for job in $(gh api "repos/$R/actions/runs/$RUN_ID/jobs" --jq '.jobs[] | select(.conclusion == "failure") | .id'); do
+            step=$(gh api "repos/$R/actions/jobs/$job" --jq '[.steps[] | select(.conclusion == "failure") | .name][0] // "unknown step"')
+            echo "Failed step: $step" >> /tmp/errors.txt
+            gh api "repos/$R/actions/jobs/$job/logs" 2>/dev/null \
+              | sed -E 's/^[0-9]{4}-[0-9-]+T[0-9:.]+Z //' \
+              | grep -E -A6 '^(error|warning: unused|Diff in|test .* FAILED|---- .* stdout ----|thread .* panicked)' \
+              | head -80 >> /tmp/errors.txt || true
+          done
+
+      - name: Comment the failure on the PR
+        if: steps.info.outputs.pr != '' && steps.info.outputs.stale == 'false'
+        env:
+          PR: ${{ steps.info.outputs.pr }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## CI упал на \`${SHA:0:7}\`"
+            echo
+            echo '```text'
+            cat /tmp/errors.txt
+            echo '```'
+            echo
+            if [ "$HAS_CLAUDE_KEY" = true ] && [ "${{ steps.info.outputs.is_autofix }}" = false ]; then
+              echo "Claude пробует исправить автоматически. Если не выйдет, исправь сам: проверь локально теми же командами из CLAUDE.md, раздел 5."
+            else
+              echo "Автор PR: исправь и запушь в эту же ветку. Проверки из CLAUDE.md, раздел 5, запускай локально с версией Rust из \`rust-toolchain.toml\`."
+            fi
+            echo
+            echo "[Лог запуска](https://github.com/$R/actions/runs/$RUN_ID)"
+          } > /tmp/body.md
+          gh api "repos/$R/issues/$PR/comments" -F body=@/tmp/body.md >/dev/null
+
+      - uses: actions/checkout@v4
+        if: steps.info.outputs.pr != '' && steps.info.outputs.stale == 'false' && steps.info.outputs.is_autofix == 'false' && env.HAS_CLAUDE_KEY == 'true'
+        with:
+          ref: ${{ steps.info.outputs.branch }}
+          fetch-depth: 0
+
+      - uses: anthropics/claude-code-action@v1
+        if: steps.info.outputs.pr != '' && steps.info.outputs.stale == 'false' && steps.info.outputs.is_autofix == 'false' && env.HAS_CLAUDE_KEY == 'true'
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            CI failed on PR #${{ steps.info.outputs.pr }} in ${{ github.repository }}, branch ${{ steps.info.outputs.branch }} (checked out).
+            The error output is in /tmp/errors.txt; the full log is run ${{ github.event.workflow_run.id }}.
+
+            Read CLAUDE.md first and follow it. Fix the root cause of the failure with the smallest correct change.
+            Never disable, skip or #[ignore] a test, never weaken a lint with #[allow] unless the lint is genuinely
+            wrong for that line (say why in a comment), never change SPEC.md, CLAUDE.md or .github/.
+            Run the three checks from CLAUDE.md section 5 and make them pass.
+            Commit with a message that starts with "[autofix]" and push to the same branch.
+            If the failure needs a design decision or a spec change, do not push; instead comment on the PR
+            explaining what is needed. End every comment with:
+
+            ---
+            _Generated by [Claude Code](https://claude.ai/code)_
+          claude_args: |
+            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(cargo:*),Bash(git:*),Bash(gh pr comment:*),Bash(gh pr view:*)"
