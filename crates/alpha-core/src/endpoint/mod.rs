@@ -1,8 +1,15 @@
-//! Sans-IO protocol endpoint (`SPEC.md` v0.1.1, §4.5, §5, §6.5, §8).
+//! Sans-IO protocol endpoint (`SPEC.md` v0.2.0, §4.5, §4.7.4, §5, §6.2.1,
+//! §6.5, §8).
 //!
 //! [`Endpoint`] performs no networking and reads no system clock. Callers feed
 //! monotonic time (`now: Duration`), wall-clock time (`unix_now: Tai64n`), and
 //! incoming events, and execute the returned [`Action`] list.
+//!
+//! A peer is post-quantum when the endpoint has its own static ML-KEM key
+//! ([`EndpointConfig::local_pq`]) and the peer's ML-KEM public key is set
+//! ([`Endpoint::set_peer_pq_public_key`]). Such a peer always uses handshake
+//! v0.2, sent as two parts each way; every other peer uses v0.1 (`SPEC.md`
+//! §4.7.4).
 
 mod rate_limit;
 
@@ -13,18 +20,22 @@ use std::time::Duration;
 use rand_core::CryptoRngCore;
 
 pub use crate::addr::PeerAddr;
+use crate::assembly::{InitAssembler, Resp2Collector};
 use crate::constants::{
     DATA_PACKET_OVERHEAD, DEAD_PEER_SECS, DEFAULT_TUN_MTU, HANDSHAKE_CLOCK_SKEW_SECS,
     HANDSHAKE_RATE_LIMIT_PER_IP, HTTPS_FALLBACK_INIT_ATTEMPTS, KEEPALIVE_SECS,
     OLD_SESSION_GRACE_SECS, PASSIVE_KEEPALIVE_SECS, REJECT_AFTER_SECS, REKEY_AFTER_SECS,
-    REKEY_ATTEMPT_TIME_SECS, REKEY_TIMEOUT_JITTER_MS, REKEY_TIMEOUT_SECS, X25519_KEY_LEN,
+    REKEY_ATTEMPT_TIME_SECS, REKEY_TIMEOUT_JITTER_MS, REKEY_TIMEOUT_SECS, RESP2_CHUNK_LEN,
+    X25519_KEY_LEN,
 };
 use crate::data::DATA_HEADER_LEN;
 use crate::handshake::{
     respond, HandshakeResult, Initiator, PeerHandshakeState, StaticKeyPair, Tai64n,
 };
+use crate::handshake_v2::{respond2, Initiator2};
+use crate::kem::{PqPublicKey, PqStaticKeyPair};
 use crate::obfs::{
-    derive_obfs_key, unwrap_handshake, wrap_handshake, UnwrappedHandshake,
+    derive_obfs_key, unwrap_handshake, wrap_handshake, wrap_init2, wrap_resp2, UnwrappedHandshake,
     MIN_WRAPPED_HANDSHAKE_LEN, MSG_TYPE_INIT, MSG_TYPE_RESP,
 };
 use crate::padding::{compute_padding_len, PaddingMode};
@@ -42,9 +53,12 @@ pub struct PeerId(pub usize);
 /// Endpoint role (`SPEC.md` §2, §6.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndpointRole {
-    /// Initiator (client): accepts only `Resp` (`0x02`) handshake wrappers.
+    /// Initiator (client): accepts only `Resp` (`0x02`) and the `Resp2`
+    /// parts (`0x05`, `0x06`), each only for a pending handshake of the same
+    /// version.
     Initiator,
-    /// Responder (server): accepts only `Init` (`0x01`) handshake wrappers.
+    /// Responder (server): accepts only `Init` (`0x01`) and, with its own
+    /// ML-KEM key, the `Init2` parts (`0x03`, `0x04`).
     Responder,
 }
 
@@ -66,6 +80,10 @@ pub struct EndpointConfig {
     pub rate_limit_per_sec: u32,
     /// Maximum queued IP packets per peer while awaiting a handshake.
     pub max_pending_queue: usize,
+    /// Local static ML-KEM-768 key pair `P` (`SPEC.md` §4.1, §4.7). Without
+    /// it every peer uses handshake v0.1 and a responder drops `Init2` parts
+    /// unread (`SPEC.md` §4.7.4).
+    pub local_pq: Option<PqStaticKeyPair>,
 }
 
 impl EndpointConfig {
@@ -81,6 +99,7 @@ impl EndpointConfig {
             clock_skew_secs: HANDSHAKE_CLOCK_SKEW_SECS,
             rate_limit_per_sec: HANDSHAKE_RATE_LIMIT_PER_IP,
             max_pending_queue: DEFAULT_MAX_PENDING_QUEUE,
+            local_pq: None,
         }
     }
 }
@@ -178,8 +197,34 @@ impl SessionSlot {
     }
 }
 
+/// Initiator state of a handshake in progress, by version (`SPEC.md`
+/// §4.7.4). Both variants hold an ephemeral ML-KEM key of a few KiB, so
+/// they are boxed to keep idle peers small.
+enum PendingState {
+    /// Handshake v0.1: waits for one `Resp` (`SPEC.md` §4.2–4.3).
+    V1(Box<Initiator>),
+    /// Handshake v0.2: waits for both parts of `Resp2` (`SPEC.md` §4.7,
+    /// §6.2.1).
+    V2(Box<PendingV2>),
+}
+
+struct PendingV2 {
+    state: Initiator2,
+    /// `Resp2` parts received for this handshake so far (`SPEC.md` §6.2.1).
+    collector: Resp2Collector,
+}
+
+impl PendingState {
+    fn local_index(&self) -> u32 {
+        match self {
+            Self::V1(state) => state.local_index(),
+            Self::V2(v2) => v2.state.local_index(),
+        }
+    }
+}
+
 struct PendingHandshake {
-    state: Initiator,
+    state: PendingState,
     started_at: Duration,
     next_retry_at: Duration,
     /// Init messages sent for this handshake so far (first try included).
@@ -203,6 +248,8 @@ pub struct HandshakeStatus {
 
 struct Peer {
     public_key: [u8; X25519_KEY_LEN],
+    /// Peer's static ML-KEM-768 public key, if configured (`SPEC.md` §4.7.4).
+    pq_public_key: Option<PqPublicKey>,
     psk: Option<PresharedKey>,
     addr: Option<PeerAddr>,
     keepalive_secs: u64,
@@ -224,6 +271,20 @@ struct Peer {
 }
 
 impl Peer {
+    /// What the handshake needs to know about this peer (`SPEC.md` §4.4,
+    /// §4.7.4). The ML-KEM key is always passed on: v0.1 `respond` rejects
+    /// a peer that has one, v0.2 `respond2` requires it.
+    fn handshake_state(&self) -> PeerHandshakeState {
+        PeerHandshakeState {
+            psk: self
+                .psk
+                .as_ref()
+                .map(|p| PresharedKey::from_bytes(*p.as_bytes())),
+            last_timestamp: self.last_timestamp,
+            pq_public_key: self.pq_public_key.clone(),
+        }
+    }
+
     /// Drops this peer's sessions that are past their lifetime (`SPEC.md`
     /// §4.5, §5). The per-packet paths call this for the one peer they
     /// touch; [`Endpoint::tick`] sweeps every peer.
@@ -279,6 +340,10 @@ pub struct Endpoint {
     by_pubkey: HashMap<[u8; X25519_KEY_LEN], PeerId>,
     by_addr: HashMap<PeerAddr, Vec<PeerId>>,
     rate_limiter: HandshakeRateLimiter,
+    /// Local static ML-KEM-768 key pair, if any (`SPEC.md` §4.7.4).
+    local_pq: Option<PqStaticKeyPair>,
+    /// Responder table of incomplete `Init2` messages (`SPEC.md` §6.2.1).
+    init_assembler: InitAssembler,
 }
 
 impl Endpoint {
@@ -309,6 +374,7 @@ impl Endpoint {
             }
             peers.push(Peer {
                 public_key: pc.public_key,
+                pq_public_key: None,
                 psk: pc.psk,
                 addr: pc.endpoint,
                 keepalive_secs: pc.keepalive_secs.unwrap_or(config.keepalive_secs),
@@ -335,7 +401,34 @@ impl Endpoint {
             by_pubkey,
             by_addr,
             rate_limiter: HandshakeRateLimiter::new(config.rate_limit_per_sec),
+            local_pq: config.local_pq,
+            init_assembler: InitAssembler::new(),
         }
+    }
+
+    /// Sets the static ML-KEM-768 public key `P.pub` of `peer_id`, or removes
+    /// it with `None` (`SPEC.md` §4.1, §4.7.4). Unknown peers are ignored.
+    ///
+    /// With a key set and [`EndpointConfig::local_pq`] present, the peer is
+    /// post-quantum: the initiator sends it only `Init2`, never v0.1, and
+    /// the responder rejects its v0.1 `Init` (downgrade protection). A
+    /// responder also rejects v0.1 `Init` from a peer with a key set when it
+    /// has no ML-KEM key of its own, as `SPEC.md` §4.7.4 requires. A
+    /// handshake in progress is dropped, so the next one uses the version
+    /// that matches the new key; established sessions are kept.
+    pub fn set_peer_pq_public_key(&mut self, peer_id: PeerId, key: Option<PqPublicKey>) {
+        if let Some(peer) = self.peers.get_mut(peer_id.0) {
+            peer.pq_public_key = key;
+            peer.pending_handshake = None;
+        }
+    }
+
+    /// Returns `true` if handshakes with `peer_id` use version v0.2
+    /// (`SPEC.md` §4.7.4), `false` for v0.1, or `None` for an unknown peer.
+    #[must_use]
+    pub fn peer_is_post_quantum(&self, peer_id: PeerId) -> Option<bool> {
+        let peer = self.peers.get(peer_id.0)?;
+        Some(self.local_pq.is_some() && peer.pq_public_key.is_some())
     }
 
     /// Returns the number of configured peers.
@@ -476,14 +569,56 @@ impl Endpoint {
                             );
                         }
                     }
+                    (
+                        EndpointRole::Responder,
+                        UnwrappedHandshake::Init2Part {
+                            msg_id,
+                            second,
+                            chunk,
+                        },
+                    ) => {
+                        // Only a responder with its own ML-KEM key assembles
+                        // Init2 (`SPEC.md` §4.7.4, §6.5).
+                        if self.local_pq.is_some() {
+                            if let Some(init2) = self
+                                .init_assembler
+                                .insert(now, src_addr, msg_id, second, chunk)
+                            {
+                                // One rate limit token per assembled Init2, before
+                                // any X25519/ML-KEM work (`SPEC.md` §6.5, §8).
+                                if self.rate_limiter.allow(src_addr.ip(), now) {
+                                    self.handle_init2(
+                                        now,
+                                        unix_now,
+                                        src_addr,
+                                        init2.as_slice(),
+                                        rng,
+                                        &mut actions,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     (EndpointRole::Initiator, UnwrappedHandshake::Resp(resp_msg)) => {
                         self.handle_resp(now, src_addr, resp_msg.as_slice(), rng, &mut actions);
                     }
                     (
-                        _,
-                        UnwrappedHandshake::Init2Part { .. } | UnwrappedHandshake::Resp2Part { .. },
+                        EndpointRole::Initiator,
+                        UnwrappedHandshake::Resp2Part {
+                            msg_id,
+                            second,
+                            chunk,
+                        },
                     ) => {
-                        // Handshake v0.2 parts are handled in T-18.3.
+                        self.handle_resp2_part(
+                            now,
+                            src_addr,
+                            msg_id,
+                            second,
+                            chunk,
+                            rng,
+                            &mut actions,
+                        );
                     }
                     _ => {
                         // Wrong message type for this role: silently drop.
@@ -737,6 +872,7 @@ impl Endpoint {
         let mut actions = Vec::new();
         self.expire_sessions(now);
         self.rate_limiter.prune(now);
+        self.init_assembler.expire(now);
 
         for idx in 0..self.peers.len() {
             let peer_id = PeerId(idx);
@@ -862,16 +998,7 @@ impl Endpoint {
             &mut *rng,
             |pub_key| {
                 let &peer_id = by_pubkey.get(pub_key)?;
-                let peer = peers.get(peer_id.0)?;
-                Some(PeerHandshakeState {
-                    psk: peer
-                        .psk
-                        .as_ref()
-                        .map(|p| PresharedKey::from_bytes(*p.as_bytes())),
-                    last_timestamp: peer.last_timestamp,
-                    // Peers with ML-KEM keys are wired up in T-18.3 (`SPEC.md` §4.7.4).
-                    pq_public_key: None,
-                })
+                peers.get(peer_id.0).map(Peer::handshake_state)
             },
         ) else {
             return;
@@ -885,7 +1012,75 @@ impl Endpoint {
             return;
         };
 
-        // Commit timestamp and unconfirmed session only after Resp is built (`SPEC.md` §4.4–4.5).
+        self.commit_responder_session(peer_id, now, accepted_ts, result);
+        actions.push(Action::SendDatagram {
+            addr: src_addr,
+            bytes: wrapped_resp,
+        });
+    }
+
+    /// Answers an assembled `Init2` with the two parts of `Resp2`
+    /// (`SPEC.md` §4.7.2–4.7.3, §6.2.1). Called only after the rate limit.
+    fn handle_init2(
+        &mut self,
+        now: Duration,
+        unix_now: Tai64n,
+        src_addr: PeerAddr,
+        init2_bytes: &[u8],
+        rng: &mut impl CryptoRngCore,
+        actions: &mut Vec<Action>,
+    ) {
+        let local_index = self.next_unique_index(rng);
+        let Some(pq_static) = &self.local_pq else {
+            return;
+        };
+        let by_pubkey = &self.by_pubkey;
+        let peers = &self.peers;
+
+        let Ok((resp2_msg, result, accepted_ts)) = respond2(
+            &self.local_static,
+            pq_static,
+            init2_bytes,
+            local_index,
+            unix_now,
+            self.clock_skew_secs,
+            &mut *rng,
+            |pub_key| {
+                let &peer_id = by_pubkey.get(pub_key)?;
+                peers.get(peer_id.0).map(Peer::handshake_state)
+            },
+        ) else {
+            return;
+        };
+
+        let Some(&peer_id) = self.by_pubkey.get(&result.peer_static_pub) else {
+            return;
+        };
+
+        let Ok(parts) = wrap_resp2(&self.obfs_key, &resp2_msg, rng) else {
+            return;
+        };
+
+        self.commit_responder_session(peer_id, now, accepted_ts, result);
+        // Both parts go back to back to the same address (`SPEC.md` §6.2.1).
+        for bytes in parts {
+            actions.push(Action::SendDatagram {
+                addr: src_addr,
+                bytes,
+            });
+        }
+    }
+
+    /// Commits an accepted handshake on the responder: the timestamp and the
+    /// unconfirmed session, only once the response is built (`SPEC.md`
+    /// §4.4–4.5).
+    fn commit_responder_session(
+        &mut self,
+        peer_id: PeerId,
+        now: Duration,
+        accepted_ts: Tai64n,
+        result: HandshakeResult,
+    ) {
         let peer = &mut self.peers[peer_id.0];
         peer.last_timestamp = Some(accepted_ts);
         peer.unconfirmed = Some(SessionSlot {
@@ -894,11 +1089,6 @@ impl Endpoint {
             promoted_at: now,
             last_sent: now,
             last_received: now,
-        });
-
-        actions.push(Action::SendDatagram {
-            addr: src_addr,
-            bytes: wrapped_resp,
         });
     }
 
@@ -913,11 +1103,16 @@ impl Endpoint {
         let mut matched: Option<(PeerId, HandshakeResult)> = None;
 
         for (idx, peer) in self.peers.iter().enumerate() {
-            let Some(pending) = &peer.pending_handshake else {
+            // A v0.1 Resp only completes a v0.1 handshake (`SPEC.md` §6.5).
+            let Some(PendingHandshake {
+                state: PendingState::V1(state),
+                ..
+            }) = &peer.pending_handshake
+            else {
                 continue;
             };
             // `try_complete` never mutates or destroys `pending` on failure (`CLAUDE.md` §6.9).
-            if let Ok(result) = pending.state.try_complete(&self.local_static, resp_bytes) {
+            if let Ok(result) = state.try_complete(&self.local_static, resp_bytes) {
                 matched = Some((PeerId(idx), result));
                 break;
             }
@@ -926,7 +1121,70 @@ impl Endpoint {
         let Some((peer_id, result)) = matched else {
             return;
         };
+        self.complete_initiator_handshake(peer_id, now, src_addr, result, rng, actions);
+    }
 
+    /// Collects one `Resp2` part for the pending v0.2 handshake whose
+    /// `local_index` is `msg_id`, and completes the handshake when both parts
+    /// are present (`SPEC.md` §4.7.3, §6.2.1).
+    #[allow(clippy::too_many_arguments)]
+    fn handle_resp2_part(
+        &mut self,
+        now: Duration,
+        src_addr: PeerAddr,
+        msg_id: u32,
+        second: bool,
+        chunk: Box<[u8; RESP2_CHUNK_LEN]>,
+        rng: &mut impl CryptoRngCore,
+        actions: &mut Vec<Action>,
+    ) {
+        let Some(pq_static) = &self.local_pq else {
+            return;
+        };
+        let mut matched: Option<(PeerId, HandshakeResult)> = None;
+        for (idx, peer) in self.peers.iter_mut().enumerate() {
+            let Some(PendingHandshake {
+                state: PendingState::V2(v2),
+                ..
+            }) = &mut peer.pending_handshake
+            else {
+                continue;
+            };
+            if v2.state.local_index() != msg_id {
+                continue;
+            }
+            let Some(resp2) = v2.collector.insert(second, chunk) else {
+                return;
+            };
+            // `try_complete` never mutates `state`; on failure only the
+            // collected parts are dropped (`SPEC.md` §6.2.1, `CLAUDE.md` §6.9).
+            match v2
+                .state
+                .try_complete(&self.local_static, pq_static, resp2.as_slice())
+            {
+                Ok(result) => matched = Some((PeerId(idx), result)),
+                Err(_) => v2.collector.clear(),
+            }
+            break;
+        }
+
+        let Some((peer_id, result)) = matched else {
+            return;
+        };
+        self.complete_initiator_handshake(peer_id, now, src_addr, result, rng, actions);
+    }
+
+    /// Installs the session of a completed handshake on the initiator and
+    /// confirms it with queued data or a keepalive (`SPEC.md` §4.5).
+    fn complete_initiator_handshake(
+        &mut self,
+        peer_id: PeerId,
+        now: Duration,
+        src_addr: PeerAddr,
+        result: HandshakeResult,
+        rng: &mut impl CryptoRngCore,
+        actions: &mut Vec<Action>,
+    ) {
         // Promote new session and update peer address.
         let slot = SessionSlot {
             session: result.into_initiator_session(),
@@ -1110,7 +1368,8 @@ impl Endpoint {
         self.send_init(peer_id, now, now, 0, None, unix_now, rng, actions);
     }
 
-    /// Sends a fresh Init; `attempts` counts the earlier Init messages of
+    /// Sends a fresh Init (or both parts of Init2 to a post-quantum peer,
+    /// `SPEC.md` §4.7.4); `attempts` counts the earlier Init messages of
     /// the same handshake, `via` overrides the destination (`SPEC.md` §12.8).
     #[allow(clippy::too_many_arguments)]
     fn send_init(
@@ -1133,19 +1392,48 @@ impl Endpoint {
             .psk
             .as_ref()
             .map(|p| PresharedKey::from_bytes(*p.as_bytes()));
-        let Ok((init_state, init_msg)) = Initiator::initiate(
-            &self.local_static,
-            peer.public_key,
-            psk,
-            local_index,
-            unix_now,
-            &mut *rng,
-        ) else {
-            return;
-        };
-
-        let Ok(wrapped_init) = wrap_handshake(&self.obfs_key, MSG_TYPE_INIT, &init_msg, rng) else {
-            return;
+        // A post-quantum peer gets only Init2, on retries and on every
+        // transport too; there is no fallback to v0.1 (`SPEC.md` §4.7.4).
+        let (state, datagrams) = match (&self.local_pq, &peer.pq_public_key) {
+            (Some(_), Some(peer_pq)) => {
+                let Ok((init_state, init2_msg)) = Initiator2::initiate(
+                    &self.local_static,
+                    peer.public_key,
+                    peer_pq,
+                    psk,
+                    local_index,
+                    unix_now,
+                    &mut *rng,
+                ) else {
+                    return;
+                };
+                let Ok(parts) = wrap_init2(&self.obfs_key, &init2_msg, rng) else {
+                    return;
+                };
+                let pending = PendingV2 {
+                    state: init_state,
+                    collector: Resp2Collector::default(),
+                };
+                (PendingState::V2(Box::new(pending)), Vec::from(parts))
+            }
+            _ => {
+                let Ok((init_state, init_msg)) = Initiator::initiate(
+                    &self.local_static,
+                    peer.public_key,
+                    psk,
+                    local_index,
+                    unix_now,
+                    &mut *rng,
+                ) else {
+                    return;
+                };
+                let Ok(wrapped_init) =
+                    wrap_handshake(&self.obfs_key, MSG_TYPE_INIT, &init_msg, rng)
+                else {
+                    return;
+                };
+                (PendingState::V1(Box::new(init_state)), vec![wrapped_init])
+            }
         };
 
         let jitter_ms = u64::from(rng.next_u32()) % (REKEY_TIMEOUT_JITTER_MS + 1);
@@ -1153,17 +1441,18 @@ impl Endpoint {
             now + Duration::from_secs(REKEY_TIMEOUT_SECS) + Duration::from_millis(jitter_ms);
 
         self.peers[peer_id.0].pending_handshake = Some(PendingHandshake {
-            state: init_state,
+            state,
             started_at,
             next_retry_at,
             attempts: attempts.saturating_add(1),
             via,
         });
 
-        actions.push(Action::SendDatagram {
-            addr,
-            bytes: wrapped_init,
-        });
+        // Both parts of Init2 go back to back to the same address
+        // (`SPEC.md` §6.2.1).
+        for bytes in datagrams {
+            actions.push(Action::SendDatagram { addr, bytes });
+        }
     }
 
     fn update_peer_addr(&mut self, peer_id: PeerId, new_addr: PeerAddr) {
@@ -1229,6 +1518,9 @@ impl Endpoint {
     #[must_use]
     pub fn timer_deadline(&self, now: Duration) -> Option<Duration> {
         let mut earliest: Option<Duration> = None;
+        if let Some(at) = self.init_assembler.next_deadline() {
+            earliest = min_opt(earliest, at);
+        }
         for peer in &self.peers {
             if let Some(at) = peer.unanswered_received_at {
                 earliest = min_opt(earliest, at + Duration::from_secs(PASSIVE_KEEPALIVE_SECS));

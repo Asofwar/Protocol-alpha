@@ -94,3 +94,10 @@ path = "fuzz_targets/handshake_parts.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "endpoint_v2"
+path = "fuzz_targets/endpoint_v2.rs"
+test = false
+doc = false
+bench = false
