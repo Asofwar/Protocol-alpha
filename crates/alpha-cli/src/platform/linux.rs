@@ -3,7 +3,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -14,18 +14,15 @@ use tokio::signal::unix::{signal, SignalKind};
 use tracing::{info, warn};
 use tun_rs::DeviceBuilder;
 
-use crate::config::{Config, HttpsEndpoint, HttpsFileConfig};
+use crate::config::{Config, HttpsFileConfig};
 use crate::keys::{parse_public_key_b64, read_private_key_file, read_psk_file};
 use crate::platform::dataplane::{self, HttpsSide};
-use crate::platform::pid_file_path;
+use crate::platform::{https_client_settings, pid_file_path, HTTPS_INBOUND_DEPTH};
 use crate::routing::RoutingTable;
 use alpha_cli::transport::https::{
     server_tls_config, start_server, ws_path, HttpsHub, HttpsServerSettings,
 };
-use alpha_cli::transport::https_client::{
-    client_tls_config, client_tls_config_with_ca_file, start_client, HttpsClient,
-    HttpsClientSettings,
-};
+use alpha_cli::transport::https_client::{start_client, HttpsClient, HttpsClientSettings};
 use alpha_cli::transport::select::{Supervisor, TransportMode};
 
 /// Requested UDP socket buffer size. With the kernel default (~208 KiB) the
@@ -135,24 +132,8 @@ fn run(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
                 server_endpoints.push(ep.ip());
             }
         }
-        if let (Some(https), TransportMode::Https | TransportMode::Auto) =
-            (&peer.https_endpoint, mode)
-        {
-            let addrs = resolve_https_endpoint(https)?;
-            server_endpoints.extend(addrs.iter().map(SocketAddr::ip));
-            let settings = HttpsClientSettings {
-                host: https.host.clone(),
-                port: https.port,
-                addrs,
-                ws_path: peer
-                    .https_path
-                    .clone()
-                    .unwrap_or_else(|| ws_path(&public_key)),
-                tls: match &peer.https_ca_file {
-                    Some(ca) => client_tls_config_with_ca_file(ca)?,
-                    None => client_tls_config(),
-                },
-            };
+        if let Some(settings) = https_client_settings(peer, &public_key)? {
+            server_endpoints.extend(settings.addrs.iter().map(SocketAddr::ip));
             https_peer = Some((PeerId(idx), mode, peer.endpoint, settings));
         }
         allowed_lists.push(peer.allowed_ips.clone());
@@ -241,10 +222,6 @@ fn run(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Most received HTTPS messages waiting for the packet threads; beyond
-/// this they are dropped like lost UDP datagrams (`SPEC.md` §12.7).
-const HTTPS_INBOUND_DEPTH: usize = 4096;
-
 /// Starts the HTTPS transport listener (`SPEC.md` §12) on its own small
 /// tokio runtime. Returns the runtime, which must outlive the tunnel, the
 /// connection hub for sending, and the channel of received messages.
@@ -275,26 +252,6 @@ fn start_https(
     let hub = rt.block_on(start_server(settings, tx))?;
     info!(listen = %hub.local_addr(), "HTTPS transport listening");
     Ok((rt, hub, rx))
-}
-
-/// Resolves the HTTPS server name once, before the tunnel routes exist.
-///
-/// The client then connects only to these addresses, and each of them gets
-/// a bypass route around a full tunnel; a later DNS answer could point into
-/// the tunnel, which is down exactly when the fallback is needed.
-fn resolve_https_endpoint(
-    https: &HttpsEndpoint,
-) -> Result<Vec<SocketAddr>, Box<dyn std::error::Error>> {
-    let mut addrs: Vec<SocketAddr> = (https.host.as_str(), https.port)
-        .to_socket_addrs()
-        .map_err(|e| format!("cannot resolve https_endpoint host: {e}"))?
-        .collect();
-    addrs.sort_unstable();
-    addrs.dedup();
-    if addrs.is_empty() {
-        return Err("https_endpoint host resolves to no address".into());
-    }
-    Ok(addrs)
 }
 
 /// Starts the HTTPS transport client (`SPEC.md` §12) on its own small tokio
