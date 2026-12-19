@@ -24,6 +24,8 @@ pub enum AlphaError {
     InvalidFrame,
     /// Handshake message type is unknown or unexpected in the current state.
     InvalidMessageType,
+    /// Session reached the message counter limit and must be rekeyed.
+    RekeyRequired,
 }
 
 impl fmt::Display for AlphaError {
@@ -37,6 +39,7 @@ impl fmt::Display for AlphaError {
             Self::UnknownSession => "unknown or expired session",
             Self::InvalidFrame => "invalid packet frame",
             Self::InvalidMessageType => "invalid message type",
+            Self::RekeyRequired => "rekey required",
         };
         f.write_str(msg)
     }
@@ -59,6 +62,7 @@ mod tests {
             AlphaError::UnknownSession,
             AlphaError::InvalidFrame,
             AlphaError::InvalidMessageType,
+            AlphaError::RekeyRequired,
         ];
         for err in errors {
             assert!(!err.to_string().is_empty());

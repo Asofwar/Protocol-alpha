@@ -99,7 +99,7 @@ impl Session {
     /// # Errors
     ///
     /// Returns [`AlphaError::InvalidFrame`] if `ip_packet` exceeds `u16::MAX` bytes
-    /// or the total length overflows, and [`AlphaError::UnknownSession`] if the
+    /// or the total length overflows, and [`AlphaError::RekeyRequired`] if the
     /// session has reached the message rekey limit (`SPEC.md` §5, `CLAUDE.md` §6.10).
     pub fn encrypt_packet(
         &mut self,
@@ -108,13 +108,13 @@ impl Session {
         out: &mut Vec<u8>,
     ) -> Result<u64, AlphaError> {
         if self.send_counter >= REKEY_AFTER_MESSAGES {
-            return Err(AlphaError::UnknownSession);
+            return Err(AlphaError::RekeyRequired);
         }
 
         let counter = self.send_counter;
         self.encrypt_with_counter(counter, ip_packet, padding_len, out)?;
 
-        self.send_counter = counter.checked_add(1).ok_or(AlphaError::UnknownSession)?;
+        self.send_counter = counter.checked_add(1).ok_or(AlphaError::RekeyRequired)?;
 
         Ok(counter)
     }
@@ -529,7 +529,7 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(
             s.encrypt_packet(b"data", 0, &mut out),
-            Err(AlphaError::UnknownSession)
+            Err(AlphaError::RekeyRequired)
         );
     }
 }
