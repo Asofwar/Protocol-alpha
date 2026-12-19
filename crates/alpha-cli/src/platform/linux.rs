@@ -3,24 +3,29 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
-use alpha_core::endpoint::{Endpoint, EndpointConfig, EndpointRole, PeerAddr, PeerConfig};
+use alpha_core::endpoint::{Endpoint, EndpointConfig, EndpointRole, PeerAddr, PeerConfig, PeerId};
 use ipnet::IpNet;
 use tokio::signal::unix::{signal, SignalKind};
 use tracing::{info, warn};
 use tun_rs::DeviceBuilder;
 
-use crate::config::{Config, HttpsFileConfig};
+use crate::config::{Config, HttpsEndpoint, HttpsFileConfig};
 use crate::keys::{parse_public_key_b64, read_private_key_file, read_psk_file};
-use crate::platform::{dataplane, pid_file_path};
+use crate::platform::dataplane::{self, HttpsSide};
+use crate::platform::pid_file_path;
 use crate::routing::RoutingTable;
 use alpha_cli::transport::https::{
     server_tls_config, start_server, ws_path, HttpsHub, HttpsServerSettings,
 };
+use alpha_cli::transport::https_client::{
+    client_tls_config, start_client, HttpsClient, HttpsClientSettings,
+};
+use alpha_cli::transport::select::{Supervisor, TransportMode};
 
 /// Requested UDP socket buffer size. With the kernel default (~208 KiB) the
 /// server's receive queue overflowed under one bulk TCP flow (7% of
@@ -115,23 +120,52 @@ fn run(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     let mut peer_configs = Vec::with_capacity(config.peers.len());
     let mut allowed_lists = Vec::with_capacity(config.peers.len());
     let mut server_endpoints = Vec::new();
-    for peer in &config.peers {
+    // The peer reached over HTTPS too (config validation allows one).
+    let mut https_peer = None;
+    for (idx, peer) in config.peers.iter().enumerate() {
         let public_key = parse_public_key_b64(&peer.public_key)?;
         let psk = match &peer.psk_file {
             Some(path) => Some(read_psk_file(path)?),
             None => None,
         };
+        let mode = peer.effective_transport();
         if let Some(ep) = peer.endpoint {
-            server_endpoints.push(ep.ip());
+            if mode != TransportMode::Https {
+                server_endpoints.push(ep.ip());
+            }
+        }
+        if let (Some(https), TransportMode::Https | TransportMode::Auto) =
+            (&peer.https_endpoint, mode)
+        {
+            let addrs = resolve_https_endpoint(https)?;
+            server_endpoints.extend(addrs.iter().map(SocketAddr::ip));
+            let settings = HttpsClientSettings {
+                host: https.host.clone(),
+                port: https.port,
+                addrs,
+                ws_path: peer
+                    .https_path
+                    .clone()
+                    .unwrap_or_else(|| ws_path(&public_key)),
+                tls: client_tls_config(),
+            };
+            https_peer = Some((PeerId(idx), mode, peer.endpoint, settings));
         }
         allowed_lists.push(peer.allowed_ips.clone());
         peer_configs.push(PeerConfig {
             public_key,
             psk,
-            endpoint: peer.endpoint.map(PeerAddr::Udp),
+            // SPEC §12.8: `https` never uses UDP; its address is set by the
+            // supervisor once the HTTPS connection is up.
+            endpoint: match mode {
+                TransportMode::Https => None,
+                TransportMode::Udp | TransportMode::Auto => peer.endpoint.map(PeerAddr::Udp),
+            },
             keepalive_secs: peer.keepalive,
         });
     }
+    server_endpoints.sort_unstable();
+    server_endpoints.dedup();
 
     let mut ep_cfg = EndpointConfig::new(role, local_static);
     ep_cfg.tun_mtu = mtu;
@@ -149,13 +183,22 @@ fn run(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     info!(ifname, bind = %udp.local_addr()?, "UDP socket bound");
 
     // Keep the runtime alive for the whole tunnel: dropping it stops the
-    // HTTPS listener and its connections.
-    let (_https_rt, https_hub, https_inbound) = match &config.https {
-        Some(https) => {
+    // HTTPS listener or client and their connections. Config validation
+    // rules out both at once (`[https]` is server-only, `https_endpoint`
+    // client-only).
+    let mut supervisor = None;
+    let (_https_rt, https_side, https_inbound) = match (&config.https, https_peer) {
+        (Some(https), _) => {
             let (rt, hub, inbound) = start_https(https, &local_public)?;
-            (Some(rt), Some(hub), Some(inbound))
+            (Some(rt), Some(HttpsSide::Server(hub)), Some(inbound))
         }
-        None => (None, None, None),
+        (None, Some((peer_id, mode, udp_endpoint, settings))) => {
+            let (rt, client, inbound) = start_https_client(settings)?;
+            info!(?mode, "HTTPS transport client ready");
+            supervisor = Some((peer_id, Supervisor::new(mode, udp_endpoint)));
+            (Some(rt), Some(HttpsSide::Client(client)), Some(inbound))
+        }
+        (None, None) => (None, None, None),
     };
 
     let dev = build_tun(ifname, mtu)?;
@@ -185,9 +228,9 @@ fn run(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
         "tunnel interface is up"
     );
     let shared = Arc::new(dataplane::Shared::new(
-        endpoint, udp, https_hub, dev, routing, mtu,
+        endpoint, udp, https_side, dev, routing, mtu,
     )?);
-    let stopped = dataplane::spawn(shared, https_inbound)?;
+    let stopped = dataplane::spawn(shared, https_inbound, supervisor)?;
     wait_for_shutdown(stopped)?;
 
     // `installed` and `_pid_guard` clean up automatically on return / drop.
@@ -228,6 +271,53 @@ fn start_https(
     let hub = rt.block_on(start_server(settings, tx))?;
     info!(listen = %hub.local_addr(), "HTTPS transport listening");
     Ok((rt, hub, rx))
+}
+
+/// Resolves the HTTPS server name once, before the tunnel routes exist.
+///
+/// The client then connects only to these addresses, and each of them gets
+/// a bypass route around a full tunnel; a later DNS answer could point into
+/// the tunnel, which is down exactly when the fallback is needed.
+fn resolve_https_endpoint(
+    https: &HttpsEndpoint,
+) -> Result<Vec<SocketAddr>, Box<dyn std::error::Error>> {
+    let mut addrs: Vec<SocketAddr> = (https.host.as_str(), https.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("cannot resolve https_endpoint host: {e}"))?
+        .collect();
+    addrs.sort_unstable();
+    addrs.dedup();
+    if addrs.is_empty() {
+        return Err("https_endpoint host resolves to no address".into());
+    }
+    Ok(addrs)
+}
+
+/// Starts the HTTPS transport client (`SPEC.md` §12) on its own small tokio
+/// runtime, initially disabled; the transport supervisor turns it on.
+/// Returns the runtime, which must outlive the tunnel, the client handle
+/// and the channel of received messages.
+fn start_https_client(
+    settings: HttpsClientSettings,
+) -> Result<
+    (
+        tokio::runtime::Runtime,
+        Arc<HttpsClient>,
+        dataplane::HttpsInbound,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("alpha-https")
+        .enable_all()
+        .build()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(HTTPS_INBOUND_DEPTH);
+    let client = {
+        let _guard = rt.enter();
+        start_client(settings, tx)
+    };
+    Ok((rt, client, rx))
 }
 
 /// Installs client routes without modifying the host's existing default route.

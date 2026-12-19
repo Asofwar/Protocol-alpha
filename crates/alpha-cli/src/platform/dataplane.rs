@@ -31,6 +31,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use alpha_cli::transport::https::HttpsHub;
+use alpha_cli::transport::https_client::HttpsClient;
+use alpha_cli::transport::select::{Supervisor, SupervisorAction, SupervisorInput};
 use alpha_core::endpoint::{Action, DataTarget, Endpoint, PeerAddr, PeerId, PreparedSend};
 use alpha_core::Tai64n;
 use nix::sys::socket::{
@@ -62,15 +64,29 @@ const UDP_READ_BUF: usize = 65_536;
 /// Datagrams sealed for one destination, in order.
 type Sealed = Vec<(PeerAddr, Vec<u8>)>;
 
-/// Messages received on the HTTPS transport: client TCP address and bytes.
+/// Messages received on the HTTPS transport: the remote TCP address (a
+/// client's on the server, the server's on the client) and bytes.
 pub(crate) type HttpsInbound = Receiver<(SocketAddr, Vec<u8>)>;
+
+/// The HTTPS transport of this tunnel (`SPEC.md` §12): the listener on a
+/// server, the outgoing connection on a client.
+pub(crate) enum HttpsSide {
+    /// Server: connections accepted by the `[https]` listener.
+    Server(Arc<HttpsHub>),
+    /// Client: one connection to the server, run by the transport
+    /// supervisor (`SPEC.md` §12.8).
+    Client(Arc<HttpsClient>),
+}
+
+/// Period of the client transport supervisor (`SPEC.md` §12.8).
+const SUPERVISOR_PERIOD: Duration = Duration::from_secs(1);
 
 /// State shared by the pipeline threads of one tunnel.
 pub(crate) struct Shared {
     endpoint: Mutex<Endpoint>,
     start: Instant,
     udp: UdpSocket,
-    https: Option<Arc<HttpsHub>>,
+    https: Option<HttpsSide>,
     dev: SyncDevice,
     routing: RoutingTable,
     mtu: u16,
@@ -236,11 +252,11 @@ impl Timer {
 
 impl Shared {
     /// Creates the shared state; `udp` must be in blocking mode. `https` is
-    /// the HTTPS transport listener, if configured (`SPEC.md` §12).
+    /// the HTTPS transport, if configured (`SPEC.md` §12).
     pub(crate) fn new(
         endpoint: Endpoint,
         udp: UdpSocket,
-        https: Option<Arc<HttpsHub>>,
+        https: Option<HttpsSide>,
         dev: SyncDevice,
         routing: RoutingTable,
         mtu: u16,
@@ -330,7 +346,17 @@ impl Shared {
                 }
             }
             PeerAddr::Https(dst) => {
-                let sent = self.https.as_ref().is_some_and(|hub| hub.send(dst, bytes));
+                let sent = match &self.https {
+                    Some(HttpsSide::Server(hub)) => hub.send(dst, bytes),
+                    // One connection: `dst` is its server address, which the
+                    // supervisor keeps the peer on (`SPEC.md` §12.5). A
+                    // message for an older address is dropped, not sent to
+                    // another server.
+                    Some(HttpsSide::Client(client)) => {
+                        client.remote_addr() == Some(dst) && client.send(bytes)
+                    }
+                    None => false,
+                };
                 if !sent {
                     debug!(%addr, "HTTPS connection gone or queue full, dropping message");
                 }
@@ -442,12 +468,16 @@ struct RxItem {
 
 /// Starts the pipeline threads. They run until the process exits.
 ///
+/// `supervisor` is the client's transport choice for one peer
+/// (`SPEC.md` §12.8); it runs only with an HTTPS client in `shared`.
+///
 /// The returned channel yields the name of any pipeline thread that ended
 /// (crypto workers included); the caller must then shut the tunnel down,
 /// because packets no longer flow.
 pub(crate) fn spawn(
     shared: Arc<Shared>,
     https_inbound: Option<HttpsInbound>,
+    supervisor: Option<(PeerId, Supervisor)>,
 ) -> std::io::Result<Receiver<&'static str>> {
     let stopped_rx = shared
         .stopped_rx
@@ -478,6 +508,13 @@ pub(crate) fn spawn(
     spawn_watched("alpha-udp-rd", &stopped, move || udp_reader(&s, &rx_fifo))?;
     let s = Arc::clone(&shared);
     spawn_watched("alpha-tun-wr", &stopped, move || tun_writer(&s, &rx_order))?;
+    if let (Some((peer, sup)), Some(HttpsSide::Client(client))) = (supervisor, &shared.https) {
+        let s = Arc::clone(&shared);
+        let client = Arc::clone(client);
+        spawn_watched("alpha-transport", &stopped, move || {
+            transport_supervisor(&s, &client, peer, sup);
+        })?;
+    }
     let s = shared;
     spawn_watched("alpha-timer", &stopped, move || timer_loop(&s))?;
     Ok(stopped_rx)
@@ -858,6 +895,84 @@ fn timer_loop(shared: &Shared) {
             continue;
         };
         let actions = shared.endpoint().tick(shared.now(), unix_now, &mut OsRng);
+        shared.dispatch(actions, &mut gro);
+    }
+}
+
+/// Runs the client transport [`Supervisor`] (`SPEC.md` §12.8) once every
+/// [`SUPERVISOR_PERIOD`]: reads the peer's handshake state under the
+/// endpoint lock, applies the resulting address moves and handshakes under
+/// the same lock, then turns the HTTPS client on or off and sends the
+/// handshake messages. Logs carry modes and addresses only.
+fn transport_supervisor(shared: &Shared, client: &HttpsClient, peer: PeerId, mut sup: Supervisor) {
+    let mut gro = GROTable::default();
+    let mut was_on_https = None;
+    loop {
+        thread::sleep(SUPERVISOR_PERIOD);
+        let Some(unix_now) = unix_now() else {
+            warn!("system clock unavailable");
+            continue;
+        };
+        let https_remote = client.remote_addr();
+        let mut toggles = Vec::new();
+        let (actions, peer_addr) = {
+            let now = shared.now();
+            let mut endpoint = shared.endpoint();
+            let Some(status) = endpoint.handshake_status(now, peer) else {
+                continue;
+            };
+            let input = SupervisorInput {
+                now,
+                status,
+                peer_addr: endpoint.peer_addr(peer),
+                https_remote,
+            };
+            let mut out = Vec::new();
+            for action in sup.step(&input) {
+                match action {
+                    SupervisorAction::EnableHttps => {
+                        info!(mode = ?sup.mode(), "enabling HTTPS transport");
+                        toggles.push(true);
+                    }
+                    SupervisorAction::DisableHttps => {
+                        info!("tunnel works over UDP again, closing HTTPS transport");
+                        toggles.push(false);
+                    }
+                    SupervisorAction::UseHttps { remote, handshake } => {
+                        info!(%remote, handshake, "moving tunnel to HTTPS transport");
+                        let addr = PeerAddr::Https(remote);
+                        endpoint.set_peer_addr(peer, addr);
+                        if handshake {
+                            out.extend(
+                                endpoint.start_handshake_via(now, unix_now, peer, addr, &mut OsRng),
+                            );
+                        }
+                    }
+                    SupervisorAction::ProbeUdp(udp) => {
+                        info!(%udp, "probing UDP transport");
+                        out.extend(endpoint.start_handshake_via(
+                            now,
+                            unix_now,
+                            peer,
+                            PeerAddr::Udp(udp),
+                            &mut OsRng,
+                        ));
+                    }
+                }
+            }
+            (out, endpoint.peer_addr(peer))
+        };
+        for on in toggles {
+            client.set_enabled(on);
+        }
+        // A successful UDP probe moves the peer inside the endpoint.
+        let on_https = peer_addr.map(|a| !a.is_udp());
+        if on_https.is_some() && on_https != was_on_https {
+            if let Some(addr) = peer_addr {
+                info!(%addr, "tunnel transport");
+            }
+            was_on_https = on_https;
+        }
         shared.dispatch(actions, &mut gro);
     }
 }

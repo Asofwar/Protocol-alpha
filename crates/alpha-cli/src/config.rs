@@ -6,9 +6,10 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
+use alpha_cli::transport::select::TransportMode;
 use alpha_core::constants::{DEFAULT_TUN_MTU, KEEPALIVE_SECS, X25519_KEY_LEN};
 use alpha_core::PaddingMode;
 use ipnet::IpNet;
@@ -154,6 +155,86 @@ pub struct PeerFileConfig {
     pub endpoint: Option<SocketAddr>,
     /// Keepalive interval in seconds (defaults to `25`).
     pub keepalive: Option<u64>,
+    /// Server address of the HTTPS transport (client only, `SPEC.md` §12):
+    /// `host[:port]`, where `host` is a DNS name, an IPv4 address or a
+    /// bracketed IPv6 address; the port defaults to 443.
+    pub https_endpoint: Option<HttpsEndpoint>,
+    /// Secret WebSocket path overriding the one derived from the server's
+    /// public key (`SPEC.md` §12.3); must match the server's `https.path`.
+    /// Only the Linux client reads it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub https_path: Option<String>,
+    /// Transport mode `udp | https | auto` (`SPEC.md` §12.8). Defaults to
+    /// `auto` when both `endpoint` and `https_endpoint` are set, to `https`
+    /// when only `https_endpoint` is, and to `udp` otherwise.
+    pub transport: Option<TransportMode>,
+}
+
+/// Default TCP port of the HTTPS transport (`SPEC.md` §12.2).
+const DEFAULT_HTTPS_PORT: u16 = 443;
+
+/// Longest DNS name accepted in `https_endpoint`.
+const MAX_DNS_NAME_LEN: usize = 253;
+
+/// Parsed `https_endpoint` of a `[[peer]]` section.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct HttpsEndpoint {
+    /// DNS name or IP address (IPv6 without brackets): TLS SNI, certificate
+    /// name and HTTP `Host`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub host: String,
+    /// TCP port.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub port: u16,
+}
+
+impl TryFrom<String> for HttpsEndpoint {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        let bad = || {
+            "https_endpoint must be host[:port] with a DNS name, an IPv4 address \
+             or a bracketed IPv6 address"
+                .to_owned()
+        };
+        let (host, port) = if let Ok(addr) = text.parse::<SocketAddr>() {
+            (addr.ip().to_string(), addr.port())
+        } else if let Ok(ip) = text.parse::<IpAddr>() {
+            (ip.to_string(), DEFAULT_HTTPS_PORT)
+        } else if let Some(inner) = text.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+            let ip = inner.parse::<std::net::Ipv6Addr>().map_err(|_| bad())?;
+            (ip.to_string(), DEFAULT_HTTPS_PORT)
+        } else {
+            let (name, port) = match text.rsplit_once(':') {
+                Some((name, port)) => (name, port.parse::<u16>().map_err(|_| bad())?),
+                None => (text.as_str(), DEFAULT_HTTPS_PORT),
+            };
+            let valid_name = !name.is_empty()
+                && name.len() <= MAX_DNS_NAME_LEN
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+                && rustls::pki_types::ServerName::try_from(name).is_ok();
+            if !valid_name {
+                return Err(bad());
+            }
+            (name.to_owned(), port)
+        };
+        if port == 0 {
+            return Err("https_endpoint port must be greater than 0".to_owned());
+        }
+        Ok(Self { host, port })
+    }
+}
+
+/// Checks a secret WebSocket path from the config (`SPEC.md` §12.3).
+fn valid_ws_path(path: &str) -> bool {
+    path.len() > 1
+        && path.starts_with('/')
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/-_.~".contains(&b))
 }
 
 impl InterfaceConfig {
@@ -175,6 +256,17 @@ impl PeerFileConfig {
     #[must_use]
     pub fn effective_keepalive(&self) -> u64 {
         self.keepalive.unwrap_or(KEEPALIVE_SECS)
+    }
+
+    /// Returns the effective transport mode (`SPEC.md` §12.8).
+    #[must_use]
+    pub fn effective_transport(&self) -> TransportMode {
+        self.transport
+            .unwrap_or(match (&self.https_endpoint, self.endpoint) {
+                (Some(_), Some(_)) => TransportMode::Auto,
+                (Some(_), None) => TransportMode::Https,
+                (None, _) => TransportMode::Udp,
+            })
     }
 }
 
@@ -224,12 +316,7 @@ pub fn parse_and_validate_config(toml_str: &str) -> Result<Config, ConfigError> 
             ));
         }
         if let Some(path) = &https.path {
-            let valid = path.len() > 1
-                && path.starts_with('/')
-                && path
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"/-_.~".contains(&b));
-            if !valid {
+            if !valid_ws_path(path) {
                 return Err(ConfigError::Validation(
                     "https.path must start with '/' and use only letters, digits and -_.~/"
                         .to_owned(),
@@ -260,6 +347,7 @@ pub fn parse_and_validate_config(toml_str: &str) -> Result<Config, ConfigError> 
             }
         }
         let _ = peer.effective_keepalive();
+        validate_peer_transport(idx, peer, config.interface.listen_port.is_some())?;
         if let Some(psk_path) = &peer.psk_file {
             if psk_path.as_os_str().is_empty() {
                 return Err(ConfigError::Validation(format!(
@@ -269,7 +357,58 @@ pub fn parse_and_validate_config(toml_str: &str) -> Result<Config, ConfigError> 
         }
     }
 
+    let https_peers = config
+        .peers
+        .iter()
+        .filter(|p| p.https_endpoint.is_some())
+        .count();
+    if https_peers > 1 {
+        return Err(ConfigError::Validation(
+            "at most one peer may have https_endpoint".to_owned(),
+        ));
+    }
+
     Ok(config)
+}
+
+/// Checks the HTTPS transport settings of one `[[peer]]` (`SPEC.md` §12.8).
+fn validate_peer_transport(
+    idx: usize,
+    peer: &PeerFileConfig,
+    is_server: bool,
+) -> Result<(), ConfigError> {
+    let err = |msg: &str| Err(ConfigError::Validation(format!("peer[{idx}].{msg}")));
+    let uses_https = peer.https_endpoint.is_some()
+        || peer.https_path.is_some()
+        || peer.transport.is_some_and(|t| t != TransportMode::Udp);
+    if is_server && uses_https {
+        return err(
+            "https_endpoint, https_path and transport are client settings; \
+             the server uses [https]",
+        );
+    }
+    if peer.https_path.is_some() && peer.https_endpoint.is_none() {
+        return err("https_path needs https_endpoint");
+    }
+    if let Some(path) = &peer.https_path {
+        if !valid_ws_path(path) {
+            return err("https_path must start with '/' and use only letters, digits and -_.~/");
+        }
+    }
+    match peer.effective_transport() {
+        TransportMode::Udp => {}
+        TransportMode::Https => {
+            if peer.https_endpoint.is_none() {
+                return err("transport = \"https\" needs https_endpoint");
+            }
+        }
+        TransportMode::Auto => {
+            if peer.https_endpoint.is_none() || peer.endpoint.is_none() {
+                return err("transport = \"auto\" needs both endpoint and https_endpoint");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Loads a TOML config from `path`, validates it, and verifies that all
@@ -330,6 +469,181 @@ mod tests {
     }
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
+
+    /// A client config with one peer and extra `[[peer]]` lines.
+    fn client_peer(extra: &str) -> Result<Config, ConfigError> {
+        let pk = sample_pub(0x66);
+        parse_and_validate_config(&format!(
+            "[interface]\nprivate_key_file = \"/k\"\naddress = [\"10.77.0.2/32\"]\n\n\
+             [[peer]]\npublic_key = \"{pk}\"\nallowed_ips = [\"0.0.0.0/0\"]\n{extra}\n"
+        ))
+    }
+
+    fn https_ep(text: &str) -> Result<HttpsEndpoint, String> {
+        HttpsEndpoint::try_from(text.to_owned())
+    }
+
+    #[test]
+    fn https_endpoint_forms() {
+        let ep = |host: &str, port| HttpsEndpoint {
+            host: host.to_owned(),
+            port,
+        };
+        assert_eq!(https_ep("vpn.example.com"), Ok(ep("vpn.example.com", 443)));
+        assert_eq!(
+            https_ep("vpn.example.com:8443"),
+            Ok(ep("vpn.example.com", 8443))
+        );
+        assert_eq!(https_ep("203.0.113.1"), Ok(ep("203.0.113.1", 443)));
+        assert_eq!(https_ep("203.0.113.1:444"), Ok(ep("203.0.113.1", 444)));
+        assert_eq!(https_ep("[2001:db8::1]:8443"), Ok(ep("2001:db8::1", 8443)));
+        assert_eq!(https_ep("[2001:db8::1]"), Ok(ep("2001:db8::1", 443)));
+        assert_eq!(https_ep("2001:db8::1"), Ok(ep("2001:db8::1", 443)));
+    }
+
+    #[test]
+    fn negative_https_endpoint_rejects_bad_forms() {
+        for bad in [
+            "",
+            ":443",
+            "host:",
+            "host:0",
+            "host:65536",
+            "host:-1",
+            "a:b:c",
+            "bad host",
+            "host/path",
+            "https://host",
+            "[2001:db8::1",
+            "[not-ip]:443",
+            "203.0.113.1:0",
+            "[::1]:0",
+            "ho_st",
+        ] {
+            assert!(https_ep(bad).is_err(), "accepted {bad:?}");
+        }
+        let long = format!("{}.com", "a".repeat(MAX_DNS_NAME_LEN));
+        assert!(https_ep(&long).is_err());
+    }
+
+    #[test]
+    fn peer_transport_defaults() {
+        let udp_only = client_peer("endpoint = \"203.0.113.1:51820\"").unwrap();
+        assert_eq!(udp_only.peers[0].effective_transport(), TransportMode::Udp);
+
+        let both =
+            client_peer("endpoint = \"203.0.113.1:51820\"\nhttps_endpoint = \"vpn.example.com\"")
+                .unwrap();
+        let peer = &both.peers[0];
+        assert_eq!(peer.effective_transport(), TransportMode::Auto);
+        assert_eq!(
+            peer.https_endpoint,
+            Some(HttpsEndpoint {
+                host: "vpn.example.com".to_owned(),
+                port: 443
+            })
+        );
+        assert!(peer.https_path.is_none());
+
+        let https_only = client_peer("https_endpoint = \"vpn.example.com:8443\"").unwrap();
+        assert_eq!(
+            https_only.peers[0].effective_transport(),
+            TransportMode::Https
+        );
+    }
+
+    #[test]
+    fn peer_transport_explicit_modes_and_path() {
+        let cfg = client_peer(
+            "endpoint = \"203.0.113.1:51820\"\nhttps_endpoint = \"vpn.example.com\"\n\
+             https_path = \"/s3cr-et_.~\"\ntransport = \"https\"",
+        )
+        .unwrap();
+        assert_eq!(cfg.peers[0].effective_transport(), TransportMode::Https);
+        assert_eq!(cfg.peers[0].https_path.as_deref(), Some("/s3cr-et_.~"));
+
+        // UDP may be forced while the HTTPS address stays in the config.
+        let cfg = client_peer(
+            "endpoint = \"203.0.113.1:51820\"\nhttps_endpoint = \"vpn.example.com\"\n\
+             transport = \"udp\"",
+        )
+        .unwrap();
+        assert_eq!(cfg.peers[0].effective_transport(), TransportMode::Udp);
+    }
+
+    #[test]
+    fn negative_peer_transport_rejects_inconsistent_settings() {
+        let udp = "endpoint = \"203.0.113.1:51820\"";
+        let https = "https_endpoint = \"vpn.example.com\"";
+        for bad in [
+            // A mode that needs an HTTPS address without one.
+            format!("{udp}\ntransport = \"https\""),
+            format!("{udp}\ntransport = \"auto\""),
+            "transport = \"https\"".to_owned(),
+            // auto starts on UDP, so it needs the UDP endpoint too.
+            format!("{https}\ntransport = \"auto\""),
+            // A path without an HTTPS address, or a malformed path.
+            format!("{udp}\nhttps_path = \"/x\""),
+            format!("{https}\nhttps_path = \"x\""),
+            format!("{https}\nhttps_path = \"/\""),
+            format!("{https}\nhttps_path = \"/a?b\""),
+            // Unknown mode and malformed address are parse errors.
+            format!("{https}\ntransport = \"tcp\""),
+            "https_endpoint = \"bad host:443\"".to_owned(),
+            "https_endpoint = \"vpn.example.com:0\"".to_owned(),
+        ] {
+            assert!(client_peer(&bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn negative_https_peer_settings_rejected_on_server() {
+        let pk = sample_pub(0x77);
+        for extra in [
+            "https_endpoint = \"vpn.example.com\"",
+            "transport = \"https\"",
+            "transport = \"auto\"",
+        ] {
+            let toml = format!(
+                "[interface]\nprivate_key_file = \"/k\"\nlisten_port = 51820\n\
+                 address = [\"10.77.0.1/24\"]\n\n[[peer]]\npublic_key = \"{pk}\"\n\
+                 allowed_ips = [\"10.77.0.2/32\"]\n{extra}\n"
+            );
+            assert!(
+                parse_and_validate_config(&toml).is_err(),
+                "accepted {extra}"
+            );
+        }
+        // transport = "udp" on the server is harmless and accepted.
+        let toml = format!(
+            "[interface]\nprivate_key_file = \"/k\"\nlisten_port = 51820\n\
+             address = [\"10.77.0.1/24\"]\n\n[[peer]]\npublic_key = \"{pk}\"\n\
+             allowed_ips = [\"10.77.0.2/32\"]\ntransport = \"udp\"\n"
+        );
+        assert!(parse_and_validate_config(&toml).is_ok());
+    }
+
+    #[test]
+    fn negative_two_peers_with_https_endpoint() {
+        let (a, b) = (sample_pub(0x01), sample_pub(0x02));
+        let peer = |pk: &str, ip: &str, extra: &str| {
+            format!("[[peer]]\npublic_key = \"{pk}\"\nallowed_ips = [\"{ip}\"]\n{extra}\n")
+        };
+        let head = "[interface]\nprivate_key_file = \"/k\"\naddress = [\"10.77.0.2/32\"]\n";
+        let https = "https_endpoint = \"vpn.example.com\"";
+        let two = format!(
+            "{head}{}{}",
+            peer(&a, "10.1.0.0/16", https),
+            peer(&b, "10.2.0.0/16", https)
+        );
+        assert!(parse_and_validate_config(&two).is_err());
+        let one = format!(
+            "{head}{}{}",
+            peer(&a, "10.1.0.0/16", https),
+            peer(&b, "10.2.0.0/16", "")
+        );
+        assert!(parse_and_validate_config(&one).is_ok());
+    }
 
     fn sample_pub(byte: u8) -> String {
         STANDARD.encode([byte; 32])

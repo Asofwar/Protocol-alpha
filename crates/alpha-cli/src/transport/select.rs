@@ -1,0 +1,915 @@
+//! Transport choice on the client (`SPEC.md` §12.8).
+//!
+//! [`Supervisor`] is the decision logic only: it is fed the handshake state
+//! of the server peer, its current address and the state of the HTTPS
+//! connection once a second, and answers with [`SupervisorAction`]s. It does
+//! no I/O and reads no clock, so every transition is unit-tested without a
+//! TUN device or a network. The Linux data plane runs it and carries the
+//! actions out.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use alpha_core::constants::{HTTPS_FALLBACK_INIT_ATTEMPTS, UDP_RETRY_SECS};
+use alpha_core::endpoint::{HandshakeStatus, PeerAddr};
+
+use serde::Deserialize;
+
+/// How long the tunnel must work over UDP again before the HTTPS connection
+/// is closed. Keeps the connection through the moment of the switch, when
+/// messages may still arrive on it.
+pub const HTTPS_CLOSE_GRACE: Duration = Duration::from_secs(5);
+
+/// Interval between UDP probes while the tunnel runs over HTTPS
+/// (`UDP_RETRY_SECS`, `SPEC.md` §12.8).
+const UDP_RETRY: Duration = Duration::from_secs(UDP_RETRY_SECS);
+
+/// Client transport mode, `transport` in a `[[peer]]` section
+/// (`SPEC.md` §12.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransportMode {
+    /// UDP only; the HTTPS transport is never used.
+    Udp,
+    /// HTTPS only, from the start.
+    Https,
+    /// Start on UDP, fall back to HTTPS when Init goes unanswered, and probe
+    /// UDP again every `UDP_RETRY_SECS` while on HTTPS.
+    Auto,
+}
+
+/// What the supervisor sees on one step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SupervisorInput {
+    /// Monotonic time of the step.
+    pub now: Duration,
+    /// Handshake state of the server peer.
+    pub status: HandshakeStatus,
+    /// The server peer's current address in the endpoint.
+    pub peer_addr: Option<PeerAddr>,
+    /// Server address of the live HTTPS connection, `None` while there is
+    /// no connection.
+    pub https_remote: Option<SocketAddr>,
+}
+
+/// What the caller must do after a step, in the order given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupervisorAction {
+    /// Turn the HTTPS client on (it connects and keeps reconnecting).
+    EnableHttps,
+    /// Turn the HTTPS client off, closing its connection.
+    DisableHttps,
+    /// Move the peer to `PeerAddr::Https(remote)`; when `handshake` is set,
+    /// also start a handshake there (`Endpoint::start_handshake_via`).
+    UseHttps {
+        /// Server address of the live HTTPS connection.
+        remote: SocketAddr,
+        /// Start a new handshake on the new address.
+        handshake: bool,
+    },
+    /// Probe UDP: start a handshake via `PeerAddr::Udp(addr)` while data
+    /// keeps flowing over HTTPS (`SPEC.md` §12.8).
+    ProbeUdp(SocketAddr),
+}
+
+/// Client transport state machine (`SPEC.md` §12.8).
+///
+/// * `udp`: does nothing.
+/// * `https`: keeps the HTTPS client on and the peer on the address of the
+///   live connection.
+/// * `auto`: on UDP, once the handshake has sent
+///   `HTTPS_FALLBACK_INIT_ATTEMPTS` Init messages without an answer (a
+///   first handshake or a rekey of a live session alike), turns HTTPS on and, when connected, moves the peer there with a new
+///   handshake. On HTTPS, every `UDP_RETRY_SECS` with no handshake in
+///   progress, probes UDP; the endpoint moves the peer back to UDP when the
+///   probe's Resp arrives. Back on UDP with a session for
+///   [`HTTPS_CLOSE_GRACE`], turns HTTPS off.
+#[derive(Debug, Clone)]
+pub struct Supervisor {
+    mode: TransportMode,
+    udp_endpoint: Option<SocketAddr>,
+    https_enabled: bool,
+    /// Fallback to HTTPS decided, waiting for the connection.
+    fallback: bool,
+    /// When the next UDP probe is due while on HTTPS.
+    next_udp_probe: Option<Duration>,
+    /// Since when the tunnel has worked over UDP with HTTPS still on.
+    udp_ok_since: Option<Duration>,
+}
+
+impl Supervisor {
+    /// Creates the supervisor. `udp_endpoint` is the server's UDP address
+    /// from the config; `auto` needs it for probing.
+    #[must_use]
+    pub fn new(mode: TransportMode, udp_endpoint: Option<SocketAddr>) -> Self {
+        Self {
+            mode,
+            udp_endpoint,
+            https_enabled: false,
+            fallback: false,
+            next_udp_probe: None,
+            udp_ok_since: None,
+        }
+    }
+
+    /// The configured mode.
+    #[must_use]
+    pub fn mode(&self) -> TransportMode {
+        self.mode
+    }
+
+    /// Whether the supervisor has the HTTPS client turned on.
+    #[must_use]
+    pub fn https_enabled(&self) -> bool {
+        self.https_enabled
+    }
+
+    /// One step of the state machine; call about once a second.
+    pub fn step(&mut self, input: &SupervisorInput) -> Vec<SupervisorAction> {
+        let mut out = Vec::new();
+        match self.mode {
+            TransportMode::Udp => {}
+            TransportMode::Https => {
+                self.enable(&mut out);
+                self.follow_connection(input, &mut out);
+            }
+            TransportMode::Auto => {
+                if matches!(input.peer_addr, Some(PeerAddr::Https(_))) {
+                    self.step_on_https(input, &mut out);
+                } else {
+                    self.step_on_udp(input, &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    fn enable(&mut self, out: &mut Vec<SupervisorAction>) {
+        if !self.https_enabled {
+            self.https_enabled = true;
+            out.push(SupervisorAction::EnableHttps);
+        }
+    }
+
+    /// Keeps the peer on the address of the live HTTPS connection: after a
+    /// reconnection to another server address the peer follows it
+    /// (`SPEC.md` §12.5). A handshake is started only when there is no
+    /// session and none in progress; otherwise the session roams.
+    fn follow_connection(&self, input: &SupervisorInput, out: &mut Vec<SupervisorAction>) {
+        if let Some(remote) = input.https_remote {
+            if input.peer_addr != Some(PeerAddr::Https(remote)) {
+                out.push(SupervisorAction::UseHttps {
+                    remote,
+                    handshake: !input.status.has_session && input.status.pending_attempts == 0,
+                });
+            }
+        }
+    }
+
+    fn step_on_https(&mut self, input: &SupervisorInput, out: &mut Vec<SupervisorAction>) {
+        self.udp_ok_since = None;
+        self.fallback = false;
+        self.enable(out);
+        self.follow_connection(input, out);
+
+        let Some(udp) = self.udp_endpoint else { return };
+        let due = *self.next_udp_probe.get_or_insert(input.now + UDP_RETRY);
+        // Never probe over a handshake in progress: it would replace it
+        // (a rekey on HTTPS, or a probe that is still waiting for Resp).
+        if input.now >= due && input.status.pending_attempts == 0 {
+            out.push(SupervisorAction::ProbeUdp(udp));
+            self.next_udp_probe = Some(input.now + UDP_RETRY);
+        }
+    }
+
+    fn step_on_udp(&mut self, input: &SupervisorInput, out: &mut Vec<SupervisorAction>) {
+        self.next_udp_probe = None;
+        let st = &input.status;
+
+        // SPEC §12.8: two unanswered UDP Init messages mean UDP is blocked,
+        // also when they are a rekey of a session that is still valid
+        // (otherwise a block in mid-session waits for REJECT_AFTER_SECS).
+        let stalled =
+            st.pending_attempts >= HTTPS_FALLBACK_INIT_ATTEMPTS && st.pending_via.is_none();
+        if st.has_session && !stalled {
+            self.fallback = false;
+            if self.https_enabled {
+                let since = *self.udp_ok_since.get_or_insert(input.now);
+                if input.now.saturating_sub(since) >= HTTPS_CLOSE_GRACE {
+                    self.https_enabled = false;
+                    self.udp_ok_since = None;
+                    out.push(SupervisorAction::DisableHttps);
+                }
+            }
+            return;
+        }
+
+        self.udp_ok_since = None;
+        if stalled {
+            // Latched: the endpoint may give up the UDP handshake before
+            // the HTTPS connection is up.
+            self.fallback = true;
+        }
+        if self.fallback {
+            self.enable(out);
+            if let Some(remote) = input.https_remote {
+                self.fallback = false;
+                self.next_udp_probe = Some(input.now + UDP_RETRY);
+                out.push(SupervisorAction::UseHttps {
+                    remote,
+                    handshake: true,
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const UDP: &str = "203.0.113.1:51820";
+    const HTTPS: &str = "203.0.113.1:443";
+    const HTTPS2: &str = "203.0.113.2:443";
+
+    fn sa(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    fn secs(s: u64) -> Duration {
+        Duration::from_secs(s)
+    }
+
+    fn status(has_session: bool, pending_attempts: u32, via: Option<PeerAddr>) -> HandshakeStatus {
+        HandshakeStatus {
+            has_session,
+            pending_attempts,
+            pending_via: via,
+        }
+    }
+
+    fn input(
+        now: u64,
+        st: HandshakeStatus,
+        peer_addr: Option<PeerAddr>,
+        remote: Option<&str>,
+    ) -> SupervisorInput {
+        SupervisorInput {
+            now: secs(now),
+            status: st,
+            peer_addr,
+            https_remote: remote.map(sa),
+        }
+    }
+
+    fn on_udp() -> Option<PeerAddr> {
+        Some(PeerAddr::Udp(sa(UDP)))
+    }
+
+    fn on_https() -> Option<PeerAddr> {
+        Some(PeerAddr::Https(sa(HTTPS)))
+    }
+
+    fn auto() -> Supervisor {
+        Supervisor::new(TransportMode::Auto, Some(sa(UDP)))
+    }
+
+    /// Drives `auto` from a failing UDP handshake to a session on HTTPS.
+    fn auto_on_https() -> Supervisor {
+        let mut sup = auto();
+        sup.step(&input(5, status(false, 2, None), on_udp(), None));
+        let acts = sup.step(&input(6, status(false, 2, None), on_udp(), Some(HTTPS)));
+        assert_eq!(
+            acts,
+            vec![SupervisorAction::UseHttps {
+                remote: sa(HTTPS),
+                handshake: true
+            }]
+        );
+        sup
+    }
+
+    #[test]
+    fn mode_deserializes_lowercase() {
+        #[derive(Deserialize)]
+        struct W {
+            t: TransportMode,
+        }
+        for (s, m) in [
+            ("udp", TransportMode::Udp),
+            ("https", TransportMode::Https),
+            ("auto", TransportMode::Auto),
+        ] {
+            let w: W = toml::from_str(&format!("t = \"{s}\"")).unwrap();
+            assert_eq!(w.t, m);
+        }
+        assert!(toml::from_str::<W>("t = \"HTTPS\"").is_err());
+        assert!(toml::from_str::<W>("t = \"tcp\"").is_err());
+    }
+
+    #[test]
+    fn udp_mode_never_acts() {
+        let mut sup = Supervisor::new(TransportMode::Udp, Some(sa(UDP)));
+        for now in 0..1000 {
+            let st = status(false, 5, None);
+            assert!(sup.step(&input(now, st, on_udp(), Some(HTTPS))).is_empty());
+        }
+        assert!(!sup.https_enabled());
+    }
+
+    #[test]
+    fn https_mode_enables_at_once_and_handshakes_when_connected() {
+        let mut sup = Supervisor::new(TransportMode::Https, None);
+        let acts = sup.step(&input(0, status(false, 0, None), None, None));
+        assert_eq!(acts, vec![SupervisorAction::EnableHttps]);
+        // Not connected yet: nothing more.
+        assert!(sup
+            .step(&input(1, status(false, 0, None), None, None))
+            .is_empty());
+        let acts = sup.step(&input(2, status(false, 0, None), None, Some(HTTPS)));
+        assert_eq!(
+            acts,
+            vec![SupervisorAction::UseHttps {
+                remote: sa(HTTPS),
+                handshake: true
+            }]
+        );
+        // Settled: peer on the connection's address.
+        assert!(sup
+            .step(&input(3, status(false, 1, None), on_https(), Some(HTTPS)))
+            .is_empty());
+        assert!(sup
+            .step(&input(4, status(true, 0, None), on_https(), Some(HTTPS)))
+            .is_empty());
+    }
+
+    #[test]
+    fn https_mode_follows_reconnect_to_new_remote_without_new_handshake() {
+        let mut sup = Supervisor::new(TransportMode::Https, None);
+        sup.step(&input(0, status(true, 0, None), on_https(), Some(HTTPS)));
+        // Disconnected: nothing to do, the client reconnects by itself.
+        assert!(sup
+            .step(&input(1, status(true, 0, None), on_https(), None))
+            .is_empty());
+        // Same remote after reconnecting: nothing to do either.
+        assert!(sup
+            .step(&input(2, status(true, 0, None), on_https(), Some(HTTPS)))
+            .is_empty());
+        // Another server address: the session roams there.
+        let acts = sup.step(&input(3, status(true, 0, None), on_https(), Some(HTTPS2)));
+        assert_eq!(
+            acts,
+            vec![SupervisorAction::UseHttps {
+                remote: sa(HTTPS2),
+                handshake: false
+            }]
+        );
+        // A handshake in progress keeps going: its retries follow the address.
+        let on_https2 = Some(PeerAddr::Https(sa(HTTPS2)));
+        let acts = sup.step(&input(4, status(false, 2, None), on_https2, Some(HTTPS)));
+        assert_eq!(
+            acts,
+            vec![SupervisorAction::UseHttps {
+                remote: sa(HTTPS),
+                handshake: false
+            }]
+        );
+    }
+
+    #[test]
+    fn negative_https_mode_never_probes_udp_or_disables() {
+        let mut sup = Supervisor::new(TransportMode::Https, Some(sa(UDP)));
+        sup.step(&input(0, status(true, 0, None), on_https(), Some(HTTPS)));
+        for now in 1..2000 {
+            assert!(sup
+                .step(&input(now, status(true, 0, None), on_https(), Some(HTTPS)))
+                .is_empty());
+        }
+        assert!(sup.https_enabled());
+    }
+
+    #[test]
+    fn auto_falls_back_after_two_unanswered_inits() {
+        let mut sup = auto();
+        assert!(sup
+            .step(&input(0, status(false, 1, None), on_udp(), None))
+            .is_empty());
+        let acts = sup.step(&input(5, status(false, 2, None), on_udp(), None));
+        assert_eq!(acts, vec![SupervisorAction::EnableHttps]);
+        // Still connecting: the UDP handshake keeps retrying meanwhile.
+        assert!(sup
+            .step(&input(6, status(false, 3, None), on_udp(), None))
+            .is_empty());
+        let acts = sup.step(&input(7, status(false, 3, None), on_udp(), Some(HTTPS)));
+        assert_eq!(
+            acts,
+            vec![SupervisorAction::UseHttps {
+                remote: sa(HTTPS),
+                handshake: true
+            }]
+        );
+        assert!(sup.https_enabled());
+    }
+
+    #[test]
+    fn negative_auto_no_fallback_before_two_attempts() {
+        let mut sup = auto();
+        for now in 0..100 {
+            assert!(sup
+                .step(&input(now, status(false, 1, None), on_udp(), Some(HTTPS)))
+                .is_empty());
+            assert!(sup
+                .step(&input(now, status(false, 0, None), on_udp(), Some(HTTPS)))
+                .is_empty());
+        }
+        assert!(!sup.https_enabled());
+    }
+
+    #[test]
+    fn auto_falls_back_on_unanswered_rekey_with_live_session() {
+        let mut sup = auto();
+        // One unanswered rekey Init: the session still works, nothing to do.
+        assert!(sup
+            .step(&input(0, status(true, 1, None), on_udp(), None))
+            .is_empty());
+        // The second one goes unanswered too: UDP is blocked mid-session.
+        assert_eq!(
+            sup.step(&input(5, status(true, 2, None), on_udp(), None)),
+            vec![SupervisorAction::EnableHttps]
+        );
+        assert_eq!(
+            sup.step(&input(6, status(true, 2, None), on_udp(), Some(HTTPS))),
+            vec![SupervisorAction::UseHttps {
+                remote: sa(HTTPS),
+                handshake: true
+            }]
+        );
+    }
+
+    #[test]
+    fn negative_auto_rekey_answered_before_https_connects_stays_on_udp() {
+        let mut sup = auto();
+        assert_eq!(
+            sup.step(&input(5, status(true, 2, None), on_udp(), None)),
+            vec![SupervisorAction::EnableHttps]
+        );
+        // The rekey succeeded over UDP after all: no move to HTTPS, and the
+        // idle HTTPS client closes after the grace period.
+        assert!(sup
+            .step(&input(6, status(true, 0, None), on_udp(), Some(HTTPS)))
+            .is_empty());
+        assert_eq!(
+            sup.step(&input(12, status(true, 0, None), on_udp(), Some(HTTPS))),
+            vec![SupervisorAction::DisableHttps]
+        );
+    }
+
+    #[test]
+    fn negative_auto_no_fallback_while_probing_elsewhere() {
+        let mut sup = auto();
+        // A handshake that probes another address is not a UDP failure.
+        let via = Some(PeerAddr::Https(sa(HTTPS)));
+        assert!(sup
+            .step(&input(1, status(false, 2, via), on_udp(), None))
+            .is_empty());
+        assert!(!sup.https_enabled());
+    }
+
+    #[test]
+    fn auto_fallback_is_latched_until_connected() {
+        let mut sup = auto();
+        sup.step(&input(5, status(false, 2, None), on_udp(), None));
+        // The endpoint gave the UDP handshake up before HTTPS connected.
+        assert!(sup
+            .step(&input(90, status(false, 0, None), on_udp(), None))
+            .is_empty());
+        let acts = sup.step(&input(91, status(false, 0, None), on_udp(), Some(HTTPS)));
+        assert_eq!(
+            acts,
+            vec![SupervisorAction::UseHttps {
+                remote: sa(HTTPS),
+                handshake: true
+            }]
+        );
+    }
+
+    #[test]
+    fn auto_udp_recovers_before_https_connects_then_closes_after_grace() {
+        let mut sup = auto();
+        sup.step(&input(5, status(false, 2, None), on_udp(), None));
+        assert!(sup.https_enabled());
+        // The UDP handshake succeeded after all.
+        assert!(sup
+            .step(&input(6, status(true, 0, None), on_udp(), Some(HTTPS)))
+            .is_empty());
+        assert!(sup
+            .step(&input(10, status(true, 0, None), on_udp(), Some(HTTPS)))
+            .is_empty());
+        let acts = sup.step(&input(11, status(true, 0, None), on_udp(), Some(HTTPS)));
+        assert_eq!(acts, vec![SupervisorAction::DisableHttps]);
+        assert!(!sup.https_enabled());
+        // The fallback decision was dropped with the UDP session.
+        assert!(sup
+            .step(&input(12, status(false, 0, None), on_udp(), None))
+            .is_empty());
+    }
+
+    #[test]
+    fn auto_probes_udp_every_retry_interval_on_https() {
+        let mut sup = auto_on_https();
+        // Switched at t=6: the first probe is due at 306.
+        for now in 7..306 {
+            assert!(
+                sup.step(&input(now, status(true, 0, None), on_https(), Some(HTTPS)))
+                    .is_empty(),
+                "early probe at {now}"
+            );
+        }
+        let acts = sup.step(&input(306, status(true, 0, None), on_https(), Some(HTTPS)));
+        assert_eq!(acts, vec![SupervisorAction::ProbeUdp(sa(UDP))]);
+        // The probe is in flight, then the endpoint gives it up.
+        let probing = status(true, 1, Some(PeerAddr::Udp(sa(UDP))));
+        assert!(sup
+            .step(&input(307, probing, on_https(), Some(HTTPS)))
+            .is_empty());
+        for now in 320..606 {
+            assert!(sup
+                .step(&input(now, status(true, 0, None), on_https(), Some(HTTPS)))
+                .is_empty());
+        }
+        let acts = sup.step(&input(606, status(true, 0, None), on_https(), Some(HTTPS)));
+        assert_eq!(acts, vec![SupervisorAction::ProbeUdp(sa(UDP))]);
+    }
+
+    #[test]
+    fn negative_auto_no_udp_probe_while_handshake_pending() {
+        let mut sup = auto_on_https();
+        // The HTTPS handshake is still running when the probe is due.
+        for now in 306..400 {
+            assert!(sup
+                .step(&input(now, status(false, 2, None), on_https(), Some(HTTPS)))
+                .is_empty());
+        }
+        // A rekey on HTTPS is in progress.
+        assert!(sup
+            .step(&input(400, status(true, 1, None), on_https(), Some(HTTPS)))
+            .is_empty());
+        // Nothing pending any more: the overdue probe goes out once.
+        let acts = sup.step(&input(401, status(true, 0, None), on_https(), Some(HTTPS)));
+        assert_eq!(acts, vec![SupervisorAction::ProbeUdp(sa(UDP))]);
+        assert!(sup
+            .step(&input(402, status(true, 0, None), on_https(), Some(HTTPS)))
+            .is_empty());
+    }
+
+    #[test]
+    fn auto_successful_probe_returns_to_udp_and_closes_https_after_grace() {
+        let mut sup = auto_on_https();
+        sup.step(&input(306, status(true, 0, None), on_https(), Some(HTTPS)));
+        // The probe's Resp moved the peer to UDP with a new session.
+        for now in 307..312 {
+            assert!(sup
+                .step(&input(now, status(true, 0, None), on_udp(), Some(HTTPS)))
+                .is_empty());
+        }
+        let acts = sup.step(&input(312, status(true, 0, None), on_udp(), Some(HTTPS)));
+        assert_eq!(acts, vec![SupervisorAction::DisableHttps]);
+        assert!(sup
+            .step(&input(313, status(true, 0, None), on_udp(), None))
+            .is_empty());
+    }
+
+    #[test]
+    fn negative_auto_no_flapping() {
+        let mut sup = auto_on_https();
+        // On HTTPS with a working session: no fallback logic re-fires, no
+        // second switch, no probes before the interval.
+        for now in 7..300 {
+            assert!(sup
+                .step(&input(now, status(true, 0, None), on_https(), Some(HTTPS)))
+                .is_empty());
+        }
+        // Back on UDP, the session drops during the grace period: HTTPS
+        // stays on, and nothing happens until two Inits go unanswered.
+        let mut sup = auto_on_https();
+        sup.step(&input(306, status(true, 0, None), on_https(), Some(HTTPS)));
+        assert!(sup
+            .step(&input(307, status(true, 0, None), on_udp(), Some(HTTPS)))
+            .is_empty());
+        assert!(sup
+            .step(&input(309, status(false, 1, None), on_udp(), Some(HTTPS)))
+            .is_empty());
+        assert!(sup
+            .step(&input(320, status(true, 0, None), on_udp(), Some(HTTPS)))
+            .is_empty());
+        assert!(sup.https_enabled(), "grace restarts after a gap");
+        let acts = sup.step(&input(325, status(true, 0, None), on_udp(), Some(HTTPS)));
+        assert_eq!(acts, vec![SupervisorAction::DisableHttps]);
+    }
+
+    #[test]
+    fn auto_on_https_follows_new_remote() {
+        let mut sup = auto_on_https();
+        let acts = sup.step(&input(7, status(true, 0, None), on_https(), Some(HTTPS2)));
+        assert_eq!(
+            acts,
+            vec![SupervisorAction::UseHttps {
+                remote: sa(HTTPS2),
+                handshake: false
+            }]
+        );
+    }
+
+    #[test]
+    fn negative_auto_without_udp_endpoint_never_probes() {
+        let mut sup = Supervisor::new(TransportMode::Auto, None);
+        sup.step(&input(0, status(false, 2, None), None, Some(HTTPS)));
+        for now in 1..1000 {
+            let acts = sup.step(&input(now, status(true, 0, None), on_https(), Some(HTTPS)));
+            assert!(!acts
+                .iter()
+                .any(|a| matches!(a, SupervisorAction::ProbeUdp(_))));
+        }
+    }
+}
+
+/// The supervisor driving two real [`alpha_core::Endpoint`]s over a
+/// simulated network where UDP can be blocked (`SPEC.md` §12.8).
+#[cfg(test)]
+mod sim_tests {
+    use super::*;
+    use alpha_core::endpoint::{
+        Action, Endpoint, EndpointConfig, EndpointRole, PeerConfig, PeerId,
+    };
+    use alpha_core::handshake::{StaticKeyPair, Tai64n};
+    use rand_core::OsRng;
+
+    const C_UDP: &str = "192.0.2.10:40000";
+    const C_TCP: &str = "192.0.2.10:50000";
+    const S_UDP: &str = "203.0.113.1:51820";
+    const S_TCP: &str = "203.0.113.1:443";
+
+    fn sa(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    fn unix_at(now: Duration) -> Tai64n {
+        Tai64n::from_unix(1_700_000_000 + now.as_secs(), now.subsec_nanos()).unwrap()
+    }
+
+    struct Net {
+        client: Endpoint,
+        server: Endpoint,
+        sup: Supervisor,
+        udp_blocked: bool,
+        /// The HTTPS client is on and its connection is up.
+        https_up: bool,
+        /// Data packets the server delivered, with the transport.
+        delivered_udp: usize,
+        delivered_https: usize,
+        now: Duration,
+    }
+
+    impl Net {
+        fn new(mode: TransportMode) -> Self {
+            let client_static = StaticKeyPair::generate(&mut OsRng);
+            let server_static = StaticKeyPair::generate(&mut OsRng);
+            let client_pub = client_static.public_bytes();
+            let server_pub = server_static.public_bytes();
+            let endpoint = match mode {
+                TransportMode::Https => None,
+                _ => Some(PeerAddr::Udp(sa(S_UDP))),
+            };
+            let client = Endpoint::new(
+                EndpointConfig::new(EndpointRole::Initiator, client_static),
+                vec![PeerConfig {
+                    public_key: server_pub,
+                    psk: None,
+                    endpoint,
+                    keepalive_secs: None,
+                }],
+            );
+            let server = Endpoint::new(
+                EndpointConfig::new(EndpointRole::Responder, server_static),
+                vec![PeerConfig {
+                    public_key: client_pub,
+                    psk: None,
+                    endpoint: None,
+                    keepalive_secs: None,
+                }],
+            );
+            Self {
+                client,
+                server,
+                sup: Supervisor::new(mode, Some(sa(S_UDP))),
+                udp_blocked: false,
+                https_up: false,
+                delivered_udp: 0,
+                delivered_https: 0,
+                now: Duration::ZERO,
+            }
+        }
+
+        /// Carries messages both ways until nothing is in flight.
+        fn deliver(&mut self, from_client: Vec<Action>) {
+            let mut to_server = from_client;
+            for _ in 0..16 {
+                let mut to_client = Vec::new();
+                for action in to_server.drain(..) {
+                    let Action::SendDatagram { addr, bytes } = action else {
+                        continue;
+                    };
+                    let src = match addr {
+                        PeerAddr::Udp(_) if self.udp_blocked => continue,
+                        PeerAddr::Https(_) if !self.https_up => continue,
+                        PeerAddr::Udp(_) => PeerAddr::Udp(sa(C_UDP)),
+                        PeerAddr::Https(_) => PeerAddr::Https(sa(C_TCP)),
+                    };
+                    let now = self.now;
+                    for a in self
+                        .server
+                        .handle_datagram(now, unix_at(now), src, &bytes, &mut OsRng)
+                    {
+                        match a {
+                            Action::DeliverIpPacket { .. } if src.is_udp() => {
+                                self.delivered_udp += 1;
+                            }
+                            Action::DeliverIpPacket { .. } => self.delivered_https += 1,
+                            other => to_client.push(other),
+                        }
+                    }
+                }
+                for action in to_client {
+                    let Action::SendDatagram { addr, bytes } = action else {
+                        continue;
+                    };
+                    let src = match addr {
+                        PeerAddr::Udp(_) if self.udp_blocked => continue,
+                        PeerAddr::Https(_) if !self.https_up => continue,
+                        PeerAddr::Udp(_) => PeerAddr::Udp(sa(S_UDP)),
+                        PeerAddr::Https(_) => PeerAddr::Https(sa(S_TCP)),
+                    };
+                    let now = self.now;
+                    to_server.extend(self.client.handle_datagram(
+                        now,
+                        unix_at(now),
+                        src,
+                        &bytes,
+                        &mut OsRng,
+                    ));
+                }
+                if to_server.is_empty() {
+                    return;
+                }
+            }
+        }
+
+        /// One simulated second: a data packet, timers, one supervisor step.
+        fn second(&mut self) {
+            self.now += Duration::from_secs(1);
+            let now = self.now;
+            let mut out =
+                self.client
+                    .send_ip_packet(now, unix_at(now), PeerId(0), b"data", &mut OsRng);
+            out.extend(self.client.tick(now, unix_at(now), &mut OsRng));
+            self.deliver(out);
+            let server_out = self.server.tick(now, unix_at(now), &mut OsRng);
+            drop(server_out); // keepalives only; nothing the test needs
+
+            let input = SupervisorInput {
+                now,
+                status: self.client.handshake_status(now, PeerId(0)).unwrap(),
+                peer_addr: self.client.peer_addr(PeerId(0)),
+                https_remote: self.https_up.then(|| sa(S_TCP)),
+            };
+            let mut out = Vec::new();
+            for action in self.sup.step(&input) {
+                match action {
+                    // The connection comes up by the next step.
+                    SupervisorAction::EnableHttps => self.https_up = true,
+                    SupervisorAction::DisableHttps => self.https_up = false,
+                    SupervisorAction::UseHttps { remote, handshake } => {
+                        let addr = PeerAddr::Https(remote);
+                        self.client.set_peer_addr(PeerId(0), addr);
+                        if handshake {
+                            out.extend(self.client.start_handshake_via(
+                                now,
+                                unix_at(now),
+                                PeerId(0),
+                                addr,
+                                &mut OsRng,
+                            ));
+                        }
+                    }
+                    SupervisorAction::ProbeUdp(udp) => {
+                        out.extend(self.client.start_handshake_via(
+                            now,
+                            unix_at(now),
+                            PeerId(0),
+                            PeerAddr::Udp(udp),
+                            &mut OsRng,
+                        ));
+                    }
+                }
+            }
+            self.deliver(out);
+        }
+
+        fn run(&mut self, secs: u64) {
+            for _ in 0..secs {
+                self.second();
+            }
+        }
+
+        fn on_udp(&self) -> bool {
+            self.client.peer_addr(PeerId(0)) == Some(PeerAddr::Udp(sa(S_UDP)))
+        }
+
+        fn on_https(&self) -> bool {
+            self.client.peer_addr(PeerId(0)) == Some(PeerAddr::Https(sa(S_TCP)))
+        }
+    }
+
+    #[test]
+    fn auto_stays_on_udp_when_udp_works() {
+        let mut net = Net::new(TransportMode::Auto);
+        net.run(700);
+        assert!(net.on_udp());
+        assert!(!net.sup.https_enabled());
+        assert_eq!(net.delivered_https, 0);
+        assert!(net.delivered_udp > 650);
+    }
+
+    #[test]
+    fn auto_full_cycle_udp_blocked_then_unblocked_then_blocked_again() {
+        let mut net = Net::new(TransportMode::Auto);
+        net.udp_blocked = true;
+        net.run(30);
+        assert!(net.on_https(), "fell back to HTTPS");
+        assert!(net.sup.https_enabled());
+        assert!(net.delivered_https > 0);
+        assert_eq!(net.delivered_udp, 0);
+        let fell_back_by = net.now;
+
+        // UDP comes back; the next probe (UDP_RETRY_SECS after the switch)
+        // moves the tunnel back, and HTTPS closes after the grace period.
+        net.udp_blocked = false;
+        net.run(UDP_RETRY_SECS - fell_back_by.as_secs() - 5);
+        assert!(net.on_https(), "no probe before UDP_RETRY_SECS");
+        net.run(30);
+        assert!(net.on_udp(), "probe moved the tunnel to UDP");
+        assert!(!net.sup.https_enabled());
+        let udp_before = net.delivered_udp;
+        net.run(10);
+        assert!(net.delivered_udp >= udp_before + 9);
+
+        // Blocked again: the tunnel needs a new handshake (the session
+        // expires or a rekey goes unanswered), then falls back again.
+        net.udp_blocked = true;
+        net.run(400);
+        assert!(net.on_https(), "fell back again");
+        assert!(net.sup.https_enabled());
+    }
+
+    #[test]
+    fn auto_udp_blocked_mid_session_falls_back_at_rekey() {
+        let mut net = Net::new(TransportMode::Auto);
+        net.run(20);
+        assert!(net.on_udp());
+        net.udp_blocked = true;
+        // The first rekey Init goes out at REKEY_AFTER_SECS (120 s), the
+        // second REKEY_TIMEOUT_SECS later; the switch must not wait for the
+        // session to expire at REJECT_AFTER_SECS (180 s).
+        net.run(115);
+        assert!(net.on_https(), "fell back at the rekey, before 180 s");
+        let before = net.delivered_https;
+        net.run(10);
+        assert!(net.delivered_https >= before + 9, "data flows over HTTPS");
+    }
+
+    #[test]
+    fn negative_auto_udp_blocked_probe_fails_and_tunnel_stays_on_https() {
+        let mut net = Net::new(TransportMode::Auto);
+        net.udp_blocked = true;
+        net.run(30);
+        assert!(net.on_https());
+        let before = net.delivered_https;
+        // Several probe rounds fail; data keeps flowing over HTTPS all along.
+        net.run(1000);
+        assert!(net.on_https());
+        assert!(net.sup.https_enabled());
+        assert!(
+            net.delivered_https >= before + 990,
+            "data lost during probes"
+        );
+    }
+
+    #[test]
+    fn https_mode_never_touches_udp() {
+        let mut net = Net::new(TransportMode::Https);
+        net.run(700);
+        assert!(net.on_https());
+        assert_eq!(net.delivered_udp, 0);
+        assert!(net.delivered_https > 650);
+    }
+}
