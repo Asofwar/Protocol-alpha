@@ -274,6 +274,9 @@ impl Session {
         }
 
         // Move the IP packet to the front and wipe the length prefix and padding.
+        // Invariant: `parse_inner_frame` succeeded, so `out` holds at least
+        // `INNER_LEN_PREFIX_LEN + payload_len` bytes and neither `copy_within`
+        // nor the addition below can panic on network input (`CLAUDE.md` §6.7).
         let end = INNER_LEN_PREFIX_LEN + payload_len;
         out.copy_within(INNER_LEN_PREFIX_LEN..end, 0);
         if let Some(tail) = out.get_mut(payload_len..) {
