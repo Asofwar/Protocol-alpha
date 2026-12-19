@@ -1,18 +1,16 @@
 //! Statistical obfuscation and active-probing resistance tests (`ROADMAP.md` T-09).
 //!
 //! Runs in `cargo test` without root or networking:
-//! - Chi-square uniformity test across every byte position of 10,000 encrypted
-//!   and header-masked data packets.
-//! - Handshake wrapper length distribution check across `Init` and `Resp`.
+//! - Chi-square uniformity test (two-sided bounds) across every byte position
+//!   of 10,000 encrypted and header-masked data packets (header + body + tag).
+//! - Handshake wrapper length chi-square uniformity check for `Init` and `Resp`.
 //! - Active probing test: 10,000 random UDP datagrams of varying lengths elicit
 //!   zero `SendDatagram` responses from an `Endpoint` server.
 
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use alpha_core::constants::{
-    DATA_PACKET_OVERHEAD, INIT_LEN, KEY_LEN, MAX_HANDSHAKE_PAYLOAD, RESP_LEN,
-};
+use alpha_core::constants::{INIT_LEN, KEY_LEN, MAX_HANDSHAKE_PAYLOAD, RESP_LEN};
 use alpha_core::endpoint::{Action, Endpoint, EndpointConfig, EndpointRole, PeerConfig};
 use alpha_core::obfs::{
     derive_obfs_key, wrap_handshake, MIN_WRAPPED_INIT_LEN, MIN_WRAPPED_RESP_LEN, MSG_TYPE_INIT,
@@ -58,9 +56,9 @@ impl RngCore for TestRng {
 
 impl CryptoRng for TestRng {}
 
-/// Computes Pearson's chi-square statistic for 256 byte bins.
-fn chi_square_256(counts: &[u64; 256], total: u64) -> f64 {
-    let expected = total as f64 / 256.0;
+/// Computes Pearson's chi-square statistic for uniform bins.
+fn chi_square_uniform(counts: &[u64], total: u64) -> f64 {
+    let expected = total as f64 / counts.len() as f64;
     counts
         .iter()
         .map(|&c| {
@@ -73,7 +71,9 @@ fn chi_square_256(counts: &[u64; 256], total: u64) -> f64 {
 #[test]
 fn data_packet_bytes_pass_chi_square_uniformity() {
     const N: usize = 10_000;
-    const CHECK_LEN: usize = DATA_PACKET_OVERHEAD; // 30 bytes (header + inner len + tag)
+    // Constant plaintext (worst case for fixed-position leakage).
+    let payload = [0u8; 64];
+    let packet_len = 4 + 8 + 2 + payload.len() + 16; // 94 bytes: header + body + tag
 
     let mut session = Session::new(
         0x0102_0304,
@@ -84,30 +84,29 @@ fn data_packet_bytes_pass_chi_square_uniformity() {
         SessionKey::from_bytes([0x44; KEY_LEN]),
     );
 
-    let mut histograms = vec![[0u64; 256]; CHECK_LEN];
+    let mut histograms = vec![[0u64; 256]; packet_len];
     let mut wire = Vec::new();
-    // Constant plaintext (worst case for fixed-position leakage).
-    let payload = [0u8; 64];
 
     for _ in 0..N {
         session.encrypt_packet(&payload, 0, &mut wire).unwrap();
+        assert_eq!(wire.len(), packet_len);
         for (pos, hist) in histograms.iter_mut().enumerate() {
             hist[usize::from(wire[pos])] += 1;
         }
     }
 
     // For df = 255, E[chi2] = 255, std ≈ 22.6.
-    // A conservative threshold of 400 corresponds to p < 1e-8 (no false positives,
-    // immediately catches any fixed or biased byte position).
+    // Two-sided conservative bounds (130, 400) catch both biased/fixed bytes
+    // and abnormally flat distributions.
     for (pos, hist) in histograms.iter().enumerate() {
         let distinct = hist.iter().filter(|&&c| c > 0).count();
         assert_eq!(
             distinct, 256,
             "byte position {pos} did not observe all 256 values"
         );
-        let chi2 = chi_square_256(hist, N as u64);
+        let chi2 = chi_square_uniform(hist, N as u64);
         assert!(
-            chi2 < 400.0,
+            chi2 > 130.0 && chi2 < 400.0,
             "byte position {pos} failed chi-square uniformity: chi2={chi2:.2}"
         );
     }
@@ -115,17 +114,18 @@ fn data_packet_bytes_pass_chi_square_uniformity() {
 
 #[test]
 fn handshake_wrapper_lengths_uniform_across_ranges() {
+    const N: usize = 5_000;
     let obfs = derive_obfs_key(&[0x77; KEY_LEN]);
     let mut rng = TestRng::new(0xCAFE_BABE_1234_5678);
     let init = [0u8; INIT_LEN];
     let resp = [0u8; RESP_LEN];
 
-    let init_bins = MAX_HANDSHAKE_PAYLOAD - MIN_WRAPPED_INIT_LEN + 1;
-    let resp_bins = MAX_HANDSHAKE_PAYLOAD - MIN_WRAPPED_RESP_LEN + 1;
-    let mut init_hist = vec![0usize; init_bins];
-    let mut resp_hist = vec![0usize; resp_bins];
+    let init_bins = MAX_HANDSHAKE_PAYLOAD - MIN_WRAPPED_INIT_LEN + 1; // 62
+    let resp_bins = MAX_HANDSHAKE_PAYLOAD - MIN_WRAPPED_RESP_LEN + 1; // 214
+    let mut init_hist = vec![0u64; init_bins];
+    let mut resp_hist = vec![0u64; resp_bins];
 
-    for _ in 0..2_000 {
+    for _ in 0..N {
         let wi = wrap_handshake(&obfs, MSG_TYPE_INIT, &init, &mut rng).unwrap();
         init_hist[wi.len() - MIN_WRAPPED_INIT_LEN] += 1;
 
@@ -140,6 +140,19 @@ fn handshake_wrapper_lengths_uniform_across_ranges() {
     assert!(
         resp_hist.iter().all(|&c| c > 0),
         "Resp lengths must cover every value in [1187..=1400]"
+    );
+
+    // df = 61 -> E[chi2] = 61, std ≈ 11.0; bounds (15, 130).
+    let init_chi2 = chi_square_uniform(&init_hist, N as u64);
+    assert!(
+        init_chi2 > 15.0 && init_chi2 < 130.0,
+        "Init length distribution failed chi-square: chi2={init_chi2:.2}"
+    );
+    // df = 213 -> E[chi2] = 213, std ≈ 20.6; bounds (100, 350).
+    let resp_chi2 = chi_square_uniform(&resp_hist, N as u64);
+    assert!(
+        resp_chi2 > 100.0 && resp_chi2 < 350.0,
+        "Resp length distribution failed chi-square: chi2={resp_chi2:.2}"
     );
 }
 

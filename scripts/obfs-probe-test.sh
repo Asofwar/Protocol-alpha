@@ -67,18 +67,28 @@ ip netns exec "$NS_SRV" "$ALPHA_BIN" up "$WORKDIR/srv.toml" --interface alpha-os
 SRV_PID=$!
 sleep 0.5
 
-# Record any replies sent from server port 51820 while probing.
-ip netns exec "$NS_SRV" tcpdump -ni veth-osrv "udp src port 51820" -c 1 -w "$WORKDIR/replies.pcap" >/dev/null 2>&1 &
+# Start tcpdump and wait until it explicitly reports "listening on".
+ip netns exec "$NS_SRV" tcpdump -l -ni veth-osrv "udp src port 51820" -w "$WORKDIR/replies.pcap" >"$WORKDIR/tcpdump.log" 2>&1 &
 CAP_PID=$!
-sleep 0.3
+for _ in $(seq 1 50); do
+    if grep -q "listening on" "$WORKDIR/tcpdump.log" 2>/dev/null; then
+        break
+    fi
+    sleep 0.1
+done
+if ! grep -q "listening on" "$WORKDIR/tcpdump.log" 2>/dev/null; then
+    echo "FAIL: tcpdump did not start listening" >&2
+    cat "$WORKDIR/tcpdump.log" >&2 || true
+    exit 1
+fi
 
-# Send 10,000 random UDP probes of varying lengths to the server.
+# Send 10,000 random UDP probes of varying lengths (deterministic seed).
 ip netns exec "$NS_CLI" python3 - <<'PY'
 import os, random, socket
+rng = random.Random(42)
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-sock.settimeout(0.01)
 for _ in range(10_000):
-    n = random.randint(0, 1450)
+    n = rng.randint(0, 1450)
     sock.sendto(os.urandom(n), ("198.51.100.1", 51820))
 sock.close()
 PY
@@ -88,8 +98,20 @@ kill -TERM "$CAP_PID" 2>/dev/null || true
 wait "$CAP_PID" 2>/dev/null || true
 CAP_PID=""
 
-COUNT="$(tcpdump -r "$WORKDIR/replies.pcap" 2>/dev/null | wc -l || echo 0)"
-if [[ "$COUNT" -ne 0 ]]; then
+if [[ ! -s "$WORKDIR/replies.pcap" ]]; then
+    echo "FAIL: replies.pcap was not created or is empty" >&2
+    cat "$WORKDIR/tcpdump.log" >&2 || true
+    exit 1
+fi
+
+if ! OUTPUT="$(tcpdump -nnr "$WORKDIR/replies.pcap" 2>"$WORKDIR/read.err")"; then
+    echo "FAIL: tcpdump failed to read replies.pcap" >&2
+    cat "$WORKDIR/read.err" >&2 || true
+    exit 1
+fi
+
+if [[ -n "$OUTPUT" ]]; then
+    COUNT="$(printf '%s\n' "$OUTPUT" | wc -l)"
     echo "FAIL: server replied to $COUNT probe packet(s)" >&2
     exit 1
 fi
