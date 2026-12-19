@@ -30,7 +30,7 @@
 | T-09 | Сквозные тесты и проверка обфускации в CI | T-07 | `tests/e2e/*`, `scripts/*`, `.github/workflows/*` | done (PR #14) |
 | T-10 | Производительность и бенчмарки | T-09 | `crates/*/benches/*`, горячие пути | done (PR #15, #16, #17, #18) |
 | T-11 | Укрепление, документация, релизы | T-07 | `.github/workflows/*`, `README.md`, `docs/*` | done (PR #19, #20) |
-| T-12 | Скорость выше `wireguard-go` | T-10 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*` | in progress |
+| T-12 | Скорость выше `wireguard-go` | T-10 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*` | done |
 | T-13 | Второй транспорт: настоящий HTTPS | T-12 | `SPEC.md`, `crates/alpha-cli/src/transport/*`, `scripts/*` | todo |
 
 ## Задачи
@@ -194,8 +194,9 @@ keepalive = 25
 - Итог после T-12.3: 3.1–3.3 Гбит/с против 4.2–4.4 у `wireguard-go` (70–75%). Следующие шаги (аллокации, пробуждения потоков, маска заголовка) перечислены в `docs/benchmarks.md`; их PR получают номера `[T-12.4]` и дальше.
 - `[T-12.4]` Очередь пула шифрования без мьютекса (`crossbeam-channel`) и переиспользование буферов пакетов между потоками: 4.1–4.4 Гбит/с, вровень с `wireguard-go`.
 - `[T-12.5]` Буферы переходят между потоками пачками по 64, UDP GSO без лишней копии, маска заголовка входящего пакета считается один раз (`RecvCipher::open_with_header`): 3.9–4.6 Гбит/с против 3.6–4.2 у `wireguard-go` в парных прогонах.
+- `[T-12.6]` Fuzz-цель `decrypt_data_packet` покрывает `unmasked_header` и `open_with_header`, в том числе с поддельным заголовком. T-12 закрыта.
 
-Статус T-12 становится `done` в последнем PR серии.
+Итог T-12: 0.42 Гбит/с в начале T-10, 3.9–4.6 Гбит/с после T-12.5, быстрее `wireguard-go` на том же стенде в каждом парном прогоне (на 7–10%). Подтвердить отрыв стоит замером на двух отдельных машинах (`docs/benchmarks.md`).
 
 ### T-13. Второй транспорт: настоящий HTTPS
 
