@@ -24,7 +24,7 @@
 | T-03 | Рукопожатие | T-02 | `crates/alpha-core/src/{kdf,handshake}.rs` | done (PR #5) |
 | T-04 | Обфускация | T-03 | `crates/alpha-core/src/{obfs,header,padding}.rs`, `fuzz/*` | done (PR #8) |
 | T-05 | Endpoint: сеансы, таймеры, разбор входящих пакетов | T-04 | `crates/alpha-core/src/endpoint/*` | todo |
-| T-06 | CLI: ключи и конфигурация | T-02 | `crates/alpha-cli/*` | todo |
+| T-06 | CLI: ключи и конфигурация | T-02 | `crates/alpha-cli/*` | done (PR #11) |
 | T-07 | Linux: UDP, TUN, клиент и сервер | T-05, T-06 | `crates/alpha-cli/*`, `scripts/*` | todo |
 | T-08 | Windows-клиент через wintun | T-07 | `crates/alpha-cli/src/platform/windows*` | todo |
 | T-09 | Сквозные тесты и проверка обфускации в CI | T-07 | `tests/e2e/*`, `scripts/*`, `.github/workflows/*` | todo |
