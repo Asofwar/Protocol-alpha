@@ -32,6 +32,8 @@
 | T-11 | Укрепление, документация, релизы | T-07 | `.github/workflows/*`, `README.md`, `docs/*` | done (PR #19, #20) |
 | T-12 | Скорость выше `wireguard-go` | T-10 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*` | done |
 | T-13 | Второй транспорт: настоящий HTTPS | T-12 | `SPEC.md`, `crates/alpha-cli/src/transport/*`, `scripts/*` | in progress |
+| T-15 | Клиент для macOS и общий клиентский цикл | T-13 | `crates/alpha-cli/src/{lib,config,keys,routing,client}*`, `crates/alpha-cli/src/platform/{mod,windows,macos}.rs`, `docs/macos.md` | in progress |
+| T-16 | Клиент для Android: ядро и VpnService | T-13 | `crates/alpha-android/*`, `apps/{settings,build}.gradle.kts`, `apps/gradle/*`, `apps/tunnel-api/*`, `apps/tunnel/*`, `docs/android.md` | in progress |
 
 ## Задачи
 
@@ -233,6 +235,41 @@ keepalive = 25
 - `[T-13.6]` HTTP/2 поверх TLS как второй вариант кадрирования (по замерам и по сетям, где WebSocket режут).
 - `[T-13.7]` Быстрое обнаружение обрыва канала (решение владельца от 19.12.2026, SPEC 0.1.4, раздел 5): пассивный keepalive через 10 с после безответных данных и новое рукопожатие инициатора, если на отправленные данные 15 с нет ответа. Блокировка UDP посреди сеанса с данными переводит клиента `auto` на HTTPS примерно за 20–25 с вместо ожидания смены ключей (120 с). Сделано.
 
+### T-15. Клиент для macOS и общий клиентский цикл
+
+Решение владельца от 19.12.2026 (тред проекта): клиенты для macOS и Android. Протокол не меняется, SPEC.md не правится.
+
+Принципы:
+- Linux-конвейер (`platform/dataplane.rs`: потоки ОС, `sendmmsg`, GSO) остаётся отдельным. Остальные клиенты (Windows, macOS, Android) работают на одном переносимом цикле на `tokio` в библиотеке `alpha-cli` (`alpha_cli::client`): UDP, HTTPS-транспорт и автопереход UDP → HTTPS (SPEC §12.8). Код платформы только создаёт TUN и настраивает адреса и маршруты.
+- macOS: `alpha up` на `utun` через `tun-rs`, адреса и маршруты через `ifconfig` и `route`. Полный туннель как у `wg-quick`: маршруты `0.0.0.0/1` и `128.0.0.0/1` (`::/1`, `8000::/1`) в туннель и маршрут до сервера через прежний шлюз. Нужны права root (`sudo alpha up`).
+- Приложение macOS с Network Extension (`NEPacketTunnelProvider`) в эту задачу не входит: для него нужны аккаунт Apple Developer и подпись владельца.
+- DNS на macOS, как на Linux и Windows, программа не меняет.
+
+Задача делится на PR:
+
+- `[T-15.1]` `config`, `keys` и `routing` переходят из бинарника в библиотеку `alpha-cli`, чтобы их использовали другие клиенты. Поведение не меняется.
+- `[T-15.2]` `alpha_cli::client`: переносимый цикл клиента на основе цикла Windows из T-14 (UDP, HTTPS, `Supervisor`), обобщённый по TUN-устройству. Windows переходит на него.
+- `[T-15.3]` macOS: `platform/macos.rs`, `docs/macos.md`, сборка, clippy и тесты на `macos-latest` в CI. Меняет `.github/`, сливает владелец.
+
+### T-16. Клиент для Android: ядро и VpnService
+
+Решение владельца от 19.12.2026. Интерфейс приложения (список туннелей, импорт, автовключение) делает отдельная задача T-20; T-16 даёт ей ядро и интеграцию с ОС.
+
+Принципы:
+- Rust-ядро в новом crate `crates/alpha-android`: библиотека `libalpha_android.so` с функциями JNI (crate `jni`). Туннель работает на `alpha_cli::client` из T-15; TUN это дескриптор из `VpnService.Builder.establish()`.
+- Собственный трафик приложения исключается из туннеля (`addDisallowedApplication`), поэтому сокеты UDP и HTTPS не уходят в петлю через TUN.
+- Ключи в Rust приходят байтами и хранятся в `Zeroizing`. Хранение ключей на устройстве (Android Keystore) делает приложение.
+- Профиль для импорта в приложение: тот же TOML, что у `alpha-cli`, но ключи `private_key` и `psk` записаны внутри в base64, есть `dns`, `excluded_apps` и `included_apps`. Это исключение из правила T-06 «ключи только в файлах»: на телефоне профиль приходит файлом или QR-кодом. Разбор и проверка в Rust, правила общие с `alpha check-config`.
+- `.so` для `arm64-v8a` и `x86_64` собирается `cargo-ndk`. Сборка в CI на `ubuntu-latest`, где Android SDK и NDK уже стоят.
+- Gradle-проект приложений лежит в `apps/` (там же модули GUI из T-20: приложение для Android и настольное). Модуль `:tunnel-api` на чистом Kotlin/JVM без Android: интерфейс `TunnelBackend` и типы `TunnelProfile`, `TunnelState`, `TunnelStats`, `KeyPair`, `ProfileError`. Модуль `:tunnel` (Android library) реализует его для Android. Модули GUI (T-20) зависят только от этого интерфейса.
+
+Задача делится на PR:
+
+- `[T-16.1]` Скелет Gradle-проекта `apps/` (wrapper, `settings.gradle.kts`, каталог версий) и модуль `:tunnel-api` с тестами. Сборка `apps/` в CI появляется в T-16.4.
+- `[T-16.2]` Crate `alpha-android`: JNI для ключей и профиля (`generateKeyPair`, `publicKeyOf`, `parseProfile`, `toToml`), тесты, формат профиля в `docs/android.md`.
+- `[T-16.3]` Запуск туннеля из JNI: `start(fd, profile)`, `stop`, состояние и счётчики на `alpha_cli::client`.
+- `[T-16.4]` Модуль `:tunnel` (Android library: `AlphaVpnService`, реализация `TunnelBackend`), сборка `.so` и модуля в CI. Меняет `.github/`, сливает владелец.
+
 ## После версии 0.1
 
 Эти пункты не берутся без решения владельца (см. SPEC.md, раздел 9):
@@ -240,4 +277,4 @@ keepalive = 25
 - Постквантовая аутентификация и фрагментация рукопожатия (версия 0.2).
 - Режим маскировки под QUIC (TLS через HTTPS вынесен в T-13).
 - Cookie-механизм против DoS.
-- Клиенты для macOS, Android, iOS.
+- Клиент для iOS (macOS и Android вынесены в T-15 и T-16).
