@@ -27,6 +27,9 @@ allow = [
     "BSD-3-Clause",
     "ISC",
     "Unicode-3.0",
+    # webpki-roots 1.x (Mozilla CA root list, SPEC §12.2): permissive data
+    # license, no copyleft or attribution in binaries.
+    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.9
 
