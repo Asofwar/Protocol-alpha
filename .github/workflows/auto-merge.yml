@@ -14,20 +14,29 @@ on:
     types: [completed]
   pull_request:
     types: [labeled]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: PR number to re-check and merge if every condition holds
+        required: true
 
+# Explicit permissions turn every unlisted scope off, so each API the script calls must be listed here.
+# checks: read is needed for the check-runs query; without it GitHub answers 403.
 permissions:
   contents: write
   pull-requests: write
+  issues: write
+  checks: read
 
 jobs:
   merge:
     runs-on: ubuntu-latest
     concurrency:
-      group: auto-merge-${{ github.event.pull_request.number || github.event.workflow_run.head_sha }}
+      group: auto-merge-${{ github.event.pull_request.number || inputs.pr || github.event.workflow_run.head_sha }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       R: ${{ github.repository }}
-      EVENT_PR: ${{ github.event.pull_request.number }}
+      EVENT_PR: ${{ github.event.pull_request.number || inputs.pr }}
       EVENT_SHA: ${{ github.event.workflow_run.head_sha }}
     steps:
       - name: Merge if every condition holds
