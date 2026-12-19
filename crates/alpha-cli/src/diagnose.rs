@@ -1,0 +1,1641 @@
+//! `alpha diagnose`: tells a blocked server address or route from a blocked
+//! protocol (`SPEC.md` §12.9, `ROADMAP.md` T-13.4).
+//!
+//! The steps run one after another, each with its own time limit, and need
+//! neither a TUN interface nor root: DNS, TCP, TLS and a plain HTTPS `GET /`
+//! of the decoy site, then the protocol handshake over UDP and over HTTPS,
+//! then an optional direct download of a user-chosen URL. A pure function
+//! ([`verdict`]) turns the step results into a verdict.
+//!
+//! Nothing printed contains keys, the PSK, the secret WebSocket path or
+//! packet bytes (`CLAUDE.md` §6.6). Everything read from the network is
+//! treated as hostile: it is only counted, or parsed for an HTTP status code.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use alpha_core::constants::{REKEY_TIMEOUT_SECS, X25519_KEY_LEN};
+use alpha_core::endpoint::{
+    Action, Endpoint, EndpointConfig, EndpointRole, PeerAddr, PeerConfig, PeerId,
+};
+use alpha_core::{PresharedKey, StaticKeyPair, Tai64n};
+use rand_core::OsRng;
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::time::{timeout_at, Instant};
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::TlsConnector;
+
+use crate::transport::https::ws_path;
+use crate::transport::https_client::{start_client, HttpsClient, HttpsClientSettings};
+
+/// Default time limit of one step.
+pub const DEFAULT_STEP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default length of the `--url` download measurement.
+pub const DEFAULT_DOWNLOAD_WINDOW: Duration = Duration::from_secs(5);
+
+/// Init messages sent per handshake test: the first one and one retry.
+const INIT_ATTEMPTS: u32 = 2;
+
+/// Largest HTTP response head searched for the status line.
+const MAX_HTTP_HEAD: usize = 8192;
+
+/// The only peer of the diagnostic endpoint: the server.
+const SERVER: PeerId = PeerId(0);
+
+/// What the client config says about the server.
+///
+/// Holds secrets, so it implements neither `Debug` nor `Clone`
+/// (`CLAUDE.md` §6.4).
+pub struct DiagnoseTarget {
+    /// The client's static key pair.
+    pub local_static: StaticKeyPair,
+    /// The server's static public key.
+    pub server_public: [u8; X25519_KEY_LEN],
+    /// Optional preshared key of the server peer.
+    pub psk: Option<PresharedKey>,
+    /// The server's UDP endpoint, if the config has one.
+    pub udp_endpoint: Option<SocketAddr>,
+}
+
+/// The HTTPS transport server to test.
+#[derive(Clone)]
+pub struct HttpsTarget {
+    /// Server domain (TLS SNI, certificate name and HTTP `Host`) or IP.
+    pub host: String,
+    /// Server TCP port.
+    pub port: u16,
+    /// Custom secret WebSocket path; `None` derives it from the server key
+    /// (`SPEC.md` §12.3).
+    pub path: Option<String>,
+}
+
+/// Settings of one diagnostic run.
+#[derive(Clone)]
+pub struct DiagnoseOptions {
+    /// HTTPS transport server; `None` skips the TCP, TLS, decoy and HTTPS
+    /// handshake steps.
+    pub https: Option<HttpsTarget>,
+    /// Optional `https://` URL to download directly.
+    pub url: Option<String>,
+    /// Time limit of each step.
+    pub step_timeout: Duration,
+    /// Pause before the Init retry of a handshake test.
+    pub init_retry: Duration,
+    /// How long the `--url` download is measured after the first byte.
+    pub download_window: Duration,
+    /// Client TLS configuration (normally
+    /// [`crate::transport::https_client::client_tls_config`]).
+    pub tls: Arc<rustls::ClientConfig>,
+}
+
+impl DiagnoseOptions {
+    /// Options with the default timers and the given TLS configuration.
+    #[must_use]
+    pub fn new(tls: Arc<rustls::ClientConfig>) -> Self {
+        Self {
+            https: None,
+            url: None,
+            step_timeout: DEFAULT_STEP_TIMEOUT,
+            init_retry: Duration::from_secs(REKEY_TIMEOUT_SECS),
+            download_window: DEFAULT_DOWNLOAD_WINDOW,
+            tls,
+        }
+    }
+}
+
+/// Result of one step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// The step succeeded.
+    Ok,
+    /// The step failed or timed out.
+    Failed,
+    /// The step did not run (not requested, or an earlier step failed).
+    Skipped,
+}
+
+impl Status {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Failed => "FAIL",
+            Self::Skipped => "skip",
+        }
+    }
+}
+
+/// One line of the result table.
+#[derive(Debug, Clone)]
+pub struct Row {
+    /// Step name.
+    pub step: &'static str,
+    /// Step result.
+    pub status: Status,
+    /// How long the step took; `None` if it did not run.
+    pub elapsed: Option<Duration>,
+    /// Human-readable details. Never contains secrets.
+    pub detail: String,
+}
+
+impl Row {
+    fn skipped(step: &'static str, why: &str) -> Self {
+        Self {
+            step,
+            status: Status::Skipped,
+            elapsed: None,
+            detail: why.to_owned(),
+        }
+    }
+
+    fn timed(step: &'static str, started: Instant, result: Result<String, String>) -> Self {
+        let (status, detail) = match result {
+            Ok(d) => (Status::Ok, d),
+            Err(d) => (Status::Failed, d),
+        };
+        Self {
+            step,
+            status,
+            elapsed: Some(started.elapsed()),
+            detail,
+        }
+    }
+}
+
+/// Step results that the verdict depends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Summary {
+    /// Name resolution of the HTTPS host.
+    pub dns: Status,
+    /// TCP connection to the HTTPS host.
+    pub tcp: Status,
+    /// TLS handshake with the HTTPS host.
+    pub tls: Status,
+    /// Plain HTTPS `GET /` of the decoy site.
+    pub decoy: Status,
+    /// Protocol handshake over UDP.
+    pub udp: Status,
+    /// Protocol handshake over HTTPS.
+    pub https: Status,
+}
+
+/// Conclusion drawn from a [`Summary`] (`SPEC.md` §12.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Both handshakes succeeded.
+    BothWork,
+    /// UDP works, HTTPS was not tested.
+    UdpWorks,
+    /// UDP works, the HTTPS transport does not.
+    UdpOnly,
+    /// HTTPS works, UDP was not tested (no endpoint in the config).
+    HttpsWorks,
+    /// HTTPS works, UDP does not: the protocol is blocked, not the address.
+    UdpBlocked,
+    /// No handshake worked and TCP or TLS to the server failed.
+    AddressBlocked,
+    /// No handshake worked and the server name did not resolve.
+    DnsFailed,
+    /// The server answers TLS but the tunnel handshake failed.
+    HandshakeFailed,
+    /// UDP failed and HTTPS was not tested.
+    UdpFailedUntested,
+    /// Nothing could be tested.
+    NothingTested,
+}
+
+impl Verdict {
+    /// The verdict as one line of advice.
+    #[must_use]
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::BothWork => "Both transports work.",
+            Self::UdpWorks => {
+                "The UDP transport works (HTTPS was not tested: pass --https HOST:PORT)."
+            }
+            Self::UdpOnly => {
+                "UDP works but the HTTPS transport does not; keep transport = udp or auto, and check the server's [https] section and port."
+            }
+            Self::HttpsWorks => {
+                "The HTTPS transport works (UDP was not tested: the peer has no endpoint)."
+            }
+            Self::UdpBlocked => "UDP looks blocked; use transport = auto or https.",
+            Self::AddressBlocked => {
+                "The server address or route looks blocked; changing the transport will not help."
+            }
+            Self::DnsFailed => {
+                "The server name does not resolve: check the name and DNS (DNS may be filtered)."
+            }
+            Self::HandshakeFailed => {
+                "Server reachable, but the tunnel handshake failed: check the keys, the path and the server's [https] section."
+            }
+            Self::UdpFailedUntested => {
+                "The UDP handshake failed and HTTPS was not tested; run again with --https HOST:PORT to tell a blocked protocol from a blocked address."
+            }
+            Self::NothingTested => {
+                "Nothing was tested: the peer has no endpoint and --https was not given."
+            }
+        }
+    }
+}
+
+/// Derives the verdict from the step results (`SPEC.md` §12.9).
+#[must_use]
+pub fn verdict(s: &Summary) -> Verdict {
+    let https_tested = s.dns != Status::Skipped;
+    match (s.udp == Status::Ok, s.https == Status::Ok) {
+        (true, true) => Verdict::BothWork,
+        (true, false) if https_tested => Verdict::UdpOnly,
+        (true, false) => Verdict::UdpWorks,
+        (false, true) if s.udp == Status::Skipped => Verdict::HttpsWorks,
+        (false, true) => Verdict::UdpBlocked,
+        (false, false) if !https_tested => {
+            if s.udp == Status::Skipped {
+                Verdict::NothingTested
+            } else {
+                Verdict::UdpFailedUntested
+            }
+        }
+        (false, false) if s.dns == Status::Failed => Verdict::DnsFailed,
+        (false, false) if s.tcp == Status::Failed || s.tls == Status::Failed => {
+            Verdict::AddressBlocked
+        }
+        (false, false) => Verdict::HandshakeFailed,
+    }
+}
+
+/// Result of a whole run.
+#[derive(Debug, Clone)]
+pub struct Report {
+    /// Table rows in step order.
+    pub rows: Vec<Row>,
+    /// Results the verdict depends on.
+    pub summary: Summary,
+}
+
+impl Report {
+    /// Verdict of this run.
+    #[must_use]
+    pub fn verdict(&self) -> Verdict {
+        verdict(&self.summary)
+    }
+
+    /// True if at least one transport handshake succeeded (exit code 0).
+    #[must_use]
+    pub fn success(&self) -> bool {
+        self.summary.udp == Status::Ok || self.summary.https == Status::Ok
+    }
+}
+
+/// Table header matching [`format_row`].
+#[must_use]
+pub fn table_header() -> String {
+    format!(
+        "{:<17} {:<6} {:>9}  {}",
+        "STEP", "RESULT", "TIME", "DETAILS"
+    )
+}
+
+/// Formats one table row.
+#[must_use]
+pub fn format_row(row: &Row) -> String {
+    let time = row.elapsed.map_or_else(|| "-".to_owned(), fmt_duration);
+    format!(
+        "{:<17} {:<6} {:>9}  {}",
+        row.step,
+        row.status.label(),
+        time,
+        row.detail
+    )
+}
+
+fn fmt_duration(d: Duration) -> String {
+    format!("{} ms", d.as_millis())
+}
+
+/// Parses `HOST:PORT`, `HOST` (then `default_port`) or `[IPv6]:PORT`.
+pub fn parse_host_port(s: &str, default_port: u16) -> Result<(String, u16), String> {
+    let (host, port) = if let Some(rest) = s.strip_prefix('[') {
+        let (host, after) = rest
+            .split_once(']')
+            .ok_or_else(|| "missing ']' after the IPv6 address".to_owned())?;
+        match after {
+            "" => (host, None),
+            _ => match after.strip_prefix(':') {
+                Some(p) => (host, Some(p)),
+                None => return Err("expected ':PORT' after ']'".to_owned()),
+            },
+        }
+    } else {
+        match s.split_once(':') {
+            Some((h, p)) if !p.contains(':') => (h, Some(p)),
+            Some(_) => return Err("put an IPv6 address in brackets: [ADDR]:PORT".to_owned()),
+            None => (s, None),
+        }
+    };
+    if host.is_empty() || !host.bytes().all(|b| b.is_ascii_graphic() && b != b'/') {
+        return Err("invalid host".to_owned());
+    }
+    let port = match port {
+        None => default_port,
+        Some(p) => p
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| "invalid port".to_owned())?,
+    };
+    Ok((host.to_owned(), port))
+}
+
+/// Checks a custom WebSocket path with the same rule as `https.path` in the
+/// server config.
+pub fn validate_ws_path(path: &str) -> Result<(), String> {
+    let valid = path.len() > 1
+        && path.starts_with('/')
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/-_.~".contains(&b));
+    if valid {
+        Ok(())
+    } else {
+        Err("--path must start with '/' and use only letters, digits and -_.~/".to_owned())
+    }
+}
+
+/// A parsed `https://` URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HttpsUrl {
+    host: String,
+    port: u16,
+    path: String,
+}
+
+fn parse_https_url(url: &str) -> Result<HttpsUrl, String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| "only https:// URLs are supported".to_owned())?;
+    let (authority, target) = match rest.find(['/', '?', '#']) {
+        Some(i) => rest.split_at(i),
+        None => (rest, "/"),
+    };
+    if authority.contains('@') {
+        return Err("user names in URLs are not supported".to_owned());
+    }
+    let (host, port) = parse_host_port(authority, 443)?;
+    let target = target.split('#').next().unwrap_or_default();
+    let path = match target {
+        "" => "/".to_owned(),
+        t if t.starts_with('/') => t.to_owned(),
+        t => format!("/{t}"),
+    };
+    if !path.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("the URL path must be printable ASCII without spaces".to_owned());
+    }
+    Ok(HttpsUrl { host, port, path })
+}
+
+/// Value of the HTTP `Host` header: IPv6 in brackets, port unless 443.
+fn host_header(host: &str, port: u16) -> String {
+    let host = match host.parse::<IpAddr>() {
+        Ok(IpAddr::V6(_)) => format!("[{host}]"),
+        _ => host.to_owned(),
+    };
+    if port == 443 {
+        host
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Monotonic and wall clocks for the sans-IO endpoint.
+struct Clock {
+    base: Instant,
+}
+
+impl Clock {
+    fn now(&self) -> Duration {
+        self.base.elapsed()
+    }
+
+    fn unix_now() -> Result<Tai64n, String> {
+        let dur = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "system clock is before 1970".to_owned())?;
+        Tai64n::from_unix(dur.as_secs(), dur.subsec_nanos())
+            .map_err(|_| "system clock out of range".to_owned())
+    }
+}
+
+/// Runs every step, calling `on_row` as soon as each row is ready.
+pub async fn run(
+    target: DiagnoseTarget,
+    opts: &DiagnoseOptions,
+    on_row: &mut dyn FnMut(&Row),
+) -> Report {
+    let mut rows = Vec::new();
+    let mut push = |row: Row, rows: &mut Vec<Row>| -> Status {
+        on_row(&row);
+        let status = row.status;
+        rows.push(row);
+        status
+    };
+
+    let server_public = target.server_public;
+    let udp_endpoint = target.udp_endpoint;
+    let mut endpoint = build_endpoint(target);
+    let clock = Clock {
+        base: Instant::now(),
+    };
+
+    // Steps 1-4: DNS, TCP, TLS, decoy GET.
+    let mut summary = Summary {
+        dns: Status::Skipped,
+        tcp: Status::Skipped,
+        tls: Status::Skipped,
+        decoy: Status::Skipped,
+        udp: Status::Skipped,
+        https: Status::Skipped,
+    };
+    let mut reached: Option<SocketAddr> = None;
+    match &opts.https {
+        None => {
+            for step in ["dns", "tcp connect", "tls handshake", "decoy GET /"] {
+                push(Row::skipped(step, "no --https given"), &mut rows);
+            }
+        }
+        Some(h) => {
+            let started = Instant::now();
+            let deadline = started + opts.step_timeout;
+            let addrs = resolve(&h.host, h.port, deadline).await;
+            let dns_row = Row::timed(
+                "dns",
+                started,
+                addrs
+                    .as_ref()
+                    .map(|a| describe_addrs(a))
+                    .map_err(Clone::clone),
+            );
+            summary.dns = push(dns_row, &mut rows);
+
+            let addrs = addrs.unwrap_or_default();
+            if summary.dns == Status::Ok {
+                let started = Instant::now();
+                let deadline = started + opts.step_timeout;
+                let tcp = tcp_connect_any(&addrs, deadline).await;
+                let detail = tcp
+                    .as_ref()
+                    .map(|(_, a)| a.to_string())
+                    .map_err(Clone::clone);
+                summary.tcp = push(Row::timed("tcp connect", started, detail), &mut rows);
+                if let Ok((stream, addr)) = tcp {
+                    reached = Some(addr);
+                    drop(stream);
+                }
+            } else {
+                push(Row::skipped("tcp connect", "needs dns"), &mut rows);
+            }
+
+            if let Some(addr) = reached {
+                let started = Instant::now();
+                let deadline = started + opts.step_timeout;
+                let tls = tls_probe(opts, &h.host, addr, deadline).await;
+                summary.tls = push(Row::timed("tls handshake", started, tls), &mut rows);
+            } else {
+                push(Row::skipped("tls handshake", "needs tcp"), &mut rows);
+            }
+
+            match reached {
+                Some(addr) if summary.tls == Status::Ok => {
+                    let started = Instant::now();
+                    let deadline = started + opts.step_timeout;
+                    let get = decoy_get(opts, &h.host, h.port, addr, deadline).await;
+                    summary.decoy = push(Row::timed("decoy GET /", started, get), &mut rows);
+                }
+                _ => {
+                    push(Row::skipped("decoy GET /", "needs tls"), &mut rows);
+                }
+            }
+        }
+    }
+
+    // Step 5: handshake over UDP.
+    match udp_endpoint {
+        None => {
+            push(
+                Row::skipped("udp handshake", "peer has no endpoint"),
+                &mut rows,
+            );
+        }
+        Some(server) => {
+            let started = Instant::now();
+            let deadline = started + opts.step_timeout;
+            let result = udp_handshake(&mut endpoint, &clock, server, opts, deadline).await;
+            let result = result.map(|d| format!("{server}: {d}"));
+            summary.udp = push(Row::timed("udp handshake", started, result), &mut rows);
+        }
+    }
+
+    // Step 6: handshake over HTTPS.
+    match &opts.https {
+        Some(h) if summary.tls == Status::Ok => {
+            let started = Instant::now();
+            let deadline = started + opts.step_timeout;
+            let result =
+                https_handshake(&mut endpoint, &clock, h, &server_public, opts, deadline).await;
+            let label = if h.path.is_some() {
+                "path (custom)"
+            } else {
+                "path (derived)"
+            };
+            let result = result
+                .map(|d| format!("{d}, {label}"))
+                .map_err(|e| format!("{e}, {label}"));
+            summary.https = push(Row::timed("https handshake", started, result), &mut rows);
+        }
+        Some(_) => {
+            push(Row::skipped("https handshake", "needs tls"), &mut rows);
+        }
+        None => {
+            push(
+                Row::skipped("https handshake", "no --https given"),
+                &mut rows,
+            );
+        }
+    }
+
+    // Step 7: direct download of a user-chosen URL.
+    if let Some(url) = &opts.url {
+        let started = Instant::now();
+        let deadline = started + opts.step_timeout;
+        let result = url_download(opts, url, deadline).await;
+        push(Row::timed("url download", started, result), &mut rows);
+    }
+
+    Report { rows, summary }
+}
+
+fn build_endpoint(target: DiagnoseTarget) -> Endpoint {
+    let peer = PeerConfig {
+        public_key: target.server_public,
+        psk: target.psk,
+        endpoint: target.udp_endpoint.map(PeerAddr::Udp),
+        keepalive_secs: None,
+    };
+    let cfg = EndpointConfig::new(EndpointRole::Initiator, target.local_static);
+    Endpoint::new(cfg, vec![peer])
+}
+
+async fn resolve(host: &str, port: u16, deadline: Instant) -> Result<Vec<SocketAddr>, String> {
+    match timeout_at(deadline, tokio::net::lookup_host((host, port))).await {
+        Err(_) => Err("timed out".to_owned()),
+        Ok(Err(e)) => Err(format!("cannot resolve: {e}")),
+        Ok(Ok(addrs)) => {
+            let addrs: Vec<SocketAddr> = addrs.collect();
+            if addrs.is_empty() {
+                Err("no addresses".to_owned())
+            } else {
+                Ok(addrs)
+            }
+        }
+    }
+}
+
+fn describe_addrs(addrs: &[SocketAddr]) -> String {
+    let list: Vec<String> = addrs.iter().take(3).map(|a| a.ip().to_string()).collect();
+    let more = if addrs.len() > 3 { ", ..." } else { "" };
+    format!("{}{more}", list.join(", "))
+}
+
+/// Connects to the first address that accepts, trying them in order.
+async fn tcp_connect_any(
+    addrs: &[SocketAddr],
+    deadline: Instant,
+) -> Result<(TcpStream, SocketAddr), String> {
+    let mut last = "no addresses".to_owned();
+    for &addr in addrs {
+        match timeout_at(deadline, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                // SPEC §12.4: TCP_NODELAY. Failure only costs latency.
+                let _ = stream.set_nodelay(true);
+                return Ok((stream, addr));
+            }
+            Ok(Err(e)) => last = format!("{addr}: {e}"),
+            Err(_) => return Err(format!("{addr}: timed out")),
+        }
+    }
+    Err(last)
+}
+
+async fn tls_connect(
+    tls: &Arc<rustls::ClientConfig>,
+    host: &str,
+    addr: SocketAddr,
+    deadline: Instant,
+) -> Result<TlsStream<TcpStream>, String> {
+    let name = ServerName::try_from(host.to_owned()).map_err(|_| "invalid host name".to_owned())?;
+    let (tcp, _) = tcp_connect_any(&[addr], deadline).await?;
+    match timeout_at(
+        deadline,
+        TlsConnector::from(Arc::clone(tls)).connect(name, tcp),
+    )
+    .await
+    {
+        Err(_) => Err("tls handshake timed out".to_owned()),
+        Ok(Err(e)) => Err(format!("tls handshake failed: {e}")),
+        Ok(Ok(stream)) => Ok(stream),
+    }
+}
+
+async fn tls_probe(
+    opts: &DiagnoseOptions,
+    host: &str,
+    addr: SocketAddr,
+    deadline: Instant,
+) -> Result<String, String> {
+    let stream = tls_connect(&opts.tls, host, addr, deadline).await?;
+    let (_, conn) = stream.get_ref();
+    let version = match conn.protocol_version() {
+        Some(rustls::ProtocolVersion::TLSv1_3) => "TLS 1.3".to_owned(),
+        Some(rustls::ProtocolVersion::TLSv1_2) => "TLS 1.2".to_owned(),
+        Some(v) => format!("{v:?}"),
+        None => "unknown version".to_owned(),
+    };
+    let alpn = match conn.alpn_protocol() {
+        None => "none".to_owned(),
+        Some(p) if p.iter().all(u8::is_ascii_graphic) => String::from_utf8_lossy(p).into_owned(),
+        Some(_) => "(not printable)".to_owned(),
+    };
+    Ok(format!("{version}, ALPN {alpn}"))
+}
+
+/// What a `GET` returned.
+struct HttpResponse {
+    status: u16,
+    bytes: u64,
+    /// From the request being sent to the first response byte.
+    ttfb: Duration,
+    /// From the first byte to the end of reading.
+    body_time: Duration,
+    /// Reading stopped at the time limit, not at the end of the response.
+    cut: bool,
+}
+
+/// Parses the status code from the start of an HTTP/1.x response.
+/// `Ok(None)` means the status line is not complete yet.
+fn parse_status_line(head: &[u8]) -> Result<Option<u16>, String> {
+    let Some(end) = head.windows(2).position(|w| w == b"\r\n") else {
+        return if head.len() >= MAX_HTTP_HEAD {
+            Err("malformed HTTP response".to_owned())
+        } else {
+            Ok(None)
+        };
+    };
+    let line = head.get(..end).unwrap_or_default();
+    let mut parts = line.split(|&b| b == b' ');
+    let version = parts.next().unwrap_or_default();
+    let code = parts.next().unwrap_or_default();
+    if !version.starts_with(b"HTTP/1.") || code.len() != 3 || !code.iter().all(u8::is_ascii_digit) {
+        return Err("malformed HTTP response".to_owned());
+    }
+    let code = code
+        .iter()
+        .fold(0u16, |acc, d| acc * 10 + u16::from(d - b'0'));
+    Ok(Some(code))
+}
+
+/// Sends a minimal `GET` and reads the response until EOF, `deadline`, or
+/// `window` after the first byte.
+async fn http_get(
+    stream: &mut TlsStream<TcpStream>,
+    host_header: &str,
+    path: &str,
+    deadline: Instant,
+    window: Option<Duration>,
+) -> Result<HttpResponse, String> {
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    );
+    let sent_at = Instant::now();
+    match timeout_at(deadline, async {
+        stream.write_all(request.as_bytes()).await?;
+        stream.flush().await
+    })
+    .await
+    {
+        Err(_) => return Err("request timed out".to_owned()),
+        Ok(Err(e)) => return Err(format!("request failed: {e}")),
+        Ok(Ok(())) => {}
+    }
+
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut head: Vec<u8> = Vec::new();
+    let mut status: Option<u16> = None;
+    let mut bytes: u64 = 0;
+    let mut first_byte: Option<Instant> = None;
+    let mut cut = false;
+    loop {
+        let limit = match (first_byte, window) {
+            (Some(t), Some(w)) => deadline.min(t + w),
+            _ => deadline,
+        };
+        match timeout_at(limit, stream.read(&mut buf)).await {
+            Err(_) => {
+                cut = true;
+                break;
+            }
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                first_byte.get_or_insert_with(Instant::now);
+                bytes = bytes.saturating_add(n as u64);
+                if status.is_none() {
+                    let room = MAX_HTTP_HEAD.saturating_sub(head.len());
+                    head.extend_from_slice(buf.get(..n.min(room)).unwrap_or_default());
+                    status = parse_status_line(&head)?;
+                }
+            }
+            // A missing TLS close_notify after the response is common.
+            Ok(Err(_)) if status.is_some() => break,
+            Ok(Err(e)) => return Err(format!("read failed: {e}")),
+        }
+    }
+    let Some(status) = status else {
+        return Err(if cut {
+            "no response before the time limit".to_owned()
+        } else {
+            "connection closed without a response".to_owned()
+        });
+    };
+    let first = first_byte.unwrap_or(sent_at);
+    Ok(HttpResponse {
+        status,
+        bytes,
+        ttfb: first.saturating_duration_since(sent_at),
+        body_time: Instant::now().saturating_duration_since(first),
+        cut,
+    })
+}
+
+async fn decoy_get(
+    opts: &DiagnoseOptions,
+    host: &str,
+    port: u16,
+    addr: SocketAddr,
+    deadline: Instant,
+) -> Result<String, String> {
+    let mut stream = tls_connect(&opts.tls, host, addr, deadline).await?;
+    let resp = http_get(&mut stream, &host_header(host, port), "/", deadline, None).await?;
+    let cut = if resp.cut {
+        " (cut at the time limit)"
+    } else {
+        ""
+    };
+    Ok(format!("HTTP {}, {} bytes{cut}", resp.status, resp.bytes))
+}
+
+async fn url_download(
+    opts: &DiagnoseOptions,
+    url: &str,
+    deadline: Instant,
+) -> Result<String, String> {
+    let url = parse_https_url(url)?;
+    let addrs = resolve(&url.host, url.port, deadline).await?;
+    let (_, addr) = tcp_connect_any(&addrs, deadline).await?;
+    let mut stream = tls_connect(&opts.tls, &url.host, addr, deadline).await?;
+    // The download window is measured on its own, after the first byte.
+    let read_deadline = Instant::now() + opts.step_timeout + opts.download_window;
+    let resp = http_get(
+        &mut stream,
+        &host_header(&url.host, url.port),
+        &url.path,
+        read_deadline,
+        Some(opts.download_window),
+    )
+    .await?;
+    let secs = resp.body_time.as_secs_f64().max(0.001);
+    #[allow(clippy::cast_precision_loss)]
+    let rate = resp.bytes as f64 / secs;
+    let detail = format!(
+        "HTTP {}, TTFB {}, {} bytes in {:.1} s ({})",
+        resp.status,
+        fmt_duration(resp.ttfb),
+        resp.bytes,
+        resp.body_time.as_secs_f64(),
+        fmt_rate(rate)
+    );
+    if (200..400).contains(&resp.status) {
+        Ok(detail)
+    } else {
+        Err(detail)
+    }
+}
+
+fn fmt_rate(bytes_per_sec: f64) -> String {
+    if bytes_per_sec >= 1_000_000.0 {
+        format!("{:.2} MB/s", bytes_per_sec / 1_000_000.0)
+    } else {
+        format!("{:.1} KB/s", bytes_per_sec / 1000.0)
+    }
+}
+
+/// A transport for handshake messages.
+enum Link {
+    Udp(UdpSocket),
+    Https {
+        client: Arc<HttpsClient>,
+        inbound: Receiver<(SocketAddr, Vec<u8>)>,
+    },
+}
+
+enum Received {
+    Message(PeerAddr, Vec<u8>),
+    Timeout,
+    Error(String),
+}
+
+impl Link {
+    async fn send(&self, addr: PeerAddr, bytes: &[u8]) -> Result<(), String> {
+        match (self, addr) {
+            (Self::Udp(sock), PeerAddr::Udp(to)) => sock
+                .send_to(bytes, to)
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("udp send failed: {e}")),
+            (Self::Https { client, .. }, PeerAddr::Https(_)) => {
+                if client.send(bytes) {
+                    Ok(())
+                } else {
+                    Err("https connection lost".to_owned())
+                }
+            }
+            // Never cross transports.
+            _ => Ok(()),
+        }
+    }
+
+    async fn recv(&mut self, until: Instant, buf: &mut [u8]) -> Received {
+        match self {
+            Self::Udp(sock) => match timeout_at(until, sock.recv_from(buf)).await {
+                Err(_) => Received::Timeout,
+                Ok(Ok((n, src))) => match buf.get(..n) {
+                    Some(b) => Received::Message(PeerAddr::Udp(src), b.to_vec()),
+                    None => Received::Timeout,
+                },
+                Ok(Err(e))
+                    if e.kind() == std::io::ErrorKind::ConnectionRefused
+                        || e.kind() == std::io::ErrorKind::ConnectionReset =>
+                {
+                    Received::Error("port unreachable (ICMP)".to_owned())
+                }
+                Ok(Err(e)) => Received::Error(format!("udp receive failed: {e}")),
+            },
+            Self::Https { inbound, .. } => loop {
+                match inbound.try_recv() {
+                    Ok((src, bytes)) => return Received::Message(PeerAddr::Https(src), bytes),
+                    Err(TryRecvError::Disconnected) => {
+                        return Received::Error("https client stopped".to_owned())
+                    }
+                    Err(TryRecvError::Empty) => {
+                        let now = Instant::now();
+                        if now >= until {
+                            return Received::Timeout;
+                        }
+                        tokio::time::sleep((until - now).min(Duration::from_millis(10))).await;
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Runs one handshake test to `peer` over `link`: Init, wait for a valid
+/// Resp, one retry with fresh ephemerals after `opts.init_retry`.
+///
+/// Success means the endpoint accepted a Resp and holds a new session. The
+/// confirming keepalive the endpoint asks to send is deliberately dropped:
+/// this is only a probe, and the server keeps the session unconfirmed, so a
+/// tunnel already running with the same key is not disturbed (`SPEC.md`
+/// §4.5).
+async fn handshake(
+    ep: &mut Endpoint,
+    clock: &Clock,
+    peer: PeerAddr,
+    link: &mut Link,
+    opts: &DiagnoseOptions,
+    deadline: Instant,
+) -> Result<String, String> {
+    ep.set_peer_addr(SERVER, peer);
+    let started = Instant::now();
+    let mut attempts = 0u32;
+    let mut next_init = started;
+    let mut buf = vec![0u8; 65_535];
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(format!("no valid answer to {attempts} Init message(s)"));
+        }
+        if attempts < INIT_ATTEMPTS && now >= next_init {
+            let unix_now = Clock::unix_now()?;
+            let actions = ep.start_handshake_via(clock.now(), unix_now, SERVER, peer, &mut OsRng);
+            for action in actions {
+                if let Action::SendDatagram { addr, bytes } = action {
+                    if addr == peer {
+                        link.send(addr, &bytes).await?;
+                    }
+                }
+            }
+            attempts += 1;
+            next_init = now + opts.init_retry;
+        }
+        let until = if attempts < INIT_ATTEMPTS {
+            next_init.min(deadline)
+        } else {
+            deadline
+        };
+        match link.recv(until, &mut buf).await {
+            Received::Message(src, bytes) => {
+                let unix_now = Clock::unix_now()?;
+                // The returned actions (the confirming keepalive) are not sent.
+                let _ = ep.handle_datagram(clock.now(), unix_now, src, &bytes, &mut OsRng);
+                let done = ep
+                    .handshake_status(clock.now(), SERVER)
+                    .is_some_and(|s| s.has_session && s.pending_attempts == 0);
+                if done {
+                    return Ok(format!(
+                        "session after {attempts} Init(s), {}",
+                        fmt_duration(started.elapsed())
+                    ));
+                }
+            }
+            Received::Timeout => {}
+            Received::Error(e) => return Err(e),
+        }
+    }
+}
+
+async fn udp_handshake(
+    ep: &mut Endpoint,
+    clock: &Clock,
+    server: SocketAddr,
+    opts: &DiagnoseOptions,
+    deadline: Instant,
+) -> Result<String, String> {
+    let bind: SocketAddr = if server.is_ipv4() {
+        SocketAddr::from(([0, 0, 0, 0], 0))
+    } else {
+        SocketAddr::from(([0u16; 8], 0))
+    };
+    let sock = UdpSocket::bind(bind)
+        .await
+        .map_err(|e| format!("udp bind failed: {e}"))?;
+    let mut link = Link::Udp(sock);
+    handshake(ep, clock, PeerAddr::Udp(server), &mut link, opts, deadline).await
+}
+
+async fn https_handshake(
+    ep: &mut Endpoint,
+    clock: &Clock,
+    target: &HttpsTarget,
+    server_public: &[u8; X25519_KEY_LEN],
+    opts: &DiagnoseOptions,
+    deadline: Instant,
+) -> Result<String, String> {
+    let settings = HttpsClientSettings {
+        host: target.host.clone(),
+        port: target.port,
+        ws_path: target
+            .path
+            .clone()
+            .unwrap_or_else(|| ws_path(server_public)),
+        tls: Arc::clone(&opts.tls),
+        // Resolve the host per connection attempt, like a fresh client.
+        addrs: Vec::new(),
+    };
+    let (tx, inbound) = sync_channel(64);
+    let client = start_client(settings, tx);
+    client.set_enabled(true);
+    let started = Instant::now();
+    let remote = loop {
+        if let Some(remote) = client.remote_addr().filter(|_| client.is_connected()) {
+            break remote;
+        }
+        if Instant::now() >= deadline {
+            client.set_enabled(false);
+            return Err(
+                "websocket not connected (wrong path or no [https] on the server?)".to_owned(),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let connected_in = started.elapsed();
+    let mut link = Link::Https {
+        client: Arc::clone(&client),
+        inbound,
+    };
+    let result = handshake(
+        ep,
+        clock,
+        PeerAddr::Https(remote),
+        &mut link,
+        opts,
+        deadline,
+    )
+    .await;
+    client.set_enabled(false);
+    // Give the manager a moment to send the close frame.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    result.map(|d| format!("websocket up in {}, {d}", fmt_duration(connected_in)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_OK: Summary = Summary {
+        dns: Status::Ok,
+        tcp: Status::Ok,
+        tls: Status::Ok,
+        decoy: Status::Ok,
+        udp: Status::Ok,
+        https: Status::Ok,
+    };
+
+    const NO_HTTPS: Summary = Summary {
+        dns: Status::Skipped,
+        tcp: Status::Skipped,
+        tls: Status::Skipped,
+        decoy: Status::Skipped,
+        udp: Status::Ok,
+        https: Status::Skipped,
+    };
+
+    #[test]
+    fn verdict_both_work() {
+        assert_eq!(verdict(&ALL_OK), Verdict::BothWork);
+    }
+
+    #[test]
+    fn verdict_udp_blocked() {
+        let s = Summary {
+            udp: Status::Failed,
+            ..ALL_OK
+        };
+        assert_eq!(verdict(&s), Verdict::UdpBlocked);
+    }
+
+    #[test]
+    fn verdict_https_works_without_udp_endpoint() {
+        let s = Summary {
+            udp: Status::Skipped,
+            ..ALL_OK
+        };
+        assert_eq!(verdict(&s), Verdict::HttpsWorks);
+    }
+
+    #[test]
+    fn verdict_udp_only() {
+        let s = Summary {
+            https: Status::Failed,
+            ..ALL_OK
+        };
+        assert_eq!(verdict(&s), Verdict::UdpOnly);
+        let s = Summary {
+            tcp: Status::Failed,
+            tls: Status::Skipped,
+            decoy: Status::Skipped,
+            https: Status::Skipped,
+            ..ALL_OK
+        };
+        assert_eq!(verdict(&s), Verdict::UdpOnly);
+    }
+
+    #[test]
+    fn verdict_udp_works_https_untested() {
+        assert_eq!(verdict(&NO_HTTPS), Verdict::UdpWorks);
+    }
+
+    #[test]
+    fn verdict_address_blocked_on_tcp_or_tls_failure() {
+        let tcp = Summary {
+            tcp: Status::Failed,
+            tls: Status::Skipped,
+            decoy: Status::Skipped,
+            udp: Status::Failed,
+            https: Status::Skipped,
+            ..ALL_OK
+        };
+        assert_eq!(verdict(&tcp), Verdict::AddressBlocked);
+        let tls = Summary {
+            tls: Status::Failed,
+            decoy: Status::Skipped,
+            udp: Status::Failed,
+            https: Status::Skipped,
+            ..ALL_OK
+        };
+        assert_eq!(verdict(&tls), Verdict::AddressBlocked);
+    }
+
+    #[test]
+    fn verdict_dns_failed() {
+        let s = Summary {
+            dns: Status::Failed,
+            tcp: Status::Skipped,
+            tls: Status::Skipped,
+            decoy: Status::Skipped,
+            udp: Status::Failed,
+            https: Status::Skipped,
+        };
+        assert_eq!(verdict(&s), Verdict::DnsFailed);
+    }
+
+    #[test]
+    fn verdict_handshake_failed_when_tls_works() {
+        let s = Summary {
+            udp: Status::Failed,
+            https: Status::Failed,
+            ..ALL_OK
+        };
+        assert_eq!(verdict(&s), Verdict::HandshakeFailed);
+        // The decoy page failing does not change it.
+        let s = Summary {
+            decoy: Status::Failed,
+            ..s
+        };
+        assert_eq!(verdict(&s), Verdict::HandshakeFailed);
+    }
+
+    #[test]
+    fn verdict_untested_cases() {
+        let s = Summary {
+            udp: Status::Failed,
+            ..NO_HTTPS
+        };
+        assert_eq!(verdict(&s), Verdict::UdpFailedUntested);
+        let s = Summary {
+            udp: Status::Skipped,
+            ..NO_HTTPS
+        };
+        assert_eq!(verdict(&s), Verdict::NothingTested);
+    }
+
+    #[test]
+    fn host_port_parsing() {
+        assert_eq!(
+            parse_host_port("vpn.example.com:443", 1).unwrap(),
+            ("vpn.example.com".to_owned(), 443)
+        );
+        assert_eq!(
+            parse_host_port("vpn.example.com", 443).unwrap(),
+            ("vpn.example.com".to_owned(), 443)
+        );
+        assert_eq!(
+            parse_host_port("[::1]:8443", 443).unwrap(),
+            ("::1".to_owned(), 8443)
+        );
+        assert_eq!(
+            parse_host_port("[::1]", 443).unwrap(),
+            ("::1".to_owned(), 443)
+        );
+        for bad in [
+            "", ":443", "h:0", "h:x", "h:70000", "::1", "[::1", "[::1]x", "a/b:1",
+        ] {
+            assert!(parse_host_port(bad, 443).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn url_parsing() {
+        let u = parse_https_url("https://example.com/f.bin?x=1#frag").unwrap();
+        assert_eq!(u.host, "example.com");
+        assert_eq!(u.port, 443);
+        assert_eq!(u.path, "/f.bin?x=1");
+        let u = parse_https_url("https://[::1]:8443").unwrap();
+        assert_eq!(
+            (u.host.as_str(), u.port, u.path.as_str()),
+            ("::1", 8443, "/")
+        );
+        let u = parse_https_url("https://h?q").unwrap();
+        assert_eq!(u.path, "/?q");
+        assert!(parse_https_url("http://example.com/").is_err());
+        assert!(parse_https_url("https://user@example.com/").is_err());
+        assert!(parse_https_url("https://example.com/a b").is_err());
+    }
+
+    #[test]
+    fn host_header_brackets_ipv6_and_drops_443() {
+        assert_eq!(host_header("example.com", 443), "example.com");
+        assert_eq!(host_header("example.com", 8443), "example.com:8443");
+        assert_eq!(host_header("::1", 8443), "[::1]:8443");
+    }
+
+    #[test]
+    fn ws_path_validation() {
+        assert!(validate_ws_path("/x-Y_1").is_ok());
+        for bad in ["", "/", "x", "/a?b", "/a b"] {
+            assert!(validate_ws_path(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn status_line_parsing() {
+        assert_eq!(
+            parse_status_line(b"HTTP/1.1 200 OK\r\n").unwrap(),
+            Some(200)
+        );
+        assert_eq!(
+            parse_status_line(b"HTTP/1.0 404 Not Found\r\nX").unwrap(),
+            Some(404)
+        );
+        assert_eq!(parse_status_line(b"HTTP/1.1 20").unwrap(), None);
+        assert!(parse_status_line(b"SSH-2.0-x\r\n").is_err());
+        assert!(parse_status_line(b"HTTP/1.1 2x0 OK\r\n").is_err());
+        assert!(parse_status_line(b"HTTP/1.1\r\n").is_err());
+        assert!(parse_status_line(&[b'a'; MAX_HTTP_HEAD]).is_err());
+    }
+
+    #[test]
+    fn rows_format_as_a_table() {
+        let row = Row {
+            step: "tcp connect",
+            status: Status::Failed,
+            elapsed: Some(Duration::from_millis(12)),
+            detail: "refused".to_owned(),
+        };
+        assert_eq!(
+            format_row(&row),
+            "tcp connect       FAIL       12 ms  refused"
+        );
+        assert!(table_header().starts_with("STEP "));
+    }
+
+    // ---- Loopback integration tests (no root, no external network). ----
+
+    use crate::transport::https::{server_tls_config, start_server, HttpsServerSettings};
+    use crate::transport::https_client::client_tls_config_with_roots;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Short timers so the tests run fast.
+    fn fast_opts(tls: Arc<rustls::ClientConfig>) -> DiagnoseOptions {
+        DiagnoseOptions {
+            step_timeout: Duration::from_secs(3),
+            init_retry: Duration::from_millis(500),
+            download_window: Duration::from_millis(300),
+            ..DiagnoseOptions::new(tls)
+        }
+    }
+
+    struct Keys {
+        server: StaticKeyPair,
+        client: StaticKeyPair,
+    }
+
+    fn keys() -> Keys {
+        Keys {
+            server: StaticKeyPair::generate(&mut OsRng),
+            client: StaticKeyPair::generate(&mut OsRng),
+        }
+    }
+
+    fn responder(server: StaticKeyPair, client_pub: [u8; 32]) -> Endpoint {
+        let peer = PeerConfig {
+            public_key: client_pub,
+            psk: None,
+            endpoint: None,
+            keepalive_secs: None,
+        };
+        Endpoint::new(
+            EndpointConfig::new(EndpointRole::Responder, server),
+            vec![peer],
+        )
+    }
+
+    fn unix_now() -> Tai64n {
+        Clock::unix_now().unwrap()
+    }
+
+    /// Stops a background responder thread when dropped.
+    struct StopOnDrop(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+            if let Some(h) = self.1.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    /// A real responder `Endpoint` answering on a loopback UDP socket.
+    fn spawn_udp_responder(mut ep: Endpoint) -> (SocketAddr, StopOnDrop) {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let addr = sock.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let base = std::time::Instant::now();
+            let mut buf = vec![0u8; 65_535];
+            while !flag.load(Ordering::Relaxed) {
+                let Ok((n, src)) = sock.recv_from(&mut buf) else {
+                    continue;
+                };
+                let actions = ep.handle_datagram(
+                    base.elapsed(),
+                    unix_now(),
+                    PeerAddr::Udp(src),
+                    &buf[..n],
+                    &mut OsRng,
+                );
+                for a in actions {
+                    if let Action::SendDatagram {
+                        addr: PeerAddr::Udp(to),
+                        bytes,
+                    } = a
+                    {
+                        let _ = sock.send_to(&bytes, to);
+                    }
+                }
+            }
+        });
+        (addr, StopOnDrop(stop, Some(handle)))
+    }
+
+    /// The HTTPS transport server with a self-signed `localhost` certificate
+    /// and a responder `Endpoint` answering through the hub.
+    struct HttpsServer {
+        port: u16,
+        tls: Arc<rustls::ClientConfig>,
+        _responder: StopOnDrop,
+        _certs: CertDir,
+    }
+
+    struct CertDir(std::path::PathBuf);
+
+    impl Drop for CertDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn spawn_https_server(mut ep: Endpoint, server_pub: [u8; 32]) -> HttpsServer {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("alpha-diagnose-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let certs = CertDir(dir.clone());
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&cert_path, ck.cert.pem()).unwrap();
+        std::fs::write(&key_path, ck.signing_key.serialize_pem()).unwrap();
+        let settings = HttpsServerSettings {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            tls: server_tls_config(&cert_path, &key_path).unwrap(),
+            ws_path: ws_path(&server_pub),
+            site_dir: None,
+        };
+        let (tx, rx) = sync_channel::<(SocketAddr, Vec<u8>)>(64);
+        let hub = start_server(settings, tx).await.unwrap();
+        let port = hub.local_addr().port();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let base = std::time::Instant::now();
+            while !flag.load(Ordering::Relaxed) {
+                let Ok((remote, bytes)) = rx.recv_timeout(Duration::from_millis(20)) else {
+                    continue;
+                };
+                let actions = ep.handle_datagram(
+                    base.elapsed(),
+                    unix_now(),
+                    PeerAddr::Https(remote),
+                    &bytes,
+                    &mut OsRng,
+                );
+                for a in actions {
+                    if let Action::SendDatagram {
+                        addr: PeerAddr::Https(to),
+                        bytes,
+                    } = a
+                    {
+                        let _ = hub.send(to, &bytes);
+                    }
+                }
+            }
+        });
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ck.cert.der().clone()).unwrap();
+        HttpsServer {
+            port,
+            tls: client_tls_config_with_roots(roots),
+            _responder: StopOnDrop(stop, Some(handle)),
+            _certs: certs,
+        }
+    }
+
+    fn target(
+        client: StaticKeyPair,
+        server_pub: [u8; 32],
+        udp: Option<SocketAddr>,
+    ) -> DiagnoseTarget {
+        DiagnoseTarget {
+            local_static: client,
+            server_public: server_pub,
+            psk: None,
+            udp_endpoint: udp,
+        }
+    }
+
+    async fn run_collect(t: DiagnoseTarget, opts: &DiagnoseOptions) -> Report {
+        let mut printed = Vec::new();
+        let report = run(t, opts, &mut |row| printed.push(format_row(row))).await;
+        assert_eq!(printed.len(), report.rows.len());
+        for line in &printed {
+            println!("{line}");
+        }
+        println!("Verdict: {}", report.verdict().message());
+        report
+    }
+
+    #[tokio::test]
+    async fn udp_handshake_against_loopback_responder() {
+        let k = keys();
+        let server_pub = k.server.public_bytes();
+        let (addr, _guard) = spawn_udp_responder(responder(k.server, k.client.public_bytes()));
+        let tls = client_tls_config_with_roots(rustls::RootCertStore::empty());
+        let report = run_collect(target(k.client, server_pub, Some(addr)), &fast_opts(tls)).await;
+        assert_eq!(report.summary.udp, Status::Ok);
+        assert_eq!(report.verdict(), Verdict::UdpWorks);
+        assert!(report.success());
+    }
+
+    #[tokio::test]
+    async fn udp_handshake_with_wrong_server_key_fails() {
+        let k = keys();
+        let other = StaticKeyPair::generate(&mut OsRng).public_bytes();
+        let (addr, _guard) = spawn_udp_responder(responder(k.server, k.client.public_bytes()));
+        let tls = client_tls_config_with_roots(rustls::RootCertStore::empty());
+        let opts = DiagnoseOptions {
+            step_timeout: Duration::from_millis(400),
+            init_retry: Duration::from_millis(150),
+            ..fast_opts(tls)
+        };
+        let report = run_collect(target(k.client, other, Some(addr)), &opts).await;
+        assert_eq!(report.summary.udp, Status::Failed);
+        assert_eq!(report.verdict(), Verdict::UdpFailedUntested);
+        assert!(!report.success());
+        assert!(report.rows.iter().any(|r| r.detail.contains("2 Init")));
+    }
+
+    #[tokio::test]
+    async fn full_https_path_against_transport_server() {
+        let client = StaticKeyPair::generate(&mut OsRng);
+        let client_pub = client.public_bytes();
+        // The UDP and HTTPS responders share one server identity: both key
+        // pairs are built from the same random secret.
+        let mut secret = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut secret);
+        let server_a = StaticKeyPair::from_secret_bytes(secret);
+        let server_b = StaticKeyPair::from_secret_bytes(secret);
+        let server_pub_fixed = server_a.public_bytes();
+        let (udp_addr, _udp) = spawn_udp_responder(responder(server_a, client_pub));
+        let srv = spawn_https_server(responder(server_b, client_pub), server_pub_fixed).await;
+
+        let mut opts = fast_opts(Arc::clone(&srv.tls));
+        opts.https = Some(HttpsTarget {
+            host: "localhost".to_owned(),
+            port: srv.port,
+            path: None,
+        });
+        opts.url = Some(format!("https://localhost:{}/", srv.port));
+        let report = run_collect(target(client, server_pub_fixed, Some(udp_addr)), &opts).await;
+        let s = report.summary;
+        assert_eq!(
+            (s.dns, s.tcp, s.tls, s.decoy, s.udp, s.https),
+            (
+                Status::Ok,
+                Status::Ok,
+                Status::Ok,
+                Status::Ok,
+                Status::Ok,
+                Status::Ok
+            ),
+            "{:?}",
+            report.rows
+        );
+        assert_eq!(report.verdict(), Verdict::BothWork);
+        assert!(report.success());
+        let url = report
+            .rows
+            .iter()
+            .find(|r| r.step == "url download")
+            .unwrap();
+        assert_eq!(url.status, Status::Ok, "{}", url.detail);
+        let tls_row = report
+            .rows
+            .iter()
+            .find(|r| r.step == "tls handshake")
+            .unwrap();
+        assert_eq!(tls_row.detail, "TLS 1.3, ALPN http/1.1");
+
+        // The secret path never shows up in the output.
+        let secret = ws_path(&server_pub_fixed);
+        for row in &report.rows {
+            assert!(!row.detail.contains(secret.trim_start_matches('/')));
+        }
+        assert!(report
+            .rows
+            .iter()
+            .any(|r| r.step == "https handshake" && r.detail.contains("(derived)")));
+    }
+
+    #[tokio::test]
+    async fn udp_blocked_but_https_works() {
+        let k = keys();
+        let server_pub = k.server.public_bytes();
+        let srv =
+            spawn_https_server(responder(k.server, k.client.public_bytes()), server_pub).await;
+        // Nothing answers on this UDP port.
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut opts = fast_opts(Arc::clone(&srv.tls));
+        opts.step_timeout = Duration::from_millis(1500);
+        opts.https = Some(HttpsTarget {
+            host: "localhost".to_owned(),
+            port: srv.port,
+            path: None,
+        });
+        let udp = silent.local_addr().unwrap();
+        let report = run_collect(target(k.client, server_pub, Some(udp)), &opts).await;
+        assert_eq!(report.summary.udp, Status::Failed);
+        assert_eq!(report.summary.https, Status::Ok);
+        assert_eq!(report.verdict(), Verdict::UdpBlocked);
+        assert!(report.success());
+    }
+
+    #[tokio::test]
+    async fn wrong_custom_path_reports_handshake_failure() {
+        let k = keys();
+        let server_pub = k.server.public_bytes();
+        let srv =
+            spawn_https_server(responder(k.server, k.client.public_bytes()), server_pub).await;
+        let mut opts = fast_opts(Arc::clone(&srv.tls));
+        opts.step_timeout = Duration::from_millis(800);
+        opts.https = Some(HttpsTarget {
+            host: "localhost".to_owned(),
+            port: srv.port,
+            path: Some("/not-the-secret".to_owned()),
+        });
+        let report = run_collect(target(k.client, server_pub, None), &opts).await;
+        assert_eq!(report.summary.tls, Status::Ok);
+        assert_eq!(report.summary.decoy, Status::Ok);
+        assert_eq!(report.summary.https, Status::Failed);
+        assert_eq!(report.verdict(), Verdict::HandshakeFailed);
+        assert!(!report.success());
+        let row = report
+            .rows
+            .iter()
+            .find(|r| r.step == "https handshake")
+            .unwrap();
+        assert!(row.detail.contains("(custom)") && !row.detail.contains("not-the-secret"));
+    }
+
+    #[tokio::test]
+    async fn closed_port_yields_address_blocked() {
+        // A port that was just free: connecting to it is refused.
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let k = keys();
+        let tls = client_tls_config_with_roots(rustls::RootCertStore::empty());
+        let mut opts = fast_opts(tls);
+        opts.step_timeout = Duration::from_millis(400);
+        opts.init_retry = Duration::from_millis(150);
+        opts.https = Some(HttpsTarget {
+            host: "127.0.0.1".to_owned(),
+            port: closed.port(),
+            path: None,
+        });
+        let udp = silent.local_addr().unwrap();
+        let report = run_collect(target(k.client, k.server.public_bytes(), Some(udp)), &opts).await;
+        let s = report.summary;
+        assert_eq!((s.dns, s.tcp), (Status::Ok, Status::Failed));
+        assert_eq!(
+            (s.tls, s.decoy, s.https),
+            (Status::Skipped, Status::Skipped, Status::Skipped)
+        );
+        assert_eq!(s.udp, Status::Failed);
+        assert_eq!(report.verdict(), Verdict::AddressBlocked);
+        assert!(!report.success());
+    }
+}
