@@ -20,7 +20,7 @@
 | ID | Задача | Зависит от | Файлы | Статус |
 |---|---|---|---|---|
 | T-01 | Спецификация v0.1.1 | | `SPEC.md` | done |
-| T-02 | Каркас `alpha-core` и пакеты данных | T-01 | `crates/alpha-core/*`, `fuzz/*` | in review (PR #1) |
+| T-02 | Каркас `alpha-core` и пакеты данных | T-01 | `crates/alpha-core/*`, `fuzz/*` | done (PR #1) |
 | T-03 | Рукопожатие | T-02 | `crates/alpha-core/src/{kdf,handshake}.rs` | todo |
 | T-04 | Обфускация | T-03 | `crates/alpha-core/src/{obfs,header,padding}.rs`, `fuzz/*` | todo |
 | T-05 | Endpoint: сеансы, таймеры, разбор входящих пакетов | T-04 | `crates/alpha-core/src/endpoint/*` | todo |
