@@ -6,25 +6,37 @@
 //! boundary only as `byte[]`, which both sides wipe after use; the rest of a
 //! profile crosses as JSON ([`ProfileView`]).
 //!
-//! Errors become Java exceptions: a rejected profile or key throws
-//! `IllegalArgumentException` with a message that names the field and never
-//! a key (`CLAUDE.md` §6.6), a JNI failure or a panic throws
+//! Errors become Java exceptions: a rejected profile, key or descriptor
+//! throws `IllegalArgumentException` with a message that names the field and
+//! never a key (`CLAUDE.md` §6.6), a tunnel that cannot be set up throws
+//! `java.io.IOException`, `startTunnel` off Android throws
+//! `UnsupportedOperationException`, a JNI failure or a panic throws
 //! `RuntimeException`. No panic unwinds into the JVM: `with_env` catches it.
+//!
+//! The tunnel functions block (`startTunnel` may resolve the HTTPS server
+//! name, `stopTunnel` waits for the tunnel thread, `nextEvent` waits for an
+//! event): the app calls them from background threads.
+
+use std::time::Duration;
 
 use jni::errors::ErrorPolicy;
 use jni::objects::{JByteArray, JClass, JObject, JObjectArray, JString};
 use jni::refs::Reference;
 use jni::strings::JNIString;
+use jni::sys::{jint, jlong};
 use jni::{jni_str, Env, EnvUnowned};
 use zeroize::Zeroizing;
 
 use crate::profile::{generate_private_key, public_key_of, Profile, ProfileError, ProfileView};
+use crate::tunnel::{self, StartError};
 
 /// Failure of a bridge call, turned into a Java exception by [`ThrowToJava`].
 #[derive(Debug)]
 enum BridgeError {
     /// The app passed a profile or key the core rejects.
     Profile(ProfileError),
+    /// A tunnel did not start for another reason than its profile.
+    Start(StartError),
     /// A JNI call failed (out of memory, wrong type, pending exception).
     Jni(jni::errors::Error),
 }
@@ -33,6 +45,7 @@ impl std::fmt::Display for BridgeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Profile(err) => err.fmt(f),
+            Self::Start(err) => err.fmt(f),
             Self::Jni(err) => write!(f, "JNI error: {err}"),
         }
     }
@@ -41,6 +54,15 @@ impl std::fmt::Display for BridgeError {
 impl From<ProfileError> for BridgeError {
     fn from(err: ProfileError) -> Self {
         Self::Profile(err)
+    }
+}
+
+impl From<StartError> for BridgeError {
+    fn from(err: StartError) -> Self {
+        match err {
+            StartError::Profile(err) => Self::Profile(err),
+            other => Self::Start(other),
+        }
     }
 }
 
@@ -63,8 +85,17 @@ impl<T: Default> ErrorPolicy<T, BridgeError> for ThrowToJava {
     ) -> jni::errors::Result<T> {
         if !env.exception_check() {
             let thrown = match &err {
-                BridgeError::Profile(_) => env.throw_new(
-                    jni_str!("java/lang/IllegalArgumentException"),
+                BridgeError::Profile(_) | BridgeError::Start(StartError::InvalidFd) => env
+                    .throw_new(
+                        jni_str!("java/lang/IllegalArgumentException"),
+                        JNIString::new(err.to_string()),
+                    ),
+                BridgeError::Start(StartError::Unsupported) => env.throw_new(
+                    jni_str!("java/lang/UnsupportedOperationException"),
+                    JNIString::new(err.to_string()),
+                ),
+                BridgeError::Start(_) => env.throw_new(
+                    jni_str!("java/io/IOException"),
                     JNIString::new(err.to_string()),
                 ),
                 BridgeError::Jni(_) => env.throw_new(
@@ -216,6 +247,135 @@ pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_
             let profile = profile_from_parts(env, &json, &private_key, &psk)?;
             let text = profile.to_toml()?;
             Ok(JString::from_str(env, text.as_str())?)
+        })
+        .resolve::<ThrowToJava>()
+}
+
+/// `NativeBridge.startTunnel(fd: Int, profileJson: String, privateKey: ByteArray, psk: ByteArray?): Long`:
+/// starts a tunnel on the TUN descriptor and returns its handle (1 and up).
+///
+/// Takes ownership of `fd` (`ParcelFileDescriptor.detachFd()`) whatever
+/// happens: it is closed if the call throws and when the tunnel ends.
+/// Blocks while the HTTPS server name resolves.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_startTunnel<
+    'local,
+>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    fd: jint,
+    profile_json: JString<'local>,
+    private_key: JByteArray<'local>,
+    psk: JByteArray<'local>,
+) -> jlong {
+    unowned
+        .with_env(|env| -> Result<_, BridgeError> {
+            start_tunnel(env, fd, &profile_json, &private_key, &psk)
+        })
+        .resolve::<ThrowToJava>()
+}
+
+#[cfg(unix)]
+fn start_tunnel(
+    env: &Env<'_>,
+    fd: jint,
+    profile_json: &JString<'_>,
+    private_key: &JByteArray<'_>,
+    psk: &JByteArray<'_>,
+) -> Result<jlong, BridgeError> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    // Owned before anything else can fail, so every error below closes it.
+    if fd < 0 {
+        return Err(StartError::InvalidFd.into());
+    }
+    // SAFETY: the `startTunnel` contract (`docs/android.md`): `fd` is an open
+    // descriptor that the caller detached from its `ParcelFileDescriptor`
+    // and no longer uses or closes, so this `OwnedFd` is its only owner.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let json = profile_json.try_to_string(env)?;
+    let private_key = read_secret(env, private_key)?;
+    let psk = read_optional_secret(env, psk)?;
+    Ok(tunnel::start_tunnel_from_parts(
+        fd,
+        &json,
+        &private_key,
+        psk.as_deref().map(|k| &k[..]),
+    )?)
+}
+
+#[cfg(not(unix))]
+fn start_tunnel(
+    _env: &Env<'_>,
+    _fd: jint,
+    _profile_json: &JString<'_>,
+    _private_key: &JByteArray<'_>,
+    _psk: &JByteArray<'_>,
+) -> Result<jlong, BridgeError> {
+    // Only Unix targets hand over a descriptor; nothing is owned here.
+    Err(StartError::Unsupported.into())
+}
+
+/// `NativeBridge.stopTunnel(handle: Long)`: stops the tunnel and waits until
+/// its thread has ended and its descriptor is closed; does nothing for an
+/// unknown handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_stopTunnel<
+    'local,
+>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) {
+    unowned
+        .with_env(|_env| -> Result<_, BridgeError> {
+            tunnel::stop_tunnel(handle);
+            Ok(())
+        })
+        .resolve::<ThrowToJava>();
+}
+
+/// `NativeBridge.tunnelStats(handle: Long): String?`: the counters as JSON
+/// (`docs/android.md`), `null` for an unknown handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_tunnelStats<
+    'local,
+>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JString<'local> {
+    unowned
+        .with_env(|env| -> Result<_, BridgeError> {
+            match tunnel::tunnel_stats(handle) {
+                Some(json) => Ok(JString::from_str(env, json)?),
+                None => Ok(JString::default()),
+            }
+        })
+        .resolve::<ThrowToJava>()
+}
+
+/// `NativeBridge.nextEvent(handle: Long, timeoutMs: Long): String?`: waits
+/// up to `timeoutMs` for the next event and returns it as JSON
+/// (`docs/android.md`); `null` on timeout, for an unknown handle and after
+/// the final `stopped`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_nextEvent<
+    'local,
+>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    timeout_ms: jlong,
+) -> JString<'local> {
+    unowned
+        .with_env(|env| -> Result<_, BridgeError> {
+            // A negative timeout means no wait.
+            let timeout = Duration::from_millis(u64::try_from(timeout_ms).unwrap_or(0));
+            match tunnel::next_event(handle, timeout) {
+                Some(json) => Ok(JString::from_str(env, json)?),
+                None => Ok(JString::default()),
+            }
         })
         .resolve::<ThrowToJava>()
 }
