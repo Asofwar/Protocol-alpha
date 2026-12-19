@@ -224,6 +224,25 @@ struct Peer {
 }
 
 impl Peer {
+    /// Drops this peer's sessions that are past their lifetime (`SPEC.md`
+    /// §4.5, §5). The per-packet paths call this for the one peer they
+    /// touch; [`Endpoint::tick`] sweeps every peer.
+    fn expire_sessions(&mut self, now: Duration) {
+        if self.current.as_ref().is_some_and(|s| s.is_expired(now)) {
+            self.current = None;
+        }
+        if self
+            .previous
+            .as_ref()
+            .is_some_and(|s| s.is_grace_expired(now))
+        {
+            self.previous = None;
+        }
+        if self.unconfirmed.as_ref().is_some_and(|s| s.is_expired(now)) {
+            self.unconfirmed = None;
+        }
+    }
+
     /// Records a data packet (or keepalive, `is_data = false`) sent to the
     /// peer: stops the passive keepalive timer and, for data, starts the
     /// dead peer timer unless it already runs (`SPEC.md` §5).
@@ -546,7 +565,11 @@ impl Endpoint {
         packets: &[&[u8]],
         rng: &mut impl CryptoRngCore,
     ) -> Result<PreparedSend, Vec<Action>> {
-        self.expire_sessions(now);
+        // Only this peer: a sweep over every peer per batch would make the
+        // send path O(peers) on a busy server. `tick` sweeps the rest.
+        if let Some(peer) = self.peers.get_mut(peer_id.0) {
+            peer.expire_sessions(now);
+        }
         if let Some(prepared) = self.try_prepare_fast(now, peer_id, packets, rng) {
             return Ok(prepared);
         }
@@ -650,13 +673,15 @@ impl Endpoint {
         src: PeerAddr,
         keepalive: bool,
     ) -> bool {
-        self.expire_sessions(now);
         let Some(peer) = self.peers.get_mut(target.peer_id.0) else {
             return false;
         };
+        // Only the target peer: this runs for every received packet, and a
+        // sweep over all peers would make it O(peers). `tick` sweeps the rest.
+        peer.expire_sessions(now);
         let is_target = |slot: &Option<SessionSlot>| {
             slot.as_ref()
-                .is_some_and(|s| Arc::ptr_eq(&s.session.recv_cipher(), &target.cipher))
+                .is_some_and(|s| s.session.opens_with(&target.cipher))
         };
         let established = if is_target(&peer.current) {
             peer.current.as_mut()
@@ -1155,19 +1180,7 @@ impl Endpoint {
 
     fn expire_sessions(&mut self, now: Duration) {
         for peer in &mut self.peers {
-            if peer.current.as_ref().is_some_and(|s| s.is_expired(now)) {
-                peer.current = None;
-            }
-            if peer
-                .previous
-                .as_ref()
-                .is_some_and(|s| s.is_grace_expired(now))
-            {
-                peer.previous = None;
-            }
-            if peer.unconfirmed.as_ref().is_some_and(|s| s.is_expired(now)) {
-                peer.unconfirmed = None;
-            }
+            peer.expire_sessions(now);
         }
     }
 

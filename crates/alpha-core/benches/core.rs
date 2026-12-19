@@ -9,6 +9,9 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use alpha_core::constants::{HEADER_SAMPLE_LEN, KEY_LEN};
+use alpha_core::endpoint::{
+    Action, Endpoint, EndpointConfig, EndpointRole, PeerAddr, PeerConfig, PeerId,
+};
 use alpha_core::{
     compute_header_mask, derive_obfs_key, respond, unwrap_handshake, wrap_handshake, Initiator,
     PeerHandshakeState, Session, SessionKey, StaticKeyPair, Tai64n, MSG_TYPE_INIT, SEAL_HEADROOM,
@@ -213,5 +216,116 @@ fn bench_handshake(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_data, bench_handshake);
+/// Unix time for endpoint calls at monotonic `now`.
+fn unix_at(now: Duration) -> Tai64n {
+    Tai64n::from_unix(1_700_000_000 + now.as_secs(), now.subsec_nanos()).unwrap()
+}
+
+/// Datagrams among endpoint actions.
+fn datagrams(actions: Vec<Action>) -> Vec<Vec<u8>> {
+    actions
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::SendDatagram { bytes, .. } => Some(bytes),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A client and a server that has `extra` idle peers besides the client,
+/// with a confirmed session. Returns them and the client's address.
+fn crowded_pair(extra: usize, now: Duration) -> (Endpoint, Endpoint, PeerAddr) {
+    let c_addr = PeerAddr::Udp("192.0.2.10:40000".parse().unwrap());
+    let s_addr = PeerAddr::Udp("203.0.113.1:51820".parse().unwrap());
+    let client_static = StaticKeyPair::generate(&mut OsRng);
+    let server_static = StaticKeyPair::generate(&mut OsRng);
+    let peer = |public_key, endpoint| PeerConfig {
+        public_key,
+        psk: None,
+        endpoint,
+        keepalive_secs: None,
+    };
+    let mut peers: Vec<PeerConfig> = (0..extra)
+        .map(|_| peer(StaticKeyPair::generate(&mut OsRng).public_bytes(), None))
+        .collect();
+    peers.push(peer(client_static.public_bytes(), None));
+    let server_pub = server_static.public_bytes();
+    let mut server = Endpoint::new(
+        EndpointConfig::new(EndpointRole::Responder, server_static),
+        peers,
+    );
+    let mut client = Endpoint::new(
+        EndpointConfig::new(EndpointRole::Initiator, client_static),
+        vec![peer(server_pub, Some(s_addr))],
+    );
+
+    let Err(init) = client.prepare_send(now, unix_at(now), PeerId(0), &[b"x"], &mut OsRng) else {
+        panic!("no session yet");
+    };
+    for init in datagrams(init) {
+        let resp = server.handle_datagram(now, unix_at(now), c_addr, &init, &mut OsRng);
+        for resp in datagrams(resp) {
+            let flushed = client.handle_datagram(now, unix_at(now), s_addr, &resp, &mut OsRng);
+            for data in datagrams(flushed) {
+                // Confirms the responder's session.
+                server.handle_datagram(now, unix_at(now), c_addr, &data, &mut OsRng);
+            }
+        }
+    }
+    (client, server, c_addr)
+}
+
+/// The receive path of one data packet on a server with many configured
+/// peers: session lookup, open, commit (ROADMAP T-14.2).
+fn bench_endpoint(c: &mut Criterion) {
+    let mut group = c.benchmark_group("endpoint");
+    let packet = vec![0x42u8; 1380];
+    for extra in [0usize, 1000] {
+        let now = Duration::from_secs(1);
+        let (mut client, mut server, c_addr) = crowded_pair(extra, now);
+        group.bench_function(BenchmarkId::new("receive/idle_peers", extra), |b| {
+            let mut plain = Vec::with_capacity(2048);
+            b.iter_custom(|iters| {
+                let mut total = Duration::ZERO;
+                let mut left = iters;
+                while left > 0 {
+                    // Fresh counters for the replay window, sealed outside
+                    // the timing.
+                    let n = left.min(DECRYPT_BATCH as u64) as usize;
+                    let batch: Vec<&[u8]> = vec![&packet[..]; n];
+                    let prepared = client
+                        .prepare_send(now, unix_at(now), PeerId(0), &batch, &mut OsRng)
+                        .unwrap_or_else(|_| panic!("session expected"));
+                    let wires: Vec<Vec<u8>> = prepared
+                        .slots
+                        .into_iter()
+                        .map(|(counter, pad)| {
+                            let mut wire = Vec::new();
+                            prepared
+                                .cipher
+                                .seal(counter, &packet, pad, &mut wire)
+                                .unwrap();
+                            wire
+                        })
+                        .collect();
+                    let start = Instant::now();
+                    for wire in &wires {
+                        let target = server.data_target(now, c_addr, black_box(wire)).unwrap();
+                        let counter = target
+                            .cipher
+                            .open_with_header(&target.header, wire, &mut plain)
+                            .unwrap();
+                        assert!(server.commit_data(now, &target, counter, c_addr, false));
+                    }
+                    total += start.elapsed();
+                    left -= n as u64;
+                }
+                total
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_data, bench_handshake, bench_endpoint);
 criterion_main!(benches);
