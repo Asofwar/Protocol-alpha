@@ -104,7 +104,8 @@ pub struct HttpsFileConfig {
     /// PEM private key of the certificate.
     pub key_file: PathBuf,
     /// Directory of the decoy static site; a built-in page is used if unset
-    /// (`SPEC.md` §12.6).
+    /// (`SPEC.md` §12.6). Only the Linux server reads it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub site_dir: Option<PathBuf>,
     /// Secret WebSocket path overriding the one derived from the server key
     /// (`SPEC.md` §12.3). Must start with `/`.
