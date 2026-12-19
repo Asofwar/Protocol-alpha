@@ -615,6 +615,13 @@ impl Session {
         Arc::clone(&self.recv)
     }
 
+    /// Whether `cipher` is this session's receiving crypto, compared by
+    /// identity without touching the reference count.
+    #[must_use]
+    pub(crate) fn opens_with(&self, cipher: &Arc<RecvCipher>) -> bool {
+        Arc::ptr_eq(&self.recv, cipher)
+    }
+
     /// Checks whether a masked incoming packet's `receiver_index` matches this
     /// session without performing AEAD verification (`SPEC.md` §6.3, §9 #4).
     #[must_use]

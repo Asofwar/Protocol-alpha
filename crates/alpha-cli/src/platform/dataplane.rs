@@ -478,6 +478,16 @@ struct RxItem {
     counter: Option<u64>,
 }
 
+/// What [`tun_writer`] decided for one [`RxItem`] under the endpoint lock.
+enum RxOutcome {
+    /// Authenticated and committed: write the plaintext to TUN for this peer.
+    Deliver(PeerId),
+    /// No fast-path session: the endpoint's actions for the datagram.
+    Slow(Vec<Action>),
+    /// Replay or a session that is gone: drop silently (`SPEC.md` §6.6).
+    Drop,
+}
+
 /// Starts the pipeline threads. They run until the process exits.
 ///
 /// `supervisor` is the client's transport choice for one peer
@@ -812,6 +822,7 @@ fn tun_writer(shared: &Shared, order: &Receiver<Receiver<Vec<RxItem>>>) {
     let mut udp_out: Sealed = Vec::new();
     let mut spare = LocalBufs::new(&shared.bufs);
     let mut next: Option<Receiver<Vec<RxItem>>> = None;
+    let mut outcomes: Vec<RxOutcome> = Vec::new();
     // HTTPS connections that carried an accepted message (`SPEC.md` §12.6).
     let mut valid_https: Vec<SocketAddr> = Vec::new();
     loop {
@@ -827,61 +838,76 @@ fn tun_writer(shared: &Shared, order: &Receiver<Receiver<Vec<RxItem>>>) {
             warn!("system clock unavailable");
             continue;
         };
+        // Under the endpoint lock only what needs it: the replay window,
+        // roaming and session promotion of each authenticated packet, and
+        // the slow path. Copying into TUN buffers and wiping buffers happen
+        // after the lock is released, so the UDP reader is not held up.
+        let now = shared.now();
         {
-            let now = shared.now();
             let mut endpoint = shared.endpoint();
             let mut committed = false;
-            for mut item in items {
-                match (&item.target, item.counter) {
+            for item in &items {
+                let outcome = match (&item.target, item.counter) {
                     (Some(target), Some(counter)) => {
                         // A replay inside the window fails the commit and is
                         // dropped silently (`SPEC.md` §5, §6.6).
                         let keepalive = item.plain.is_empty();
                         if endpoint.commit_data(now, target, counter, item.src, keepalive) {
                             committed = true;
-                            note_valid_https(&mut valid_https, item.src);
-                            shared.queue_tun(target.peer_id, &item.plain, &mut tun_out);
+                            RxOutcome::Deliver(target.peer_id)
+                        } else {
+                            RxOutcome::Drop
                         }
                     }
-                    _ => {
-                        let actions = endpoint.handle_datagram(
-                            now,
-                            unix_now,
-                            item.src,
-                            &item.bytes,
-                            &mut OsRng,
-                        );
-                        // The core answers an invalid message with no
-                        // actions at all (`SPEC.md` §6.6). An accepted one
-                        // always yields some: a Resp for a valid Init, or a
-                        // timer tick for a data packet that passed AEAD and
-                        // the replay window (its session has an expiry).
-                        if !actions.is_empty() {
-                            note_valid_https(&mut valid_https, item.src);
-                        }
-                        for action in actions {
-                            match action {
-                                Action::SendDatagram { addr, bytes } => {
-                                    udp_out.push((addr, bytes));
-                                }
-                                Action::DeliverIpPacket { peer_id, bytes } => {
-                                    shared.queue_tun(peer_id, &bytes, &mut tun_out);
-                                }
-                                Action::ScheduleTick { at } => {
-                                    shared.timer.schedule(shared.start + at);
-                                }
-                            }
-                        }
-                    }
-                }
-                spare.give_secret(std::mem::take(&mut item.plain));
-                spare.give(std::mem::take(&mut item.bytes));
+                    _ => RxOutcome::Slow(endpoint.handle_datagram(
+                        now,
+                        unix_now,
+                        item.src,
+                        &item.bytes,
+                        &mut OsRng,
+                    )),
+                };
+                outcomes.push(outcome);
             }
             if committed {
                 if let Some(at) = endpoint.timer_deadline(now) {
                     shared.timer.schedule(shared.start + at);
                 }
             }
+        }
+        for (mut item, outcome) in items.into_iter().zip(outcomes.drain(..)) {
+            match outcome {
+                RxOutcome::Deliver(peer_id) => {
+                    note_valid_https(&mut valid_https, item.src);
+                    shared.queue_tun(peer_id, &item.plain, &mut tun_out);
+                }
+                RxOutcome::Slow(actions) => {
+                    // The core answers an invalid message with no actions at
+                    // all (`SPEC.md` §6.6). An accepted one always yields
+                    // some: a Resp for a valid Init, or a timer tick for a
+                    // data packet that passed AEAD and the replay window
+                    // (its session has an expiry).
+                    if !actions.is_empty() {
+                        note_valid_https(&mut valid_https, item.src);
+                    }
+                    for action in actions {
+                        match action {
+                            Action::SendDatagram { addr, bytes } => {
+                                udp_out.push((addr, bytes));
+                            }
+                            Action::DeliverIpPacket { peer_id, bytes } => {
+                                shared.queue_tun(peer_id, &bytes, &mut tun_out);
+                            }
+                            Action::ScheduleTick { at } => {
+                                shared.timer.schedule(shared.start + at);
+                            }
+                        }
+                    }
+                }
+                RxOutcome::Drop => {}
+            }
+            spare.give_secret(std::mem::take(&mut item.plain));
+            spare.give(std::mem::take(&mut item.bytes));
         }
         // Outside the endpoint lock: the hub takes its own.
         shared.touch_https(&mut valid_https);
