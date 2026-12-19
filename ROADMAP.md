@@ -34,7 +34,7 @@
 | T-13 | Второй транспорт: настоящий HTTPS | T-12 | `SPEC.md`, `crates/alpha-cli/src/transport/*`, `scripts/*` | in progress |
 | T-14 | Максимальная скорость | T-12 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*`, `docs/benchmarks.md` | in progress |
 | T-15 | Клиент для macOS и общий клиентский цикл | T-13 | `crates/alpha-cli/src/{lib,config,keys,routing,client}*`, `crates/alpha-cli/src/platform/{mod,windows,macos}.rs`, `docs/macos.md` | in progress |
-| T-16 | Клиент для Android: ядро и VpnService | T-13 | `crates/alpha-android/*`, `apps/{settings,build}.gradle.kts`, `apps/gradle/*`, `apps/tunnel-api/*`, `apps/tunnel/*`, `docs/android.md` | in progress |
+| T-16 | Клиент для Android: ядро и VpnService | T-13 | `crates/alpha-android/*`, `apps/{settings,build}.gradle.kts`, `apps/gradle/*`, `apps/tunnel-api/*`, `apps/tunnel/*`, `fuzz/*`, `docs/android.md` | in progress |
 | T-17 | HTTPS-транспорт и автопереход на Windows | T-13 | `crates/alpha-cli/src/platform/{mod,windows}.rs`, `crates/alpha-cli/src/transport/select.rs` | done |
 | T-18 | Постквантовая аутентификация (SPEC 0.2) | T-13 | `SPEC.md`, `crates/alpha-core/src/{handshake,obfs,constants,keys}.rs`, `crates/alpha-core/src/endpoint/*`, `crates/alpha-cli/src/{keys,config}.rs`, `fuzz/*` | in progress |
 | T-20 | GUI-клиент в духе WG Tunnel (Android и компьютеры) | T-15, T-16 | `apps/{autotunnel,ui,app,desktop}/*`, `apps/settings.gradle.kts`, `apps/gradle/libs.versions.toml`, `crates/alpha-cli/src/service*`, `docs/gui.md` | in progress |
@@ -287,8 +287,8 @@ keepalive = 25
 Задача делится на PR:
 
 - `[T-16.1]` Скелет Gradle-проекта `apps/` (wrapper, `settings.gradle.kts`, каталог версий) и модуль `:tunnel-api` с тестами. Сборка `apps/` в CI появляется в T-20.1, T-16.4 добавляет в неё сборку `.so`.
-- `[T-16.2]` Crate `alpha-android`: JNI для ключей и профиля (`generateKeyPair`, `publicKeyOf`, `parseProfile`, `toToml`), тесты, формат профиля в `docs/android.md`.
-- `[T-16.3]` Запуск туннеля из JNI: `start(fd, profile)`, `stop`, состояние и счётчики на `alpha_cli::client`.
+- `[T-16.2]` Crate `alpha-android`: JNI для ключей и профиля (`generatePrivateKey`, `publicKeyOf`, `parseProfile`, `toToml`) и для туннеля на `alpha_cli::client` (`startTunnel(fd, profile)`, `stopTunnel`, `tunnelStats`, `nextEvent`), тесты на хосте, fuzz-цель разбора профиля, формат профиля и контракт JNI в `docs/android.md`.
+- `[T-16.3]` Вошёл в T-16.2: запуск туннеля из JNI сделан там же. Номер не используется, чтобы T-16.4 сохранил свой.
 - `[T-16.4]` Модуль `:tunnel` (Android library: `AlphaVpnService`, реализация `TunnelBackend`), сборка `.so` и модуля в CI. Меняет `.github/`, сливает владелец.
 
 ### T-17. HTTPS-транспорт и автопереход на Windows

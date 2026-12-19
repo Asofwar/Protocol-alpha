@@ -1,0 +1,18 @@
+# Test-only keys (CLAUDE.md §6.11): 0x11 and 0x33 repeated, never used in a real profile.
+[interface]
+private_key = "ERERERERERERERERERERERERERERERERERERERERERE="
+address = ["10.77.0.2/32", "fd77::2/128"]
+dns = ["1.1.1.1"]
+mtu = 1380
+padding = "random"
+excluded_apps = ["com.example.bank"]
+
+[[peer]]
+public_key = "D6poTtKIZ7l/Smot7l34zpdOdrcBjj8iocTPJnhXDyA="
+psk = "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM="
+endpoint = "203.0.113.10:51820"
+https_endpoint = "vpn.example.com:8443"
+https_path = "/own-secret-path"
+transport = "auto"
+allowed_ips = ["0.0.0.0/0", "::/0"]
+keepalive = 15
