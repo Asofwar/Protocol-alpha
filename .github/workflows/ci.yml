@@ -71,3 +71,14 @@ jobs:
           name: ui-screenshots
           path: apps/ui/build/screenshots
           if-no-files-found: ignore
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (version from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Clippy
+        run: cargo clippy -p alpha-cli --all-targets -- -D warnings
+      - name: Test
+        run: cargo test -p alpha-cli
