@@ -18,6 +18,7 @@ use crate::constants::{
     KEEPALIVE_SECS, OLD_SESSION_GRACE_SECS, REJECT_AFTER_SECS, REKEY_AFTER_SECS,
     REKEY_ATTEMPT_TIME_SECS, REKEY_TIMEOUT_JITTER_MS, REKEY_TIMEOUT_SECS, X25519_KEY_LEN,
 };
+use crate::data::DATA_HEADER_LEN;
 use crate::handshake::{
     respond, HandshakeResult, Initiator, PeerHandshakeState, StaticKeyPair, Tai64n,
 };
@@ -146,6 +147,9 @@ pub struct DataTarget {
     pub local_index: u32,
     /// Stateless receive half of the matching session.
     pub cipher: Arc<RecvCipher>,
+    /// Unmasked header of the packet this target was found for, to pass to
+    /// [`RecvCipher::open_with_header`]. Not authenticated yet.
+    pub header: [u8; DATA_HEADER_LEN],
 }
 
 struct SessionSlot {
@@ -501,11 +505,15 @@ impl Endpoint {
             [current, previous, unconfirmed]
                 .into_iter()
                 .flatten()
-                .find(|s| s.session.matches_receiver_index(packet))
-                .map(|s| DataTarget {
-                    peer_id,
-                    local_index: s.session.local_index(),
-                    cipher: s.session.recv_cipher(),
+                .find_map(|s| {
+                    let cipher = s.session.recv_cipher();
+                    let header = cipher.unmasked_header(packet)?;
+                    Some(DataTarget {
+                        peer_id,
+                        local_index: s.session.local_index(),
+                        cipher,
+                        header,
+                    })
                 })
         };
         if let Some(peer_ids) = self.by_addr.get(&src) {

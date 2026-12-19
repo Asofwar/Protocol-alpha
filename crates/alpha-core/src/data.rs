@@ -232,7 +232,43 @@ impl RecvCipher {
     /// Length, index, authentication and frame errors. On any error `out`
     /// is wiped so no unauthenticated plaintext survives (`CLAUDE.md` §6.6).
     pub fn open(&self, packet: &[u8], out: &mut Vec<u8>) -> Result<u64, AlphaError> {
-        let result = self.open_inner(packet, out, |_| Ok(()));
+        let result = self.open_inner(packet, None, out, |_| Ok(()));
+        if result.is_err() {
+            out.zeroize();
+        }
+        result
+    }
+
+    /// Returns the unmasked header of `packet` when its `receiver_index`
+    /// names this session, without AEAD verification (`SPEC.md` §6.3, §9 #4).
+    ///
+    /// The result feeds [`Self::open_with_header`], so the header mask is
+    /// computed once per packet instead of once for the session lookup and
+    /// once more for decryption.
+    #[must_use]
+    pub fn unmasked_header(&self, packet: &[u8]) -> Option<[u8; DATA_HEADER_LEN]> {
+        let header = unmask_header(&self.hp, packet).ok()?;
+        let (receiver_index, _) = parse_header(&header).ok()?;
+        (receiver_index == self.local_index).then_some(header)
+    }
+
+    /// Same as [`Self::open`], but takes the header already unmasked by
+    /// [`Self::unmasked_header`] for the same `packet`.
+    ///
+    /// `header` is not trusted: it is the AEAD associated data and the source
+    /// of the nonce, so a header that does not belong to `packet` fails
+    /// authentication, and its index is checked again (`SPEC.md` §5, §6.3).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::open`]; `out` is wiped on any error.
+    pub fn open_with_header(
+        &self,
+        header: &[u8; DATA_HEADER_LEN],
+        packet: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<u64, AlphaError> {
+        let result = self.open_inner(packet, Some(header), out, |_| Ok(()));
         if result.is_err() {
             out.zeroize();
         }
@@ -244,13 +280,17 @@ impl RecvCipher {
     fn open_inner(
         &self,
         packet: &[u8],
+        unmasked: Option<&[u8; DATA_HEADER_LEN]>,
         out: &mut Vec<u8>,
         precheck: impl FnOnce(u64) -> Result<(), AlphaError>,
     ) -> Result<u64, AlphaError> {
         if packet.len() < DATA_PACKET_OVERHEAD {
             return Err(AlphaError::PacketTooShort);
         }
-        let header = unmask_header(&self.hp, packet)?;
+        let header = match unmasked {
+            Some(header) => *header,
+            None => unmask_header(&self.hp, packet)?,
+        };
         let (receiver_index, counter) = parse_header(&header)?;
         if receiver_index != self.local_index {
             return Err(AlphaError::UnknownSession);
@@ -487,7 +527,7 @@ impl Session {
         let replay = &self.replay;
         let result = self
             .recv
-            .open_inner(packet, out, |counter| replay.check(counter))
+            .open_inner(packet, None, out, |counter| replay.check(counter))
             .and_then(|counter| self.replay.update(counter).map(|()| counter));
         if result.is_err() {
             out.zeroize();
@@ -1010,6 +1050,50 @@ mod tests {
         assert_eq!(b.commit_received(sent), Err(AlphaError::ReplayedPacket));
         // decrypt_packet now sees it as a replay too.
         assert!(b.decrypt_packet(&wire, &mut plain).is_err());
+    }
+
+    #[test]
+    fn open_with_header_matches_open() {
+        let (mut a, b) = make_pair();
+        let recv = b.recv_cipher();
+        let mut wire = Vec::new();
+        let sent = a.encrypt_packet(b"payload", 5, &mut wire).unwrap();
+        let header = recv.unmasked_header(&wire).unwrap();
+        let (mut plain, mut plain_hdr) = (Vec::new(), Vec::new());
+        assert_eq!(recv.open(&wire, &mut plain).unwrap(), sent);
+        assert_eq!(
+            recv.open_with_header(&header, &wire, &mut plain_hdr)
+                .unwrap(),
+            sent
+        );
+        assert_eq!(plain, plain_hdr);
+    }
+
+    #[test]
+    fn negative_open_with_header_rejects_foreign_header_and_index() {
+        let (mut a, b) = make_pair();
+        let recv = b.recv_cipher();
+        let (mut first, mut second) = (Vec::new(), Vec::new());
+        a.encrypt_packet(b"first", 0, &mut first).unwrap();
+        a.encrypt_packet(b"second", 0, &mut second).unwrap();
+        let header = recv.unmasked_header(&first).unwrap();
+        // A header taken from another packet carries another counter.
+        let mut plain = vec![0x55; 8];
+        assert_eq!(
+            recv.open_with_header(&header, &second, &mut plain),
+            Err(AlphaError::AuthenticationFailed)
+        );
+        assert!(plain.is_empty());
+        // A header with a foreign receiver index is refused before AEAD.
+        let mut foreign = header;
+        foreign[0] ^= 1;
+        assert_eq!(
+            recv.open_with_header(&foreign, &first, &mut plain),
+            Err(AlphaError::UnknownSession)
+        );
+        // Packets for another session and short packets yield no header.
+        assert!(a.recv_cipher().unmasked_header(&first).is_none());
+        assert!(recv.unmasked_header(&first[..10]).is_none());
     }
 
     #[test]

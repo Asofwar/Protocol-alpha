@@ -111,7 +111,7 @@ fn spawn_watched(
 }
 
 /// A job for the crypto pool: seal or open one batch.
-type Job = Box<dyn FnOnce() + Send>;
+type Job = Box<dyn FnOnce(&mut LocalBufs) + Send>;
 
 /// Fixed pool of AEAD worker threads, one per CPU.
 ///
@@ -123,59 +123,91 @@ struct CryptoPool {
 }
 
 impl CryptoPool {
-    fn new(stopped: &mpsc::Sender<&'static str>) -> std::io::Result<Self> {
+    fn new(stopped: &mpsc::Sender<&'static str>, bufs: &Arc<BufPool>) -> std::io::Result<Self> {
         let workers = thread::available_parallelism().map_or(2, usize::from);
         let (tx, rx) = crossbeam_channel::unbounded::<Job>();
         for _ in 0..workers {
             let rx = rx.clone();
+            let mut bufs = LocalBufs::new(bufs);
             spawn_watched("alpha-crypto", stopped, move || {
                 // Ends when the pool (the only sender) is dropped.
                 while let Ok(job) = rx.recv() {
-                    job();
+                    job(&mut bufs);
                 }
             })?;
         }
         Ok(Self { jobs: tx })
     }
 
-    fn run(&self, job: impl FnOnce() + Send + 'static) {
+    fn run(&self, job: impl FnOnce(&mut LocalBufs) + Send + 'static) {
         // Workers only exit when the sender is dropped, so this cannot fail
         // while `self` is alive.
         let _ = self.jobs.send(Box::new(job));
     }
 }
 
-/// Most packet buffers kept for reuse across threads.
-const BUF_POOL_MAX: usize = 4096;
+/// Buffers that move between a thread's cache and the shared pool at once.
+const BUF_CHUNK: usize = 64;
+
+/// Most chunks the shared pool keeps (`BUF_CHUNK` buffers each).
+const BUF_POOL_CHUNKS: usize = 64;
 
 /// Recycles packet-sized buffers between threads. A buffer is usually
 /// allocated on one thread and freed on another; with plain `Vec`s that
 /// cross-thread `free` cost more than the copy itself.
+///
+/// Threads do not touch the shared queue per packet: each keeps a
+/// [`LocalBufs`] cache and trades whole chunks with the pool.
 struct BufPool {
-    put: crossbeam_channel::Sender<Vec<u8>>,
-    get: crossbeam_channel::Receiver<Vec<u8>>,
+    put: crossbeam_channel::Sender<Vec<Vec<u8>>>,
+    get: crossbeam_channel::Receiver<Vec<Vec<u8>>>,
 }
 
 impl BufPool {
     fn new() -> Self {
-        let (put, get) = crossbeam_channel::bounded(BUF_POOL_MAX);
+        let (put, get) = crossbeam_channel::bounded(BUF_POOL_CHUNKS);
         Self { put, get }
+    }
+}
+
+/// One thread's cache of spare packet buffers in front of a [`BufPool`].
+struct LocalBufs {
+    shared: Arc<BufPool>,
+    cache: Vec<Vec<u8>>,
+}
+
+impl LocalBufs {
+    fn new(shared: &Arc<BufPool>) -> Self {
+        Self {
+            shared: Arc::clone(shared),
+            cache: Vec::with_capacity(2 * BUF_CHUNK),
+        }
     }
 
     /// An empty buffer, reused if one is available.
-    fn take(&self) -> Vec<u8> {
-        self.get.try_recv().unwrap_or_default()
+    fn take(&mut self) -> Vec<u8> {
+        if self.cache.is_empty() {
+            if let Ok(chunk) = self.shared.get.try_recv() {
+                self.cache = chunk;
+            }
+        }
+        self.cache.pop().unwrap_or_default()
     }
 
     /// Returns a buffer that held ciphertext only.
-    fn give(&self, mut buf: Vec<u8>) {
+    fn give(&mut self, mut buf: Vec<u8>) {
         buf.clear();
-        let _ = self.put.try_send(buf);
+        self.cache.push(buf);
+        if self.cache.len() >= 2 * BUF_CHUNK {
+            let chunk = self.cache.split_off(BUF_CHUNK);
+            // A full pool drops the chunk: memory use stays bounded.
+            let _ = self.shared.put.try_send(chunk);
+        }
     }
 
     /// Returns a buffer that held plaintext; it is wiped first
     /// (`CLAUDE.md` §6.4).
-    fn give_secret(&self, mut buf: Vec<u8>) {
+    fn give_secret(&mut self, mut buf: Vec<u8>) {
         buf.as_mut_slice().zeroize();
         self.give(buf);
     }
@@ -207,9 +239,10 @@ impl Shared {
         mtu: u16,
     ) -> std::io::Result<Self> {
         let (stopped_tx, stopped_rx) = mpsc::channel();
+        let bufs = Arc::new(BufPool::new());
         Ok(Self {
-            pool: CryptoPool::new(&stopped_tx)?,
-            bufs: Arc::new(BufPool::new()),
+            pool: CryptoPool::new(&stopped_tx, &bufs)?,
+            bufs,
             stopped_tx,
             stopped_rx: Mutex::new(Some(stopped_rx)),
             endpoint: Mutex::new(endpoint),
@@ -283,7 +316,7 @@ impl Shared {
 
     /// Sends datagrams in order, using one UDP GSO `sendmsg` for each run
     /// of equal-size datagrams to one address.
-    fn send_udp(&self, queued: &[(SocketAddr, Vec<u8>)], gso_buf: &mut Vec<u8>) {
+    fn send_udp(&self, queued: &[(SocketAddr, Vec<u8>)]) {
         let mut rest = queued;
         while let Some(((addr, first), _)) = rest.split_first() {
             let run = if self.udp_gso.load(Ordering::Relaxed) {
@@ -294,7 +327,7 @@ impl Shared {
             let (now, later) = rest.split_at(run);
             rest = later;
             if run > 1 {
-                match send_gso(&self.udp, *addr, now, gso_buf) {
+                match send_gso(&self.udp, *addr, now) {
                     Ok(()) => continue,
                     Err(err) if gso_unsupported(&err) => {
                         warn!(%err, "UDP GSO unsupported, disabling GSO");
@@ -429,6 +462,7 @@ fn tun_reader(shared: &Shared, fifo: &SyncSender<TxItem>) {
     let pkt_cap = usize::from(shared.mtu) + 64;
     let mut raw = vec![0u8; VIRTIO_NET_HDR_LEN + 65_535];
     let mut bufs = vec![vec![0u8; pkt_cap]; IDEAL_BATCH_SIZE];
+    let mut spare = LocalBufs::new(&shared.bufs);
     let mut sizes = vec![0usize; IDEAL_BATCH_SIZE];
     loop {
         let count = match shared.dev.recv_multiple(&mut raw, &mut bufs, &mut sizes, 0) {
@@ -472,7 +506,7 @@ fn tun_reader(shared: &Shared, fifo: &SyncSender<TxItem>) {
             match planned {
                 Ok(prepared) => {
                     let item =
-                        TxItem::Sealed(seal_on_pool(&shared.pool, &shared.bufs, prepared, &run));
+                        TxItem::Sealed(seal_on_pool(&shared.pool, &mut spare, prepared, &run));
                     if fifo.send(item).is_err() {
                         return;
                     }
@@ -490,7 +524,7 @@ fn tun_reader(shared: &Shared, fifo: &SyncSender<TxItem>) {
 /// Copies a planned batch and seals it on the crypto pool.
 fn seal_on_pool(
     pool: &CryptoPool,
-    bufs: &Arc<BufPool>,
+    bufs: &mut LocalBufs,
     prepared: PreparedSend,
     packets: &[&[u8]],
 ) -> Receiver<Sealed> {
@@ -508,8 +542,7 @@ fn seal_on_pool(
             copy
         }))
         .collect();
-    let bufs = Arc::clone(bufs);
-    pool.run(move || {
+    pool.run(move |bufs| {
         let mut sealed = Vec::with_capacity(jobs.len());
         for ((counter, pad), packet) in jobs {
             let mut out = bufs.take();
@@ -527,7 +560,7 @@ fn seal_on_pool(
 
 /// TUN -> UDP, stage 2: send batches strictly in the order they were read.
 fn udp_sender(shared: &Shared, order: &Receiver<TxItem>) {
-    let mut gso_buf = Vec::with_capacity(GSO_MAX_BYTES);
+    let mut spare = LocalBufs::new(&shared.bufs);
     let mut gro = GROTable::default();
     let mut pending: Option<TxItem> = None;
     let mut out: Sealed = Vec::new();
@@ -560,9 +593,9 @@ fn udp_sender(shared: &Shared, order: &Receiver<TxItem>) {
                         Err(_) => break,
                     }
                 }
-                shared.send_udp(&out, &mut gso_buf);
+                shared.send_udp(&out);
                 for (_, datagram) in out.drain(..) {
-                    shared.bufs.give(datagram);
+                    spare.give(datagram);
                 }
             }
             TxItem::Actions(actions) => shared.dispatch(actions, &mut gro),
@@ -576,6 +609,7 @@ fn udp_reader(shared: &Shared, fifo: &SyncSender<Receiver<Vec<RxItem>>>) {
     let mut buf = vec![0u8; UDP_READ_BUF];
     let mut cmsg = nix::cmsg_space!(i32);
     let fd = shared.udp.as_raw_fd();
+    let mut spare = LocalBufs::new(&shared.bufs);
     loop {
         let mut batch: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
         let mut flags = MsgFlags::empty(); // first read blocks
@@ -584,7 +618,7 @@ fn udp_reader(shared: &Shared, fifo: &SyncSender<Receiver<Vec<RxItem>>>) {
                 Ok((src, len, segment)) => {
                     let data = buf.get(..len).unwrap_or(&[]);
                     split_segments(data, segment, |d| {
-                        let mut copy = shared.bufs.take();
+                        let mut copy = spare.take();
                         copy.extend_from_slice(d);
                         batch.push((src, copy));
                     });
@@ -612,18 +646,21 @@ fn udp_reader(shared: &Shared, fifo: &SyncSender<Receiver<Vec<RxItem>>>) {
                     target: endpoint.data_target(now, src, &bytes),
                     src,
                     bytes,
-                    plain: shared.bufs.take(),
+                    plain: spare.take(),
                     counter: None,
                 })
                 .collect()
         };
 
         let (done, result) = mpsc::sync_channel(1);
-        shared.pool.run(move || {
+        shared.pool.run(move |_| {
             let mut items = items;
             for item in &mut items {
                 if let Some(target) = &item.target {
-                    item.counter = target.cipher.open(&item.bytes, &mut item.plain).ok();
+                    item.counter = target
+                        .cipher
+                        .open_with_header(&target.header, &item.bytes, &mut item.plain)
+                        .ok();
                 }
             }
             let _ = done.send(items);
@@ -641,6 +678,7 @@ fn tun_writer(shared: &Shared, order: &Receiver<Receiver<Vec<RxItem>>>) {
     let mut gro = GROTable::default();
     let mut tun_out = TunQueue::default();
     let mut udp_out: Sealed = Vec::new();
+    let mut spare = LocalBufs::new(&shared.bufs);
     let mut next: Option<Receiver<Vec<RxItem>>> = None;
     loop {
         let batch = match next.take() {
@@ -690,8 +728,8 @@ fn tun_writer(shared: &Shared, order: &Receiver<Receiver<Vec<RxItem>>>) {
                         }
                     }
                 }
-                shared.bufs.give_secret(std::mem::take(&mut item.plain));
-                shared.bufs.give(std::mem::take(&mut item.bytes));
+                spare.give_secret(std::mem::take(&mut item.plain));
+                spare.give(std::mem::take(&mut item.bytes));
             }
             if committed {
                 if let Some(at) = endpoint.timer_deadline(now) {
@@ -807,18 +845,14 @@ pub(crate) fn send_gso(
     udp: &UdpSocket,
     addr: SocketAddr,
     run: &[(SocketAddr, Vec<u8>)],
-    gso_buf: &mut Vec<u8>,
 ) -> std::io::Result<()> {
     let Some((_, first)) = run.first() else {
         return Ok(());
     };
     let segment = u16::try_from(first.len()).map_err(|_| ErrorKind::InvalidInput)?;
-    gso_buf.clear();
-    for (_, bytes) in run {
-        gso_buf.extend_from_slice(bytes);
-    }
+    // One iovec per datagram: the kernel gathers them, no copy here.
+    let iov: Vec<IoSlice<'_>> = run.iter().map(|(_, bytes)| IoSlice::new(bytes)).collect();
     let dest = SockaddrStorage::from(addr);
-    let iov = [IoSlice::new(gso_buf)];
     let cmsg = [ControlMessage::UdpGsoSegments(&segment)];
     loop {
         match sendmsg(udp.as_raw_fd(), &iov, &cmsg, MsgFlags::empty(), Some(&dest)) {
@@ -929,28 +963,43 @@ mod tests {
     }
 
     #[test]
-    fn buf_pool_reuses_buffers_empty() {
-        let pool = BufPool::new();
-        let mut buf = pool.take();
+    fn local_bufs_reuse_buffers_empty() {
+        let pool = Arc::new(BufPool::new());
+        let mut bufs = LocalBufs::new(&pool);
+        let mut buf = bufs.take();
         buf.extend_from_slice(&[0xAA; 1500]);
         let cap = buf.capacity();
-        pool.give_secret(buf);
-        let again = pool.take();
+        bufs.give_secret(buf);
+        let again = bufs.take();
         assert!(again.is_empty());
         assert_eq!(again.capacity(), cap);
-        assert!(
-            pool.take().capacity() == 0,
-            "pool holds only what was given"
-        );
+        assert_eq!(bufs.take().capacity(), 0, "holds only what was given");
+    }
+
+    #[test]
+    fn local_bufs_trade_chunks_between_threads() {
+        let pool = Arc::new(BufPool::new());
+        let mut producer = LocalBufs::new(&pool);
+        for _ in 0..2 * BUF_CHUNK {
+            producer.give(vec![0u8; 8]);
+        }
+        assert_eq!(pool.get.len(), 1, "one chunk moved to the shared pool");
+        assert_eq!(producer.cache.len(), BUF_CHUNK);
+        let mut consumer = LocalBufs::new(&pool);
+        assert_eq!(consumer.take().capacity(), 8);
+        assert_eq!(consumer.cache.len(), BUF_CHUNK - 1);
+        assert_eq!(pool.get.len(), 0);
     }
 
     #[test]
     fn buf_pool_is_bounded() {
-        let pool = BufPool::new();
-        for _ in 0..BUF_POOL_MAX + 10 {
-            pool.give(vec![0u8; 8]);
+        let pool = Arc::new(BufPool::new());
+        let mut bufs = LocalBufs::new(&pool);
+        for _ in 0..(BUF_POOL_CHUNKS + 4) * BUF_CHUNK {
+            bufs.give(vec![0u8; 8]);
         }
-        assert_eq!(pool.get.len(), BUF_POOL_MAX);
+        assert_eq!(pool.get.len(), BUF_POOL_CHUNKS);
+        assert!(bufs.cache.len() < 2 * BUF_CHUNK);
     }
 
     #[test]
@@ -1067,8 +1116,7 @@ mod tests {
         sent.push((dst, vec![0xEE; 300]));
         assert_eq!(gso_run_len(&sent, dst, 1200), sent.len());
 
-        let mut gso_buf = Vec::new();
-        match send_gso(&tx, dst, &sent, &mut gso_buf) {
+        match send_gso(&tx, dst, &sent) {
             Ok(()) => {}
             // Kernels without UDP_SEGMENT: nothing to check here.
             Err(err) if gso_unsupported(&err) => return,
