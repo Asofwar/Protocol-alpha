@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use alpha_cli::transport::https::HttpsHub;
 use alpha_cli::transport::https_client::HttpsClient;
-use alpha_cli::transport::select::{Supervisor, SupervisorAction, SupervisorInput};
+use alpha_cli::transport::select::{Driven, Supervisor};
 use alpha_core::endpoint::{Action, DataTarget, Endpoint, PeerAddr, PeerId, PreparedSend};
 use alpha_core::Tai64n;
 use nix::sys::socket::{
@@ -936,10 +936,8 @@ fn timer_loop(shared: &Shared) {
 }
 
 /// Runs the client transport [`Supervisor`] (`SPEC.md` §12.8) once every
-/// [`SUPERVISOR_PERIOD`]: reads the peer's handshake state under the
-/// endpoint lock, applies the resulting address moves and handshakes under
-/// the same lock, then turns the HTTPS client on or off and sends the
-/// handshake messages. Logs carry modes and addresses only.
+/// [`SUPERVISOR_PERIOD`]: drives it under the endpoint lock, then turns the
+/// HTTPS client on or off and sends the handshake messages.
 fn transport_supervisor(shared: &Shared, client: &HttpsClient, peer: PeerId, mut sup: Supervisor) {
     let mut gro = GROTable::default();
     let mut was_on_https = None;
@@ -950,53 +948,18 @@ fn transport_supervisor(shared: &Shared, client: &HttpsClient, peer: PeerId, mut
             continue;
         };
         let https_remote = client.remote_addr();
-        let mut toggles = Vec::new();
-        let (actions, peer_addr) = {
+        let driven = {
             let now = shared.now();
             let mut endpoint = shared.endpoint();
-            let Some(status) = endpoint.handshake_status(now, peer) else {
-                continue;
-            };
-            let input = SupervisorInput {
-                now,
-                status,
-                peer_addr: endpoint.peer_addr(peer),
-                https_remote,
-            };
-            let mut out = Vec::new();
-            for action in sup.step(&input) {
-                match action {
-                    SupervisorAction::EnableHttps => {
-                        info!(mode = ?sup.mode(), "enabling HTTPS transport");
-                        toggles.push(true);
-                    }
-                    SupervisorAction::DisableHttps => {
-                        info!("tunnel works over UDP again, closing HTTPS transport");
-                        toggles.push(false);
-                    }
-                    SupervisorAction::UseHttps { remote, handshake } => {
-                        info!(%remote, handshake, "moving tunnel to HTTPS transport");
-                        let addr = PeerAddr::Https(remote);
-                        endpoint.set_peer_addr(peer, addr);
-                        if handshake {
-                            out.extend(
-                                endpoint.start_handshake_via(now, unix_now, peer, addr, &mut OsRng),
-                            );
-                        }
-                    }
-                    SupervisorAction::ProbeUdp(udp) => {
-                        info!(%udp, "probing UDP transport");
-                        out.extend(endpoint.start_handshake_via(
-                            now,
-                            unix_now,
-                            peer,
-                            PeerAddr::Udp(udp),
-                            &mut OsRng,
-                        ));
-                    }
-                }
-            }
-            (out, endpoint.peer_addr(peer))
+            sup.drive(&mut endpoint, peer, now, unix_now, https_remote, &mut OsRng)
+        };
+        let Some(Driven {
+            https_toggles: toggles,
+            actions,
+            peer_addr,
+        }) = driven
+        else {
+            continue;
         };
         for on in toggles {
             client.set_enabled(on);

@@ -161,14 +161,11 @@ pub struct PeerFileConfig {
     pub https_endpoint: Option<HttpsEndpoint>,
     /// Secret WebSocket path overriding the one derived from the server's
     /// public key (`SPEC.md` §12.3); must match the server's `https.path`.
-    /// Only the Linux client reads it.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub https_path: Option<String>,
     /// PEM file of extra trusted root certificates for the HTTPS transport
     /// (client only): an own CA or a test certificate. They are added to the
     /// `webpki-roots` anchors (`SPEC.md` §12.2); certificate and name checks
-    /// stay as they are. Only the Linux client reads it.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    /// stay as they are.
     pub https_ca_file: Option<PathBuf>,
     /// Transport mode `udp | https | auto` (`SPEC.md` §12.8). Defaults to
     /// `auto` when both `endpoint` and `https_endpoint` are set, to `https`
@@ -188,10 +185,8 @@ const MAX_DNS_NAME_LEN: usize = 253;
 pub struct HttpsEndpoint {
     /// DNS name or IP address (IPv6 without brackets): TLS SNI, certificate
     /// name and HTTP `Host`.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub host: String,
     /// TCP port.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub port: u16,
 }
 
