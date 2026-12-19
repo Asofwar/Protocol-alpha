@@ -1,0 +1,5 @@
+# cargo-audit configuration (ROADMAP T-11). Keep in sync with deny.toml.
+[advisories]
+# See the reason in deny.toml: AVX-512 backend of curve25519-dalek is
+# nightly-only, and x25519 x-only multiplication is unaffected.
+ignore = ["RUSTSEC-2026-0620"]

@@ -3,6 +3,7 @@ name = "alpha-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Core protocol logic for Protocol Alpha (handshake, sessions, encryption, obfuscation)"
 
 [dependencies]

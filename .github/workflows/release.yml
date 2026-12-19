@@ -1,0 +1,95 @@
+name: Release
+
+# Builds `alpha` for Linux x86_64 and Windows x86_64 when a `v*` tag is
+# pushed and publishes them as a GitHub release (ROADMAP T-11).
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-22.04 # older glibc, so the binary runs on more distributions
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (version from rust-toolchain.toml)
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Check tag matches workspace version
+        shell: bash
+        run: |
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          if [[ "${GITHUB_REF_NAME}" != "v${version}" ]]; then
+            echo "tag ${GITHUB_REF_NAME} does not match workspace version ${version}" >&2
+            exit 1
+          fi
+      - name: Refuse RUSTFLAGS
+        # RUSTFLAGS would silently replace .cargo/config.toml, which selects
+        # the faster Poly1305 backend (docs/benchmarks.md).
+        shell: bash
+        run: |
+          if [[ -n "${RUSTFLAGS:-}" || -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
+            echo "RUSTFLAGS must be unset for release builds" >&2
+            exit 1
+          fi
+      - name: Test
+        run: cargo test --workspace --locked --release
+      - name: Build
+        run: cargo build --release --locked --bin alpha --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          name="alpha-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "dist/$name/docs"
+          cp README.md SPEC.md "dist/$name/"
+          cp docs/*.md "dist/$name/docs/"
+          if [[ "${{ matrix.archive }}" == "zip" ]]; then
+            cp "target/${{ matrix.target }}/release/alpha.exe" "dist/$name/"
+            (cd dist && 7z a -tzip "$name.zip" "$name" >/dev/null)
+          else
+            cp "target/${{ matrix.target }}/release/alpha" "dist/$name/"
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: alpha-${{ matrix.target }}
+          path: dist/*.${{ matrix.archive }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Protocol Alpha $GITHUB_REF_NAME" \
+            --notes "Сборки Linux x86_64 и Windows x86_64. Для Windows нужен wintun.dll, см. docs/windows.md. Контрольные суммы в SHA256SUMS." \
+            --verify-tag
