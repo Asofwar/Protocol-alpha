@@ -8,9 +8,9 @@
 //! `inbound` channel together with the client's TCP address, and the caller
 //! answers through [`HttpsHub::send`].
 
-// The public API is used from the T-13.2 integration (config and data plane),
-// which lands separately; until then only the tests call it.
-#![allow(dead_code)]
+// Only the Linux data plane runs the HTTPS server so far (`SPEC.md` §12);
+// on other targets the module is compiled for `check-config` and tests.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -267,6 +267,7 @@ impl HttpsHub {
     }
 
     /// Number of live WebSocket connections.
+    #[cfg(test)]
     pub fn connection_count(&self) -> usize {
         self.lock().len()
     }
@@ -419,24 +420,57 @@ async fn handle_request(
     shared: Arc<Shared>,
     permit: Arc<OwnedSemaphorePermit>,
 ) -> Response<Full<Bytes>> {
-    let path = req.uri().path();
-    // SPEC §12.3: constant-time comparison; the query string is not part of
-    // `path()`. A length mismatch may short-circuit, the length is public.
-    let on_secret_path = bool::from(path.as_bytes().ct_eq(shared.ws_path.as_bytes()));
-    if on_secret_path {
-        if let Some(accept) = websocket_accept_key(req.method(), req.headers()) {
-            let on_upgrade = hyper::upgrade::on(&mut req);
-            let ws_shared = Arc::clone(&shared);
-            tokio::spawn(async move {
-                match on_upgrade.await {
-                    Ok(upgraded) => run_websocket(upgraded, remote, ws_shared, permit).await,
-                    Err(e) => tracing::debug!(error = %e, "https upgrade failed"),
-                }
-            });
-            return switching_protocols(&accept);
-        }
+    let route = classify_request(
+        req.method(),
+        req.uri().path(),
+        req.headers(),
+        &shared.ws_path,
+    );
+    if let RequestRoute::WebSocket { accept } = route {
+        let on_upgrade = hyper::upgrade::on(&mut req);
+        let ws_shared = Arc::clone(&shared);
+        tokio::spawn(async move {
+            match on_upgrade.await {
+                Ok(upgraded) => run_websocket(upgraded, remote, ws_shared, permit).await,
+                Err(e) => tracing::debug!(error = %e, "https upgrade failed"),
+            }
+        });
+        return switching_protocols(&accept);
     }
     decoy_response(req.uri().path(), shared.site_dir.as_deref()).await
+}
+
+/// Where a request goes (`SPEC.md` §12.3, §12.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestRoute {
+    /// A valid WebSocket upgrade on the secret path; `accept` is the
+    /// `Sec-WebSocket-Accept` value.
+    WebSocket {
+        /// `Sec-WebSocket-Accept` header value for the 101 response.
+        accept: String,
+    },
+    /// Everything else: served by the decoy site.
+    Decoy,
+}
+
+/// Decides between the WebSocket and the decoy site for one request. Pure,
+/// so the fuzz target can drive it with arbitrary input (`CLAUDE.md` §7).
+#[must_use]
+pub fn classify_request(
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    ws_path: &str,
+) -> RequestRoute {
+    // SPEC §12.3: constant-time comparison; the query string is not part of
+    // `path()`. A length mismatch may short-circuit, the length is public.
+    let on_secret_path = bool::from(path.as_bytes().ct_eq(ws_path.as_bytes()));
+    if on_secret_path {
+        if let Some(accept) = websocket_accept_key(method, headers) {
+            return RequestRoute::WebSocket { accept };
+        }
+    }
+    RequestRoute::Decoy
 }
 
 /// Checks a request for a valid WebSocket upgrade (RFC 6455 §4.2.1) and
@@ -600,7 +634,8 @@ fn static_response(status: StatusCode, content_type: &str, body: Bytes) -> Respo
 /// not a plain relative path. Percent signs, backslashes, `.`/`..` segments,
 /// empty segments and hidden names are rejected outright, so no encoding or
 /// platform trick can step outside the directory.
-fn site_relative_path(path: &str) -> Option<PathBuf> {
+#[must_use]
+pub fn site_relative_path(path: &str) -> Option<PathBuf> {
     let rest = path.strip_prefix('/')?;
     let rest = if rest.is_empty() || rest.ends_with('/') {
         format!("{rest}index.html")

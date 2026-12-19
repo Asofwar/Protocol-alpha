@@ -12,6 +12,8 @@ libfuzzer-sys = "0.4"
 chacha20poly1305 = "0.10"
 rand_core = "0.6"
 alpha-core = { path = "../crates/alpha-core" }
+alpha-cli = { path = "../crates/alpha-cli" }
+http = "1"
 
 [[bin]]
 name = "decrypt_data_packet"
@@ -57,3 +59,10 @@ bench = false
 
 [workspace]
 members = ["."]
+
+[[bin]]
+name = "https_request_route"
+path = "fuzz_targets/https_request_route.rs"
+test = false
+doc = false
+bench = false

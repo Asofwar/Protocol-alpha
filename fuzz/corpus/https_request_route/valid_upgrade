@@ -1,0 +1,6 @@
+GET
+/MURfGs3qREjqZ6pPuvcofg
+upgrade: websocket
+connection: Upgrade
+sec-websocket-version: 13
+sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==

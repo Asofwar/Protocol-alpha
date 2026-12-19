@@ -89,6 +89,39 @@ pub struct Config {
     /// Authorized peer entries.
     #[serde(default, rename = "peer")]
     pub peers: Vec<PeerFileConfig>,
+    /// Optional HTTPS transport listener (server only, `SPEC.md` §12).
+    pub https: Option<HttpsFileConfig>,
+}
+
+/// `[https]` section: the server side of the HTTPS transport (`SPEC.md` §12).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpsFileConfig {
+    /// TCP address to listen on (defaults to `0.0.0.0:443`).
+    pub listen: Option<SocketAddr>,
+    /// PEM certificate chain for the server's domain.
+    pub cert_file: PathBuf,
+    /// PEM private key of the certificate.
+    pub key_file: PathBuf,
+    /// Directory of the decoy static site; a built-in page is used if unset
+    /// (`SPEC.md` §12.6). Only the Linux server reads it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub site_dir: Option<PathBuf>,
+    /// Secret WebSocket path overriding the one derived from the server key
+    /// (`SPEC.md` §12.3). Must start with `/`.
+    pub path: Option<String>,
+}
+
+impl HttpsFileConfig {
+    /// Default HTTPS listen address (`SPEC.md` §12.2).
+    pub const DEFAULT_LISTEN: SocketAddr =
+        SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 443);
+
+    /// Returns the effective listen address.
+    #[must_use]
+    pub fn effective_listen(&self) -> SocketAddr {
+        self.listen.unwrap_or(Self::DEFAULT_LISTEN)
+    }
 }
 
 /// `[interface]` section of the configuration file.
@@ -174,6 +207,37 @@ pub fn parse_and_validate_config(toml_str: &str) -> Result<Config, ConfigError> 
         )));
     }
 
+    if let Some(https) = &config.https {
+        if config.interface.listen_port.is_none() {
+            return Err(ConfigError::Validation(
+                "[https] is a server setting and needs interface.listen_port".to_owned(),
+            ));
+        }
+        if https.effective_listen().port() == 0 {
+            return Err(ConfigError::Validation(
+                "https.listen port must be greater than 0".to_owned(),
+            ));
+        }
+        if https.cert_file.as_os_str().is_empty() || https.key_file.as_os_str().is_empty() {
+            return Err(ConfigError::Validation(
+                "https.cert_file and https.key_file must not be empty".to_owned(),
+            ));
+        }
+        if let Some(path) = &https.path {
+            let valid = path.len() > 1
+                && path.starts_with('/')
+                && path
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/-_.~".contains(&b));
+            if !valid {
+                return Err(ConfigError::Validation(
+                    "https.path must start with '/' and use only letters, digits and -_.~/"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+
     let mut seen_keys: HashSet<[u8; X25519_KEY_LEN]> = HashSet::new();
     for (idx, peer) in config.peers.iter().enumerate() {
         let pub_bytes = parse_public_key_b64(&peer.public_key)
@@ -221,6 +285,10 @@ pub fn load_and_check_config(path: &Path) -> Result<Config, ConfigError> {
             let _ = read_psk_file(psk_path)?;
         }
     }
+    if let Some(https) = &config.https {
+        alpha_cli::transport::https::server_tls_config(&https.cert_file, &https.key_file)
+            .map_err(|e| ConfigError::Validation(format!("https: {e}")))?;
+    }
 
     Ok(config)
 }
@@ -228,6 +296,38 @@ pub fn load_and_check_config(path: &Path) -> Result<Config, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn https_config(extra_interface: &str, https: &str) -> Result<Config, ConfigError> {
+        parse_and_validate_config(&format!(
+            "[interface]\nprivate_key_file = \"/k\"\naddress = [\"10.0.0.1/24\"]\n{extra_interface}\n[https]\n{https}\n"
+        ))
+    }
+
+    #[test]
+    fn https_section_parses_with_defaults() {
+        let cfg = https_config(
+            "listen_port = 51820",
+            "cert_file = \"/c.pem\"\nkey_file = \"/k.pem\"",
+        )
+        .unwrap();
+        let https = cfg.https.unwrap();
+        assert_eq!(https.effective_listen(), "0.0.0.0:443".parse().unwrap());
+        assert!(https.site_dir.is_none() && https.path.is_none());
+    }
+
+    #[test]
+    fn negative_https_section_rejects_bad_values() {
+        let files = "cert_file = \"/c.pem\"\nkey_file = \"/k.pem\"";
+        // Client configs have no listen_port: [https] is server-only.
+        assert!(https_config("", files).is_err());
+        let server = "listen_port = 51820";
+        assert!(https_config(server, &format!("{files}\nlisten = \"0.0.0.0:0\"")).is_err());
+        assert!(https_config(server, &format!("{files}\npath = \"nope\"")).is_err());
+        assert!(https_config(server, &format!("{files}\npath = \"/\"")).is_err());
+        assert!(https_config(server, &format!("{files}\npath = \"/a?b\"")).is_err());
+        assert!(https_config(server, &format!("{files}\nunknown = 1")).is_err());
+        assert!(https_config(server, &format!("{files}\npath = \"/x-Y_1\"")).is_ok());
+    }
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
 
