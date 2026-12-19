@@ -1,9 +1,11 @@
-//! `alpha` command-line tool for Protocol Alpha (`ROADMAP.md` T-06).
+//! `alpha` command-line tool for Protocol Alpha (`ROADMAP.md` T-06, T-07).
 
 #![forbid(unsafe_code)]
 
 mod config;
 mod keys;
+mod platform;
+mod routing;
 
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -14,6 +16,7 @@ use zeroize::Zeroizing;
 
 use config::load_and_check_config;
 use keys::{derive_public_key_b64, generate_private_key_b64, generate_psk_b64, write_secret_file};
+use platform::DEFAULT_INTERFACE_NAME;
 
 /// Protocol Alpha CLI.
 #[derive(Debug, Parser)]
@@ -43,6 +46,20 @@ enum Command {
     CheckConfig {
         /// Path to the TOML configuration file.
         file: PathBuf,
+    },
+    /// Bring up a TUN interface and run the Protocol Alpha tunnel.
+    Up {
+        /// Path to the TOML configuration file.
+        file: PathBuf,
+        /// TUN interface name (defaults to `alpha0`).
+        #[arg(short, long, default_value = DEFAULT_INTERFACE_NAME)]
+        interface: String,
+    },
+    /// Stop a running `alpha up` tunnel instance.
+    Down {
+        /// TUN interface name (defaults to `alpha0`).
+        #[arg(short, long, default_value = DEFAULT_INTERFACE_NAME)]
+        interface: String,
     },
 }
 
@@ -89,6 +106,13 @@ fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
                 cfg.interface.effective_mtu(),
                 cfg.interface.effective_padding()
             );
+        }
+        Command::Up { file, interface } => {
+            let cfg = load_and_check_config(&file)?;
+            platform::up(cfg, &interface)?;
+        }
+        Command::Down { interface } => {
+            platform::down(&interface)?;
         }
     }
     Ok(())
