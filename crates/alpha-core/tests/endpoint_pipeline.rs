@@ -1,0 +1,307 @@
+//! Tests for the split data path of [`Endpoint`]: `prepare_send` and
+//! `SendCipher::seal` on the sender, `data_target`, `RecvCipher::open` and
+//! `commit_data` on the receiver.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use alpha_core::endpoint::{Action, Endpoint, EndpointConfig, EndpointRole, PeerConfig, PeerId};
+use alpha_core::handshake::{StaticKeyPair, Tai64n};
+use alpha_core::PresharedKey;
+use rand_core::{CryptoRng, RngCore};
+
+/// Deterministic test-only PRNG (SplitMix64). Never used in production.
+struct TestRng(u64);
+
+impl TestRng {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+}
+
+impl RngCore for TestRng {
+    fn next_u32(&mut self) -> u32 {
+        self.next_u64() as u32
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for chunk in dest.chunks_mut(8) {
+            let bytes = self.next_u64().to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+impl CryptoRng for TestRng {}
+
+fn unix_at(now: Duration) -> Tai64n {
+    Tai64n::from_unix(1_700_000_000 + now.as_secs(), now.subsec_nanos()).expect("valid ts")
+}
+
+fn make_pair(
+    client_addr: SocketAddr,
+    server_addr: SocketAddr,
+    psk: Option<[u8; 32]>,
+) -> (Endpoint, Endpoint, TestRng) {
+    let mut rng = TestRng::new(0xDEAD_BEEF_CAFE_BABE);
+    let client_static = StaticKeyPair::generate(&mut rng);
+    let server_static = StaticKeyPair::generate(&mut rng);
+    let client_pub = client_static.public_bytes();
+    let server_pub = server_static.public_bytes();
+
+    let client = Endpoint::new(
+        EndpointConfig::new(EndpointRole::Initiator, client_static),
+        vec![PeerConfig {
+            public_key: server_pub,
+            psk: psk.map(PresharedKey::from_bytes),
+            endpoint: Some(server_addr),
+            keepalive_secs: None,
+        }],
+    );
+    let server = Endpoint::new(
+        EndpointConfig::new(EndpointRole::Responder, server_static),
+        vec![PeerConfig {
+            public_key: client_pub,
+            psk: psk.map(PresharedKey::from_bytes),
+            endpoint: None,
+            keepalive_secs: None,
+        }],
+    );
+    let _ = client_addr;
+    (client, server, rng)
+}
+
+/// Receives one datagram the way a pipelined data path does: data packets are
+/// opened outside the endpoint and committed afterwards, everything else goes
+/// to `handle_datagram`. Returns outgoing actions and delivered IP packets.
+fn receive(
+    dst: &mut Endpoint,
+    from: SocketAddr,
+    bytes: &[u8],
+    now: Duration,
+    rng: &mut TestRng,
+) -> (Vec<Action>, Vec<(PeerId, Vec<u8>)>) {
+    if let Some(target) = dst.data_target(now, from, bytes) {
+        let mut plain = Vec::new();
+        let Ok(counter) = target.cipher.open(bytes, &mut plain) else {
+            return (Vec::new(), Vec::new());
+        };
+        if !dst.commit_data(now, &target, counter, from) || plain.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        return (Vec::new(), vec![(target.peer_id, plain)]);
+    }
+    let mut outgoing = Vec::new();
+    let mut delivered = Vec::new();
+    for action in dst.handle_datagram(now, unix_at(now), from, bytes, rng) {
+        match action {
+            Action::DeliverIpPacket { peer_id, bytes } => delivered.push((peer_id, bytes)),
+            Action::SendDatagram { .. } => outgoing.push(action),
+            Action::ScheduleTick { .. } => {}
+        }
+    }
+    (outgoing, delivered)
+}
+
+fn datagrams(actions: Vec<Action>) -> Vec<Vec<u8>> {
+    actions
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::SendDatagram { bytes, .. } => Some(bytes),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Seals a prepared batch, in reverse order when `reverse` is set.
+fn seal_batch(
+    client: &mut Endpoint,
+    packets: &[&[u8]],
+    now: Duration,
+    rng: &mut TestRng,
+    reverse: bool,
+) -> Vec<Vec<u8>> {
+    let prepared = client
+        .prepare_send(now, unix_at(now), PeerId(0), packets, rng)
+        .unwrap_or_else(|_| panic!("fast path expected"));
+    assert_eq!(prepared.slots.len(), packets.len());
+    let mut jobs: Vec<_> = prepared.slots.into_iter().zip(packets.iter()).collect();
+    if reverse {
+        jobs.reverse();
+    }
+    jobs.into_iter()
+        .map(|((counter, pad), packet)| {
+            let mut out = Vec::new();
+            prepared
+                .cipher
+                .seal(counter, packet, pad, &mut out)
+                .unwrap();
+            out
+        })
+        .collect()
+}
+
+const C_ADDR: &str = "192.0.2.10:40000";
+const S_ADDR: &str = "203.0.113.1:51820";
+
+/// Runs the handshake through the pipelined receive path. Returns endpoints
+/// with established sessions on both sides; the server's session is confirmed
+/// by the client's queued packets.
+fn establish() -> (Endpoint, Endpoint, TestRng, Duration) {
+    let c_addr: SocketAddr = C_ADDR.parse().unwrap();
+    let s_addr: SocketAddr = S_ADDR.parse().unwrap();
+    let (mut client, mut server, mut rng) = make_pair(c_addr, s_addr, Some([0x42; 32]));
+    let now = Duration::from_secs(1);
+
+    let packets: [&[u8]; 3] = [b"q-one", b"q-two", b"q-three"];
+    let Err(actions) = client.prepare_send(now, unix_at(now), PeerId(0), &packets, &mut rng) else {
+        panic!("no session yet: slow path expected");
+    };
+    let init = datagrams(actions);
+    assert_eq!(init.len(), 1, "exactly one Init for the whole batch");
+
+    let (resp, delivered) = receive(&mut server, c_addr, &init[0], now, &mut rng);
+    assert!(delivered.is_empty());
+    let resp = datagrams(resp);
+    assert_eq!(resp.len(), 1);
+
+    // Responder session is unconfirmed: no fast path yet.
+    assert!(server
+        .prepare_send(now, unix_at(now), PeerId(0), &[], &mut rng)
+        .is_err());
+
+    let (flushed, _) = receive(&mut client, s_addr, &resp[0], now, &mut rng);
+    let flushed = datagrams(flushed);
+    assert_eq!(flushed.len(), 3);
+
+    let mut got = Vec::new();
+    for d in &flushed {
+        let (out, delivered) = receive(&mut server, c_addr, d, now, &mut rng);
+        assert!(out.is_empty());
+        got.extend(delivered);
+    }
+    assert_eq!(
+        got,
+        packets
+            .iter()
+            .map(|p| (PeerId(0), p.to_vec()))
+            .collect::<Vec<_>>()
+    );
+    (client, server, rng, now)
+}
+
+#[test]
+fn handshake_and_flush_through_pipeline_promotes_unconfirmed_session() {
+    let (_client, mut server, mut rng, now) = establish();
+    // First committed packet promoted the responder session to current.
+    let prepared = server
+        .prepare_send(now, unix_at(now), PeerId(0), &[b"reply"], &mut rng)
+        .unwrap_or_else(|_| panic!("server session must be confirmed"));
+    assert_eq!(prepared.addr, C_ADDR.parse::<SocketAddr>().unwrap());
+}
+
+#[test]
+fn bidirectional_batches_including_reverse_seal_order() {
+    let (mut client, mut server, mut rng, now) = establish();
+    let c_addr: SocketAddr = C_ADDR.parse().unwrap();
+    let s_addr: SocketAddr = S_ADDR.parse().unwrap();
+
+    let packets: [&[u8]; 4] = [b"a", b"bb", b"ccc", b""];
+    let wires = seal_batch(&mut client, &packets, now, &mut rng, true);
+    let mut got: Vec<Vec<u8>> = Vec::new();
+    for w in &wires {
+        let (out, delivered) = receive(&mut server, c_addr, w, now, &mut rng);
+        assert!(out.is_empty());
+        got.extend(delivered.into_iter().map(|(_, p)| p));
+    }
+    // Reverse order on the wire; the empty packet is a keepalive.
+    assert_eq!(got, vec![b"ccc".to_vec(), b"bb".to_vec(), b"a".to_vec()]);
+
+    let wires = seal_batch(&mut server, &[b"down"], now, &mut rng, false);
+    let (_, delivered) = receive(&mut client, s_addr, &wires[0], now, &mut rng);
+    assert_eq!(delivered, vec![(PeerId(0), b"down".to_vec())]);
+}
+
+#[test]
+fn duplicate_in_one_batch_delivered_once() {
+    let (mut client, mut server, mut rng, now) = establish();
+    let c_addr: SocketAddr = C_ADDR.parse().unwrap();
+    let wires = seal_batch(&mut client, &[b"once"], now, &mut rng, false);
+
+    // Both copies open (open is stateless) before either is committed.
+    let t1 = server.data_target(now, c_addr, &wires[0]).unwrap();
+    let t2 = server.data_target(now, c_addr, &wires[0]).unwrap();
+    let mut p1 = Vec::new();
+    let mut p2 = Vec::new();
+    let c1 = t1.cipher.open(&wires[0], &mut p1).unwrap();
+    let c2 = t2.cipher.open(&wires[0], &mut p2).unwrap();
+    assert!(server.commit_data(now, &t1, c1, c_addr));
+    assert!(!server.commit_data(now, &t2, c2, c_addr));
+}
+
+#[test]
+fn garbage_and_probes_produce_nothing() {
+    let (mut client, mut server, mut rng, now) = establish();
+    let c_addr: SocketAddr = C_ADDR.parse().unwrap();
+    let stranger: SocketAddr = "198.51.100.7:9999".parse().unwrap();
+
+    let mut probes: Vec<Vec<u8>> = vec![Vec::new(), vec![0u8; 1], vec![0xFF; 40]];
+    for len in [16usize, 64, 148, 600, 1200] {
+        let mut b = vec![0u8; len];
+        rng.fill_bytes(&mut b);
+        probes.push(b);
+    }
+    // A valid data packet with a flipped tag bit.
+    let mut corrupted = seal_batch(&mut client, &[b"x"], now, &mut rng, false).remove(0);
+    let last = corrupted.len() - 1;
+    corrupted[last] ^= 0x80;
+    probes.push(corrupted);
+
+    for probe in &probes {
+        for from in [c_addr, stranger] {
+            let (out, delivered) = receive(&mut server, from, probe, now, &mut rng);
+            assert!(out.is_empty());
+            assert!(delivered.is_empty());
+        }
+    }
+    // A corrupted packet must not move the peer address.
+    let prepared = server
+        .prepare_send(now, unix_at(now), PeerId(0), &[], &mut rng)
+        .unwrap_or_else(|_| panic!("session still current"));
+    assert_eq!(prepared.addr, c_addr);
+}
+
+#[test]
+fn roaming_commit_updates_peer_address() {
+    let (mut client, mut server, mut rng, now) = establish();
+    let new_addr: SocketAddr = "192.0.2.99:41000".parse().unwrap();
+    let wires = seal_batch(&mut client, &[b"moved"], now, &mut rng, false);
+    let (_, delivered) = receive(&mut server, new_addr, &wires[0], now, &mut rng);
+    assert_eq!(delivered, vec![(PeerId(0), b"moved".to_vec())]);
+    assert_eq!(server.peer_addr(PeerId(0)), Some(new_addr));
+}
+
+#[test]
+fn timer_deadline_matches_schedule_tick() {
+    let (mut client, _server, mut rng, now) = establish();
+    let actions = client.send_ip_packet(now, unix_at(now), PeerId(0), b"t", &mut rng);
+    let scheduled = actions.iter().find_map(|a| match a {
+        Action::ScheduleTick { at } => Some(*at),
+        _ => None,
+    });
+    assert_eq!(scheduled, client.timer_deadline(now));
+    assert!(client.timer_deadline(now).is_some_and(|at| at >= now));
+}

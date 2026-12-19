@@ -17,8 +17,13 @@ pub mod obfs;
 pub mod padding;
 pub mod replay;
 
-pub use data::{parse_header, Session, DATA_HEADER_LEN};
-pub use endpoint::{Action, Endpoint, EndpointConfig, EndpointRole, PeerConfig, PeerId};
+pub use data::{
+    parse_header, RecvCipher, ReservedCounter, SendCipher, SendReservation, Session,
+    DATA_HEADER_LEN,
+};
+pub use endpoint::{
+    Action, DataTarget, Endpoint, EndpointConfig, EndpointRole, PeerConfig, PeerId, PreparedSend,
+};
 pub use error::AlphaError;
 pub use handshake::{
     respond, HandshakeResult, Initiator, PeerHandshakeState, StaticKeyPair, Tai64n,
