@@ -11,7 +11,7 @@ use hkdf::Hkdf;
 use hmac::SimpleHmac;
 use zeroize::Zeroize;
 
-use crate::constants::{KEY_LEN, OBFS_INFO};
+use crate::constants::{KEY_LEN, OBFS_INFO, WS_PATH_INFO, WS_PATH_SECRET_LEN};
 use crate::ObfsKey;
 
 type HkdfBlake2s = Hkdf<Blake2s256, SimpleHmac<Blake2s256>>;
@@ -125,10 +125,42 @@ pub fn derive_obfs_key(server_static_pub: &[u8; KEY_LEN]) -> ObfsKey {
     key
 }
 
+/// Derives the secret part of the HTTPS transport's WebSocket path from the
+/// server static public key (`SPEC.md` §12.3):
+/// `HKDF-BLAKE2s(salt = WS_PATH_INFO, ikm = S_r.pub, info = "", L = 16)`.
+///
+/// The path is `"/"` followed by these bytes in base64url without padding.
+/// It is not key material: like the server public key it only hides the
+/// endpoint from probes, so it is returned as a plain array.
+#[must_use]
+pub fn derive_ws_path_secret(server_static_pub: &[u8; KEY_LEN]) -> [u8; WS_PATH_SECRET_LEN] {
+    let hk = HkdfBlake2s::new(Some(WS_PATH_INFO), server_static_pub);
+    let mut okm = [0u8; WS_PATH_SECRET_LEN];
+    // 16 bytes is far below HKDF's 255 * 32 byte limit, so expand cannot fail.
+    let _ = hk.expand(&[], &mut okm);
+    okm
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::constants::PROTOCOL_INFO;
+
+    /// Fixed vector, cross-checked with Python's `hmac` + `hashlib.blake2s`
+    /// HKDF; base64url form `/MURfGs3qREjqZ6pPuvcofg`.
+    #[test]
+    fn ws_path_secret_matches_fixed_vector() {
+        let mut server_pub = [0u8; KEY_LEN];
+        for (i, b) in server_pub.iter_mut().enumerate() {
+            *b = u8::try_from(i + 1).unwrap();
+        }
+        let expected: [u8; WS_PATH_SECRET_LEN] = [
+            0x31, 0x44, 0x5f, 0x1a, 0xcd, 0xea, 0x44, 0x48, 0xea, 0x67, 0xaa, 0x4f, 0xba, 0xf7,
+            0x28, 0x7e,
+        ];
+        assert_eq!(derive_ws_path_secret(&server_pub), expected);
+        assert_ne!(derive_ws_path_secret(&[0u8; KEY_LEN]), expected);
+    }
 
     #[test]
     fn blake2s_empty_matches_rfc7693_vector() {
