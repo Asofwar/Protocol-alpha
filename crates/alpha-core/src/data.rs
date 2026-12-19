@@ -29,8 +29,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use chacha20poly1305::aead::{AeadInPlace, KeyInit};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
+use ring::aead::{Aad, LessSafeKey, Nonce, Tag, UnboundKey, CHACHA20_POLY1305};
 use zeroize::Zeroize;
 
 use crate::constants::{
@@ -98,7 +97,7 @@ impl ReservedCounter {
 pub struct SendCipher {
     session_id: u64,
     remote_index: u32,
-    aead: ChaCha20Poly1305,
+    aead: LessSafeKey,
     hp: SessionKey,
 }
 
@@ -178,14 +177,17 @@ impl SendCipher {
         let body = out
             .get_mut(DATA_HEADER_LEN..)
             .ok_or(AlphaError::PacketTooShort)?;
-        let tag = match self.aead.encrypt_in_place_detached(&nonce, &header, body) {
+        let tag = match self
+            .aead
+            .seal_in_place_separate_tag(nonce, Aad::from(&header), body)
+        {
             Ok(tag) => tag,
             Err(_) => {
                 out.zeroize();
                 return Err(AlphaError::AuthenticationFailed);
             }
         };
-        out.extend_from_slice(tag.as_slice());
+        out.extend_from_slice(tag.as_ref());
         Ok(())
     }
 }
@@ -198,7 +200,7 @@ impl SendCipher {
 /// keys are wiped on drop.
 pub struct RecvCipher {
     local_index: u32,
-    aead: ChaCha20Poly1305,
+    aead: LessSafeKey,
     hp: SessionKey,
 }
 
@@ -272,8 +274,9 @@ impl RecvCipher {
         out.clear();
         out.extend_from_slice(ciphertext);
         let nonce = counter_to_nonce(counter);
+        let tag = Tag::try_from(&tag[..]).map_err(|_| AlphaError::AuthenticationFailed)?;
         self.aead
-            .decrypt_in_place_detached(&nonce, &header, out, Tag::from_slice(tag))
+            .open_in_place_separate_tag(nonce, Aad::from(&header), tag, out, 0..)
             .map_err(|_| AlphaError::AuthenticationFailed)?;
 
         let payload_len = parse_inner_frame(out)?.len();
@@ -327,12 +330,12 @@ impl Session {
             send: Arc::new(SendCipher {
                 session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
                 remote_index,
-                aead: ChaCha20Poly1305::new(send_key.as_bytes().into()),
+                aead: ring_key(&send_key),
                 hp: send_hp,
             }),
             recv: Arc::new(RecvCipher {
                 local_index,
-                aead: ChaCha20Poly1305::new(recv_key.as_bytes().into()),
+                aead: ring_key(&recv_key),
                 hp: recv_hp,
             }),
             send_counter: 0,
@@ -531,12 +534,64 @@ fn parse_inner_frame(plaintext: &[u8]) -> Result<&[u8], AlphaError> {
 fn counter_to_nonce(counter: u64) -> Nonce {
     let mut nonce = [0u8; 12];
     nonce[4..12].copy_from_slice(&counter.to_le_bytes());
-    *Nonce::from_slice(&nonce)
+    Nonce::assume_unique_for_key(nonce)
+}
+
+/// Builds the ChaCha20-Poly1305 key for data packets (`SPEC.md` §3: `ring`
+/// for the data path). `ring` keeps its own copy of the key and does not
+/// wipe it on drop; the owner accepted this for speed (ROADMAP T-12.3).
+fn ring_key(key: &SessionKey) -> LessSafeKey {
+    // `UnboundKey::new` fails only on a wrong key length, and a
+    // `SessionKey` is always `KEY_LEN` (32) bytes; no network input here.
+    LessSafeKey::new(
+        UnboundKey::new(&CHACHA20_POLY1305, key.as_bytes()).expect("session keys are 32 bytes"),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ring` and RustCrypto's `chacha20poly1305` must produce the same
+    /// bytes (RFC 8439), so switching the data path keeps wire compatibility.
+    #[test]
+    fn ring_matches_rustcrypto_chacha20poly1305() {
+        use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+
+        let key = SessionKey::from_bytes([0x5au8; 32]);
+        let ring = ring_key(&key);
+        let rc = chacha20poly1305::ChaCha20Poly1305::new(key.as_bytes().into());
+        let aad = [0xa5u8; 12];
+        for len in (0..=1600).step_by(7).chain([4096, 9000]) {
+            let plain: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+            let counter = len as u64 * 0x0102_0304_0506;
+
+            let mut a = plain.clone();
+            let tag_a = ring
+                .seal_in_place_separate_tag(counter_to_nonce(counter), Aad::from(&aad), &mut a)
+                .unwrap();
+            let mut b = plain.clone();
+            let mut nonce = [0u8; 12];
+            nonce[4..].copy_from_slice(&counter.to_le_bytes());
+            let tag_b = rc
+                .encrypt_in_place_detached((&nonce).into(), &aad, &mut b)
+                .unwrap();
+            assert_eq!(a, b, "ciphertext differs at len {len}");
+            assert_eq!(tag_a.as_ref(), tag_b.as_slice(), "tag differs at len {len}");
+
+            let tag = Tag::try_from(tag_a.as_ref()).unwrap();
+            let opened = ring
+                .open_in_place_separate_tag(
+                    counter_to_nonce(counter),
+                    Aad::from(&aad),
+                    tag,
+                    &mut a,
+                    0..,
+                )
+                .unwrap();
+            assert_eq!(opened, &plain[..]);
+        }
+    }
     use crate::constants::KEY_LEN;
 
     fn make_pair() -> (Session, Session) {
@@ -787,13 +842,13 @@ mod tests {
         let cipher = &initiator.send.aead;
         let nonce = counter_to_nonce(counter);
         let tag = cipher
-            .encrypt_in_place_detached(&nonce, &header, &mut bad_plain)
+            .seal_in_place_separate_tag(nonce, Aad::from(&header), &mut bad_plain)
             .unwrap();
 
         let mut bad_wire = Vec::new();
         bad_wire.extend_from_slice(&header);
         bad_wire.extend_from_slice(&bad_plain);
-        bad_wire.extend_from_slice(tag.as_slice());
+        bad_wire.extend_from_slice(tag.as_ref());
         mask_header(&initiator.send.hp, &mut bad_wire).unwrap();
 
         let mut out = Vec::new();
