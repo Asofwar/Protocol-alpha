@@ -30,6 +30,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use alpha_cli::transport::https::HttpsHub;
 use alpha_core::endpoint::{Action, DataTarget, Endpoint, PeerAddr, PeerId, PreparedSend};
 use alpha_core::Tai64n;
 use nix::sys::socket::{
@@ -59,13 +60,17 @@ const UDP_BATCH: usize = 128;
 const UDP_READ_BUF: usize = 65_536;
 
 /// Datagrams sealed for one destination, in order.
-type Sealed = Vec<(SocketAddr, Vec<u8>)>;
+type Sealed = Vec<(PeerAddr, Vec<u8>)>;
+
+/// Messages received on the HTTPS transport: client TCP address and bytes.
+pub(crate) type HttpsInbound = Receiver<(SocketAddr, Vec<u8>)>;
 
 /// State shared by the pipeline threads of one tunnel.
 pub(crate) struct Shared {
     endpoint: Mutex<Endpoint>,
     start: Instant,
     udp: UdpSocket,
+    https: Option<Arc<HttpsHub>>,
     dev: SyncDevice,
     routing: RoutingTable,
     mtu: u16,
@@ -230,10 +235,12 @@ impl Timer {
 }
 
 impl Shared {
-    /// Creates the shared state; `udp` must be in blocking mode.
+    /// Creates the shared state; `udp` must be in blocking mode. `https` is
+    /// the HTTPS transport listener, if configured (`SPEC.md` §12).
     pub(crate) fn new(
         endpoint: Endpoint,
         udp: UdpSocket,
+        https: Option<Arc<HttpsHub>>,
         dev: SyncDevice,
         routing: RoutingTable,
         mtu: u16,
@@ -248,6 +255,7 @@ impl Shared {
             endpoint: Mutex::new(endpoint),
             start: Instant::now(),
             udp,
+            https,
             dev,
             routing,
             mtu,
@@ -280,14 +288,7 @@ impl Shared {
         let mut tun_out = TunQueue::default();
         for action in actions {
             match action {
-                Action::SendDatagram { addr, bytes } => {
-                    let Some(dst) = udp_destination(addr) else {
-                        continue;
-                    };
-                    if let Err(err) = self.udp.send_to(&bytes, dst) {
-                        warn!(addr = %dst, %err, "failed to send UDP datagram");
-                    }
-                }
+                Action::SendDatagram { addr, bytes } => self.send_one(addr, &bytes),
                 Action::DeliverIpPacket { peer_id, bytes } => {
                     self.queue_tun(peer_id, &bytes, &mut tun_out);
                 }
@@ -317,20 +318,46 @@ impl Shared {
         out.recycle();
     }
 
-    /// Sends datagrams in order, using one UDP GSO `sendmsg` for each run
-    /// of equal-size datagrams to one address.
-    fn send_udp(&self, queued: &[(SocketAddr, Vec<u8>)]) {
+    /// Sends one protocol message on the transport of `addr`: a UDP
+    /// datagram, or a WebSocket message queued on the HTTPS connection
+    /// (`SPEC.md` §12.5). A message that cannot be sent is dropped like a
+    /// lost datagram.
+    fn send_one(&self, addr: PeerAddr, bytes: &[u8]) {
+        match addr {
+            PeerAddr::Udp(dst) => {
+                if let Err(err) = self.udp.send_to(bytes, dst) {
+                    warn!(%addr, %err, "failed to send UDP datagram");
+                }
+            }
+            PeerAddr::Https(dst) => {
+                let sent = self.https.as_ref().is_some_and(|hub| hub.send(dst, bytes));
+                if !sent {
+                    debug!(%addr, "HTTPS connection gone or queue full, dropping message");
+                }
+            }
+        }
+    }
+
+    /// Sends messages in order. Runs of equal-size UDP datagrams to one
+    /// address go out with one UDP GSO `sendmsg`; HTTPS messages go one by
+    /// one to their connection's queue.
+    fn send_batch(&self, queued: &[(PeerAddr, Vec<u8>)]) {
         let mut rest = queued;
         while let Some(((addr, first), _)) = rest.split_first() {
+            let PeerAddr::Udp(dst) = *addr else {
+                self.send_one(*addr, first);
+                rest = rest.get(1..).unwrap_or_default();
+                continue;
+            };
             let run = if self.udp_gso.load(Ordering::Relaxed) {
-                gso_run_len(rest, *addr, first.len())
+                gso_run_len(rest, dst, first.len())
             } else {
                 1
             };
             let (now, later) = rest.split_at(run);
             rest = later;
             if run > 1 {
-                match send_gso(&self.udp, *addr, now) {
+                match send_gso(&self.udp, dst, now) {
                     Ok(()) => continue,
                     Err(err) if gso_unsupported(&err) => {
                         warn!(%err, "UDP GSO unsupported, disabling GSO");
@@ -340,9 +367,7 @@ impl Shared {
                 }
             }
             for (addr, bytes) in now {
-                if let Err(err) = self.udp.send_to(bytes, *addr) {
-                    warn!(%addr, %err, "failed to send UDP datagram");
-                }
+                self.send_one(*addr, bytes);
             }
         }
     }
@@ -406,20 +431,6 @@ enum TxItem {
     Actions(Vec<Action>),
 }
 
-/// Returns the UDP socket address to send to, or `None` (and logs) for an
-/// address on another transport. Only UDP exists in the CLI so far; a
-/// datagram for an HTTPS address is dropped like a lost UDP packet
-/// (`SPEC.md` §12.5).
-fn udp_destination(addr: PeerAddr) -> Option<SocketAddr> {
-    match addr {
-        PeerAddr::Udp(dst) => Some(dst),
-        PeerAddr::Https(_) => {
-            debug!(%addr, "no HTTPS transport, dropping datagram");
-            None
-        }
-    }
-}
-
 /// One datagram of a UDP -> TUN batch.
 struct RxItem {
     src: PeerAddr,
@@ -434,7 +445,10 @@ struct RxItem {
 /// The returned channel yields the name of any pipeline thread that ended
 /// (crypto workers included); the caller must then shut the tunnel down,
 /// because packets no longer flow.
-pub(crate) fn spawn(shared: Arc<Shared>) -> std::io::Result<Receiver<&'static str>> {
+pub(crate) fn spawn(
+    shared: Arc<Shared>,
+    https_inbound: Option<HttpsInbound>,
+) -> std::io::Result<Receiver<&'static str>> {
     let stopped_rx = shared
         .stopped_rx
         .lock()
@@ -453,6 +467,13 @@ pub(crate) fn spawn(shared: Arc<Shared>) -> std::io::Result<Receiver<&'static st
     spawn_watched("alpha-tun-rd", &stopped, move || tun_reader(&s, &tx_fifo))?;
     let s = Arc::clone(&shared);
     spawn_watched("alpha-udp-tx", &stopped, move || udp_sender(&s, &tx_order))?;
+    if let Some(inbound) = https_inbound {
+        let s = Arc::clone(&shared);
+        let fifo = rx_fifo.clone();
+        spawn_watched("alpha-https-rd", &stopped, move || {
+            https_reader(&s, &inbound, &fifo);
+        })?;
+    }
     let s = Arc::clone(&shared);
     spawn_watched("alpha-udp-rd", &stopped, move || udp_reader(&s, &rx_fifo))?;
     let s = Arc::clone(&shared);
@@ -522,13 +543,8 @@ fn tun_reader(shared: &Shared, fifo: &SyncSender<TxItem>) {
             };
             match planned {
                 Ok(prepared) => {
-                    // A peer on another transport gets nothing sealed; its
-                    // reserved counters are skipped, never reused (`SPEC.md` §5).
-                    let Some(dst) = udp_destination(prepared.addr) else {
-                        continue;
-                    };
                     let item =
-                        TxItem::Sealed(seal_on_pool(&shared.pool, &mut spare, dst, prepared, &run));
+                        TxItem::Sealed(seal_on_pool(&shared.pool, &mut spare, prepared, &run));
                     if fifo.send(item).is_err() {
                         return;
                     }
@@ -543,17 +559,19 @@ fn tun_reader(shared: &Shared, fifo: &SyncSender<TxItem>) {
     }
 }
 
-/// Copies a planned batch and seals it on the crypto pool; the datagrams go
-/// to `addr`, the UDP address of `prepared.addr`.
+/// Copies a planned batch and seals it on the crypto pool.
 fn seal_on_pool(
     pool: &CryptoPool,
     bufs: &mut LocalBufs,
-    addr: SocketAddr,
     prepared: PreparedSend,
     packets: &[&[u8]],
 ) -> Receiver<Sealed> {
     let (done, result) = mpsc::sync_channel(1);
-    let PreparedSend { cipher, slots, .. } = prepared;
+    let PreparedSend {
+        addr,
+        cipher,
+        slots,
+    } = prepared;
     let jobs: Vec<_> = slots
         .into_iter()
         .zip(packets.iter().map(|p| {
@@ -613,7 +631,7 @@ fn udp_sender(shared: &Shared, order: &Receiver<TxItem>) {
                         Err(_) => break,
                     }
                 }
-                shared.send_udp(&out);
+                shared.send_batch(&out);
                 for (_, datagram) in out.drain(..) {
                     spare.give(datagram);
                 }
@@ -656,42 +674,74 @@ fn udp_reader(shared: &Shared, fifo: &SyncSender<Receiver<Vec<RxItem>>>) {
         if batch.is_empty() {
             continue;
         }
-
-        let items: Vec<RxItem> = {
-            let now = shared.now();
-            let endpoint = shared.endpoint();
-            batch
-                .into_iter()
-                .map(|(src, bytes)| {
-                    let src = PeerAddr::Udp(src);
-                    RxItem {
-                        target: endpoint.data_target(now, src, &bytes),
-                        src,
-                        bytes,
-                        plain: spare.take(),
-                        counter: None,
-                    }
-                })
-                .collect()
-        };
-
-        let (done, result) = mpsc::sync_channel(1);
-        shared.pool.run(move |_| {
-            let mut items = items;
-            for item in &mut items {
-                if let Some(target) = &item.target {
-                    item.counter = target
-                        .cipher
-                        .open_with_header(&target.header, &item.bytes, &mut item.plain)
-                        .ok();
-                }
-            }
-            let _ = done.send(items);
-        });
-        if fifo.send(result).is_err() {
+        let batch = batch
+            .into_iter()
+            .map(|(src, bytes)| (PeerAddr::Udp(src), bytes));
+        if !open_on_pool(shared, &mut spare, batch, fifo) {
             return;
         }
     }
+}
+
+/// HTTPS -> TUN, stage 1: the same as [`udp_reader`] for messages that the
+/// HTTPS transport received (`SPEC.md` §12.4: each message is parsed like
+/// a UDP datagram).
+fn https_reader(shared: &Shared, inbound: &HttpsInbound, fifo: &SyncSender<Receiver<Vec<RxItem>>>) {
+    let mut spare = LocalBufs::new(&shared.bufs);
+    while let Ok(first) = inbound.recv() {
+        let mut batch = vec![first];
+        while batch.len() < UDP_BATCH {
+            match inbound.try_recv() {
+                Ok(next) => batch.push(next),
+                Err(_) => break,
+            }
+        }
+        let batch = batch
+            .into_iter()
+            .map(|(src, bytes)| (PeerAddr::Https(src), bytes));
+        if !open_on_pool(shared, &mut spare, batch, fifo) {
+            return;
+        }
+    }
+}
+
+/// Finds the sessions of received messages under the lock and opens them
+/// on the crypto pool; the result joins the in-order FIFO to
+/// [`tun_writer`]. Returns `false` once the FIFO is closed.
+fn open_on_pool(
+    shared: &Shared,
+    spare: &mut LocalBufs,
+    batch: impl Iterator<Item = (PeerAddr, Vec<u8>)>,
+    fifo: &SyncSender<Receiver<Vec<RxItem>>>,
+) -> bool {
+    let items: Vec<RxItem> = {
+        let now = shared.now();
+        let endpoint = shared.endpoint();
+        batch
+            .map(|(src, bytes)| RxItem {
+                target: endpoint.data_target(now, src, &bytes),
+                src,
+                bytes,
+                plain: spare.take(),
+                counter: None,
+            })
+            .collect()
+    };
+
+    let (done, result) = mpsc::sync_channel(1);
+    shared.pool.run(move |_| {
+        let mut items = items;
+        for item in &mut items {
+            if let Some(target) = &item.target {
+                item.counter = target
+                    .cipher
+                    .open_with_header(&target.header, &item.bytes, &mut item.plain)
+                    .ok();
+            }
+        }
+        let _ = done.send(items);
+    });
+    fifo.send(result).is_ok()
 }
 
 /// UDP -> TUN, stage 2: in arrival order, commit authenticated packets
@@ -741,9 +791,7 @@ fn tun_writer(shared: &Shared, order: &Receiver<Receiver<Vec<RxItem>>>) {
                         for action in actions {
                             match action {
                                 Action::SendDatagram { addr, bytes } => {
-                                    if let Some(dst) = udp_destination(addr) {
-                                        udp_out.push((dst, bytes));
-                                    }
+                                    udp_out.push((addr, bytes));
                                 }
                                 Action::DeliverIpPacket { peer_id, bytes } => {
                                     shared.queue_tun(peer_id, &bytes, &mut tun_out);
@@ -774,9 +822,7 @@ fn tun_writer(shared: &Shared, order: &Receiver<Receiver<Vec<RxItem>>>) {
         }
         shared.write_tun(&mut tun_out, &mut gro);
         for (addr, bytes) in udp_out.drain(..) {
-            if let Err(err) = shared.udp.send_to(&bytes, addr) {
-                warn!(%addr, %err, "failed to send UDP datagram");
-            }
+            shared.send_one(addr, &bytes);
         }
     }
 }
@@ -871,7 +917,7 @@ fn split_segments(data: &[u8], segment: Option<usize>, mut each: impl FnMut(&[u8
 pub(crate) fn send_gso(
     udp: &UdpSocket,
     addr: SocketAddr,
-    run: &[(SocketAddr, Vec<u8>)],
+    run: &[(PeerAddr, Vec<u8>)],
 ) -> std::io::Result<()> {
     let Some((_, first)) = run.first() else {
         return Ok(());
@@ -913,14 +959,14 @@ pub(crate) fn gso_unsupported(err: &std::io::Error) -> bool {
 /// last may be shorter, at most [`GSO_MAX_SEGMENTS`] datagrams and
 /// [`GSO_MAX_BYTES`] in total. Always at least 1 for a non-empty queue.
 pub(crate) fn gso_run_len(
-    queue: &[(SocketAddr, Vec<u8>)],
+    queue: &[(PeerAddr, Vec<u8>)],
     addr: SocketAddr,
     segment: usize,
 ) -> usize {
     let mut total = 0usize;
     let mut run = 0usize;
     for (dst, bytes) in queue.iter().take(GSO_MAX_SEGMENTS) {
-        if *dst != addr || bytes.len() > segment || bytes.is_empty() {
+        if *dst != PeerAddr::Udp(addr) || bytes.len() > segment || bytes.is_empty() {
             break;
         }
         total += bytes.len();
@@ -1049,9 +1095,9 @@ mod tests {
         assert!(queue.packets.is_empty());
     }
 
-    fn dgrams(spec: &[(&str, usize)]) -> Vec<(SocketAddr, Vec<u8>)> {
+    fn dgrams(spec: &[(&str, usize)]) -> Vec<(PeerAddr, Vec<u8>)> {
         spec.iter()
-            .map(|&(addr, len)| (addr.parse().unwrap(), vec![0xAA; len]))
+            .map(|&(addr, len)| (PeerAddr::Udp(addr.parse().unwrap()), vec![0xAA; len]))
             .collect()
     }
 
@@ -1072,6 +1118,15 @@ mod tests {
         assert_eq!(gso_run_len(&q, A.parse().unwrap(), 700), 1);
         let q = dgrams(&[(A, 100), (A, 0)]);
         assert_eq!(gso_run_len(&q, A.parse().unwrap(), 100), 1);
+    }
+
+    #[test]
+    fn negative_gso_run_stops_at_https_message_for_same_socket_addr() {
+        // An HTTPS message to the same IP and port is another peer address
+        // (`SPEC.md` §12.5) and must not be glued into a UDP GSO run.
+        let mut q = dgrams(&[(A, 1400), (A, 1400)]);
+        q.insert(1, (PeerAddr::Https(A.parse().unwrap()), vec![0xAA; 1400]));
+        assert_eq!(gso_run_len(&q, A.parse().unwrap(), 1400), 1);
     }
 
     #[test]
@@ -1139,8 +1194,9 @@ mod tests {
         rx.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let gro = setsockopt(&rx, sockopt::UdpGroSegment, &true).is_ok();
         let dst = rx.local_addr().unwrap();
-        let mut sent: Vec<(SocketAddr, Vec<u8>)> = (0..5u8).map(|i| (dst, vec![i; 1200])).collect();
-        sent.push((dst, vec![0xEE; 300]));
+        let to = PeerAddr::Udp(dst);
+        let mut sent: Vec<(PeerAddr, Vec<u8>)> = (0..5u8).map(|i| (to, vec![i; 1200])).collect();
+        sent.push((to, vec![0xEE; 300]));
         assert_eq!(gso_run_len(&sent, dst, 1200), sent.len());
 
         match send_gso(&tx, dst, &sent) {

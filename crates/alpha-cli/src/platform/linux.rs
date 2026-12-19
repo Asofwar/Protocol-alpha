@@ -14,10 +14,13 @@ use tokio::signal::unix::{signal, SignalKind};
 use tracing::{info, warn};
 use tun_rs::DeviceBuilder;
 
-use crate::config::Config;
+use crate::config::{Config, HttpsFileConfig};
 use crate::keys::{parse_public_key_b64, read_private_key_file, read_psk_file};
 use crate::platform::{dataplane, pid_file_path};
 use crate::routing::RoutingTable;
+use alpha_cli::transport::https::{
+    server_tls_config, start_server, ws_path, HttpsHub, HttpsServerSettings,
+};
 
 /// Requested UDP socket buffer size. With the kernel default (~208 KiB) the
 /// server's receive queue overflowed under one bulk TCP flow (7% of
@@ -101,6 +104,7 @@ pub fn down(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
 
 fn run(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     let local_static = read_private_key_file(&config.interface.private_key_file)?;
+    let local_public = local_static.public_bytes();
     let mtu = config.interface.effective_mtu();
     let role = if config.interface.listen_port.is_some() {
         EndpointRole::Responder
@@ -144,6 +148,16 @@ fn run(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     tune_udp_buffers(&udp);
     info!(ifname, bind = %udp.local_addr()?, "UDP socket bound");
 
+    // Keep the runtime alive for the whole tunnel: dropping it stops the
+    // HTTPS listener and its connections.
+    let (_https_rt, https_hub, https_inbound) = match &config.https {
+        Some(https) => {
+            let (rt, hub, inbound) = start_https(https, &local_public)?;
+            (Some(rt), Some(hub), Some(inbound))
+        }
+        None => (None, None, None),
+    };
+
     let dev = build_tun(ifname, mtu)?;
 
     for addr in &config.interface.address {
@@ -170,12 +184,50 @@ fn run(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
         offload = dev.tcp_gso(),
         "tunnel interface is up"
     );
-    let shared = Arc::new(dataplane::Shared::new(endpoint, udp, dev, routing, mtu)?);
-    let stopped = dataplane::spawn(shared)?;
+    let shared = Arc::new(dataplane::Shared::new(
+        endpoint, udp, https_hub, dev, routing, mtu,
+    )?);
+    let stopped = dataplane::spawn(shared, https_inbound)?;
     wait_for_shutdown(stopped)?;
 
     // `installed` and `_pid_guard` clean up automatically on return / drop.
     Ok(())
+}
+
+/// Most received HTTPS messages waiting for the packet threads; beyond
+/// this they are dropped like lost UDP datagrams (`SPEC.md` §12.7).
+const HTTPS_INBOUND_DEPTH: usize = 4096;
+
+/// Starts the HTTPS transport listener (`SPEC.md` §12) on its own small
+/// tokio runtime. Returns the runtime, which must outlive the tunnel, the
+/// connection hub for sending, and the channel of received messages.
+fn start_https(
+    https: &HttpsFileConfig,
+    server_public: &[u8; 32],
+) -> Result<
+    (
+        tokio::runtime::Runtime,
+        Arc<HttpsHub>,
+        dataplane::HttpsInbound,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let tls = server_tls_config(&https.cert_file, &https.key_file)?;
+    let settings = HttpsServerSettings {
+        listen: https.effective_listen(),
+        tls,
+        ws_path: https.path.clone().unwrap_or_else(|| ws_path(server_public)),
+        site_dir: https.site_dir.clone(),
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("alpha-https")
+        .enable_all()
+        .build()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(HTTPS_INBOUND_DEPTH);
+    let hub = rt.block_on(start_server(settings, tx))?;
+    info!(listen = %hub.local_addr(), "HTTPS transport listening");
+    Ok((rt, hub, rx))
 }
 
 /// Installs client routes without modifying the host's existing default route.

@@ -62,6 +62,9 @@ impl Drop for InstalledRoutes {
 
 pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     validate_ifname(ifname)?;
+    if config.https.is_some() {
+        return Err("the HTTPS transport server ([https]) runs on Linux only".into());
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
