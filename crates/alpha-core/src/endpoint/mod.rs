@@ -15,8 +15,9 @@ use rand_core::CryptoRngCore;
 pub use crate::addr::PeerAddr;
 use crate::constants::{
     DATA_PACKET_OVERHEAD, DEFAULT_TUN_MTU, HANDSHAKE_CLOCK_SKEW_SECS, HANDSHAKE_RATE_LIMIT_PER_IP,
-    KEEPALIVE_SECS, OLD_SESSION_GRACE_SECS, REJECT_AFTER_SECS, REKEY_AFTER_SECS,
-    REKEY_ATTEMPT_TIME_SECS, REKEY_TIMEOUT_JITTER_MS, REKEY_TIMEOUT_SECS, X25519_KEY_LEN,
+    HTTPS_FALLBACK_INIT_ATTEMPTS, KEEPALIVE_SECS, OLD_SESSION_GRACE_SECS, REJECT_AFTER_SECS,
+    REKEY_AFTER_SECS, REKEY_ATTEMPT_TIME_SECS, REKEY_TIMEOUT_JITTER_MS, REKEY_TIMEOUT_SECS,
+    X25519_KEY_LEN,
 };
 use crate::data::DATA_HEADER_LEN;
 use crate::handshake::{
@@ -181,6 +182,23 @@ struct PendingHandshake {
     state: Initiator,
     started_at: Duration,
     next_retry_at: Duration,
+    /// Init messages sent for this handshake so far (first try included).
+    attempts: u32,
+    /// Where Init goes when it is not the peer's current address: a probe
+    /// of another transport (`SPEC.md` §12.8).
+    via: Option<PeerAddr>,
+}
+
+/// Handshake state of one peer, for choosing a transport (`SPEC.md` §12.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandshakeStatus {
+    /// A confirmed session exists for sending data.
+    pub has_session: bool,
+    /// Init messages sent by the handshake in progress (0 if none).
+    pub pending_attempts: u32,
+    /// Destination of the handshake in progress when it probes an address
+    /// other than the peer's current one.
+    pub pending_via: Option<PeerAddr>,
 }
 
 struct Peer {
@@ -279,6 +297,57 @@ impl Endpoint {
     #[must_use]
     pub fn peer_addr(&self, peer_id: PeerId) -> Option<PeerAddr> {
         self.peers.get(peer_id.0).and_then(|p| p.addr)
+    }
+
+    /// Returns the handshake state of `peer_id`, or `None` for an unknown
+    /// peer. The client uses it to fall back from UDP to HTTPS after
+    /// unanswered Init messages (`SPEC.md` §12.8).
+    #[must_use]
+    pub fn handshake_status(&self, now: Duration, peer_id: PeerId) -> Option<HandshakeStatus> {
+        let peer = self.peers.get(peer_id.0)?;
+        Some(HandshakeStatus {
+            has_session: peer.current.as_ref().is_some_and(|s| !s.is_expired(now)),
+            pending_attempts: peer.pending_handshake.as_ref().map_or(0, |ph| ph.attempts),
+            pending_via: peer.pending_handshake.as_ref().and_then(|ph| ph.via),
+        })
+    }
+
+    /// Moves `peer_id` to `addr` for everything sent from now on, as when
+    /// the client switches transport (`SPEC.md` §12.8). Sessions are not
+    /// touched: the caller starts a new handshake on the new transport.
+    pub fn set_peer_addr(&mut self, peer_id: PeerId, addr: PeerAddr) {
+        if peer_id.0 < self.peers.len() {
+            self.update_peer_addr(peer_id, addr);
+        }
+    }
+
+    /// Starts a new handshake with `peer_id` whose Init messages go to `via`
+    /// instead of the peer's current address, replacing any handshake in
+    /// progress. Data keeps flowing to the current address until a valid
+    /// Resp arrives; the Resp then moves the peer to the address it came
+    /// from, as any Resp does. Used to probe UDP while the tunnel runs over
+    /// HTTPS (`SPEC.md` §12.8).
+    ///
+    /// When `via` differs from the current address the probe gives up after
+    /// `HTTPS_FALLBACK_INIT_ATTEMPTS` unanswered Init messages, so it never
+    /// holds back a rekey on the working transport for long.
+    pub fn start_handshake_via(
+        &mut self,
+        now: Duration,
+        unix_now: Tai64n,
+        peer_id: PeerId,
+        via: PeerAddr,
+        rng: &mut impl CryptoRngCore,
+    ) -> Vec<Action> {
+        let mut actions = Vec::new();
+        let Some(peer) = self.peers.get_mut(peer_id.0) else {
+            return actions;
+        };
+        peer.pending_handshake = None;
+        let via = (peer.addr != Some(via)).then_some(via);
+        self.send_init(peer_id, now, now, 0, via, unix_now, rng, &mut actions);
+        self.push_next_tick(now, &mut actions);
+        actions
     }
 
     /// Processes an incoming datagram from `src_addr` strictly according to
@@ -604,7 +673,9 @@ impl Endpoint {
                 match &peer.pending_handshake {
                     Some(ph) if now >= ph.next_retry_at => {
                         let elapsed = now.saturating_sub(ph.started_at);
-                        if elapsed >= Duration::from_secs(REKEY_ATTEMPT_TIME_SECS) {
+                        let probe_done =
+                            ph.via.is_some() && ph.attempts >= HTTPS_FALLBACK_INIT_ATTEMPTS;
+                        if probe_done || elapsed >= Duration::from_secs(REKEY_ATTEMPT_TIME_SECS) {
                             Some(false) // give up until new data arrives
                         } else {
                             Some(true) // retry with fresh ephemerals
@@ -619,12 +690,20 @@ impl Endpoint {
                     self.peers[idx].pending_handshake = None;
                 }
                 Some(true) => {
-                    let started_at = self.peers[idx]
+                    let (started_at, attempts, via) = self.peers[idx]
                         .pending_handshake
                         .as_ref()
-                        .map(|ph| ph.started_at)
-                        .unwrap_or(now);
-                    self.send_init(peer_id, now, started_at, unix_now, rng, &mut actions);
+                        .map_or((now, 0, None), |ph| (ph.started_at, ph.attempts, ph.via));
+                    self.send_init(
+                        peer_id,
+                        now,
+                        started_at,
+                        attempts,
+                        via,
+                        unix_now,
+                        rng,
+                        &mut actions,
+                    );
                 }
                 None => {}
             }
@@ -912,19 +991,24 @@ impl Endpoint {
         if self.peers[peer_id.0].pending_handshake.is_some() {
             return;
         }
-        self.send_init(peer_id, now, now, unix_now, rng, actions);
+        self.send_init(peer_id, now, now, 0, None, unix_now, rng, actions);
     }
 
+    /// Sends a fresh Init; `attempts` counts the earlier Init messages of
+    /// the same handshake, `via` overrides the destination (`SPEC.md` §12.8).
+    #[allow(clippy::too_many_arguments)]
     fn send_init(
         &mut self,
         peer_id: PeerId,
         now: Duration,
         started_at: Duration,
+        attempts: u32,
+        via: Option<PeerAddr>,
         unix_now: Tai64n,
         rng: &mut impl CryptoRngCore,
         actions: &mut Vec<Action>,
     ) {
-        let Some(addr) = self.peers[peer_id.0].addr else {
+        let Some(addr) = via.or(self.peers[peer_id.0].addr) else {
             return;
         };
         let local_index = self.next_unique_index(rng);
@@ -956,6 +1040,8 @@ impl Endpoint {
             state: init_state,
             started_at,
             next_retry_at,
+            attempts: attempts.saturating_add(1),
+            via,
         });
 
         actions.push(Action::SendDatagram {
