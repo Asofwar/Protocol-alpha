@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod addr;
+pub mod assembly;
 pub mod constants;
 pub mod data;
 pub mod endpoint;
@@ -21,6 +22,7 @@ pub mod padding;
 pub mod replay;
 
 pub use addr::PeerAddr;
+pub use assembly::{InitAssembler, Resp2Collector};
 pub use data::{
     parse_header, RecvCipher, ReservedCounter, SendCipher, SendReservation, Session,
     DATA_HEADER_LEN, SEAL_HEADROOM,
@@ -39,8 +41,10 @@ pub use kdf::derive_ws_path_secret;
 pub use kem::{PqPublicKey, PqSeed, PqStaticKeyPair};
 pub use keys::{ObfsKey, PresharedKey, SessionKey};
 pub use obfs::{
-    derive_obfs_key, unwrap_handshake, wrap_handshake, UnwrappedHandshake, MIN_WRAPPED_INIT_LEN,
-    MIN_WRAPPED_RESP_LEN, MSG_TYPE_INIT, MSG_TYPE_RESP,
+    derive_obfs_key, unwrap_handshake, wrap_handshake, wrap_init2, wrap_resp2, UnwrappedHandshake,
+    MIN_WRAPPED_HANDSHAKE_LEN, MIN_WRAPPED_INIT2_PART_LEN, MIN_WRAPPED_INIT_LEN,
+    MIN_WRAPPED_RESP2_PART_LEN, MIN_WRAPPED_RESP_LEN, MSG_TYPE_INIT, MSG_TYPE_INIT2_PART1,
+    MSG_TYPE_INIT2_PART2, MSG_TYPE_RESP, MSG_TYPE_RESP2_PART1, MSG_TYPE_RESP2_PART2,
 };
 pub use padding::{compute_padding_len, PaddingMode};
 pub use replay::ReplayWindow;
