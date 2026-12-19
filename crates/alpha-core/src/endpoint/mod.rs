@@ -358,7 +358,7 @@ impl Endpoint {
         if has_current {
             if let Some(action) = self.encrypt_for_peer(peer_id, now, ip_packet, rng) {
                 actions.push(action);
-                if needs_rekey {
+                if needs_rekey && self.role == EndpointRole::Initiator {
                     self.maybe_start_handshake(peer_id, now, unix_now, rng, &mut actions);
                 }
                 self.push_next_tick(now, &mut actions);
@@ -424,6 +424,17 @@ impl Endpoint {
                     self.send_init(peer_id, now, started_at, unix_now, rng, &mut actions);
                 }
                 None => {}
+            }
+
+            // Proactive rekey on initiator even when idle (keepalive-only session, `SPEC.md` §5).
+            if self.role == EndpointRole::Initiator {
+                let needs_rekey = self.peers[idx]
+                    .current
+                    .as_ref()
+                    .is_some_and(|slot| slot.needs_rekey(now));
+                if needs_rekey {
+                    self.maybe_start_handshake(peer_id, now, unix_now, rng, &mut actions);
+                }
             }
 
             // Keepalive for active confirmed sessions when idle.
@@ -811,6 +822,10 @@ impl Endpoint {
             if let Some(slot) = &peer.current {
                 let reject_at = slot.created_at + Duration::from_secs(REJECT_AFTER_SECS);
                 earliest = min_opt(earliest, reject_at);
+                if self.role == EndpointRole::Initiator && peer.pending_handshake.is_none() {
+                    let rekey_at = slot.created_at + Duration::from_secs(REKEY_AFTER_SECS);
+                    earliest = min_opt(earliest, rekey_at);
+                }
                 if peer.keepalive_secs > 0 && peer.addr.is_some() {
                     let ka_at = slot.last_sent + Duration::from_secs(peer.keepalive_secs);
                     earliest = min_opt(earliest, ka_at);

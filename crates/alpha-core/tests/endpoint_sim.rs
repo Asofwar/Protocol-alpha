@@ -383,3 +383,124 @@ fn server_restart_accepts_new_handshake_with_fresh_timestamp() {
     let (_, d) = deliver_all(c_addr, &mut restarted, data, t1, &mut rng);
     assert_eq!(d, vec![(PeerId(0), b"alive".to_vec())]);
 }
+
+#[test]
+fn idle_session_rekeys_via_tick_without_data() {
+    let c_addr: SocketAddr = "192.0.2.10:40000".parse().unwrap();
+    let s_addr: SocketAddr = "203.0.113.1:51820".parse().unwrap();
+    let (mut client, mut server, mut rng) = make_pair(c_addr, s_addr, None);
+
+    // Establish session at t = 0.
+    let t0 = Duration::from_secs(0);
+    let a = client.send_ip_packet(t0, unix_at(t0), PeerId(0), b"start", &mut rng);
+    let (a, _) = deliver_all(c_addr, &mut server, a, t0, &mut rng);
+    let (a, _) = deliver_all(s_addr, &mut client, a, t0, &mut rng);
+    deliver_all(c_addr, &mut server, a, t0, &mut rng);
+
+    // Advance straight to REKEY_AFTER_SECS with NO outgoing data packets.
+    let t1 = Duration::from_secs(REKEY_AFTER_SECS);
+    let c_tick = client.tick(t1, unix_at(t1), &mut rng);
+    let (s_out, _) = deliver_all(c_addr, &mut server, c_tick, t1, &mut rng);
+    assert!(
+        s_out
+            .iter()
+            .any(|a| matches!(a, Action::SendDatagram { .. })),
+        "tick() must trigger Init rekey on idle initiator"
+    );
+    let (c_confirm, _) = deliver_all(s_addr, &mut client, s_out, t1, &mut rng);
+    deliver_all(c_addr, &mut server, c_confirm, t1, &mut rng);
+
+    // Session stays alive past REJECT_AFTER_SECS of the original session.
+    let t2 = Duration::from_secs(REJECT_AFTER_SECS + 15);
+    let data = client.send_ip_packet(t2, unix_at(t2), PeerId(0), b"still-alive", &mut rng);
+    let (_, d) = deliver_all(c_addr, &mut server, data, t2, &mut rng);
+    assert_eq!(d, vec![(PeerId(0), b"still-alive".to_vec())]);
+}
+
+#[test]
+fn duplicate_reordered_and_lost_packets_handled_correctly() {
+    let c_addr: SocketAddr = "192.0.2.10:40000".parse().unwrap();
+    let s_addr: SocketAddr = "203.0.113.1:51820".parse().unwrap();
+    let (mut client, mut server, mut rng) = make_pair(c_addr, s_addr, None);
+
+    let t0 = Duration::from_secs(0);
+    let a = client.send_ip_packet(t0, unix_at(t0), PeerId(0), b"init", &mut rng);
+    let (a, _) = deliver_all(c_addr, &mut server, a, t0, &mut rng);
+    let (a, _) = deliver_all(s_addr, &mut client, a, t0, &mut rng);
+    deliver_all(c_addr, &mut server, a, t0, &mut rng);
+
+    let p0 = client.send_ip_packet(t0, unix_at(t0), PeerId(0), b"pkt-0", &mut rng);
+    let p1 = client.send_ip_packet(t0, unix_at(t0), PeerId(0), b"pkt-1", &mut rng);
+    let p2 = client.send_ip_packet(t0, unix_at(t0), PeerId(0), b"pkt-2", &mut rng);
+
+    // Simulate: p1 is lost, p2 arrives before p0, and p2 is duplicated.
+    let _ = p1;
+    let (_, d_p2) = deliver_all(c_addr, &mut server, p2.clone(), t0, &mut rng);
+    assert_eq!(d_p2, vec![(PeerId(0), b"pkt-2".to_vec())]);
+
+    let (dup_out, d_dup) = deliver_all(c_addr, &mut server, p2, t0, &mut rng);
+    assert!(d_dup.is_empty(), "duplicate packet must be dropped");
+    assert!(
+        !dup_out
+            .iter()
+            .any(|a| matches!(a, Action::SendDatagram { .. })),
+        "duplicate packet must elicit no response"
+    );
+
+    let (_, d_p0) = deliver_all(c_addr, &mut server, p0, t0, &mut rng);
+    assert_eq!(d_p0, vec![(PeerId(0), b"pkt-0".to_vec())]);
+}
+
+#[test]
+fn forged_resp_does_not_destroy_pending_handshake() {
+    let c_addr: SocketAddr = "192.0.2.10:40000".parse().unwrap();
+    let s_addr: SocketAddr = "203.0.113.1:51820".parse().unwrap();
+    let mut rng = TestRng::new(4242);
+    let client_static = StaticKeyPair::generate(&mut rng);
+    let server_static = StaticKeyPair::generate(&mut rng);
+    let server_pub = server_static.public_bytes();
+    let client_pub = client_static.public_bytes();
+
+    let mut client = Endpoint::new(
+        EndpointConfig::new(EndpointRole::Initiator, client_static),
+        vec![PeerConfig {
+            public_key: server_pub,
+            psk: None,
+            endpoint: Some(s_addr),
+            keepalive_secs: None,
+        }],
+    );
+    let mut server = Endpoint::new(
+        EndpointConfig::new(EndpointRole::Responder, server_static),
+        vec![PeerConfig {
+            public_key: client_pub,
+            psk: None,
+            endpoint: None,
+            keepalive_secs: None,
+        }],
+    );
+
+    let now = Duration::from_secs(0);
+    let c_init = client.send_ip_packet(now, unix_at(now), PeerId(0), b"secret", &mut rng);
+
+    // Server produces a genuine Resp.
+    let (s_resp, _) = deliver_all(c_addr, &mut server, c_init, now, &mut rng);
+    // Attacker sends a forged Resp wrapped with the same obfs_key (wrong auth tag inside).
+    let obfs = derive_obfs_key(&server_pub);
+    let forged_raw = [0xEEu8; alpha_core::constants::RESP_LEN];
+    let forged_wrapped = wrap_handshake(
+        &obfs,
+        alpha_core::obfs::MSG_TYPE_RESP,
+        &forged_raw,
+        &mut rng,
+    )
+    .unwrap();
+    let forged_actions =
+        client.handle_datagram(now, unix_at(now), s_addr, &forged_wrapped, &mut rng);
+    assert!(forged_actions.is_empty());
+
+    // Genuine Resp arriving right after must still complete the pending handshake!
+    let (c_flush, _) = deliver_all(s_addr, &mut client, s_resp, now, &mut rng);
+    let (_, d) = deliver_all(c_addr, &mut server, c_flush, now, &mut rng);
+    assert_eq!(d, vec![(PeerId(0), b"secret".to_vec())]);
+}
