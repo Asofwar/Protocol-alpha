@@ -1,6 +1,8 @@
 //! Platform-specific TUN, UDP, and routing runners (`ROADMAP.md` T-07, T-08).
 
 #[cfg(target_os = "linux")]
+mod dataplane;
+#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "windows")]
 mod windows;
