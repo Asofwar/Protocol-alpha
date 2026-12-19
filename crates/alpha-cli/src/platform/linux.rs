@@ -23,7 +23,8 @@ use alpha_cli::transport::https::{
     server_tls_config, start_server, ws_path, HttpsHub, HttpsServerSettings,
 };
 use alpha_cli::transport::https_client::{
-    client_tls_config, start_client, HttpsClient, HttpsClientSettings,
+    client_tls_config, client_tls_config_with_ca_file, start_client, HttpsClient,
+    HttpsClientSettings,
 };
 use alpha_cli::transport::select::{Supervisor, TransportMode};
 
@@ -147,7 +148,10 @@ fn run(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
                     .https_path
                     .clone()
                     .unwrap_or_else(|| ws_path(&public_key)),
-                tls: client_tls_config(),
+                tls: match &peer.https_ca_file {
+                    Some(ca) => client_tls_config_with_ca_file(ca)?,
+                    None => client_tls_config(),
+                },
             };
             https_peer = Some((PeerId(idx), mode, peer.endpoint, settings));
         }

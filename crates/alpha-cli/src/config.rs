@@ -164,6 +164,12 @@ pub struct PeerFileConfig {
     /// Only the Linux client reads it.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub https_path: Option<String>,
+    /// PEM file of extra trusted root certificates for the HTTPS transport
+    /// (client only): an own CA or a test certificate. They are added to the
+    /// `webpki-roots` anchors (`SPEC.md` §12.2); certificate and name checks
+    /// stay as they are. Only the Linux client reads it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub https_ca_file: Option<PathBuf>,
     /// Transport mode `udp | https | auto` (`SPEC.md` §12.8). Defaults to
     /// `auto` when both `endpoint` and `https_endpoint` are set, to `https`
     /// when only `https_endpoint` is, and to `udp` otherwise.
@@ -380,11 +386,12 @@ fn validate_peer_transport(
     let err = |msg: &str| Err(ConfigError::Validation(format!("peer[{idx}].{msg}")));
     let uses_https = peer.https_endpoint.is_some()
         || peer.https_path.is_some()
+        || peer.https_ca_file.is_some()
         || peer.transport.is_some_and(|t| t != TransportMode::Udp);
     if is_server && uses_https {
         return err(
-            "https_endpoint, https_path and transport are client settings; \
-             the server uses [https]",
+            "https_endpoint, https_path, https_ca_file and transport are client \
+             settings; the server uses [https]",
         );
     }
     if peer.https_path.is_some() && peer.https_endpoint.is_none() {
@@ -393,6 +400,14 @@ fn validate_peer_transport(
     if let Some(path) = &peer.https_path {
         if !valid_ws_path(path) {
             return err("https_path must start with '/' and use only letters, digits and -_.~/");
+        }
+    }
+    if let Some(ca) = &peer.https_ca_file {
+        if peer.https_endpoint.is_none() {
+            return err("https_ca_file needs https_endpoint");
+        }
+        if ca.as_os_str().is_empty() {
+            return err("https_ca_file must not be empty");
         }
     }
     match peer.effective_transport() {
@@ -419,9 +434,13 @@ pub fn load_and_check_config(path: &Path) -> Result<Config, ConfigError> {
 
     // Validate key files without keeping secrets longer than needed.
     let _ = read_private_key_file(&config.interface.private_key_file)?;
-    for peer in &config.peers {
+    for (idx, peer) in config.peers.iter().enumerate() {
         if let Some(psk_path) = &peer.psk_file {
             let _ = read_psk_file(psk_path)?;
+        }
+        if let Some(ca) = &peer.https_ca_file {
+            alpha_cli::transport::https_client::client_tls_config_with_ca_file(ca)
+                .map_err(|e| ConfigError::Validation(format!("peer[{idx}].https_ca_file: {e}")))?;
         }
     }
     if let Some(https) = &config.https {
@@ -594,6 +613,84 @@ mod tests {
         ] {
             assert!(client_peer(&bad).is_err(), "accepted {bad:?}");
         }
+    }
+
+    #[test]
+    fn https_ca_file_parses() {
+        let cfg = client_peer(
+            "endpoint = \"203.0.113.1:51820\"\nhttps_endpoint = \"vpn.example.com\"\n\
+             https_ca_file = \"/etc/alpha/ca.pem\"",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.peers[0].https_ca_file.as_deref(),
+            Some(Path::new("/etc/alpha/ca.pem"))
+        );
+        let cfg = client_peer("https_endpoint = \"vpn.example.com\"").unwrap();
+        assert!(cfg.peers[0].https_ca_file.is_none());
+    }
+
+    #[test]
+    fn negative_https_ca_file_rejects_bad_settings() {
+        for bad in [
+            // Only meaningful with an HTTPS address.
+            "endpoint = \"203.0.113.1:51820\"\nhttps_ca_file = \"/ca.pem\"",
+            "https_endpoint = \"vpn.example.com\"\nhttps_ca_file = \"\"",
+        ] {
+            assert!(client_peer(bad).is_err(), "accepted {bad:?}");
+        }
+        // A server peer never uses it.
+        let pk = sample_pub(0x78);
+        let toml = format!(
+            "[interface]\nprivate_key_file = \"/k\"\nlisten_port = 51820\n\
+             address = [\"10.77.0.1/24\"]\n\n[[peer]]\npublic_key = \"{pk}\"\n\
+             allowed_ips = [\"10.77.0.2/32\"]\nhttps_ca_file = \"/ca.pem\"\n"
+        );
+        assert!(parse_and_validate_config(&toml).is_err());
+    }
+
+    /// `load_and_check_config` reads the CA file: a real certificate passes,
+    /// a missing or non-certificate file fails.
+    #[test]
+    fn https_ca_file_is_checked_on_load() {
+        let dir = std::env::temp_dir().join(format!(
+            "alpha-config-ca-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("cli.key");
+        crate::keys::write_secret_file(&key, &crate::keys::generate_private_key_b64()).unwrap();
+        let ck = rcgen::generate_simple_self_signed(vec!["vpn.example.com".to_string()]).unwrap();
+        let good = dir.join("ca.pem");
+        fs::write(&good, ck.cert.pem()).unwrap();
+        let not_cert = dir.join("key.pem");
+        fs::write(&not_cert, ck.signing_key.serialize_pem()).unwrap();
+        let pk = sample_pub(0x79);
+        let write_cfg = |ca: &Path| {
+            let path = dir.join("cli.toml");
+            fs::write(
+                &path,
+                format!(
+                    "[interface]\nprivate_key_file = {key:?}\naddress = [\"10.77.0.2/32\"]\n\n\
+                     [[peer]]\npublic_key = \"{pk}\"\nallowed_ips = [\"10.77.0.1/32\"]\n\
+                     endpoint = \"203.0.113.1:51820\"\nhttps_endpoint = \"vpn.example.com\"\n\
+                     https_ca_file = {ca:?}\n"
+                ),
+            )
+            .unwrap();
+            path
+        };
+        let ok = load_and_check_config(&write_cfg(&good));
+        let missing = load_and_check_config(&write_cfg(&dir.join("missing.pem")));
+        let bad = load_and_check_config(&write_cfg(&not_cert));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(ok.is_ok(), "{:?}", ok.err());
+        assert!(matches!(missing, Err(ConfigError::Validation(_))));
+        assert!(matches!(bad, Err(ConfigError::Validation(_))));
     }
 
     #[test]
