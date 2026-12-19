@@ -8,14 +8,20 @@ mod platform;
 mod routing;
 
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
+use alpha_cli::diagnose;
+use alpha_cli::transport::https_client::client_tls_config;
 use clap::{Parser, Subcommand};
 use zeroize::Zeroizing;
 
 use config::load_and_check_config;
-use keys::{derive_public_key_b64, generate_private_key_b64, generate_psk_b64, write_secret_file};
+use keys::{
+    derive_public_key_b64, generate_private_key_b64, generate_psk_b64, parse_public_key_b64,
+    read_private_key_file, read_psk_file, write_secret_file,
+};
 use platform::DEFAULT_INTERFACE_NAME;
 
 /// Protocol Alpha CLI.
@@ -61,12 +67,35 @@ enum Command {
         #[arg(short, long, default_value = DEFAULT_INTERFACE_NAME)]
         interface: String,
     },
+    /// Check the way to the server: tell a blocked address or route from a
+    /// blocked protocol (SPEC.md §12.9). Needs no root and no TUN.
+    ///
+    /// Measures DNS, TCP, TLS and a plain HTTPS GET of the decoy site, then
+    /// tries the protocol handshake over UDP and over HTTPS, and prints a
+    /// verdict. Exits with 0 if at least one handshake succeeded.
+    Diagnose {
+        /// Path to the client TOML configuration file (first [[peer]] is the server).
+        file: PathBuf,
+        /// HTTPS transport server, for example vpn.example.com:443.
+        #[arg(long, value_name = "HOST:PORT")]
+        https: Option<String>,
+        /// Custom secret WebSocket path (defaults to the one derived from the server key).
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
+        /// An https:// URL to download directly, for comparison.
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+        /// Time limit of each step in seconds.
+        #[arg(long, value_name = "N", default_value_t = 10,
+              value_parser = clap::value_parser!(u64).range(1..=300))]
+        timeout_secs: u64,
+    },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli.command) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::FAILURE
@@ -88,7 +117,7 @@ fn init_logging() {
         .try_init();
 }
 
-fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
+fn run(cmd: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
     match cmd {
         Command::Genkey { output } => {
             let key = generate_private_key_b64();
@@ -129,8 +158,87 @@ fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
         Command::Down { interface } => {
             platform::down(&interface)?;
         }
+        Command::Diagnose {
+            file,
+            https,
+            path,
+            url,
+            timeout_secs,
+        } => return run_diagnose(&file, https, path, url, timeout_secs),
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `alpha diagnose` (`SPEC.md` §12.9): reads the client config, runs the
+/// steps and prints the table and the verdict. Prints no keys, PSK or path.
+fn run_diagnose(
+    file: &Path,
+    https: Option<String>,
+    path: Option<String>,
+    url: Option<String>,
+    timeout_secs: u64,
+) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let cfg = load_and_check_config(file)?;
+    if cfg.interface.listen_port.is_some() {
+        return Err(
+            "alpha diagnose needs a client config (one without interface.listen_port)".into(),
+        );
+    }
+    let peer = cfg.peers.first().ok_or("the config has no [[peer]]")?;
+    if let Some(p) = &path {
+        diagnose::validate_ws_path(p)?;
+    }
+    let https = match https {
+        Some(s) => {
+            let (host, port) =
+                diagnose::parse_host_port(&s, 443).map_err(|e| format!("--https: {e}"))?;
+            Some(diagnose::HttpsTarget { host, port, path })
+        }
+        None if path.is_some() => return Err("--path needs --https".into()),
+        None => None,
+    };
+    let target = diagnose::DiagnoseTarget {
+        local_static: read_private_key_file(&cfg.interface.private_key_file)?,
+        server_public: parse_public_key_b64(&peer.public_key)?,
+        psk: peer.psk_file.as_deref().map(read_psk_file).transpose()?,
+        udp_endpoint: peer.endpoint,
+    };
+    let mut opts = diagnose::DiagnoseOptions::new(client_tls_config());
+    opts.https = https;
+    opts.url = url;
+    opts.step_timeout = Duration::from_secs(timeout_secs);
+
+    match &peer.endpoint {
+        Some(ep) => println!("UDP endpoint: {ep}"),
+        None => println!("UDP endpoint: none"),
+    }
+    match &opts.https {
+        Some(h) => {
+            let label = if h.path.is_some() {
+                "custom"
+            } else {
+                "derived"
+            };
+            println!("HTTPS server: {}:{} (path {label})", h.host, h.port);
+        }
+        None => println!("HTTPS server: not given (--https HOST:PORT)"),
+    }
+    println!();
+    println!("{}", diagnose::table_header());
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let report = runtime.block_on(diagnose::run(target, &opts, &mut |row| {
+        println!("{}", diagnose::format_row(row));
+    }));
+    println!();
+    println!("Verdict: {}", report.verdict().message());
+    Ok(if report.success() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 #[cfg(test)]
