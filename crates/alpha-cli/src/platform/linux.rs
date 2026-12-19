@@ -1,0 +1,401 @@
+//! Linux TUN, UDP, and routing implementation using `tokio` and `tun-rs`
+//! (`ROADMAP.md` T-07).
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use alpha_core::endpoint::{Action, Endpoint, EndpointConfig, EndpointRole, PeerConfig};
+use alpha_core::Tai64n;
+use ipnet::IpNet;
+use rand_core::OsRng;
+use tokio::net::UdpSocket;
+use tokio::signal::unix::{signal, SignalKind};
+use tokio::time::{sleep_until, Instant};
+use tracing::{info, warn};
+use tun_rs::DeviceBuilder;
+
+use crate::config::Config;
+use crate::keys::{parse_public_key_b64, read_private_key_file, read_psk_file};
+use crate::platform::pid_file_path;
+use crate::routing::RoutingTable;
+
+/// Maximum UDP datagram receive buffer size.
+const MAX_UDP_BUF: usize = 2048;
+
+/// Tracks routes added by this process and removes them on drop so even early
+/// errors leave the host routing table clean.
+struct InstalledRoutes {
+    routes: Vec<Vec<String>>,
+}
+
+impl InstalledRoutes {
+    fn new() -> Self {
+        Self { routes: Vec::new() }
+    }
+
+    fn add_route(&mut self, args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+        run_ip_cmd(&["route".to_owned(), "add".to_owned()], &args)?;
+        self.routes.push(args);
+        Ok(())
+    }
+
+    fn cleanup(&mut self) {
+        for args in self.routes.drain(..).rev() {
+            if let Err(err) = run_ip_cmd(&["route".to_owned(), "del".to_owned()], &args) {
+                warn!(route = %args.join(" "), %err, "failed to remove route");
+            }
+        }
+    }
+}
+
+impl Drop for InstalledRoutes {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+/// PID file guard that prevents concurrent instances and removes the file on drop.
+struct PidFileGuard {
+    path: PathBuf,
+}
+
+impl PidFileGuard {
+    fn create(path: PathBuf) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        writeln!(file, "{}", std::process::id())?;
+        file.sync_all()?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for PidFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
+    validate_ifname(ifname)?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_async(config, ifname))
+}
+
+pub fn down(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
+    validate_ifname(ifname)?;
+    let pid_path = pid_file_path(ifname);
+    let pid_text = fs::read_to_string(&pid_path)?;
+    let pid = pid_text.trim();
+    if !pid.chars().all(|c| c.is_ascii_digit()) || pid.is_empty() {
+        return Err("invalid PID file contents".into());
+    }
+    let status = Command::new("kill").args(["-TERM", pid]).status()?;
+    if !status.success() {
+        return Err(format!("failed to send SIGTERM to pid {pid}").into());
+    }
+    Ok(())
+}
+
+async fn run_async(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let local_static = read_private_key_file(&config.interface.private_key_file)?;
+    let mtu = config.interface.effective_mtu();
+    let role = if config.interface.listen_port.is_some() {
+        EndpointRole::Responder
+    } else {
+        EndpointRole::Initiator
+    };
+
+    let mut peer_configs = Vec::with_capacity(config.peers.len());
+    let mut allowed_lists = Vec::with_capacity(config.peers.len());
+    let mut server_endpoints = Vec::new();
+    for peer in &config.peers {
+        let public_key = parse_public_key_b64(&peer.public_key)?;
+        let psk = match &peer.psk_file {
+            Some(path) => Some(read_psk_file(path)?),
+            None => None,
+        };
+        if let Some(ep) = peer.endpoint {
+            server_endpoints.push(ep.ip());
+        }
+        allowed_lists.push(peer.allowed_ips.clone());
+        peer_configs.push(PeerConfig {
+            public_key,
+            psk,
+            endpoint: peer.endpoint,
+            keepalive_secs: peer.keepalive,
+        });
+    }
+
+    let mut ep_cfg = EndpointConfig::new(role, local_static);
+    ep_cfg.tun_mtu = mtu;
+    ep_cfg.padding_mode = config.interface.effective_padding();
+
+    let mut endpoint = Endpoint::new(ep_cfg, peer_configs);
+    let routing = RoutingTable::new(allowed_lists.clone());
+
+    let bind_addr: SocketAddr = match config.interface.listen_port {
+        Some(port) => SocketAddr::from(([0, 0, 0, 0], port)),
+        None => SocketAddr::from(([0, 0, 0, 0], 0)),
+    };
+    let udp = UdpSocket::bind(bind_addr).await?;
+    info!(ifname, bind = %udp.local_addr()?, "UDP socket bound");
+
+    let dev = DeviceBuilder::new().name(ifname).mtu(mtu).build_async()?;
+
+    for addr in &config.interface.address {
+        let prefix = addr.to_string();
+        run_ip_cmd(
+            &["addr".to_owned(), "add".to_owned()],
+            &[prefix, "dev".to_owned(), ifname.to_owned()],
+        )?;
+    }
+    run_ip_cmd(
+        &["link".to_owned(), "set".to_owned()],
+        &["dev".to_owned(), ifname.to_owned(), "up".to_owned()],
+    )?;
+
+    let _pid_guard = PidFileGuard::create(pid_file_path(ifname))?;
+    let mut installed = InstalledRoutes::new();
+    if role == EndpointRole::Initiator {
+        install_client_routes(ifname, &allowed_lists, &server_endpoints, &mut installed)?;
+    }
+
+    let start = Instant::now();
+    let mut next_tick_at = Instant::now() + Duration::from_secs(1);
+    let mut udp_buf = vec![0u8; MAX_UDP_BUF];
+    let mut tun_buf = vec![0u8; usize::from(mtu) + 64];
+    let mut sigterm = signal(SignalKind::terminate())?;
+
+    info!(ifname, mtu, "tunnel interface is up");
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                info!("received Ctrl+C, shutting down");
+                break;
+            }
+            _ = sigterm.recv() => {
+                info!("received SIGTERM, shutting down");
+                break;
+            }
+            res = udp.recv_from(&mut udp_buf) => {
+                let (len, src) = match res {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        warn!(%err, "UDP receive error");
+                        continue;
+                    }
+                };
+                let now = start.elapsed();
+                let Ok(unix_now) = current_tai64n() else {
+                    warn!("system clock unavailable");
+                    continue;
+                };
+                let actions = endpoint.handle_datagram(now, unix_now, src, &udp_buf[..len], &mut OsRng);
+                dispatch_actions(actions, &udp, &dev, &routing, start, &mut next_tick_at).await;
+            }
+            res = dev.recv(&mut tun_buf) => {
+                let len = match res {
+                    Ok(n) => n,
+                    Err(err) => {
+                        warn!(%err, "TUN receive error");
+                        continue;
+                    }
+                };
+                let pkt = &tun_buf[..len];
+                if let Some(peer_id) = routing.lookup_destination(pkt) {
+                    let now = start.elapsed();
+                    let Ok(unix_now) = current_tai64n() else {
+                        warn!("system clock unavailable");
+                        continue;
+                    };
+                    let actions = endpoint.send_ip_packet(now, unix_now, peer_id, pkt, &mut OsRng);
+                    dispatch_actions(actions, &udp, &dev, &routing, start, &mut next_tick_at).await;
+                }
+            }
+            _ = sleep_until(next_tick_at) => {
+                let now = start.elapsed();
+                let Ok(unix_now) = current_tai64n() else {
+                    warn!("system clock unavailable");
+                    next_tick_at = Instant::now() + Duration::from_secs(1);
+                    continue;
+                };
+                let actions = endpoint.tick(now, unix_now, &mut OsRng);
+                next_tick_at = Instant::now() + Duration::from_secs(1);
+                dispatch_actions(actions, &udp, &dev, &routing, start, &mut next_tick_at).await;
+            }
+        }
+    }
+
+    // `installed` and `_pid_guard` clean up automatically on return / drop.
+    Ok(())
+}
+
+/// Installs client routes without modifying the host's existing default route.
+///
+/// Full-tunnel prefixes (`0.0.0.0/0`, `::/0`) are split into `/1` halves and
+/// require a detectable default gateway for server endpoint bypass routes.
+fn install_client_routes(
+    ifname: &str,
+    allowed_lists: &[Vec<IpNet>],
+    server_endpoints: &[IpAddr],
+    installed: &mut InstalledRoutes,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let has_default_v4 = allowed_lists
+        .iter()
+        .flatten()
+        .any(|p| p.prefix_len() == 0 && matches!(p, IpNet::V4(_)));
+    let has_default_v6 = allowed_lists
+        .iter()
+        .flatten()
+        .any(|p| p.prefix_len() == 0 && matches!(p, IpNet::V6(_)));
+
+    if has_default_v4 {
+        let (gw, dev_name) = detect_default_gateway("-4")
+            .ok_or("full tunnel 0.0.0.0/0 requested, but no IPv4 default gateway found")?;
+        for ip in server_endpoints {
+            if let IpAddr::V4(v4) = ip {
+                installed.add_route(vec![
+                    format!("{v4}/32"),
+                    "via".to_owned(),
+                    gw.clone(),
+                    "dev".to_owned(),
+                    dev_name.clone(),
+                ])?;
+            }
+        }
+        for half in ["0.0.0.0/1", "128.0.0.0/1"] {
+            installed.add_route(vec![half.to_owned(), "dev".to_owned(), ifname.to_owned()])?;
+        }
+    }
+
+    if has_default_v6 {
+        let (gw, dev_name) = detect_default_gateway("-6")
+            .ok_or("full tunnel ::/0 requested, but no IPv6 default gateway found")?;
+        for ip in server_endpoints {
+            if let IpAddr::V6(v6) = ip {
+                installed.add_route(vec![
+                    "-6".to_owned(),
+                    format!("{v6}/128"),
+                    "via".to_owned(),
+                    gw.clone(),
+                    "dev".to_owned(),
+                    dev_name.clone(),
+                ])?;
+            }
+        }
+        for half in ["::/1", "8000::/1"] {
+            installed.add_route(vec![
+                "-6".to_owned(),
+                half.to_owned(),
+                "dev".to_owned(),
+                ifname.to_owned(),
+            ])?;
+        }
+    }
+
+    for prefix in allowed_lists.iter().flatten() {
+        if prefix.prefix_len() == 0 {
+            continue;
+        }
+        let mut args = Vec::new();
+        if matches!(prefix, IpNet::V6(_)) {
+            args.push("-6".to_owned());
+        }
+        args.push(prefix.to_string());
+        args.push("dev".to_owned());
+        args.push(ifname.to_owned());
+        installed.add_route(args)?;
+    }
+
+    Ok(())
+}
+
+async fn dispatch_actions(
+    actions: Vec<Action>,
+    udp: &UdpSocket,
+    dev: &tun_rs::AsyncDevice,
+    routing: &RoutingTable,
+    start: Instant,
+    next_tick_at: &mut Instant,
+) {
+    for action in actions {
+        match action {
+            Action::SendDatagram { addr, bytes } => {
+                if let Err(err) = udp.send_to(&bytes, addr).await {
+                    warn!(%addr, %err, "failed to send UDP datagram");
+                }
+            }
+            Action::DeliverIpPacket { peer_id, bytes } => {
+                if routing.is_allowed_source(peer_id, &bytes) {
+                    if let Err(err) = dev.send(&bytes).await {
+                        warn!(?peer_id, %err, "failed to write IP packet to TUN");
+                    }
+                }
+            }
+            Action::ScheduleTick { at } => {
+                let candidate = start + at;
+                if candidate < *next_tick_at {
+                    *next_tick_at = candidate;
+                }
+            }
+        }
+    }
+}
+
+fn current_tai64n() -> Result<Tai64n, Box<dyn std::error::Error>> {
+    let dur = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    Ok(Tai64n::from_unix(dur.as_secs(), dur.subsec_nanos())?)
+}
+
+fn validate_ifname(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if ifname.is_empty()
+        || ifname.len() > 15
+        || !ifname
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("invalid interface name".into());
+    }
+    Ok(())
+}
+
+fn run_ip_cmd(prefix: &[String], args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let status = Command::new("ip").args(prefix).args(args).status()?;
+    if !status.success() {
+        return Err(format!(
+            "`ip {} {}` exited with {status}",
+            prefix.join(" "),
+            args.join(" ")
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn detect_default_gateway(family_flag: &str) -> Option<(String, String)> {
+    let out = Command::new("ip")
+        .args([family_flag, "route", "show", "default"])
+        .output()
+        .ok()?;
+    let line = String::from_utf8_lossy(&out.stdout);
+    let mut parts = line.split_whitespace();
+    let mut gw = None;
+    let mut dev = None;
+    while let Some(tok) = parts.next() {
+        if tok == "via" {
+            gw = parts.next().map(str::to_owned);
+        } else if tok == "dev" {
+            dev = parts.next().map(str::to_owned);
+        }
+    }
+    Some((gw?, dev?))
+}

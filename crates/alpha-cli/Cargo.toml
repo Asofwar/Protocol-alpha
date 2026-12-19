@@ -16,8 +16,13 @@ clap = { version = "4", features = ["derive"] }
 ipnet = { version = "2", features = ["serde"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "io-util"] }
 toml = "0.8"
+tracing = "0.1"
 zeroize = "1.8"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tun-rs = { version = "2", features = ["async"] }
 
 [lints]
 workspace = true
