@@ -19,6 +19,7 @@ serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "io-util"] }
 toml = "0.8"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std"] }
 zeroize = "1.8"
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]

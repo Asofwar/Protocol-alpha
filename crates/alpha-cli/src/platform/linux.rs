@@ -780,7 +780,12 @@ mod tests {
     #[test]
     fn gso_unsupported_only_for_permanent_errors() {
         use std::io::Error;
-        for code in [nix::libc::EIO, nix::libc::EINVAL, nix::libc::ENOPROTOOPT] {
+        for code in [
+            nix::libc::EIO,
+            nix::libc::EINVAL,
+            nix::libc::ENOPROTOOPT,
+            nix::libc::EOPNOTSUPP,
+        ] {
             assert!(gso_unsupported(&Error::from_raw_os_error(code)));
         }
         for code in [
