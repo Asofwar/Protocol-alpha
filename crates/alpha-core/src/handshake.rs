@@ -232,7 +232,7 @@ impl Drop for Initiator {
         self.ephemeral_secret.zeroize();
         self.ck.zeroize();
         self.h.zeroize();
-        // `self.psk` is `ZeroizeOnDrop`; `kem_dk` is dropped normally.
+        // `self.psk` and `kem_dk` are `ZeroizeOnDrop` (ml-kem feature `zeroize`).
     }
 }
 
@@ -646,6 +646,14 @@ mod tests {
     use super::*;
     use crate::constants::{HANDSHAKE_CLOCK_SKEW_SECS, PSK_LEN};
     use rand_core::{CryptoRng, RngCore};
+
+    /// Compile-time guard: the ML-KEM decapsulation key must wipe itself on drop
+    /// (CLAUDE.md section 6.4). Fails to build if the `zeroize` feature of `ml-kem` is lost.
+    #[test]
+    fn kem_decapsulation_key_is_zeroize_on_drop() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<DecapsulationKey<MlKem768Params>>();
+    }
 
     /// Deterministic PRNG strictly for reproducible tests and test vectors.
     #[derive(Clone)]
