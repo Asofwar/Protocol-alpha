@@ -440,11 +440,16 @@ impl DataPlane {
             if run > 1 {
                 match self.send_gso(udp, *addr, now).await {
                     Ok(()) => continue,
-                    Err(err) => {
-                        // EIO/EINVAL/ENOPROTOOPT when the kernel or path
-                        // cannot segment: stop trying, send one by one.
-                        warn!(%err, "UDP GSO send failed, disabling GSO");
+                    Err(err) if gso_unsupported(&err) => {
+                        // The kernel, driver or path cannot segment: stop
+                        // trying for the rest of the run.
+                        warn!(%err, "UDP GSO unsupported, disabling GSO");
                         self.udp_gso = false;
+                    }
+                    Err(err) => {
+                        // Transient (for example ENOBUFS): keep GSO on and
+                        // retry this run datagram by datagram.
+                        warn!(%err, datagrams = run, "UDP GSO send failed");
                     }
                 }
             }
@@ -507,6 +512,24 @@ impl DataPlane {
             }
         }
     }
+}
+
+/// Errors after which UDP GSO will not start working, so it is switched off:
+/// `EIO` (device cannot checksum/segment), `EINVAL` (rejected segment size),
+/// `ENOPROTOOPT`/`EOPNOTSUPP` (kernel without `UDP_SEGMENT`).
+fn gso_unsupported(err: &std::io::Error) -> bool {
+    use nix::errno::Errno;
+
+    err.raw_os_error().is_some_and(|code| {
+        [
+            Errno::EIO,
+            Errno::EINVAL,
+            Errno::ENOPROTOOPT,
+            Errno::EOPNOTSUPP,
+        ]
+        .iter()
+        .any(|e| *e as i32 == code)
+    })
 }
 
 /// Sends one datagram, waiting for socket space if needed.
@@ -752,5 +775,51 @@ mod tests {
         let run = gso_run_len(&q, A.parse().unwrap(), 1450);
         assert_eq!(run, GSO_MAX_BYTES / 1450);
         assert!(run * 1450 <= GSO_MAX_BYTES);
+    }
+
+    #[test]
+    fn gso_unsupported_only_for_permanent_errors() {
+        use std::io::Error;
+        for code in [nix::libc::EIO, nix::libc::EINVAL, nix::libc::ENOPROTOOPT] {
+            assert!(gso_unsupported(&Error::from_raw_os_error(code)));
+        }
+        for code in [
+            nix::libc::ENOBUFS,
+            nix::libc::EAGAIN,
+            nix::libc::ECONNREFUSED,
+        ] {
+            assert!(!gso_unsupported(&Error::from_raw_os_error(code)));
+        }
+        assert!(!gso_unsupported(&Error::other("not an OS error")));
+    }
+
+    /// Loopback, no root: a GSO send must arrive as the original datagrams,
+    /// byte for byte, including a shorter last one.
+    #[tokio::test]
+    async fn send_gso_delivers_original_datagrams_on_loopback() {
+        let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dst = rx.local_addr().unwrap();
+        let mut sent: Vec<(SocketAddr, Vec<u8>)> = (0..5u8).map(|i| (dst, vec![i; 1200])).collect();
+        sent.push((dst, vec![0xEE; 300]));
+        assert_eq!(gso_run_len(&sent, dst, 1200), sent.len());
+
+        let mut io = DataPlane::new(1380);
+        match io.send_gso(&tx, dst, &sent).await {
+            Ok(()) => {}
+            // Kernels without UDP_SEGMENT: nothing to check here.
+            Err(err) if gso_unsupported(&err) => return,
+            Err(err) => panic!("GSO send failed: {err}"),
+        }
+
+        let mut buf = vec![0u8; 2048];
+        for (_, expected) in &sent {
+            let (len, from) = tokio::time::timeout(Duration::from_secs(5), rx.recv_from(&mut buf))
+                .await
+                .expect("datagram did not arrive")
+                .unwrap();
+            assert_eq!(from, tx.local_addr().unwrap());
+            assert_eq!(&buf[..len], expected.as_slice());
+        }
     }
 }
