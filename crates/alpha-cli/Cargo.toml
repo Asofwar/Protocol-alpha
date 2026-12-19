@@ -3,6 +3,7 @@ name = "alpha-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "CLI, key management, and configuration for Protocol Alpha"
 
 [[bin]]

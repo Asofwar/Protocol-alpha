@@ -29,7 +29,7 @@
 | T-08 | Windows-клиент через wintun | T-07 | `crates/alpha-cli/src/platform/windows*` | done (PR #13) |
 | T-09 | Сквозные тесты и проверка обфускации в CI | T-07 | `tests/e2e/*`, `scripts/*`, `.github/workflows/*` | done (PR #14) |
 | T-10 | Производительность и бенчмарки | T-09 | `crates/*/benches/*`, горячие пути | done (PR #15, #16, #17, #18) |
-| T-11 | Укрепление, документация, релизы | T-07 | `.github/workflows/*`, `README.md`, `docs/*` | in progress (T-11.1) |
+| T-11 | Укрепление, документация, релизы | T-07 | `.github/workflows/*`, `README.md`, `docs/*` | done (PR #19, #20) |
 
 ## Задачи
 
@@ -177,8 +177,8 @@ keepalive = 25
 
 Задача делится на два PR:
 
-- `[T-11.1]` `README.md` и вывод журнала `alpha up` в stderr (раньше подписчик `tracing` не создавался и журнал терялся).
-- `[T-11.2]` `cargo-deny` и `cargo-audit` в CI, ночной fuzz, workflow релиза. Меняет `.github/`, поэтому сливает владелец.
+- `[T-11.1]` `README.md` и вывод журнала `alpha up` в stderr (раньше подписчик `tracing` не создавался и журнал терялся). PR #19.
+- `[T-11.2]` `cargo-deny` и `cargo-audit` в CI, ночной fuzz, workflow релиза. Меняет `.github/`, поэтому сливает владелец. PR #20.
 
 ## После версии 0.1
 
