@@ -35,6 +35,20 @@ jobs:
         if: env.HAS_CLAUDE_KEY == 'true'
         with:
           fetch-depth: 0
+      - name: Detect Claude credential type
+        id: cred
+        if: env.HAS_CLAUDE_KEY == 'true'
+        env:
+          TOKEN_SECRET: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          # Accept an API key pasted into CLAUDE_CODE_OAUTH_TOKEN: route it to anthropic_api_key instead.
+          case "$TOKEN_SECRET" in
+            "") echo "kind=none" >> "$GITHUB_OUTPUT" ;;
+            sk-ant-api*) echo "kind=api" >> "$GITHUB_OUTPUT"; echo "CLAUDE_CODE_OAUTH_TOKEN holds an API key; using it as an API key." ;;
+            sk-ant-oat*) echo "kind=oauth" >> "$GITHUB_OUTPUT" ;;
+            sk-ant-admin*) echo "kind=none" >> "$GITHUB_OUTPUT"; echo "::error::CLAUDE_CODE_OAUTH_TOKEN holds an Admin API key, which cannot run Claude. Use a regular API key (sk-ant-api...) or a token from 'claude setup-token' (sk-ant-oat...)." ;;
+            *) echo "kind=oauth" >> "$GITHUB_OUTPUT"; echo "::warning::CLAUDE_CODE_OAUTH_TOKEN has an unexpected format." ;;
+          esac
       - uses: anthropics/claude-code-action@v1
         if: env.HAS_CLAUDE_KEY == 'true'
         with:
@@ -43,8 +57,8 @@ jobs:
           anthropic_federation_rule_id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
           anthropic_organization_id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
           anthropic_service_account_id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_code_oauth_token: ${{ steps.cred.outputs.kind == 'oauth' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          anthropic_api_key: ${{ steps.cred.outputs.kind == 'api' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.ANTHROPIC_API_KEY }}
           prompt: |
             REPO: ${{ github.repository }}
             PR NUMBER: ${{ github.event.pull_request.number }}
