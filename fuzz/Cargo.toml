@@ -9,11 +9,19 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+chacha20poly1305 = "0.10"
 alpha-core = { path = "../crates/alpha-core" }
 
 [[bin]]
 name = "decrypt_data_packet"
 path = "fuzz_targets/decrypt_data_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "inner_frame"
+path = "fuzz_targets/inner_frame.rs"
 test = false
 doc = false
 bench = false

@@ -96,6 +96,10 @@ impl Session {
     /// Writes `receiver_index || counter || ciphertext || tag` into `out`,
     /// replacing its previous contents.
     ///
+    /// Callers are responsible for ensuring the inner frame
+    /// (`len + ip_packet.len() + padding_len`) does not exceed `tun_mtu + 2`
+    /// (`SPEC.md` §6.4).
+    ///
     /// # Errors
     ///
     /// Returns [`AlphaError::InvalidFrame`] if `ip_packet` exceeds `u16::MAX` bytes
