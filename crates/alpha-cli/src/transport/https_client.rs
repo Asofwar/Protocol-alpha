@@ -857,6 +857,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn negative_oversized_inbound_message_closes_and_reconnects() {
+        let server = start_server(Timeouts::default()).await;
+        let c = client_for(&server, &server.ws_path, trusting(&server.cert_der));
+        c.client.set_enabled(true);
+        wait_for("connection", || c.client.is_connected()).await;
+        let first = client_addr_at_server(&server, &c).await;
+
+        // SPEC §12.4: a message above MAX_WS_MESSAGE closes the connection
+        // without delivering anything.
+        assert!(server.hub.send(first, &vec![0xEE; MAX_WS_MESSAGE + 1]));
+
+        // The client drops the connection and, after its backoff, opens a
+        // new one from another TCP address.
+        let second = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if c.client.send(b"probe") {
+                    if let Ok((addr, _)) =
+                        tokio::time::timeout(Duration::from_millis(50), recv(&server.inbound)).await
+                    {
+                        if addr != first {
+                            return addr;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("reconnection");
+        assert_ne!(first, second);
+        // The old connection is gone on the server side too.
+        wait_for("server drop", || !server.hub.send(first, b"x")).await;
+
+        // Nothing from the oversized message reached the inbound channel.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(c.inbound.try_recv().is_err());
+
+        // The new connection works.
+        assert!(server.hub.send(second, b"back"));
+        assert_eq!(recv(&c.inbound).await.1, b"back");
+    }
+
+    #[tokio::test]
     async fn reconnects_after_server_idle_timeout() {
         let timeouts = Timeouts {
             ws_handshake: Duration::from_millis(400),
