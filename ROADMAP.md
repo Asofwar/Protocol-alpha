@@ -30,6 +30,7 @@
 | T-09 | Сквозные тесты и проверка обфускации в CI | T-07 | `tests/e2e/*`, `scripts/*`, `.github/workflows/*` | done (PR #14) |
 | T-10 | Производительность и бенчмарки | T-09 | `crates/*/benches/*`, горячие пути | done (PR #15, #16, #17, #18) |
 | T-11 | Укрепление, документация, релизы | T-07 | `.github/workflows/*`, `README.md`, `docs/*` | done (PR #19, #20) |
+| T-12 | Скорость выше `wireguard-go` | T-10 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*` | in progress |
 
 ## Задачи
 
@@ -179,6 +180,18 @@ keepalive = 25
 
 - `[T-11.1]` `README.md` и вывод журнала `alpha up` в stderr (раньше подписчик `tracing` не создавался и журнал терялся). PR #19.
 - `[T-11.2]` `cargo-deny` и `cargo-audit` в CI, ночной fuzz, workflow релиза. Меняет `.github/`, поэтому сливает владелец. PR #20.
+
+### T-12. Скорость выше `wireguard-go`
+
+Решение владельца от 19.12.2026: после версии 0.1 обогнать `wireguard-go` по пропускной способности в `scripts/bench-netns.sh`, не ослабляя защиту.
+
+Задача делится на PR:
+
+- `[T-12.1]` API ядра для многопоточного шифрования: `SendCipher`/`RecvCipher` без изменяемого состояния, резервирование счётчиков (`Endpoint::prepare_send`), поиск сессии без изменений (`Endpoint::data_target`) и фиксация состояния после AEAD (`Endpoint::commit_data`).
+- `[T-12.2]` Linux-клиент на потоках ОС по образцу `wireguard-go`: очереди по порядку, пул шифрования, UDP GRO на приёме, исправление склейки пакетов (GRO) при записи в TUN.
+- `[T-12.3]` ChaCha20-Poly1305 из `ring` для пакетов данных (согласие владельца 19.12.2026), правка SPEC §3, замеры в `docs/benchmarks.md`.
+
+Статус T-12 становится `done` в последнем PR серии.
 
 ## После версии 0.1
 

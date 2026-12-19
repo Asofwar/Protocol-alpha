@@ -8,6 +8,7 @@ mod rate_limit;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rand_core::CryptoRngCore;
@@ -25,7 +26,7 @@ use crate::obfs::{
     MSG_TYPE_INIT, MSG_TYPE_RESP,
 };
 use crate::padding::{compute_padding_len, PaddingMode};
-use crate::{AlphaError, ObfsKey, PresharedKey, Session};
+use crate::{AlphaError, ObfsKey, PresharedKey, RecvCipher, ReservedCounter, SendCipher, Session};
 
 use rate_limit::HandshakeRateLimiter;
 
@@ -116,6 +117,35 @@ pub enum Action {
         /// Monotonic deadline.
         at: Duration,
     },
+}
+
+/// A batch of outgoing IP packets ready to be sealed outside the endpoint.
+///
+/// Produced by [`Endpoint::prepare_send`]. Each slot pairs a reserved send
+/// counter with the padding length chosen for the packet at the same position
+/// of the input batch. The caller seals each packet with
+/// [`SendCipher::seal`] (possibly on another thread) and sends the result to
+/// `addr`. Every reserved counter is used at most once, so nonces never
+/// repeat (`SPEC.md` §5).
+pub struct PreparedSend {
+    /// Destination address of the peer.
+    pub addr: SocketAddr,
+    /// Stateless send half of the current session.
+    pub cipher: Arc<SendCipher>,
+    /// `(counter, padding_len)` for each input packet, in input order.
+    pub slots: Vec<(ReservedCounter, usize)>,
+}
+
+/// Where an incoming data packet should be opened, found by
+/// [`Endpoint::data_target`] without changing any endpoint state.
+#[derive(Clone)]
+pub struct DataTarget {
+    /// Peer that owns the matching session.
+    pub peer_id: PeerId,
+    /// Local index of the matching session.
+    pub local_index: u32,
+    /// Stateless receive half of the matching session.
+    pub cipher: Arc<RecvCipher>,
 }
 
 struct SessionSlot {
@@ -387,6 +417,160 @@ impl Endpoint {
         }
         self.push_next_tick(now, &mut actions);
         actions
+    }
+
+    /// Prepares a batch of outgoing IP packets for `peer_id`.
+    ///
+    /// Fast path: when the peer has an address and a current session that is
+    /// neither expired nor due for rekey, reserves one send counter per packet,
+    /// picks padding for each packet and returns them with the session's send
+    /// cipher, so sealing can happen without the endpoint.
+    ///
+    /// Otherwise returns `Err` with the actions that calling
+    /// [`Endpoint::send_ip_packet`] for each packet in order would produce
+    /// (queueing, handshake initiation, rekey).
+    pub fn prepare_send(
+        &mut self,
+        now: Duration,
+        unix_now: Tai64n,
+        peer_id: PeerId,
+        packets: &[&[u8]],
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<PreparedSend, Vec<Action>> {
+        self.expire_sessions(now);
+        if let Some(prepared) = self.try_prepare_fast(now, peer_id, packets, rng) {
+            return Ok(prepared);
+        }
+        let mut actions = Vec::new();
+        for packet in packets {
+            actions.extend(self.send_ip_packet(now, unix_now, peer_id, packet, rng));
+        }
+        Err(actions)
+    }
+
+    fn try_prepare_fast(
+        &mut self,
+        now: Duration,
+        peer_id: PeerId,
+        packets: &[&[u8]],
+        rng: &mut impl CryptoRngCore,
+    ) -> Option<PreparedSend> {
+        let padding_mode = self.padding_mode;
+        let tun_mtu = self.tun_mtu;
+        let peer = self.peers.get_mut(peer_id.0)?;
+        let addr = peer.addr?;
+        let slot = peer.current.as_mut()?;
+        if slot.is_expired(now) || slot.needs_rekey(now) {
+            return None;
+        }
+        // Padding is chosen before reserving counters, so a padding error
+        // leaves the counter untouched and the whole batch takes the slow path.
+        let mut paddings = Vec::with_capacity(packets.len());
+        for packet in packets {
+            paddings.push(compute_padding_len(packet.len(), padding_mode, tun_mtu, rng).ok()?);
+        }
+        let reservation = slot.session.reserve_send_counters(packets.len()).ok()?;
+        if !packets.is_empty() {
+            slot.last_sent = now;
+        }
+        Some(PreparedSend {
+            addr,
+            cipher: slot.session.send_cipher(),
+            slots: reservation.zip(paddings).collect(),
+        })
+    }
+
+    /// Finds the session that should open an incoming data packet from `src`,
+    /// without changing any state (`SPEC.md` §6.5).
+    ///
+    /// Peers associated with `src` are tried first, then all peers (roaming).
+    /// Only the masked `receiver_index` is checked here; the caller must open
+    /// the packet with `cipher` and then call [`Endpoint::commit_data`].
+    /// Returns `None` when no session matches; the packet may then be a
+    /// handshake message for [`Endpoint::handle_datagram`].
+    #[must_use]
+    pub fn data_target(&self, now: Duration, src: SocketAddr, packet: &[u8]) -> Option<DataTarget> {
+        if packet.len() < DATA_PACKET_OVERHEAD {
+            return None;
+        }
+        let check = |peer_id: PeerId| -> Option<DataTarget> {
+            let peer = self.peers.get(peer_id.0)?;
+            let current = peer.current.as_ref().filter(|s| !s.is_expired(now));
+            let previous = peer.previous.as_ref().filter(|s| !s.is_grace_expired(now));
+            let unconfirmed = peer.unconfirmed.as_ref().filter(|s| !s.is_expired(now));
+            [current, previous, unconfirmed]
+                .into_iter()
+                .flatten()
+                .find(|s| s.session.matches_receiver_index(packet))
+                .map(|s| DataTarget {
+                    peer_id,
+                    local_index: s.session.local_index(),
+                    cipher: s.session.recv_cipher(),
+                })
+        };
+        if let Some(peer_ids) = self.by_addr.get(&src) {
+            if let Some(target) = peer_ids.iter().find_map(|&id| check(id)) {
+                return Some(target);
+            }
+        }
+        (0..self.peers.len()).find_map(|idx| check(PeerId(idx)))
+    }
+
+    /// Commits a data packet that was successfully opened with
+    /// `target.cipher`: updates the replay window, receive time, unconfirmed
+    /// session promotion and the peer address (`SPEC.md` §4.5, §5, §6.5).
+    ///
+    /// Must be called only after AEAD succeeded. Returns `false` and changes
+    /// nothing when the session is gone or `counter` is a replay; the packet
+    /// must then be dropped.
+    pub fn commit_data(
+        &mut self,
+        now: Duration,
+        target: &DataTarget,
+        counter: u64,
+        src: SocketAddr,
+    ) -> bool {
+        self.expire_sessions(now);
+        let Some(peer) = self.peers.get_mut(target.peer_id.0) else {
+            return false;
+        };
+        let is_target = |slot: &Option<SessionSlot>| {
+            slot.as_ref()
+                .is_some_and(|s| Arc::ptr_eq(&s.session.recv_cipher(), &target.cipher))
+        };
+        let established = if is_target(&peer.current) {
+            peer.current.as_mut()
+        } else if is_target(&peer.previous) {
+            peer.previous.as_mut()
+        } else {
+            None
+        };
+        if let Some(slot) = established {
+            if slot.session.commit_received(counter).is_err() {
+                return false;
+            }
+            slot.last_received = now;
+        } else if is_target(&peer.unconfirmed) {
+            let Some(slot) = peer.unconfirmed.as_mut() else {
+                return false;
+            };
+            if slot.session.commit_received(counter).is_err() {
+                return false;
+            }
+            slot.last_received = now;
+            slot.promoted_at = now;
+            let confirmed = peer.unconfirmed.take();
+            let mut old = peer.current.take();
+            if let Some(prev) = &mut old {
+                prev.promoted_at = now;
+            }
+            peer.previous = old;
+            peer.current = confirmed;
+        } else {
+            return false;
+        }
+        self.update_peer_addr(target.peer_id, src);
+        true
     }
 
     /// Advances timers: expires old sessions, retries pending handshakes, and
@@ -833,6 +1017,15 @@ impl Endpoint {
     }
 
     fn push_next_tick(&self, now: Duration, actions: &mut Vec<Action>) {
+        if let Some(at) = self.timer_deadline(now) {
+            actions.push(Action::ScheduleTick { at });
+        }
+    }
+
+    /// Returns the next moment [`Endpoint::tick`] must run (never earlier than
+    /// `now`), or `None` when no timer is pending (`SPEC.md` §4.5, §5).
+    #[must_use]
+    pub fn timer_deadline(&self, now: Duration) -> Option<Duration> {
         let mut earliest: Option<Duration> = None;
         for peer in &self.peers {
             if let Some(ph) = &peer.pending_handshake {
@@ -860,9 +1053,7 @@ impl Endpoint {
                 earliest = min_opt(earliest, reject_at);
             }
         }
-        if let Some(at) = earliest {
-            actions.push(Action::ScheduleTick { at: at.max(now) });
-        }
+        earliest.map(|at| at.max(now))
     }
 }
 

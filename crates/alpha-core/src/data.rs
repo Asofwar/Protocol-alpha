@@ -17,6 +17,17 @@
 //! convention. The 12-byte unmasked header (`receiver_index || counter`) is
 //! passed as AEAD associated data (AAD) so any header tampering fails
 //! authentication.
+//!
+//! The stateless crypto of each direction lives in [`SendCipher`] and
+//! [`RecvCipher`], shared through `Arc`, so a runner can seal and open
+//! packets on worker threads. The state that must change in order, the send
+//! counter and the replay window, stays in [`Session`]: counters are handed
+//! out as [`ReservedCounter`]s, and received counters enter the replay
+//! window only through [`Session::commit_received`] after authentication
+//! (`CLAUDE.md` §6.9).
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
@@ -32,122 +43,106 @@ use crate::{AlphaError, ReplayWindow, SessionKey};
 /// Length of the unmasked data packet header (`receiver_index || counter`).
 pub const DATA_HEADER_LEN: usize = SESSION_INDEX_LEN + COUNTER_LEN;
 
-/// An established bidirectional session holding symmetric send/receive AEAD keys,
-/// header-protection mask keys, and replay protection state (`SPEC.md` §2, §5, §6.3).
+/// Source of session identities. Only uniqueness matters, not order.
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(0);
+
+/// A block of outgoing packet counters taken from one [`Session`] with
+/// [`Session::reserve_send_counters`].
 ///
-/// Deliberately omits `Debug`, `Display`, and `Clone` so secret keys are never
-/// logged or duplicated (`CLAUDE.md` §6.4, §6.6).
-///
-/// The AEAD instances are built once per session instead of once per packet.
-/// `ChaCha20Poly1305` zeroizes its key on drop (crate feature `zeroize`,
-/// enabled by default), so caching it keeps `CLAUDE.md` §6.4.
-pub struct Session {
-    local_index: u32,
-    remote_index: u32,
-    send_aead: ChaCha20Poly1305,
-    recv_aead: ChaCha20Poly1305,
-    send_hp: SessionKey,
-    recv_hp: SessionKey,
-    send_counter: u64,
-    replay: ReplayWindow,
+/// Yields each counter exactly once as a [`ReservedCounter`]. Neither type is
+/// `Clone` or `Copy`, so safe code cannot seal two packets with one nonce
+/// (`CLAUDE.md` §6.10). Counters that are never used are simply skipped.
+pub struct SendReservation {
+    session_id: u64,
+    next: u64,
+    end: u64,
 }
 
-impl Session {
-    /// Creates a new session from established directional AEAD and header-protection keys.
-    ///
-    /// Both `local_index` and `remote_index` are random 32-bit session
-    /// identifiers exchanged during the handshake (`SPEC.md` §4.2–4.3).
-    #[must_use]
-    pub fn new(
-        local_index: u32,
-        remote_index: u32,
-        send_key: SessionKey,
-        recv_key: SessionKey,
-        send_hp: SessionKey,
-        recv_hp: SessionKey,
-    ) -> Self {
-        Self {
-            local_index,
-            remote_index,
-            send_aead: ChaCha20Poly1305::new(send_key.as_bytes().into()),
-            recv_aead: ChaCha20Poly1305::new(recv_key.as_bytes().into()),
-            send_hp,
-            recv_hp,
-            send_counter: 0,
-            replay: ReplayWindow::new(),
+impl Iterator for SendReservation {
+    type Item = ReservedCounter;
+
+    fn next(&mut self) -> Option<ReservedCounter> {
+        if self.next >= self.end {
+            return None;
         }
+        let counter = self.next;
+        self.next += 1;
+        Some(ReservedCounter {
+            session_id: self.session_id,
+            counter,
+        })
     }
+}
 
-    /// Returns this endpoint's session identifier (`receiver_index` for incoming packets).
+/// One outgoing packet counter reserved from a [`Session`]; consumed by
+/// [`SendCipher::seal`].
+pub struct ReservedCounter {
+    session_id: u64,
+    counter: u64,
+}
+
+impl ReservedCounter {
+    /// Returns the counter value (the packet number on the wire).
     #[must_use]
-    pub const fn local_index(&self) -> u32 {
-        self.local_index
+    pub const fn value(&self) -> u64 {
+        self.counter
     }
+}
 
-    /// Returns the peer's session identifier (`receiver_index` for outgoing packets).
-    #[must_use]
-    pub const fn remote_index(&self) -> u32 {
-        self.remote_index
-    }
+/// Sending half of a session's crypto: AEAD key, header-protection key and
+/// the peer's index (`SPEC.md` §5, §6.3). Stateless, so `&self` methods can
+/// run on many threads at once.
+///
+/// Deliberately not `Clone`, `Debug` or `Display` (`CLAUDE.md` §6.4). Both
+/// keys are wiped on drop ([`SessionKey`] zeroizes).
+pub struct SendCipher {
+    session_id: u64,
+    remote_index: u32,
+    aead: ChaCha20Poly1305,
+    hp: SessionKey,
+}
 
-    /// Returns the next outgoing packet counter.
-    #[must_use]
-    pub const fn send_counter(&self) -> u64 {
-        self.send_counter
-    }
-
-    /// Returns `true` if the outgoing counter has reached the rekey limit (`SPEC.md` §5).
-    #[must_use]
-    pub const fn needs_rekey(&self) -> bool {
-        self.send_counter >= REKEY_AFTER_MESSAGES
-    }
-
-    /// Checks whether a masked incoming packet's `receiver_index` matches this
-    /// session without performing AEAD verification (`SPEC.md` §6.3, §9 #4).
-    #[must_use]
-    pub fn matches_receiver_index(&self, packet: &[u8]) -> bool {
-        peek_receiver_index(&self.recv_hp, packet)
-            .map(|idx| idx == self.local_index)
-            .unwrap_or(false)
-    }
-
-    /// Encrypts an IP packet (or empty keepalive) with `padding_len` zero pad bytes
-    /// and applies the header protection mask (`SPEC.md` §5, §6.3).
+impl SendCipher {
+    /// Encrypts and masks one packet with a counter from
+    /// [`Session::reserve_send_counters`] (`SPEC.md` §5, §6.3).
     ///
-    /// Writes `masked_header || ciphertext || tag` into `out`,
-    /// replacing its previous contents.
-    ///
-    /// Callers are responsible for ensuring the inner frame
-    /// (`len + ip_packet.len() + padding_len`) does not exceed `tun_mtu + 2`
-    /// (`SPEC.md` §6.4).
+    /// Writes `masked_header || ciphertext || tag` into `out`. The bytes are
+    /// identical to [`Session::encrypt_packet`] with the same counter.
     ///
     /// # Errors
     ///
-    /// Returns [`AlphaError::InvalidFrame`] if `ip_packet` exceeds `u16::MAX` bytes
-    /// or the total length overflows, and [`AlphaError::RekeyRequired`] if the
-    /// session has reached the message rekey limit (`SPEC.md` §5, `CLAUDE.md` §6.10).
-    pub fn encrypt_packet(
-        &mut self,
+    /// [`AlphaError::UnknownSession`] if `counter` was reserved from a
+    /// different session, [`AlphaError::InvalidFrame`] or
+    /// [`AlphaError::PacketTooLong`] for oversized input.
+    pub fn seal(
+        &self,
+        counter: ReservedCounter,
         ip_packet: &[u8],
         padding_len: usize,
         out: &mut Vec<u8>,
     ) -> Result<u64, AlphaError> {
-        if self.send_counter >= REKEY_AFTER_MESSAGES {
-            return Err(AlphaError::RekeyRequired);
+        if counter.session_id != self.session_id {
+            return Err(AlphaError::UnknownSession);
         }
-
-        let counter = self.send_counter;
-        self.encrypt_with_counter(counter, ip_packet, padding_len, out)?;
-        mask_header(&self.send_hp, out)?;
-
-        self.send_counter = counter.checked_add(1).ok_or(AlphaError::RekeyRequired)?;
-
-        Ok(counter)
+        self.seal_counter(counter.counter, ip_packet, padding_len, out)?;
+        Ok(counter.counter)
     }
 
-    /// Encrypts a data packet using an explicit counter.
-    ///
-    /// Used internally by [`Self::encrypt_packet`] and by deterministic test vectors.
+    /// Encrypts and masks with an explicit counter. Private: callers must go
+    /// through a reservation so a nonce is never reused.
+    fn seal_counter(
+        &self,
+        counter: u64,
+        ip_packet: &[u8],
+        padding_len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), AlphaError> {
+        self.encrypt_with_counter(counter, ip_packet, padding_len, out)?;
+        mask_header(&self.hp, out)
+    }
+
+    /// Encrypts a data packet using an explicit counter, without the header
+    /// mask. Used by [`Self::seal_counter`] and deterministic test vectors.
     fn encrypt_with_counter(
         &self,
         counter: u64,
@@ -183,10 +178,7 @@ impl Session {
         let body = out
             .get_mut(DATA_HEADER_LEN..)
             .ok_or(AlphaError::PacketTooShort)?;
-        let tag = match self
-            .send_aead
-            .encrypt_in_place_detached(&nonce, &header, body)
-        {
+        let tag = match self.aead.encrypt_in_place_detached(&nonce, &header, body) {
             Ok(tag) => tag,
             Err(_) => {
                 out.zeroize();
@@ -195,6 +187,284 @@ impl Session {
         };
         out.extend_from_slice(tag.as_slice());
         Ok(())
+    }
+}
+
+/// Receiving half of a session's crypto: AEAD key, header-protection key and
+/// this endpoint's index (`SPEC.md` §5, §6.3). Stateless, so `&self` methods
+/// can run on many threads at once; the replay window stays in [`Session`].
+///
+/// Deliberately not `Clone`, `Debug` or `Display` (`CLAUDE.md` §6.4). Both
+/// keys are wiped on drop.
+pub struct RecvCipher {
+    local_index: u32,
+    aead: ChaCha20Poly1305,
+    hp: SessionKey,
+}
+
+impl RecvCipher {
+    /// Returns this endpoint's session identifier (`receiver_index` of incoming packets).
+    #[must_use]
+    pub const fn local_index(&self) -> u32 {
+        self.local_index
+    }
+
+    /// Checks whether a masked incoming packet's `receiver_index` matches this
+    /// session without performing AEAD verification (`SPEC.md` §6.3, §9 #4).
+    #[must_use]
+    pub fn matches_receiver_index(&self, packet: &[u8]) -> bool {
+        peek_receiver_index(&self.hp, packet)
+            .map(|idx| idx == self.local_index)
+            .unwrap_or(false)
+    }
+
+    /// Unmasks, authenticates and decrypts a data packet into `out`, leaving
+    /// only the IP packet there (`SPEC.md` §5, §6.3). Returns its counter.
+    ///
+    /// Does **not** consult or change the replay window: the caller must
+    /// pass the counter to [`Session::commit_received`] and drop the packet
+    /// if that fails (`SPEC.md` §5, `CLAUDE.md` §6.9).
+    ///
+    /// # Errors
+    ///
+    /// Length, index, authentication and frame errors. On any error `out`
+    /// is wiped so no unauthenticated plaintext survives (`CLAUDE.md` §6.6).
+    pub fn open(&self, packet: &[u8], out: &mut Vec<u8>) -> Result<u64, AlphaError> {
+        let result = self.open_inner(packet, out, |_| Ok(()));
+        if result.is_err() {
+            out.zeroize();
+        }
+        result
+    }
+
+    /// Shared body of [`Self::open`] and [`Session::decrypt_packet`].
+    /// `precheck` runs on the counter after the index check and before AEAD.
+    fn open_inner(
+        &self,
+        packet: &[u8],
+        out: &mut Vec<u8>,
+        precheck: impl FnOnce(u64) -> Result<(), AlphaError>,
+    ) -> Result<u64, AlphaError> {
+        if packet.len() < DATA_PACKET_OVERHEAD {
+            return Err(AlphaError::PacketTooShort);
+        }
+        let header = unmask_header(&self.hp, packet)?;
+        let (receiver_index, counter) = parse_header(&header)?;
+        if receiver_index != self.local_index {
+            return Err(AlphaError::UnknownSession);
+        }
+        precheck(counter)?;
+
+        let body = packet
+            .get(DATA_HEADER_LEN..)
+            .ok_or(AlphaError::PacketTooShort)?;
+        let ct_len = body
+            .len()
+            .checked_sub(AEAD_TAG_LEN)
+            .ok_or(AlphaError::PacketTooShort)?;
+        let ciphertext = body.get(..ct_len).ok_or(AlphaError::PacketTooShort)?;
+        let tag_bytes = body.get(ct_len..).ok_or(AlphaError::PacketTooShort)?;
+        let tag: &[u8; AEAD_TAG_LEN] = tag_bytes
+            .try_into()
+            .map_err(|_| AlphaError::PacketTooShort)?;
+
+        // Decrypt in place inside `out` to avoid a per-packet allocation.
+        out.clear();
+        out.extend_from_slice(ciphertext);
+        let nonce = counter_to_nonce(counter);
+        self.aead
+            .decrypt_in_place_detached(&nonce, &header, out, Tag::from_slice(tag))
+            .map_err(|_| AlphaError::AuthenticationFailed)?;
+
+        let payload_len = parse_inner_frame(out)?.len();
+
+        // Move the IP packet to the front and wipe the length prefix and padding.
+        // Invariant: `parse_inner_frame` succeeded, so `out` holds at least
+        // `INNER_LEN_PREFIX_LEN + payload_len` bytes and neither `copy_within`
+        // nor the addition below can panic on network input (`CLAUDE.md` §6.7).
+        let end = INNER_LEN_PREFIX_LEN + payload_len;
+        out.copy_within(INNER_LEN_PREFIX_LEN..end, 0);
+        if let Some(tail) = out.get_mut(payload_len..) {
+            tail.zeroize();
+        }
+        out.truncate(payload_len);
+        Ok(counter)
+    }
+}
+
+/// An established bidirectional session: the shared [`SendCipher`] and
+/// [`RecvCipher`] plus the ordered state, send counter and replay window
+/// (`SPEC.md` §2, §5, §6.3).
+///
+/// Deliberately omits `Debug`, `Display`, and `Clone` so secret keys are never
+/// logged or duplicated (`CLAUDE.md` §6.4, §6.6).
+pub struct Session {
+    local_index: u32,
+    remote_index: u32,
+    send: Arc<SendCipher>,
+    recv: Arc<RecvCipher>,
+    send_counter: u64,
+    replay: ReplayWindow,
+}
+
+impl Session {
+    /// Creates a new session from established directional AEAD and header-protection keys.
+    ///
+    /// Both `local_index` and `remote_index` are random 32-bit session
+    /// identifiers exchanged during the handshake (`SPEC.md` §4.2–4.3).
+    #[must_use]
+    pub fn new(
+        local_index: u32,
+        remote_index: u32,
+        send_key: SessionKey,
+        recv_key: SessionKey,
+        send_hp: SessionKey,
+        recv_hp: SessionKey,
+    ) -> Self {
+        Self {
+            local_index,
+            remote_index,
+            send: Arc::new(SendCipher {
+                session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
+                remote_index,
+                aead: ChaCha20Poly1305::new(send_key.as_bytes().into()),
+                hp: send_hp,
+            }),
+            recv: Arc::new(RecvCipher {
+                local_index,
+                aead: ChaCha20Poly1305::new(recv_key.as_bytes().into()),
+                hp: recv_hp,
+            }),
+            send_counter: 0,
+            replay: ReplayWindow::new(),
+        }
+    }
+
+    /// Returns this endpoint's session identifier (`receiver_index` for incoming packets).
+    #[must_use]
+    pub const fn local_index(&self) -> u32 {
+        self.local_index
+    }
+
+    /// Returns the peer's session identifier (`receiver_index` for outgoing packets).
+    #[must_use]
+    pub const fn remote_index(&self) -> u32 {
+        self.remote_index
+    }
+
+    /// Returns the next outgoing packet counter.
+    #[must_use]
+    pub const fn send_counter(&self) -> u64 {
+        self.send_counter
+    }
+
+    /// Returns `true` if the outgoing counter has reached the rekey limit (`SPEC.md` §5).
+    #[must_use]
+    pub const fn needs_rekey(&self) -> bool {
+        self.send_counter >= REKEY_AFTER_MESSAGES
+    }
+
+    /// Returns the shared sending crypto, for sealing on other threads.
+    #[must_use]
+    pub fn send_cipher(&self) -> Arc<SendCipher> {
+        Arc::clone(&self.send)
+    }
+
+    /// Returns the shared receiving crypto, for opening on other threads.
+    #[must_use]
+    pub fn recv_cipher(&self) -> Arc<RecvCipher> {
+        Arc::clone(&self.recv)
+    }
+
+    /// Checks whether a masked incoming packet's `receiver_index` matches this
+    /// session without performing AEAD verification (`SPEC.md` §6.3, §9 #4).
+    #[must_use]
+    pub fn matches_receiver_index(&self, packet: &[u8]) -> bool {
+        self.recv.matches_receiver_index(packet)
+    }
+
+    /// Reserves `count` consecutive outgoing counters for [`SendCipher::seal`].
+    ///
+    /// The session's counter advances immediately, so a reserved counter is
+    /// never handed out again even if it ends up unused.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AlphaError::RekeyRequired`] if the block would pass the
+    /// message rekey limit (`SPEC.md` §5); nothing is reserved in that case.
+    pub fn reserve_send_counters(&mut self, count: usize) -> Result<SendReservation, AlphaError> {
+        let first = self.send_counter;
+        let end = u64::try_from(count)
+            .ok()
+            .and_then(|n| first.checked_add(n))
+            .ok_or(AlphaError::RekeyRequired)?;
+        if end > REKEY_AFTER_MESSAGES {
+            return Err(AlphaError::RekeyRequired);
+        }
+        self.send_counter = end;
+        Ok(SendReservation {
+            session_id: self.send.session_id,
+            next: first,
+            end,
+        })
+    }
+
+    /// Records an authenticated counter in the replay window (`SPEC.md` §5,
+    /// `CLAUDE.md` §6.9). Call only after [`RecvCipher::open`] succeeded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AlphaError::ReplayedPacket`] if the counter was already
+    /// accepted or is outside the window.
+    pub fn commit_received(&mut self, counter: u64) -> Result<(), AlphaError> {
+        self.replay.update(counter)
+    }
+
+    /// Encrypts an IP packet (or empty keepalive) with `padding_len` zero pad bytes
+    /// and applies the header protection mask (`SPEC.md` §5, §6.3).
+    ///
+    /// Writes `masked_header || ciphertext || tag` into `out`,
+    /// replacing its previous contents.
+    ///
+    /// Callers are responsible for ensuring the inner frame
+    /// (`len + ip_packet.len() + padding_len`) does not exceed `tun_mtu + 2`
+    /// (`SPEC.md` §6.4).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AlphaError::InvalidFrame`] if `ip_packet` exceeds `u16::MAX` bytes
+    /// or the total length overflows, and [`AlphaError::RekeyRequired`] if the
+    /// session has reached the message rekey limit (`SPEC.md` §5, `CLAUDE.md` §6.10).
+    pub fn encrypt_packet(
+        &mut self,
+        ip_packet: &[u8],
+        padding_len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<u64, AlphaError> {
+        if self.send_counter >= REKEY_AFTER_MESSAGES {
+            return Err(AlphaError::RekeyRequired);
+        }
+
+        let counter = self.send_counter;
+        self.send
+            .seal_counter(counter, ip_packet, padding_len, out)?;
+
+        self.send_counter = counter.checked_add(1).ok_or(AlphaError::RekeyRequired)?;
+
+        Ok(counter)
+    }
+
+    /// Encrypts with an explicit counter and no header mask (test vectors).
+    #[cfg(test)]
+    fn encrypt_with_counter(
+        &self,
+        counter: u64,
+        ip_packet: &[u8],
+        padding_len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), AlphaError> {
+        self.send
+            .encrypt_with_counter(counter, ip_packet, padding_len, out)
     }
 
     /// Removes the header protection mask, decrypts, and authenticates a data
@@ -208,82 +478,18 @@ impl Session {
     /// 5. Validate the inner frame length prefix.
     /// 6. Update the replay window only after all checks succeed.
     ///
-    /// Returns the accepted packet counter on success.
+    /// Returns the accepted packet counter on success. On any error `out`
+    /// is wiped.
     pub fn decrypt_packet(&mut self, packet: &[u8], out: &mut Vec<u8>) -> Result<u64, AlphaError> {
-        if packet.len() < DATA_PACKET_OVERHEAD {
-            return Err(AlphaError::PacketTooShort);
-        }
-
-        let unmasked_header = unmask_header(&self.recv_hp, packet)?;
-        self.decrypt_with_unmasked_header(&unmasked_header, packet, out)
-    }
-
-    fn decrypt_with_unmasked_header(
-        &mut self,
-        header: &[u8; DATA_HEADER_LEN],
-        packet: &[u8],
-        out: &mut Vec<u8>,
-    ) -> Result<u64, AlphaError> {
-        let (receiver_index, counter) = parse_header(header)?;
-
-        if receiver_index != self.local_index {
-            return Err(AlphaError::UnknownSession);
-        }
-
-        // Read-only replay check before expensive AEAD verification.
-        self.replay.check(counter)?;
-
-        let body = packet
-            .get(DATA_HEADER_LEN..)
-            .ok_or(AlphaError::PacketTooShort)?;
-        let ct_len = body
-            .len()
-            .checked_sub(AEAD_TAG_LEN)
-            .ok_or(AlphaError::PacketTooShort)?;
-        let ciphertext = body.get(..ct_len).ok_or(AlphaError::PacketTooShort)?;
-        let tag_bytes = body.get(ct_len..).ok_or(AlphaError::PacketTooShort)?;
-        let tag = Tag::from_slice(tag_bytes);
-
-        // Decrypt in place inside `out` to avoid a per-packet allocation.
-        // On any failure `out` is wiped so no unauthenticated or partial
-        // plaintext survives (`CLAUDE.md` §6.6).
-        out.clear();
-        out.extend_from_slice(ciphertext);
-        let nonce = counter_to_nonce(counter);
-        if self
-            .recv_aead
-            .decrypt_in_place_detached(&nonce, header, out, tag)
-            .is_err()
-        {
+        let replay = &self.replay;
+        let result = self
+            .recv
+            .open_inner(packet, out, |counter| replay.check(counter))
+            .and_then(|counter| self.replay.update(counter).map(|()| counter));
+        if result.is_err() {
             out.zeroize();
-            return Err(AlphaError::AuthenticationFailed);
         }
-
-        let payload_len = match parse_inner_frame(out) {
-            Ok(slice) => slice.len(),
-            Err(err) => {
-                out.zeroize();
-                return Err(err);
-            }
-        };
-
-        // Commit replay window only after AEAD and frame validation succeed.
-        if let Err(err) = self.replay.update(counter) {
-            out.zeroize();
-            return Err(err);
-        }
-
-        // Move the IP packet to the front and wipe the length prefix and padding.
-        // Invariant: `parse_inner_frame` succeeded, so `out` holds at least
-        // `INNER_LEN_PREFIX_LEN + payload_len` bytes and neither `copy_within`
-        // nor the addition below can panic on network input (`CLAUDE.md` §6.7).
-        let end = INNER_LEN_PREFIX_LEN + payload_len;
-        out.copy_within(INNER_LEN_PREFIX_LEN..end, 0);
-        if let Some(tail) = out.get_mut(payload_len..) {
-            tail.zeroize();
-        }
-        out.truncate(payload_len);
-        Ok(counter)
+        result
     }
 }
 
@@ -578,7 +784,7 @@ mod tests {
         bad_plain.extend_from_slice(&100u16.to_le_bytes());
         bad_plain.extend_from_slice(b"hi");
 
-        let cipher = &initiator.send_aead;
+        let cipher = &initiator.send.aead;
         let nonce = counter_to_nonce(counter);
         let tag = cipher
             .encrypt_in_place_detached(&nonce, &header, &mut bad_plain)
@@ -588,7 +794,7 @@ mod tests {
         bad_wire.extend_from_slice(&header);
         bad_wire.extend_from_slice(&bad_plain);
         bad_wire.extend_from_slice(tag.as_slice());
-        mask_header(&initiator.send_hp, &mut bad_wire).unwrap();
+        mask_header(&initiator.send.hp, &mut bad_wire).unwrap();
 
         let mut out = Vec::new();
         assert_eq!(
@@ -600,7 +806,7 @@ mod tests {
         initiator
             .encrypt_with_counter(counter, b"ok", 0, &mut good_wire)
             .unwrap();
-        mask_header(&initiator.send_hp, &mut good_wire).unwrap();
+        mask_header(&initiator.send.hp, &mut good_wire).unwrap();
         assert_eq!(
             responder.decrypt_packet(&good_wire, &mut out).unwrap(),
             counter
@@ -659,5 +865,110 @@ mod tests {
             s.encrypt_packet(b"data", 0, &mut out),
             Err(AlphaError::RekeyRequired)
         );
+    }
+
+    #[test]
+    fn seal_matches_encrypt_packet_bytes() {
+        let (mut a, _) = make_pair();
+        let (mut b, _) = make_pair();
+        let mut expected = Vec::new();
+        let mut got = Vec::new();
+        for (i, payload) in [&b"first"[..], b"", b"third packet"].iter().enumerate() {
+            let c1 = a.encrypt_packet(payload, i * 3, &mut expected).unwrap();
+            let counter = b.reserve_send_counters(1).unwrap().next().unwrap();
+            let c2 = b
+                .send_cipher()
+                .seal(counter, payload, i * 3, &mut got)
+                .unwrap();
+            assert_eq!(c1, c2);
+            assert_eq!(expected, got);
+        }
+        assert_eq!(a.send_counter(), b.send_counter());
+    }
+
+    #[test]
+    fn seal_rejects_counter_from_other_session() {
+        let (mut a, _) = make_pair();
+        let (b, _) = make_pair();
+        let counter = a.reserve_send_counters(1).unwrap().next().unwrap();
+        let mut out = vec![0xAA; 4];
+        assert_eq!(
+            b.send_cipher().seal(counter, b"x", 0, &mut out),
+            Err(AlphaError::UnknownSession)
+        );
+    }
+
+    #[test]
+    fn reservation_past_rekey_limit_reserves_nothing() {
+        let (mut s, _) = make_pair();
+        s.send_counter = REKEY_AFTER_MESSAGES - 2;
+        assert!(matches!(
+            s.reserve_send_counters(3),
+            Err(AlphaError::RekeyRequired)
+        ));
+        assert_eq!(s.send_counter(), REKEY_AFTER_MESSAGES - 2);
+        let values: Vec<u64> = s
+            .reserve_send_counters(2)
+            .unwrap()
+            .map(|c| c.value())
+            .collect();
+        assert_eq!(
+            values,
+            vec![REKEY_AFTER_MESSAGES - 2, REKEY_AFTER_MESSAGES - 1]
+        );
+        assert!(s.reserve_send_counters(1).is_err());
+    }
+
+    #[test]
+    fn reversed_seal_order_still_opens() {
+        let (mut a, mut b) = make_pair();
+        let counters: Vec<ReservedCounter> = a.reserve_send_counters(3).unwrap().collect();
+        let cipher = a.send_cipher();
+        let mut wires = Vec::new();
+        for counter in counters.into_iter().rev() {
+            let mut w = Vec::new();
+            cipher.seal(counter, b"pkt", 0, &mut w).unwrap();
+            wires.push(w);
+        }
+        let mut plain = Vec::new();
+        for w in &wires {
+            b.decrypt_packet(w, &mut plain).unwrap();
+            assert_eq!(plain, b"pkt");
+        }
+    }
+
+    #[test]
+    fn recv_open_does_not_touch_replay_window() {
+        let (mut a, mut b) = make_pair();
+        let mut wire = Vec::new();
+        let sent = a.encrypt_packet(b"payload", 0, &mut wire).unwrap();
+        let recv = b.recv_cipher();
+        assert_eq!(recv.local_index(), b.local_index());
+        assert!(recv.matches_receiver_index(&wire));
+        let mut plain = Vec::new();
+        // Opening twice succeeds: open is stateless.
+        assert_eq!(recv.open(&wire, &mut plain).unwrap(), sent);
+        assert_eq!(recv.open(&wire, &mut plain).unwrap(), sent);
+        assert_eq!(plain, b"payload");
+        // The replay window decides on commit.
+        assert!(b.commit_received(sent).is_ok());
+        assert_eq!(b.commit_received(sent), Err(AlphaError::ReplayedPacket));
+        // decrypt_packet now sees it as a replay too.
+        assert!(b.decrypt_packet(&wire, &mut plain).is_err());
+    }
+
+    #[test]
+    fn recv_open_wipes_output_on_error() {
+        let (mut a, b) = make_pair();
+        let mut wire = Vec::new();
+        a.encrypt_packet(b"secret", 0, &mut wire).unwrap();
+        let last = wire.len() - 1;
+        wire[last] ^= 1;
+        let mut plain = vec![0x55; 16];
+        assert!(b.recv_cipher().open(&wire, &mut plain).is_err());
+        assert!(plain.is_empty());
+        let mut short = vec![0x55; 16];
+        assert!(b.recv_cipher().open(&wire[..10], &mut short).is_err());
+        assert!(short.is_empty());
     }
 }
