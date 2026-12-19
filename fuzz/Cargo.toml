@@ -48,5 +48,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "endpoint_handle_datagram"
+path = "fuzz_targets/endpoint_handle_datagram.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 members = ["."]

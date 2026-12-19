@@ -11,7 +11,7 @@ use ml_kem::{Encoded, EncodedSizeUser, KemCore, MlKem768, MlKem768Params};
 use rand_core::CryptoRngCore;
 use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::constants::{
     AEAD_TAG_LEN, INIT_LEN, KEY_LEN, ML_KEM_768_CT_LEN, ML_KEM_768_PUB_KEY_LEN, PROTOCOL_INFO,
@@ -261,33 +261,31 @@ impl Initiator {
         let psk = psk.unwrap_or_else(PresharedKey::zero);
         let peer_pub = PublicKey::from(peer_static_pub);
 
-        let mut ck = hash(PROTOCOL_INFO);
-        let mut h = hash_two(&ck, &peer_static_pub);
+        let mut ck = Zeroizing::new(hash(PROTOCOL_INFO));
+        let mut h = Zeroizing::new(hash_two(&*ck, &peer_static_pub));
         let idx_bytes = local_index.to_le_bytes();
-        h = hash_two(&h, &idx_bytes);
-        h = hash_two(&h, &e_pub);
-        ck = kdf1(&ck, &e_pub);
-        h = hash_two(&h, k_pub.as_slice());
+        *h = hash_two(&*h, &idx_bytes);
+        *h = hash_two(&*h, &e_pub);
+        *ck = kdf1(&ck, &e_pub);
+        *h = hash_two(&*h, k_pub.as_slice());
 
         // es = DH(E_i.priv, S_r.pub)
-        let mut es = dh(&e_priv, &peer_pub)?;
-        let (new_ck, mut k) = kdf2(&ck, &es);
-        es.zeroize();
-        ck = new_ck;
+        let es = Zeroizing::new(dh(&e_priv, &peer_pub)?);
+        let (new_ck, k_raw) = kdf2(&ck, &*es);
+        let k = Zeroizing::new(k_raw);
+        *ck = new_ck;
         let enc_static: [u8; X25519_KEY_LEN + AEAD_TAG_LEN] =
-            aead_seal(&k, &static_key.public_bytes(), &h)?;
-        k.zeroize();
-        h = hash_two(&h, &enc_static);
+            aead_seal(&k, &static_key.public_bytes(), &*h)?;
+        *h = hash_two(&*h, &enc_static);
 
         // ss = DH(S_i.priv, S_r.pub)
-        let mut ss = dh(&static_key.secret, &peer_pub)?;
-        let (new_ck, mut k) = kdf2(&ck, &ss);
-        ss.zeroize();
-        ck = new_ck;
+        let ss = Zeroizing::new(dh(&static_key.secret, &peer_pub)?);
+        let (new_ck, k_raw) = kdf2(&ck, &*ss);
+        let k = Zeroizing::new(k_raw);
+        *ck = new_ck;
         let ts_bytes = now.to_bytes();
-        let enc_timestamp: [u8; TIMESTAMP_LEN + AEAD_TAG_LEN] = aead_seal(&k, &ts_bytes, &h)?;
-        k.zeroize();
-        h = hash_two(&h, &enc_timestamp);
+        let enc_timestamp: [u8; TIMESTAMP_LEN + AEAD_TAG_LEN] = aead_seal(&k, &ts_bytes, &*h)?;
+        *h = hash_two(&*h, &enc_timestamp);
 
         let mut init_msg = [0u8; INIT_LEN];
         init_msg[..INIT_IDX_END].copy_from_slice(&idx_bytes);
@@ -300,19 +298,28 @@ impl Initiator {
             local_index,
             ephemeral_secret: e_priv,
             kem_dk,
-            ck,
-            h,
+            ck: *ck,
+            h: *h,
             peer_static_pub,
             psk,
         };
         Ok((state, init_msg))
     }
 
-    /// Processes a `Resp` message (`1144` bytes) and derives final session keys.
+    /// Returns this pending handshake's local session identifier.
+    #[must_use]
+    pub const fn local_index(&self) -> u32 {
+        self.local_index
+    }
+
+    /// Processes a `Resp` message (`1144` bytes) and derives final session keys
+    /// without mutating `self` on failure (`CLAUDE.md` §6.9).
     ///
-    /// Consumes `self` so ephemeral secrets are zeroized even on failure.
-    pub fn complete(
-        mut self,
+    /// A forged `Resp` with a matching `receiver_index` will therefore not
+    /// destroy the pending handshake state. Callers should drop `self` only
+    /// after this method returns `Ok`.
+    pub fn try_complete(
+        &self,
         static_key: &StaticKeyPair,
         resp: &[u8],
     ) -> Result<HandshakeResult, AlphaError> {
@@ -348,21 +355,24 @@ impl Initiator {
             return Err(AlphaError::UnknownSession);
         }
 
-        self.h = hash_three(&self.h, &sender_idx_bytes, &recv_idx_bytes);
-        self.h = hash_two(&self.h, &e_r_bytes);
-        self.ck = kdf1(&self.ck, &e_r_bytes);
+        // Work purely on zeroizing local copies so `self` is never corrupted
+        // by a forged or invalid Resp (`CLAUDE.md` §6.9).
+        let mut ck = Zeroizing::new(self.ck);
+        let mut h = Zeroizing::new(self.h);
+
+        *h = hash_three(&*h, &sender_idx_bytes, &recv_idx_bytes);
+        *h = hash_two(&*h, &e_r_bytes);
+        *ck = kdf1(&ck, &e_r_bytes);
 
         let e_r_pub = PublicKey::from(e_r_bytes);
 
         // ee = DH(E_i.priv, E_r.pub)
-        let mut ee = dh(&self.ephemeral_secret, &e_r_pub)?;
-        self.ck = kdf1(&self.ck, &ee);
-        ee.zeroize();
+        let ee = Zeroizing::new(dh(&self.ephemeral_secret, &e_r_pub)?);
+        *ck = kdf1(&ck, &*ee);
 
         // se = DH(S_i.priv, E_r.pub)
-        let mut se = dh(&static_key.secret, &e_r_pub)?;
-        self.ck = kdf1(&self.ck, &se);
-        se.zeroize();
+        let se = Zeroizing::new(dh(&static_key.secret, &e_r_pub)?);
+        *ck = kdf1(&ck, &*se);
 
         // ML-KEM-768 decapsulation (implicit rejection on tampered ciphertext).
         let kem_ct = ml_kem::Ciphertext::<MlKem768>::try_from(kem_ct_bytes)
@@ -371,39 +381,43 @@ impl Initiator {
             .kem_dk
             .decapsulate(&kem_ct)
             .map_err(|_| AlphaError::AuthenticationFailed)?;
-        self.h = hash_two(&self.h, kem_ct_bytes);
-        self.ck = kdf1(&self.ck, ss_pq.as_slice());
+        *h = hash_two(&*h, kem_ct_bytes);
+        *ck = kdf1(&ck, ss_pq.as_slice());
         ss_pq.zeroize();
 
-        let (new_ck, mut tau, mut k) = kdf3(&self.ck, self.psk.as_bytes());
-        self.ck = new_ck;
-        self.h = hash_two(&self.h, &tau);
-        tau.zeroize();
+        let (new_ck, tau_raw, k_raw) = kdf3(&ck, self.psk.as_bytes());
+        *ck = new_ck;
+        let tau = Zeroizing::new(tau_raw);
+        let k = Zeroizing::new(k_raw);
+        *h = hash_two(&*h, &*tau);
 
-        let auth = aead_open_empty(&k, enc_empty, &self.h);
-        k.zeroize();
-        auth?;
-        self.h = hash_two(&self.h, enc_empty);
+        aead_open_empty(&k, enc_empty, &*h)?;
+        *h = hash_two(&*h, enc_empty);
 
-        let (mut key_i2r, mut key_r2i, mut hp_i2r, mut hp_r2i) = kdf4(&self.ck, &[]);
-        self.ck.zeroize();
-        self.h.zeroize();
+        let (k_i2r, k_r2i, h_i2r, h_r2i) = kdf4(&ck, &[]);
+        let key_i2r = Zeroizing::new(k_i2r);
+        let key_r2i = Zeroizing::new(k_r2i);
+        let hp_i2r = Zeroizing::new(h_i2r);
+        let hp_r2i = Zeroizing::new(h_r2i);
 
-        let result = HandshakeResult {
-            key_i2r: SessionKey::from_bytes(key_i2r),
-            key_r2i: SessionKey::from_bytes(key_r2i),
-            hp_i2r: SessionKey::from_bytes(hp_i2r),
-            hp_r2i: SessionKey::from_bytes(hp_r2i),
+        Ok(HandshakeResult {
+            key_i2r: SessionKey::from_bytes(*key_i2r),
+            key_r2i: SessionKey::from_bytes(*key_r2i),
+            hp_i2r: SessionKey::from_bytes(*hp_i2r),
+            hp_r2i: SessionKey::from_bytes(*hp_r2i),
             local_index: self.local_index,
             remote_index,
             peer_static_pub: self.peer_static_pub,
-        };
-        key_i2r.zeroize();
-        key_r2i.zeroize();
-        hp_i2r.zeroize();
-        hp_r2i.zeroize();
+        })
+    }
 
-        Ok(result)
+    /// Consuming convenience wrapper around [`Self::try_complete`].
+    pub fn complete(
+        self,
+        static_key: &StaticKeyPair,
+        resp: &[u8],
+    ) -> Result<HandshakeResult, AlphaError> {
+        self.try_complete(static_key, resp)
     }
 }
 
@@ -453,60 +467,56 @@ where
     let remote_index = u32::from_le_bytes(sender_idx_bytes);
     let e_i_pub = PublicKey::from(e_i_bytes);
 
-    let mut ck = hash(PROTOCOL_INFO);
-    let mut h = hash_two(&ck, &static_key.public_bytes());
-    h = hash_two(&h, &sender_idx_bytes);
-    h = hash_two(&h, &e_i_bytes);
-    ck = kdf1(&ck, &e_i_bytes);
-    h = hash_two(&h, k_i_bytes);
+    let mut ck = Zeroizing::new(hash(PROTOCOL_INFO));
+    let mut h = Zeroizing::new(hash_two(&*ck, &static_key.public_bytes()));
+    *h = hash_two(&*h, &sender_idx_bytes);
+    *h = hash_two(&*h, &e_i_bytes);
+    *ck = kdf1(&ck, &e_i_bytes);
+    *h = hash_two(&*h, k_i_bytes);
 
     // es = DH(S_r.priv, E_i.pub)
-    let mut es = dh(&static_key.secret, &e_i_pub)?;
-    let (new_ck, mut k) = kdf2(&ck, &es);
-    es.zeroize();
-    ck = new_ck;
+    let es = Zeroizing::new(dh(&static_key.secret, &e_i_pub)?);
+    let (new_ck, k_raw) = kdf2(&ck, &*es);
+    let k = Zeroizing::new(k_raw);
+    *ck = new_ck;
 
-    let mut s_i_bytes = [0u8; X25519_KEY_LEN];
-    aead_open(&k, enc_static, &h, &mut s_i_bytes)?;
-    k.zeroize();
-    h = hash_two(&h, enc_static);
+    let mut s_i_bytes = Zeroizing::new([0u8; X25519_KEY_LEN]);
+    aead_open(&k, enc_static, &*h, &mut s_i_bytes)?;
+    *h = hash_two(&*h, enc_static);
 
     let peer_state = lookup_peer(&s_i_bytes).ok_or(AlphaError::AuthenticationFailed)?;
-    let s_i_pub = PublicKey::from(s_i_bytes);
+    let s_i_pub = PublicKey::from(*s_i_bytes);
 
     // ss = DH(S_r.priv, S_i.pub)
-    let mut ss = dh(&static_key.secret, &s_i_pub)?;
-    let (new_ck, mut k) = kdf2(&ck, &ss);
-    ss.zeroize();
-    ck = new_ck;
+    let ss = Zeroizing::new(dh(&static_key.secret, &s_i_pub)?);
+    let (new_ck, k_raw) = kdf2(&ck, &*ss);
+    let k = Zeroizing::new(k_raw);
+    *ck = new_ck;
 
-    let mut ts_bytes = [0u8; TIMESTAMP_LEN];
-    aead_open(&k, enc_timestamp, &h, &mut ts_bytes)?;
-    k.zeroize();
-    h = hash_two(&h, enc_timestamp);
+    let mut ts_bytes = Zeroizing::new([0u8; TIMESTAMP_LEN]);
+    aead_open(&k, enc_timestamp, &*h, &mut ts_bytes)?;
+    *h = hash_two(&*h, enc_timestamp);
 
-    let timestamp = Tai64n::from_bytes(&ts_bytes)?;
+    let timestamp = Tai64n::from_bytes(&*ts_bytes)?;
     timestamp.validate(now, peer_state.last_timestamp, max_skew_secs)?;
 
     // Build Resp (`SPEC.md` §4.3).
     let local_idx_bytes = local_index.to_le_bytes();
-    h = hash_three(&h, &local_idx_bytes, &sender_idx_bytes);
+    *h = hash_three(&*h, &local_idx_bytes, &sender_idx_bytes);
 
-    let mut e_r_priv = StaticSecret::random_from_rng(&mut *rng);
-    let e_r_pub = *PublicKey::from(&e_r_priv).as_bytes();
-    h = hash_two(&h, &e_r_pub);
-    ck = kdf1(&ck, &e_r_pub);
+    let e_r_priv = Zeroizing::new(StaticSecret::random_from_rng(&mut *rng));
+    let e_r_pub = *PublicKey::from(&*e_r_priv).as_bytes();
+    *h = hash_two(&*h, &e_r_pub);
+    *ck = kdf1(&ck, &e_r_pub);
 
     // ee = DH(E_r.priv, E_i.pub)
-    let mut ee = dh(&e_r_priv, &e_i_pub)?;
-    ck = kdf1(&ck, &ee);
-    ee.zeroize();
+    let ee = Zeroizing::new(dh(&e_r_priv, &e_i_pub)?);
+    *ck = kdf1(&ck, &*ee);
 
     // se = DH(E_r.priv, S_i.pub)
-    let mut se = dh(&e_r_priv, &s_i_pub)?;
-    ck = kdf1(&ck, &se);
-    se.zeroize();
-    e_r_priv.zeroize();
+    let se = Zeroizing::new(dh(&e_r_priv, &s_i_pub)?);
+    *ck = kdf1(&ck, &*se);
+    drop(e_r_priv);
 
     // ML-KEM-768 encapsulation.
     let encoded_ek = Encoded::<EncapsulationKey<MlKem768Params>>::try_from(k_i_bytes)
@@ -515,37 +525,35 @@ where
     let (kem_ct, mut ss_pq) = kem_ek
         .encapsulate(&mut *rng)
         .map_err(|_| AlphaError::AuthenticationFailed)?;
-    h = hash_two(&h, kem_ct.as_slice());
-    ck = kdf1(&ck, ss_pq.as_slice());
+    *h = hash_two(&*h, kem_ct.as_slice());
+    *ck = kdf1(&ck, ss_pq.as_slice());
     ss_pq.zeroize();
 
     let psk = peer_state.psk.unwrap_or_else(PresharedKey::zero);
-    let (new_ck, mut tau, mut k) = kdf3(&ck, psk.as_bytes());
-    ck = new_ck;
-    h = hash_two(&h, &tau);
-    tau.zeroize();
+    let (new_ck, tau_raw, k_raw) = kdf3(&ck, psk.as_bytes());
+    *ck = new_ck;
+    let tau = Zeroizing::new(tau_raw);
+    let k = Zeroizing::new(k_raw);
+    *h = hash_two(&*h, &*tau);
 
-    let enc_empty = aead_seal_empty(&k, &h)?;
-    k.zeroize();
-    h = hash_two(&h, &enc_empty);
-    h.zeroize();
+    let enc_empty = aead_seal_empty(&k, &*h)?;
+    *h = hash_two(&*h, &enc_empty);
 
-    let (mut key_i2r, mut key_r2i, mut hp_i2r, mut hp_r2i) = kdf4(&ck, &[]);
-    ck.zeroize();
+    let (k_i2r, k_r2i, h_i2r, h_r2i) = kdf4(&ck, &[]);
+    let key_i2r = Zeroizing::new(k_i2r);
+    let key_r2i = Zeroizing::new(k_r2i);
+    let hp_i2r = Zeroizing::new(h_i2r);
+    let hp_r2i = Zeroizing::new(h_r2i);
 
     let result = HandshakeResult {
-        key_i2r: SessionKey::from_bytes(key_i2r),
-        key_r2i: SessionKey::from_bytes(key_r2i),
-        hp_i2r: SessionKey::from_bytes(hp_i2r),
-        hp_r2i: SessionKey::from_bytes(hp_r2i),
+        key_i2r: SessionKey::from_bytes(*key_i2r),
+        key_r2i: SessionKey::from_bytes(*key_r2i),
+        hp_i2r: SessionKey::from_bytes(*hp_i2r),
+        hp_r2i: SessionKey::from_bytes(*hp_r2i),
         local_index,
         remote_index,
-        peer_static_pub: s_i_bytes,
+        peer_static_pub: *s_i_bytes,
     };
-    key_i2r.zeroize();
-    key_r2i.zeroize();
-    hp_i2r.zeroize();
-    hp_r2i.zeroize();
 
     let mut resp_msg = [0u8; RESP_LEN];
     resp_msg[..RESP_SENDER_IDX_END].copy_from_slice(&local_idx_bytes);
@@ -990,17 +998,13 @@ mod tests {
         for pos in [0, 3, 4, 7, 8, 39, 40, 600, 1127, 1128, 1143] {
             let mut bad = resp_msg;
             bad[pos] ^= 0x01;
-            let mut fresh_rng = TestRng::new(14);
-            let (fresh_state, _) =
-                Initiator::initiate(&s_i, s_r.public_bytes(), None, 1, now, &mut fresh_rng)
-                    .unwrap();
             assert!(
-                fresh_state.complete(&s_i, &bad).is_err(),
+                init_state.try_complete(&s_i, &bad).is_err(),
                 "corrupted Resp byte at {pos} must fail"
             );
         }
 
-        // Uncorrupted Resp still succeeds.
+        // Uncorrupted Resp still succeeds on the same pending Initiator state!
         assert!(init_state.complete(&s_i, &resp_msg).is_ok());
     }
 
