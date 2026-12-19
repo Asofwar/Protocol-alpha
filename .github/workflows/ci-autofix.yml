@@ -105,7 +105,7 @@ jobs:
             --allowedTools "Read,Edit,Write,Glob,Grep,Bash(cargo:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git add:*),Bash(git commit:*),Bash(git push:*),Bash(gh pr comment:*),Bash(gh pr view:*)"
 
       - name: Flag autofix commits that touch protected files
-        if: always() && steps.info.outputs.pr != '' && steps.info.outputs.is_autofix == 'false' && env.HAS_CLAUDE_KEY == 'true'
+        if: always() && steps.info.outputs.pr != '' && steps.info.outputs.stale == 'false' && steps.info.outputs.is_autofix == 'false' && env.HAS_CLAUDE_KEY == 'true'
         env:
           PR: ${{ steps.info.outputs.pr }}
           BRANCH: ${{ steps.info.outputs.branch }}
