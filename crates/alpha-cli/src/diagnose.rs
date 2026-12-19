@@ -540,12 +540,20 @@ pub async fn run(
     }
 
     // Step 6: handshake over HTTPS.
-    match &opts.https {
-        Some(h) if summary.tls == Status::Ok => {
+    match (&opts.https, reached) {
+        (Some(h), Some(addr)) if summary.tls == Status::Ok => {
             let started = Instant::now();
             let deadline = started + opts.step_timeout;
-            let result =
-                https_handshake(&mut endpoint, &clock, h, &server_public, opts, deadline).await;
+            let result = https_handshake(
+                &mut endpoint,
+                &clock,
+                h,
+                addr,
+                &server_public,
+                opts,
+                deadline,
+            )
+            .await;
             let label = if h.path.is_some() {
                 "path (custom)"
             } else {
@@ -556,10 +564,10 @@ pub async fn run(
                 .map_err(|e| format!("{e}, {label}"));
             summary.https = push(Row::timed("https handshake", started, result), &mut rows);
         }
-        Some(_) => {
+        (Some(_), _) => {
             push(Row::skipped("https handshake", "needs tls"), &mut rows);
         }
-        None => {
+        (None, _) => {
             push(
                 Row::skipped("https handshake", "no --https given"),
                 &mut rows,
@@ -611,20 +619,27 @@ fn describe_addrs(addrs: &[SocketAddr]) -> String {
 }
 
 /// Connects to the first address that accepts, trying them in order.
+///
+/// Each attempt gets an equal share of the time left, so an address that
+/// silently drops SYNs (for example `::1` with nothing listening on Windows,
+/// which retries instead of refusing) does not use up the whole step.
 async fn tcp_connect_any(
     addrs: &[SocketAddr],
     deadline: Instant,
 ) -> Result<(TcpStream, SocketAddr), String> {
     let mut last = "no addresses".to_owned();
-    for &addr in addrs {
-        match timeout_at(deadline, TcpStream::connect(addr)).await {
+    for (i, &addr) in addrs.iter().enumerate() {
+        let now = Instant::now();
+        let left = u32::try_from(addrs.len() - i).unwrap_or(u32::MAX);
+        let attempt_deadline = now + deadline.saturating_duration_since(now) / left;
+        match timeout_at(attempt_deadline, TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => {
                 // SPEC §12.4: TCP_NODELAY. Failure only costs latency.
                 let _ = stream.set_nodelay(true);
                 return Ok((stream, addr));
             }
             Ok(Err(e)) => last = format!("{addr}: {e}"),
-            Err(_) => return Err(format!("{addr}: timed out")),
+            Err(_) => last = format!("{addr}: timed out"),
         }
     }
     Err(last)
@@ -1015,10 +1030,12 @@ async fn udp_handshake(
     handshake(ep, clock, PeerAddr::Udp(server), &mut link, opts, deadline).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn https_handshake(
     ep: &mut Endpoint,
     clock: &Clock,
     target: &HttpsTarget,
+    addr: SocketAddr,
     server_public: &[u8; X25519_KEY_LEN],
     opts: &DiagnoseOptions,
     deadline: Instant,
@@ -1031,8 +1048,8 @@ async fn https_handshake(
             .clone()
             .unwrap_or_else(|| ws_path(server_public)),
         tls: Arc::clone(&opts.tls),
-        // Resolve the host per connection attempt, like a fresh client.
-        addrs: Vec::new(),
+        // The address the TCP and TLS steps reached: test the same server.
+        addrs: vec![addr],
     };
     let (tx, inbound) = sync_channel(64);
     let client = start_client(settings, tx);
@@ -1549,6 +1566,28 @@ mod tests {
         }
         println!("Verdict: {}", report.verdict().message());
         report
+    }
+
+    #[tokio::test]
+    async fn tcp_connect_tries_next_address_when_first_hangs() {
+        // 192.0.2.1 (TEST-NET-1) is never routed: the attempt either hangs
+        // or fails at once. Either way the second address must get time.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good = listener.local_addr().unwrap();
+        let dead: SocketAddr = "192.0.2.1:9".parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (_, addr) = tcp_connect_any(&[dead, good], deadline).await.unwrap();
+        assert_eq!(addr, good);
+        assert!(Instant::now() <= deadline);
+    }
+
+    #[tokio::test]
+    async fn negative_tcp_connect_reports_last_failure_within_deadline() {
+        let dead: SocketAddr = "192.0.2.1:9".parse().unwrap();
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let err = tcp_connect_any(&[dead, dead], deadline).await.unwrap_err();
+        assert!(err.starts_with("192.0.2.1:9"), "{err}");
+        assert!(Instant::now() < deadline + Duration::from_millis(200));
     }
 
     #[tokio::test]
