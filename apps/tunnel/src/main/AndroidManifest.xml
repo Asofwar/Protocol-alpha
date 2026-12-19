@@ -1,2 +1,31 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" />
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- The Rust core opens the UDP and HTTPS sockets to the server. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- AlphaVpnService runs in the foreground while a tunnel is up. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- Android 14+: the foreground service type a VPN app may use once the
+         user has accepted the VPN dialog (VpnService.prepare). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED" />
+    <!-- Android 13+: the status notification; the app asks for it at run time. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <application>
+        <!-- BIND_VPN_SERVICE is held by the system only: nothing but the
+             system and this app can start or bind the service. The intent
+             filter lets the system find it for always-on VPN. -->
+        <service
+            android:name=".AlphaVpnService"
+            android:exported="false"
+            android:foregroundServiceType="systemExempted"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON"
+                android:value="true" />
+        </service>
+    </application>
+</manifest>
