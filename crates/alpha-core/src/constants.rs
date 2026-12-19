@@ -1,4 +1,4 @@
-//! Protocol constants matching `SPEC.md` v0.1.1 (§8.1).
+//! Protocol constants matching `SPEC.md` v0.1.3 (§8.1).
 
 /// Protocol initialization label used in the handshake key schedule (`SPEC.md` §4.2, §8.1).
 pub const PROTOCOL_INFO: &[u8] = b"ProtocolAlpha v0.1";
@@ -98,6 +98,34 @@ pub const PAD_BUCKET: usize = 128;
 
 /// Default maximum random padding in bytes for `random` data padding mode (`SPEC.md` §6.4, §8.1).
 pub const PAD_RANDOM_MAX: usize = 128;
+
+/// Label used to derive the secret WebSocket path from the server static
+/// public key (`SPEC.md` §12.3, §8.1).
+pub const WS_PATH_INFO: &[u8] = b"ProtocolAlpha ws path";
+
+/// Length of the derived WebSocket path secret in bytes, before base64url
+/// encoding (`SPEC.md` §12.3).
+pub const WS_PATH_SECRET_LEN: usize = 16;
+
+/// Longest WebSocket message accepted on the HTTPS transport; a longer one
+/// closes the connection (`SPEC.md` §12.4, §8.1).
+pub const MAX_WS_MESSAGE: usize = 2048;
+
+/// Per-connection send queue limit on the HTTPS transport; messages beyond
+/// it are dropped like lost UDP packets (`SPEC.md` §12.7, §8.1).
+pub const WS_SEND_QUEUE: usize = 256;
+
+/// Seconds after the WebSocket upgrade within which a valid Init must
+/// arrive (`SPEC.md` §12.6, §8.1).
+pub const WS_HANDSHAKE_TIMEOUT_SECS: u64 = 60;
+
+/// Unanswered UDP Init attempts after which an `auto` client switches to
+/// HTTPS (`SPEC.md` §12.8, §8.1).
+pub const HTTPS_FALLBACK_INIT_ATTEMPTS: u32 = 2;
+
+/// Interval at which a client on HTTPS retries a UDP handshake
+/// (`SPEC.md` §12.8, §8.1).
+pub const UDP_RETRY_SECS: u64 = 300;
 
 #[cfg(test)]
 mod tests {
