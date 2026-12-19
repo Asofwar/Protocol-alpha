@@ -41,5 +41,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "unwrap_handshake"
+path = "fuzz_targets/unwrap_handshake.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 members = ["."]
