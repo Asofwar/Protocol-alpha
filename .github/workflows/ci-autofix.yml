@@ -38,6 +38,7 @@ jobs:
           PR=$(gh api "repos/$R/commits/$SHA/pulls" --jq '[.[] | select(.state == "open" and .head.repo.full_name == .base.repo.full_name)][0].number // empty')
           if [ -z "$PR" ]; then echo "pr=" >> "$GITHUB_OUTPUT"; exit 0; fi
           BRANCH=$(gh api "repos/$R/pulls/$PR" --jq .head.ref)
+          if ! [[ "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]]; then echo "Unsafe branch name; skipping."; echo "pr=" >> "$GITHUB_OUTPUT"; exit 0; fi
           HEAD=$(gh api "repos/$R/pulls/$PR" --jq .head.sha)
           MSG=$(gh api "repos/$R/commits/$SHA" --jq .commit.message)
           { echo "pr=$PR"; echo "branch=$BRANCH"; echo "stale=$([ "$HEAD" != "$SHA" ] && echo true || echo false)"; } >> "$GITHUB_OUTPUT"
