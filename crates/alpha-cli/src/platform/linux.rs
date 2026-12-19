@@ -2,7 +2,7 @@
 //! (`ROADMAP.md` T-07).
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Command;
@@ -16,7 +16,7 @@ use tokio::net::UdpSocket;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::time::{sleep_until, Instant};
 use tracing::{info, warn};
-use tun_rs::DeviceBuilder;
+use tun_rs::{DeviceBuilder, GROTable, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN};
 
 use crate::config::Config;
 use crate::keys::{parse_public_key_b64, read_private_key_file, read_psk_file};
@@ -25,6 +25,9 @@ use crate::routing::RoutingTable;
 
 /// Maximum UDP datagram receive buffer size.
 const MAX_UDP_BUF: usize = 2048;
+
+/// Upper bound on datagrams handled per UDP wakeup before yielding.
+const IO_BATCH: usize = 128;
 
 /// Tracks routes added by this process and removes them on drop so even early
 /// errors leave the host routing table clean.
@@ -83,7 +86,7 @@ impl Drop for PidFileGuard {
 
 pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     validate_ifname(ifname)?;
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     rt.block_on(run_async(config, ifname))
@@ -148,7 +151,7 @@ async fn run_async(config: Config, ifname: &str) -> Result<(), Box<dyn std::erro
     let udp = UdpSocket::bind(bind_addr).await?;
     info!(ifname, bind = %udp.local_addr()?, "UDP socket bound");
 
-    let dev = DeviceBuilder::new().name(ifname).mtu(mtu).build_async()?;
+    let dev = build_tun(ifname, mtu)?;
 
     for addr in &config.interface.address {
         let prefix = addr.to_string();
@@ -170,11 +173,15 @@ async fn run_async(config: Config, ifname: &str) -> Result<(), Box<dyn std::erro
 
     let start = Instant::now();
     let mut next_tick_at = Instant::now() + Duration::from_secs(1);
-    let mut udp_buf = vec![0u8; MAX_UDP_BUF];
-    let mut tun_buf = vec![0u8; usize::from(mtu) + 64];
+    let mut io = DataPlane::new(mtu);
     let mut sigterm = signal(SignalKind::terminate())?;
 
-    info!(ifname, mtu, "tunnel interface is up");
+    info!(
+        ifname,
+        mtu,
+        offload = dev.tcp_gso(),
+        "tunnel interface is up"
+    );
 
     loop {
         tokio::select! {
@@ -186,40 +193,57 @@ async fn run_async(config: Config, ifname: &str) -> Result<(), Box<dyn std::erro
                 info!("received SIGTERM, shutting down");
                 break;
             }
-            res = udp.recv_from(&mut udp_buf) => {
-                let (len, src) = match res {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        warn!(%err, "UDP receive error");
-                        continue;
-                    }
-                };
-                let now = start.elapsed();
+            res = udp.readable() => {
+                if let Err(err) = res {
+                    warn!(%err, "UDP socket error");
+                    continue;
+                }
                 let Ok(unix_now) = current_tai64n() else {
                     warn!("system clock unavailable");
                     continue;
                 };
-                let actions = endpoint.handle_datagram(now, unix_now, src, &udp_buf[..len], &mut OsRng);
-                dispatch_actions(actions, &udp, &dev, &routing, start, &mut next_tick_at).await;
+                // Drain everything the socket has queued in one wakeup.
+                for _ in 0..IO_BATCH {
+                    let (len, src) = match udp.try_recv_from(&mut io.udp_buf) {
+                        Ok(pair) => pair,
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                        Err(err) => {
+                            warn!(%err, "UDP receive error");
+                            break;
+                        }
+                    };
+                    let actions = endpoint.handle_datagram(
+                        start.elapsed(), unix_now, src, &io.udp_buf[..len], &mut OsRng,
+                    );
+                    io.queue(actions, &routing, start, &mut next_tick_at);
+                }
+                io.flush(&udp, &dev).await;
             }
-            res = dev.recv(&mut tun_buf) => {
-                let len = match res {
+            res = dev.recv_multiple(&mut io.tun_raw, &mut io.tun_bufs, &mut io.tun_sizes, 0) => {
+                let count = match res {
                     Ok(n) => n,
                     Err(err) => {
                         warn!(%err, "TUN receive error");
                         continue;
                     }
                 };
-                let pkt = &tun_buf[..len];
-                if let Some(peer_id) = routing.lookup_destination(pkt) {
-                    let now = start.elapsed();
-                    let Ok(unix_now) = current_tai64n() else {
-                        warn!("system clock unavailable");
-                        continue;
-                    };
-                    let actions = endpoint.send_ip_packet(now, unix_now, peer_id, pkt, &mut OsRng);
-                    dispatch_actions(actions, &udp, &dev, &routing, start, &mut next_tick_at).await;
+                let Ok(unix_now) = current_tai64n() else {
+                    warn!("system clock unavailable");
+                    continue;
+                };
+                // With offload one read can carry a whole TSO super-packet
+                // that tun-rs has already split into MTU-sized IP packets.
+                for i in 0..count {
+                    let len = io.tun_sizes[i];
+                    let Some(pkt) = io.tun_bufs[i].get(..len) else { continue };
+                    if let Some(peer_id) = routing.lookup_destination(pkt) {
+                        let actions = endpoint.send_ip_packet(
+                            start.elapsed(), unix_now, peer_id, pkt, &mut OsRng,
+                        );
+                        io.queue(actions, &routing, start, &mut next_tick_at);
+                    }
                 }
+                io.flush(&udp, &dev).await;
             }
             _ = sleep_until(next_tick_at) => {
                 let now = start.elapsed();
@@ -230,7 +254,8 @@ async fn run_async(config: Config, ifname: &str) -> Result<(), Box<dyn std::erro
                 };
                 let actions = endpoint.tick(now, unix_now, &mut OsRng);
                 next_tick_at = Instant::now() + Duration::from_secs(1);
-                dispatch_actions(actions, &udp, &dev, &routing, start, &mut next_tick_at).await;
+                io.queue(actions, &routing, start, &mut next_tick_at);
+                io.flush(&udp, &dev).await;
             }
         }
     }
@@ -319,34 +344,103 @@ fn install_client_routes(
     Ok(())
 }
 
-async fn dispatch_actions(
-    actions: Vec<Action>,
-    udp: &UdpSocket,
-    dev: &tun_rs::AsyncDevice,
-    routing: &RoutingTable,
-    start: Instant,
-    next_tick_at: &mut Instant,
-) {
-    for action in actions {
-        match action {
-            Action::SendDatagram { addr, bytes } => {
-                if let Err(err) = udp.send_to(&bytes, addr).await {
-                    warn!(%addr, %err, "failed to send UDP datagram");
+/// Reusable buffers and output queues for the packet loop (`ROADMAP.md` T-10).
+///
+/// Packets are processed in batches: one wakeup drains the UDP socket or
+/// reads a whole TUN offload batch, and the resulting writes are flushed
+/// together. TUN writes go through `send_multiple`, which coalesces TCP
+/// segments back into large packets (GRO) when offload is active.
+struct DataPlane {
+    udp_buf: Vec<u8>,
+    tun_raw: Vec<u8>,
+    tun_bufs: Vec<Vec<u8>>,
+    tun_sizes: Vec<usize>,
+    udp_out: Vec<(SocketAddr, Vec<u8>)>,
+    tun_out: Vec<Vec<u8>>,
+    gro: GROTable,
+}
+
+impl DataPlane {
+    fn new(mtu: u16) -> Self {
+        let pkt = usize::from(mtu) + 64;
+        Self {
+            udp_buf: vec![0u8; MAX_UDP_BUF],
+            tun_raw: vec![0u8; VIRTIO_NET_HDR_LEN + 65_535],
+            tun_bufs: vec![vec![0u8; pkt]; IDEAL_BATCH_SIZE],
+            tun_sizes: vec![0usize; IDEAL_BATCH_SIZE],
+            udp_out: Vec::with_capacity(IDEAL_BATCH_SIZE),
+            tun_out: Vec::with_capacity(IO_BATCH),
+            gro: GROTable::default(),
+        }
+    }
+
+    /// Turns endpoint actions into queued writes.
+    fn queue(
+        &mut self,
+        actions: Vec<Action>,
+        routing: &RoutingTable,
+        start: Instant,
+        next_tick_at: &mut Instant,
+    ) {
+        for action in actions {
+            match action {
+                Action::SendDatagram { addr, bytes } => self.udp_out.push((addr, bytes)),
+                Action::DeliverIpPacket { peer_id, bytes } => {
+                    if routing.is_allowed_source(peer_id, &bytes) {
+                        // `send_multiple` needs room for the virtio header
+                        // in front of each packet.
+                        let mut framed = Vec::with_capacity(VIRTIO_NET_HDR_LEN + bytes.len());
+                        framed.resize(VIRTIO_NET_HDR_LEN, 0);
+                        framed.extend_from_slice(&bytes);
+                        self.tun_out.push(framed);
+                    }
                 }
-            }
-            Action::DeliverIpPacket { peer_id, bytes } => {
-                if routing.is_allowed_source(peer_id, &bytes) {
-                    if let Err(err) = dev.send(&bytes).await {
-                        warn!(?peer_id, %err, "failed to write IP packet to TUN");
+                Action::ScheduleTick { at } => {
+                    let candidate = start + at;
+                    if candidate < *next_tick_at {
+                        *next_tick_at = candidate;
                     }
                 }
             }
-            Action::ScheduleTick { at } => {
-                let candidate = start + at;
-                if candidate < *next_tick_at {
-                    *next_tick_at = candidate;
-                }
+        }
+    }
+
+    /// Writes everything queued by [`Self::queue`].
+    async fn flush(&mut self, udp: &UdpSocket, dev: &tun_rs::AsyncDevice) {
+        for (addr, bytes) in self.udp_out.drain(..) {
+            let sent = match udp.try_send_to(&bytes, addr) {
+                Err(err) if err.kind() == ErrorKind::WouldBlock => udp.send_to(&bytes, addr).await,
+                other => other,
+            };
+            if let Err(err) = sent {
+                warn!(%addr, %err, "failed to send UDP datagram");
             }
+        }
+        if !self.tun_out.is_empty() {
+            if let Err(err) = dev
+                .send_multiple(&mut self.gro, &mut self.tun_out, VIRTIO_NET_HDR_LEN)
+                .await
+            {
+                warn!(%err, "failed to write IP packets to TUN");
+            }
+            self.tun_out.clear();
+        }
+    }
+}
+
+/// Creates the TUN device with TSO/GSO offload, falling back to a plain
+/// device on kernels that refuse `IFF_VNET_HDR`.
+fn build_tun(ifname: &str, mtu: u16) -> Result<tun_rs::AsyncDevice, Box<dyn std::error::Error>> {
+    match DeviceBuilder::new()
+        .name(ifname)
+        .mtu(mtu)
+        .offload(true)
+        .build_async()
+    {
+        Ok(dev) => Ok(dev),
+        Err(err) => {
+            warn!(%err, "TUN offload unavailable, using plain device");
+            Ok(DeviceBuilder::new().name(ifname).mtu(mtu).build_async()?)
         }
     }
 }
@@ -398,4 +492,95 @@ fn detect_default_gateway(family_flag: &str) -> Option<(String, String)> {
         }
     }
     Some((gw?, dev?))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use alpha_core::PeerId;
+
+    use super::*;
+
+    fn ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
+        let mut pkt = vec![0u8; 20];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&20u16.to_be_bytes());
+        pkt[12..16].copy_from_slice(&src.octets());
+        pkt[16..20].copy_from_slice(&dst.octets());
+        pkt
+    }
+
+    fn routing() -> RoutingTable {
+        RoutingTable::new(vec![vec!["10.77.0.2/32".parse().unwrap()]])
+    }
+
+    #[test]
+    fn queue_frames_tun_packets_with_virtio_headroom() {
+        let mut io = DataPlane::new(1380);
+        let start = Instant::now();
+        let mut next_tick = start + Duration::from_secs(10);
+        let pkt = ipv4_packet(Ipv4Addr::new(10, 77, 0, 2), Ipv4Addr::new(10, 77, 0, 1));
+        io.queue(
+            vec![Action::DeliverIpPacket {
+                peer_id: PeerId(0),
+                bytes: pkt.clone(),
+            }],
+            &routing(),
+            start,
+            &mut next_tick,
+        );
+        assert_eq!(io.tun_out.len(), 1);
+        assert_eq!(
+            &io.tun_out[0][..VIRTIO_NET_HDR_LEN],
+            &[0u8; VIRTIO_NET_HDR_LEN]
+        );
+        assert_eq!(&io.tun_out[0][VIRTIO_NET_HDR_LEN..], &pkt[..]);
+    }
+
+    #[test]
+    fn negative_queue_drops_packet_with_foreign_source() {
+        // Cryptokey routing: a peer may only inject its own allowed sources.
+        let mut io = DataPlane::new(1380);
+        let start = Instant::now();
+        let mut next_tick = start + Duration::from_secs(10);
+        let spoofed = ipv4_packet(Ipv4Addr::new(10, 77, 0, 99), Ipv4Addr::new(10, 77, 0, 1));
+        io.queue(
+            vec![Action::DeliverIpPacket {
+                peer_id: PeerId(0),
+                bytes: spoofed,
+            }],
+            &routing(),
+            start,
+            &mut next_tick,
+        );
+        assert!(io.tun_out.is_empty());
+    }
+
+    #[test]
+    fn queue_collects_datagrams_and_pulls_tick_forward() {
+        let mut io = DataPlane::new(1380);
+        let start = Instant::now();
+        let mut next_tick = start + Duration::from_secs(10);
+        let addr: SocketAddr = "198.51.100.1:51820".parse().unwrap();
+        io.queue(
+            vec![
+                Action::SendDatagram {
+                    addr,
+                    bytes: vec![1, 2, 3],
+                },
+                Action::ScheduleTick {
+                    at: Duration::from_secs(2),
+                },
+                Action::ScheduleTick {
+                    at: Duration::from_secs(30),
+                },
+            ],
+            &routing(),
+            start,
+            &mut next_tick,
+        );
+        assert_eq!(io.udp_out, vec![(addr, vec![1, 2, 3])]);
+        assert_eq!(next_tick, start + Duration::from_secs(2));
+    }
 }
