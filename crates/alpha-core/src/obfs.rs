@@ -78,8 +78,9 @@ pub fn wrap_handshake(
 
 /// Wraps a handshake message with an explicit nonce and padding length.
 ///
-/// Used by [`wrap_handshake`] and deterministic test vectors.
-pub fn wrap_handshake_with_nonce_and_padding(
+/// Restricted to crate-internal use so external callers cannot reuse nonces
+/// (`CLAUDE.md` §6.10).
+pub(crate) fn wrap_handshake_with_nonce_and_padding(
     obfs_key: &ObfsKey,
     msg_type: u8,
     message: &[u8],
@@ -301,14 +302,30 @@ mod tests {
         let nonce = [0x77u8; XCHACHA_NONCE_LEN];
         let resp = [0x42u8; RESP_LEN];
 
-        let w1 = wrap_handshake_with_nonce_and_padding(&obfs_key, MSG_TYPE_RESP, &resp, &nonce, 13)
-            .unwrap();
-        let w2 = wrap_handshake_with_nonce_and_padding(&obfs_key, MSG_TYPE_RESP, &resp, &nonce, 13)
-            .unwrap();
-        assert_eq!(w1, w2);
-        assert_eq!(w1.len(), MIN_WRAPPED_RESP_LEN + 13);
-        assert_eq!(&w1[..XCHACHA_NONCE_LEN], &nonce);
-        match unwrap_handshake(&obfs_key, &w1).unwrap() {
+        let wrapped =
+            wrap_handshake_with_nonce_and_padding(&obfs_key, MSG_TYPE_RESP, &resp, &nonce, 13)
+                .unwrap();
+        assert_eq!(wrapped.len(), MIN_WRAPPED_RESP_LEN + 13);
+        assert_eq!(&wrapped[..XCHACHA_NONCE_LEN], &nonce);
+
+        // Independently computed with HChaCha20 + OpenSSL/Python `cryptography`
+        // ChaCha20Poly1305: key = [0x33; 32], nonce = [0x77; 24],
+        // inner = [0x02] || LE(1144u16) || [0x42; 1144] || [0x00; 13], aad = "".
+        let expected_ct_first16: [u8; 16] = [
+            0x90, 0xad, 0x72, 0xa3, 0x42, 0xb5, 0x55, 0xde, 0xb9, 0x99, 0x17, 0x64, 0xdc, 0xa2,
+            0x7a, 0x2b,
+        ];
+        let expected_tag: [u8; AEAD_TAG_LEN] = [
+            0xf9, 0x83, 0xd8, 0x53, 0xb4, 0x4b, 0x0d, 0x6e, 0x9b, 0x44, 0x65, 0x12, 0x4f, 0x5a,
+            0x7d, 0x27,
+        ];
+        assert_eq!(
+            &wrapped[XCHACHA_NONCE_LEN..XCHACHA_NONCE_LEN + 16],
+            &expected_ct_first16
+        );
+        assert_eq!(&wrapped[wrapped.len() - AEAD_TAG_LEN..], &expected_tag);
+
+        match unwrap_handshake(&obfs_key, &wrapped).unwrap() {
             UnwrappedHandshake::Resp(got) => assert_eq!(*got, resp),
             UnwrappedHandshake::Init(_) => panic!("expected Resp"),
         }
@@ -321,23 +338,37 @@ mod tests {
         let init = [0u8; INIT_LEN];
         let resp = [0u8; RESP_LEN];
 
-        let mut init_above_min = 0usize;
-        let mut resp_above_min = 0usize;
-        for _ in 0..500 {
+        let samples = 4000usize;
+        let mut init_counts = vec![0usize; MAX_HANDSHAKE_PAYLOAD - MIN_WRAPPED_INIT_LEN + 1];
+        let mut resp_counts = vec![0usize; MAX_HANDSHAKE_PAYLOAD - MIN_WRAPPED_RESP_LEN + 1];
+        let mut resp_in_init_range = 0usize;
+
+        for _ in 0..samples {
             let wi = wrap_handshake(&obfs_key, MSG_TYPE_INIT, &init, &mut rng).unwrap();
             assert!((MIN_WRAPPED_INIT_LEN..=MAX_HANDSHAKE_PAYLOAD).contains(&wi.len()));
-            if wi.len() > MIN_WRAPPED_INIT_LEN {
-                init_above_min += 1;
-            }
+            init_counts[wi.len() - MIN_WRAPPED_INIT_LEN] += 1;
+
             let wr = wrap_handshake(&obfs_key, MSG_TYPE_RESP, &resp, &mut rng).unwrap();
             assert!((MIN_WRAPPED_RESP_LEN..=MAX_HANDSHAKE_PAYLOAD).contains(&wr.len()));
+            resp_counts[wr.len() - MIN_WRAPPED_RESP_LEN] += 1;
             if wr.len() >= MIN_WRAPPED_INIT_LEN {
-                resp_above_min += 1;
+                resp_in_init_range += 1;
             }
         }
-        assert!(init_above_min > 400);
-        // Resp lengths uniformly span [1187..=1400] (214 values), 62 of which >= 1339 (~29%).
-        assert!(resp_above_min > 50);
+
+        // Both edges of both ranges must be observed.
+        assert!(init_counts[0] > 0 && *init_counts.last().unwrap() > 0);
+        assert!(resp_counts[0] > 0 && *resp_counts.last().unwrap() > 0);
+        // Every length in the overlapping [1339..=1400] range must be hit for Init and Resp.
+        assert!(init_counts.iter().all(|&c| c > 0));
+        let overlap_start = MIN_WRAPPED_INIT_LEN - MIN_WRAPPED_RESP_LEN;
+        assert!(resp_counts[overlap_start..].iter().all(|&c| c > 0));
+        // Theoretical fraction of Resp >= 1339 is 62 / 214 ≈ 0.2897.
+        let fraction = resp_in_init_range as f64 / samples as f64;
+        assert!(
+            (0.25..=0.33).contains(&fraction),
+            "unexpected overlap fraction: {fraction}"
+        );
     }
 
     #[test]

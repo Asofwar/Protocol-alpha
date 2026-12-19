@@ -459,6 +459,33 @@ mod tests {
     }
 
     #[test]
+    fn negative_corrupted_masked_header_and_sample_preserve_replay_window() {
+        let (mut initiator, mut responder) = make_pair();
+        let mut wire = Vec::new();
+        initiator.encrypt_packet(b"masked", 0, &mut wire).unwrap();
+
+        let mut plain = Vec::new();
+        // Flip every byte of the 12-byte masked header.
+        for pos in 0..DATA_HEADER_LEN {
+            let mut tampered = wire.clone();
+            tampered[pos] ^= 0x01;
+            assert!(
+                responder.decrypt_packet(&tampered, &mut plain).is_err(),
+                "tampered masked header byte {pos} must fail"
+            );
+        }
+
+        // Flip a byte inside the header-protection sample (packet[12..28]).
+        let mut bad_sample = wire.clone();
+        bad_sample[DATA_HEADER_LEN] ^= 0x01;
+        assert!(responder.decrypt_packet(&bad_sample, &mut plain).is_err());
+
+        // Replay window must remain unchanged; the valid packet is still accepted.
+        assert_eq!(responder.decrypt_packet(&wire, &mut plain).unwrap(), 0);
+        assert_eq!(plain, b"masked");
+    }
+
+    #[test]
     fn negative_replay_rejected() {
         let (mut initiator, mut responder) = make_pair();
         let mut wire = Vec::new();

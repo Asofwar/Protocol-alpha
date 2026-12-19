@@ -113,9 +113,21 @@ mod tests {
             0x1e, 0x1f,
         ]);
 
-        let expected_mask = compute_header_mask(&hp, &pkt[DATA_HEADER_LEN..SAMPLE_END]).unwrap();
+        // Independently computed with OpenSSL/Python `cryptography` ChaCha20:
+        // key = [0x42; 32], sample = [0x10..=0x1f] (counter LE || 12-byte nonce),
+        // original = [0x01..=0x0c].
+        let expected_mask: [u8; DATA_HEADER_LEN] = [
+            0x25, 0xc3, 0x13, 0xe5, 0xed, 0xb9, 0x54, 0x77, 0x59, 0x14, 0xf2, 0xb3,
+        ];
+        let expected_masked_header: [u8; DATA_HEADER_LEN] = [
+            0x24, 0xc1, 0x10, 0xe1, 0xe8, 0xbf, 0x53, 0x7f, 0x50, 0x1e, 0xf9, 0xbf,
+        ];
+        assert_eq!(
+            compute_header_mask(&hp, &pkt[DATA_HEADER_LEN..SAMPLE_END]).unwrap(),
+            expected_mask
+        );
         mask_header(&hp, &mut pkt).unwrap();
-        assert_ne!(&pkt[..DATA_HEADER_LEN], &original);
+        assert_eq!(&pkt[..DATA_HEADER_LEN], &expected_masked_header);
         assert_eq!(peek_receiver_index(&hp, &pkt).unwrap(), 0x0403_0201);
         assert_eq!(unmask_header(&hp, &pkt).unwrap(), original);
 
@@ -123,10 +135,6 @@ mod tests {
         let mut second = pkt;
         mask_header(&hp, &mut second).unwrap();
         assert_eq!(&second[..DATA_HEADER_LEN], &original);
-        assert_eq!(
-            compute_header_mask(&hp, &pkt[DATA_HEADER_LEN..SAMPLE_END]).unwrap(),
-            expected_mask
-        );
     }
 
     #[test]
