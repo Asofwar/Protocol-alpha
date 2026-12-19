@@ -197,6 +197,7 @@ fn bench_handshake(c: &mut Criterion) {
                 (pk == &s_i_pub).then_some(PeerHandshakeState {
                     psk: None,
                     last_timestamp: None,
+                    pq_public_key: None,
                 })
             })
             .unwrap();
