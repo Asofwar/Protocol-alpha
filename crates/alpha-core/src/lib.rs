@@ -21,7 +21,7 @@ pub mod replay;
 pub use addr::PeerAddr;
 pub use data::{
     parse_header, RecvCipher, ReservedCounter, SendCipher, SendReservation, Session,
-    DATA_HEADER_LEN,
+    DATA_HEADER_LEN, SEAL_HEADROOM,
 };
 pub use endpoint::{
     Action, DataTarget, Endpoint, EndpointConfig, EndpointRole, HandshakeStatus, PeerConfig,

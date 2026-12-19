@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use alpha_core::constants::{HEADER_SAMPLE_LEN, KEY_LEN};
 use alpha_core::{
     compute_header_mask, derive_obfs_key, respond, unwrap_handshake, wrap_handshake, Initiator,
-    PeerHandshakeState, Session, SessionKey, StaticKeyPair, Tai64n, MSG_TYPE_INIT,
+    PeerHandshakeState, Session, SessionKey, StaticKeyPair, Tai64n, MSG_TYPE_INIT, SEAL_HEADROOM,
 };
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use rand_core::{OsRng, RngCore};
@@ -103,6 +103,70 @@ fn bench_data(c: &mut Criterion) {
                 total
             });
         });
+
+        group.bench_with_input(
+            BenchmarkId::new("seal_in_place", size),
+            &packet,
+            |b, packet| {
+                let mut tx = KeyMaterial::random().sender();
+                let cipher = tx.send_cipher();
+                let mut buf = Vec::with_capacity(2048);
+                buf.resize(SEAL_HEADROOM, 0);
+                buf.extend_from_slice(packet);
+                b.iter(|| {
+                    // The previous ciphertext becomes the next IP packet: the
+                    // same length and work as a fresh packet, with no copy.
+                    buf.truncate(SEAL_HEADROOM + packet.len());
+                    let counter = tx.reserve_send_counters(1).unwrap().next().unwrap();
+                    cipher.seal_in_place(counter, &mut buf, 0).unwrap();
+                    black_box(&buf);
+                });
+            },
+        );
+
+        group.bench_with_input(
+            BenchmarkId::new("open_in_place", size),
+            &packet,
+            |b, packet| {
+                let keys = KeyMaterial::random();
+                let mut tx = keys.sender();
+                let wires: Vec<Vec<u8>> = (0..DECRYPT_BATCH)
+                    .map(|_| {
+                        let mut wire = Vec::new();
+                        tx.encrypt_packet(packet, 0, &mut wire).unwrap();
+                        wire
+                    })
+                    .collect();
+                let mut bufs = wires.clone();
+                b.iter_custom(|iters| {
+                    let mut total = Duration::ZERO;
+                    let mut left = iters;
+                    while left > 0 {
+                        // Opening in place consumes the datagrams, so each
+                        // batch restores them first; that copy, like the fresh
+                        // receiver, is outside the timing.
+                        let mut rx = keys.receiver();
+                        let recv = rx.recv_cipher();
+                        let n = left.min(DECRYPT_BATCH as u64);
+                        for (buf, wire) in bufs.iter_mut().zip(&wires).take(n as usize) {
+                            buf.copy_from_slice(wire);
+                        }
+                        // Same work as `decrypt`: header lookup, AEAD and
+                        // frame check, replay window update.
+                        let start = Instant::now();
+                        for buf in bufs.iter_mut().take(n as usize) {
+                            let header = recv.unmasked_header(black_box(buf)).unwrap();
+                            let (counter, ip) = recv.open_in_place(&header, buf).unwrap();
+                            rx.commit_received(counter).unwrap();
+                            black_box(&buf[ip]);
+                        }
+                        total += start.elapsed();
+                        left -= n;
+                    }
+                    total
+                });
+            },
+        );
     }
     group.finish();
 

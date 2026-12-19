@@ -26,6 +26,7 @@
 //! window only through [`Session::commit_received`] after authentication
 //! (`CLAUDE.md` §6.9).
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -41,6 +42,12 @@ use crate::{AlphaError, ReplayWindow, SessionKey};
 
 /// Length of the unmasked data packet header (`receiver_index || counter`).
 pub const DATA_HEADER_LEN: usize = SESSION_INDEX_LEN + COUNTER_LEN;
+
+/// Bytes in front of the IP packet in the buffers of [`SendCipher::seal_in_place`]
+/// and [`RecvCipher::open_in_place`]: the data header and the inner frame
+/// length prefix (`SPEC.md` §5). The IP packet of an inner frame starts at
+/// this offset of the datagram.
+pub const SEAL_HEADROOM: usize = DATA_HEADER_LEN + INNER_LEN_PREFIX_LEN;
 
 /// Source of session identities. Only uniqueness matters, not order.
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(0);
@@ -74,7 +81,7 @@ impl Iterator for SendReservation {
 }
 
 /// One outgoing packet counter reserved from a [`Session`]; consumed by
-/// [`SendCipher::seal`].
+/// [`SendCipher::seal`] or [`SendCipher::seal_in_place`].
 pub struct ReservedCounter {
     session_id: u64,
     counter: u64,
@@ -127,6 +134,39 @@ impl SendCipher {
         Ok(counter.counter)
     }
 
+    /// Encrypts and masks one packet in place, with a counter from
+    /// [`Session::reserve_send_counters`] (`SPEC.md` §5, §6.3).
+    ///
+    /// On input `buf[..SEAL_HEADROOM]` is scratch space with any content and
+    /// `buf[SEAL_HEADROOM..]` is the IP packet, so a runner can read a packet
+    /// from TUN straight behind the headroom. Padding and the tag are
+    /// appended; reserve `padding_len + AEAD_TAG_LEN` spare capacity to avoid
+    /// a reallocation. On success `buf` holds `masked_header || ciphertext ||
+    /// tag`, byte for byte what [`Self::seal`] writes for the same counter,
+    /// IP packet and padding.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::seal`]: [`AlphaError::UnknownSession`] if `counter`
+    /// was reserved from a different session, [`AlphaError::InvalidFrame`] or
+    /// [`AlphaError::PacketTooLong`] for oversized input, plus
+    /// [`AlphaError::PacketTooShort`] if `buf` is shorter than
+    /// [`SEAL_HEADROOM`]. On any error `buf` is wiped and left empty, since
+    /// it held plaintext (`CLAUDE.md` §6.6); the counter is spent.
+    pub fn seal_in_place(
+        &self,
+        counter: ReservedCounter,
+        buf: &mut Vec<u8>,
+        padding_len: usize,
+    ) -> Result<u64, AlphaError> {
+        if counter.session_id != self.session_id {
+            buf.zeroize();
+            return Err(AlphaError::UnknownSession);
+        }
+        self.seal_frame(counter.counter, buf, padding_len)?;
+        Ok(counter.counter)
+    }
+
     /// Encrypts and masks with an explicit counter. Private: callers must go
     /// through a reservation so a nonce is never reused.
     fn seal_counter(
@@ -136,60 +176,121 @@ impl SendCipher {
         padding_len: usize,
         out: &mut Vec<u8>,
     ) -> Result<(), AlphaError> {
-        self.encrypt_with_counter(counter, ip_packet, padding_len, out)?;
-        mask_header(&self.hp, out)
+        load_frame(ip_packet, padding_len, out)?;
+        self.seal_frame(counter, out, padding_len)
     }
 
-    /// Encrypts a data packet using an explicit counter, without the header
-    /// mask. Used by [`Self::seal_counter`] and deterministic test vectors.
-    fn encrypt_with_counter(
+    /// Shared body of [`Self::seal`] and [`Self::seal_in_place`]: encrypts
+    /// `buf` (headroom `||` IP packet) in place and applies the header mask.
+    /// Wipes `buf` on any error.
+    fn seal_frame(
         &self,
         counter: u64,
-        ip_packet: &[u8],
+        buf: &mut Vec<u8>,
         padding_len: usize,
-        out: &mut Vec<u8>,
     ) -> Result<(), AlphaError> {
-        let payload_len = u16::try_from(ip_packet.len()).map_err(|_| AlphaError::InvalidFrame)?;
-        let plaintext_len = INNER_LEN_PREFIX_LEN
-            .checked_add(ip_packet.len())
-            .and_then(|n| n.checked_add(padding_len))
-            .ok_or(AlphaError::PacketTooLong)?;
-        let total_len = DATA_HEADER_LEN
-            .checked_add(plaintext_len)
-            .and_then(|n| n.checked_add(AEAD_TAG_LEN))
-            .ok_or(AlphaError::PacketTooLong)?;
+        let result = self
+            .encrypt_frame(counter, buf, padding_len)
+            .and_then(|()| mask_header(&self.hp, buf));
+        if result.is_err() {
+            buf.zeroize();
+        }
+        result
+    }
+
+    /// Encrypts a data packet in place using an explicit counter, without
+    /// the header mask (`SPEC.md` §5). On input `buf` is `headroom (14 bytes)
+    /// || ip_packet`; on success it is `header || ciphertext || tag`. Used by
+    /// [`Self::seal_frame`] and deterministic test vectors.
+    ///
+    /// Leaves plaintext in `buf` on error: callers wipe it.
+    fn encrypt_frame(
+        &self,
+        counter: u64,
+        buf: &mut Vec<u8>,
+        padding_len: usize,
+    ) -> Result<(), AlphaError> {
+        let ip_len = buf
+            .len()
+            .checked_sub(SEAL_HEADROOM)
+            .ok_or(AlphaError::PacketTooShort)?;
+        let lens = FrameLens::new(ip_len, padding_len)?;
 
         let mut header = [0u8; DATA_HEADER_LEN];
         header[..SESSION_INDEX_LEN].copy_from_slice(&self.remote_index.to_le_bytes());
         header[SESSION_INDEX_LEN..].copy_from_slice(&counter.to_le_bytes());
 
-        // Build `header || len || ip_packet || padding` directly in `out` and
-        // encrypt the plaintext part in place: no per-packet allocation once
-        // `out` has grown to the path MTU.
-        out.clear();
-        out.reserve(total_len);
-        out.extend_from_slice(&header);
-        out.extend_from_slice(&payload_len.to_le_bytes());
-        out.extend_from_slice(ip_packet);
-        out.resize(DATA_HEADER_LEN + plaintext_len, 0u8);
+        // Fill the headroom with `header || len`, append zero padding and
+        // encrypt the inner frame where it lies: no per-packet allocation
+        // once `buf` has grown to the path MTU.
+        buf.get_mut(..DATA_HEADER_LEN)
+            .ok_or(AlphaError::PacketTooShort)?
+            .copy_from_slice(&header);
+        buf.get_mut(DATA_HEADER_LEN..SEAL_HEADROOM)
+            .ok_or(AlphaError::PacketTooShort)?
+            .copy_from_slice(&lens.payload_len.to_le_bytes());
+        let spare = lens
+            .total_len
+            .checked_sub(buf.len())
+            .ok_or(AlphaError::PacketTooLong)?;
+        buf.try_reserve(spare)
+            .map_err(|_| AlphaError::PacketTooLong)?;
+        buf.resize(lens.frame_end, 0u8);
 
         let nonce = counter_to_nonce(counter);
-        let body = out
+        let body = buf
             .get_mut(DATA_HEADER_LEN..)
             .ok_or(AlphaError::PacketTooShort)?;
-        let tag = match self
+        let tag = self
             .aead
             .seal_in_place_separate_tag(nonce, Aad::from(&header), body)
-        {
-            Ok(tag) => tag,
-            Err(_) => {
-                out.zeroize();
-                return Err(AlphaError::AuthenticationFailed);
-            }
-        };
-        out.extend_from_slice(tag.as_ref());
+            .map_err(|_| AlphaError::AuthenticationFailed)?;
+        buf.extend_from_slice(tag.as_ref());
         Ok(())
     }
+}
+
+/// Checked lengths of one data packet (`SPEC.md` §5).
+struct FrameLens {
+    /// Value of the inner frame length prefix.
+    payload_len: u16,
+    /// End of the inner frame: `DATA_HEADER_LEN + 2 + ip_len + padding_len`.
+    frame_end: usize,
+    /// Length of the whole packet, tag included.
+    total_len: usize,
+}
+
+impl FrameLens {
+    /// Checks that an IP packet of `ip_len` bytes fits the 16-bit length
+    /// prefix and that no length overflows.
+    fn new(ip_len: usize, padding_len: usize) -> Result<Self, AlphaError> {
+        let payload_len = u16::try_from(ip_len).map_err(|_| AlphaError::InvalidFrame)?;
+        let frame_end = SEAL_HEADROOM
+            .checked_add(ip_len)
+            .and_then(|n| n.checked_add(padding_len))
+            .ok_or(AlphaError::PacketTooLong)?;
+        let total_len = frame_end
+            .checked_add(AEAD_TAG_LEN)
+            .ok_or(AlphaError::PacketTooLong)?;
+        Ok(Self {
+            payload_len,
+            frame_end,
+            total_len,
+        })
+    }
+}
+
+/// Copies `ip_packet` into `out` behind [`SEAL_HEADROOM`] scratch bytes, the
+/// layout [`SendCipher::encrypt_frame`] expects. Checks the lengths before
+/// it copies anything.
+fn load_frame(ip_packet: &[u8], padding_len: usize, out: &mut Vec<u8>) -> Result<(), AlphaError> {
+    let lens = FrameLens::new(ip_packet.len(), padding_len)?;
+    out.clear();
+    out.try_reserve(lens.total_len)
+        .map_err(|_| AlphaError::PacketTooLong)?;
+    out.extend_from_slice(&[0u8; SEAL_HEADROOM]);
+    out.extend_from_slice(ip_packet);
+    Ok(())
 }
 
 /// Receiving half of a session's crypto: AEAD key, header-protection key and
@@ -275,6 +376,72 @@ impl RecvCipher {
         result
     }
 
+    /// Authenticates, decrypts and checks a data packet where it lies, with
+    /// no copy of the ciphertext (`SPEC.md` §5, §6.3).
+    ///
+    /// `buf` is a whole received datagram (`masked_header || ciphertext ||
+    /// tag`) and `header` is what [`Self::unmasked_header`] returned for it.
+    /// As in [`Self::open_with_header`], `header` is not trusted: it is the
+    /// AEAD associated data and the source of the nonce, and its index is
+    /// checked again. Returns the counter and the range of the IP packet
+    /// inside `buf`, which starts at [`SEAL_HEADROOM`]; the length prefix and
+    /// the padding around it are zeroed. The packet bytes are the same as
+    /// [`Self::open_with_header`] writes to its `out`.
+    ///
+    /// Does **not** consult or change the replay window: the caller must
+    /// pass the counter to [`Session::commit_received`] and drop the packet
+    /// if that fails (`SPEC.md` §5, `CLAUDE.md` §6.9).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::open_with_header`]. On any error the whole `buf` is
+    /// zeroed, so no unauthenticated plaintext survives (`CLAUDE.md` §6.6);
+    /// the datagram cannot then be tried with another session.
+    pub fn open_in_place(
+        &self,
+        header: &[u8; DATA_HEADER_LEN],
+        buf: &mut [u8],
+    ) -> Result<(u64, Range<usize>), AlphaError> {
+        let result = self.open_in_place_inner(header, buf);
+        if result.is_err() {
+            buf.zeroize();
+        }
+        result
+    }
+
+    /// Body of [`Self::open_in_place`]; leaves `buf` to be wiped on error.
+    fn open_in_place_inner(
+        &self,
+        header: &[u8; DATA_HEADER_LEN],
+        buf: &mut [u8],
+    ) -> Result<(u64, Range<usize>), AlphaError> {
+        if buf.len() < DATA_PACKET_OVERHEAD {
+            return Err(AlphaError::PacketTooShort);
+        }
+        let counter = self.header_counter(header)?;
+        let (ct_end, tag) = split_tag(buf)?;
+        let frame = buf
+            .get_mut(DATA_HEADER_LEN..ct_end)
+            .ok_or(AlphaError::PacketTooShort)?;
+        let ip = self.decrypt_frame(header, counter, tag, frame)?;
+
+        // Leave only the IP packet as plaintext: wipe the length prefix and
+        // the padding.
+        if let Some(prefix) = frame.get_mut(..ip.start) {
+            prefix.zeroize();
+        }
+        if let Some(padding) = frame.get_mut(ip.end..) {
+            padding.zeroize();
+        }
+        let start = DATA_HEADER_LEN
+            .checked_add(ip.start)
+            .ok_or(AlphaError::InvalidFrame)?;
+        let end = DATA_HEADER_LEN
+            .checked_add(ip.end)
+            .ok_or(AlphaError::InvalidFrame)?;
+        Ok((counter, start..end))
+    }
+
     /// Shared body of [`Self::open`] and [`Session::decrypt_packet`].
     /// `precheck` runs on the counter after the index check and before AEAD.
     fn open_inner(
@@ -291,48 +458,77 @@ impl RecvCipher {
             Some(header) => *header,
             None => unmask_header(&self.hp, packet)?,
         };
-        let (receiver_index, counter) = parse_header(&header)?;
-        if receiver_index != self.local_index {
-            return Err(AlphaError::UnknownSession);
-        }
+        let counter = self.header_counter(&header)?;
         precheck(counter)?;
 
-        let body = packet
-            .get(DATA_HEADER_LEN..)
+        let (ct_end, tag) = split_tag(packet)?;
+        let ciphertext = packet
+            .get(DATA_HEADER_LEN..ct_end)
             .ok_or(AlphaError::PacketTooShort)?;
-        let ct_len = body
-            .len()
-            .checked_sub(AEAD_TAG_LEN)
-            .ok_or(AlphaError::PacketTooShort)?;
-        let ciphertext = body.get(..ct_len).ok_or(AlphaError::PacketTooShort)?;
-        let tag_bytes = body.get(ct_len..).ok_or(AlphaError::PacketTooShort)?;
-        let tag: &[u8; AEAD_TAG_LEN] = tag_bytes
-            .try_into()
-            .map_err(|_| AlphaError::PacketTooShort)?;
 
         // Decrypt in place inside `out` to avoid a per-packet allocation.
         out.clear();
         out.extend_from_slice(ciphertext);
-        let nonce = counter_to_nonce(counter);
-        let tag = Tag::try_from(&tag[..]).map_err(|_| AlphaError::AuthenticationFailed)?;
-        self.aead
-            .open_in_place_separate_tag(nonce, Aad::from(&header), tag, out, 0..)
-            .map_err(|_| AlphaError::AuthenticationFailed)?;
-
-        let payload_len = parse_inner_frame(out)?.len();
+        let ip = self.decrypt_frame(&header, counter, tag, out)?;
 
         // Move the IP packet to the front and wipe the length prefix and padding.
-        // Invariant: `parse_inner_frame` succeeded, so `out` holds at least
-        // `INNER_LEN_PREFIX_LEN + payload_len` bytes and neither `copy_within`
-        // nor the addition below can panic on network input (`CLAUDE.md` §6.7).
-        let end = INNER_LEN_PREFIX_LEN + payload_len;
-        out.copy_within(INNER_LEN_PREFIX_LEN..end, 0);
+        // Invariant: `decrypt_frame` returned a range inside `out`, so
+        // `copy_within` cannot panic on network input (`CLAUDE.md` §6.7).
+        let payload_len = ip.len();
+        out.copy_within(ip, 0);
         if let Some(tail) = out.get_mut(payload_len..) {
             tail.zeroize();
         }
         out.truncate(payload_len);
         Ok(counter)
     }
+
+    /// Parses an unmasked header and checks that its `receiver_index` names
+    /// this session (`SPEC.md` §6.3). Returns the counter.
+    fn header_counter(&self, header: &[u8; DATA_HEADER_LEN]) -> Result<u64, AlphaError> {
+        let (receiver_index, counter) = parse_header(header)?;
+        if receiver_index != self.local_index {
+            return Err(AlphaError::UnknownSession);
+        }
+        Ok(counter)
+    }
+
+    /// Authenticates and decrypts `frame`, the ciphertext of one data packet
+    /// without its tag, in place, then checks the inner frame (`SPEC.md` §5).
+    /// Returns the range of the IP packet inside `frame`.
+    ///
+    /// Leaves plaintext in `frame` on error: callers wipe it.
+    fn decrypt_frame(
+        &self,
+        header: &[u8; DATA_HEADER_LEN],
+        counter: u64,
+        tag: Tag,
+        frame: &mut [u8],
+    ) -> Result<Range<usize>, AlphaError> {
+        let nonce = counter_to_nonce(counter);
+        self.aead
+            .open_in_place_separate_tag(nonce, Aad::from(header), tag, frame, 0..)
+            .map_err(|_| AlphaError::AuthenticationFailed)?;
+        let payload_len = parse_inner_frame(frame)?.len();
+        // `parse_inner_frame` succeeded, so this end lies inside `frame`.
+        let end = INNER_LEN_PREFIX_LEN
+            .checked_add(payload_len)
+            .ok_or(AlphaError::InvalidFrame)?;
+        Ok(INNER_LEN_PREFIX_LEN..end)
+    }
+}
+
+/// Splits off the AEAD tag of a data packet (`SPEC.md` §5). Returns where the
+/// ciphertext ends, which is never before the header, and the tag.
+fn split_tag(packet: &[u8]) -> Result<(usize, Tag), AlphaError> {
+    let ct_end = packet
+        .len()
+        .checked_sub(AEAD_TAG_LEN)
+        .filter(|&end| end >= DATA_HEADER_LEN)
+        .ok_or(AlphaError::PacketTooShort)?;
+    let tag_bytes = packet.get(ct_end..).ok_or(AlphaError::PacketTooShort)?;
+    let tag = Tag::try_from(tag_bytes).map_err(|_| AlphaError::PacketTooShort)?;
+    Ok((ct_end, tag))
 }
 
 /// An established bidirectional session: the shared [`SendCipher`] and
@@ -506,8 +702,8 @@ impl Session {
         padding_len: usize,
         out: &mut Vec<u8>,
     ) -> Result<(), AlphaError> {
-        self.send
-            .encrypt_with_counter(counter, ip_packet, padding_len, out)
+        load_frame(ip_packet, padding_len, out)?;
+        self.send.encrypt_frame(counter, out, padding_len)
     }
 
     /// Removes the header protection mask, decrypts, and authenticates a data
@@ -632,7 +828,18 @@ mod tests {
             assert_eq!(opened, &plain[..]);
         }
     }
-    use crate::constants::KEY_LEN;
+    use crate::constants::{HEADER_SAMPLE_LEN, KEY_LEN};
+
+    /// Unmasked packet of `b"alpha-ip"` with 2 padding bytes and counter 0
+    /// from [`make_pair`]'s initiator. Independently computed with
+    /// OpenSSL/Python `cryptography` ChaCha20Poly1305: key = [0x11; 32],
+    /// header = LE(0xA1A2A3A4) || LE(0u64), nonce = [0; 12],
+    /// plaintext = LE(8u16) || b"alpha-ip" || [0x00, 0x00].
+    const ALPHA_IP_VECTOR: [u8; 40] = [
+        0xa4, 0xa3, 0xa2, 0xa1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xad, 0xbc, 0xf6,
+        0xfa, 0x09, 0xf1, 0xf2, 0x74, 0xae, 0x32, 0x48, 0x02, 0xdc, 0x75, 0x41, 0x0c, 0xb3, 0x0f,
+        0x4e, 0x14, 0xbf, 0xc9, 0xb2, 0x30, 0xbb, 0x81, 0xfa, 0x7b,
+    ];
 
     fn make_pair() -> (Session, Session) {
         let i2r = [0x11u8; KEY_LEN];
@@ -671,14 +878,7 @@ mod tests {
         // Expected length: 4 (idx) + 8 (ctr) + 2 (len) + 8 (payload) + 2 (pad) + 16 (tag) = 40.
         assert_eq!(unmasked.len(), 40);
 
-        // Independently computed with OpenSSL/Python `cryptography` ChaCha20Poly1305:
-        // key = [0x11; 32], header = LE(0xA1A2A3A4) || LE(0u64), nonce = [0; 12],
-        // plaintext = LE(8u16) || b"alpha-ip" || [0x00, 0x00].
-        let expected: [u8; 40] = [
-            0xa4, 0xa3, 0xa2, 0xa1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xad, 0xbc,
-            0xf6, 0xfa, 0x09, 0xf1, 0xf2, 0x74, 0xae, 0x32, 0x48, 0x02, 0xdc, 0x75, 0x41, 0x0c,
-            0xb3, 0x0f, 0x4e, 0x14, 0xbf, 0xc9, 0xb2, 0x30, 0xbb, 0x81, 0xfa, 0x7b,
-        ];
+        let expected = ALPHA_IP_VECTOR;
         assert_eq!(unmasked.as_slice(), &expected);
 
         // Verify masked wire packet hides the header and round-trips through Session.
@@ -1109,5 +1309,370 @@ mod tests {
         let mut short = vec![0x55; 16];
         assert!(b.recv_cipher().open(&wire[..10], &mut short).is_err());
         assert!(short.is_empty());
+    }
+
+    /// Deterministic, non-constant test payload.
+    fn ip_payload(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i * 31 % 251) as u8).collect()
+    }
+
+    /// Builds a `headroom || ip_packet` buffer for [`SendCipher::seal_in_place`];
+    /// the headroom holds junk on purpose.
+    fn headroom_buf(ip_packet: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0xEE; SEAL_HEADROOM];
+        buf.extend_from_slice(ip_packet);
+        buf
+    }
+
+    fn next_counter(s: &mut Session) -> ReservedCounter {
+        s.reserve_send_counters(1).unwrap().next().unwrap()
+    }
+
+    /// Seals with [`SendCipher::seal_in_place`] and returns the datagram.
+    fn seal_in_place_packet(s: &mut Session, ip_packet: &[u8], padding_len: usize) -> Vec<u8> {
+        let counter = next_counter(s);
+        let mut buf = headroom_buf(ip_packet);
+        s.send_cipher()
+            .seal_in_place(counter, &mut buf, padding_len)
+            .unwrap();
+        buf
+    }
+
+    fn is_zeroed(buf: &[u8]) -> bool {
+        buf.iter().all(|&b| b == 0)
+    }
+
+    #[test]
+    fn seal_in_place_matches_seal_bytes_for_every_length() {
+        // Two senders with the same keys and counters: `seal` on one,
+        // `seal_in_place` on the other must give the same datagram.
+        let (mut a, _) = make_pair();
+        let (mut b, _) = make_pair();
+        let (ca, cb) = (a.send_cipher(), b.send_cipher());
+        let mut expected = Vec::new();
+        let lengths = (0..=1500).chain([9000]);
+        for len in lengths {
+            let ip = ip_payload(len);
+            for padding_len in [0, 1, 7, 128] {
+                let n1 = ca
+                    .seal(next_counter(&mut a), &ip, padding_len, &mut expected)
+                    .unwrap();
+                let mut buf = headroom_buf(&ip);
+                let n2 = cb
+                    .seal_in_place(next_counter(&mut b), &mut buf, padding_len)
+                    .unwrap();
+                assert_eq!(n1, n2);
+                assert_eq!(buf, expected, "len {len}, padding {padding_len}");
+                assert_eq!(buf.len(), DATA_PACKET_OVERHEAD + len + padding_len);
+            }
+        }
+    }
+
+    #[test]
+    fn seal_in_place_matches_fixed_test_vector() {
+        let (mut initiator, responder) = make_pair();
+        let wire = seal_in_place_packet(&mut initiator, b"alpha-ip", 2);
+        // Ciphertext and tag are the vector; the header is masked on the wire.
+        assert_eq!(
+            &wire[DATA_HEADER_LEN..],
+            &ALPHA_IP_VECTOR[DATA_HEADER_LEN..]
+        );
+        let header = responder.recv_cipher().unmasked_header(&wire).unwrap();
+        assert_eq!(header[..], ALPHA_IP_VECTOR[..DATA_HEADER_LEN]);
+    }
+
+    #[test]
+    fn seal_in_place_reuses_a_buffer_with_spare_capacity() {
+        let (mut a, mut b) = make_pair();
+        let cipher = a.send_cipher();
+        let recv = b.recv_cipher();
+        let mut buf = Vec::with_capacity(2048);
+        for len in [1380usize, 4, 0, 600] {
+            buf.clear();
+            buf.resize(SEAL_HEADROOM, 0x77);
+            buf.extend_from_slice(&ip_payload(len));
+            let capacity = buf.capacity();
+            let n = cipher
+                .seal_in_place(next_counter(&mut a), &mut buf, 3)
+                .unwrap();
+            assert_eq!(buf.capacity(), capacity, "no reallocation");
+            let header = recv.unmasked_header(&buf).unwrap();
+            let (got, ip) = recv.open_in_place(&header, &mut buf).unwrap();
+            assert_eq!(got, n);
+            assert_eq!(&buf[ip], &ip_payload(len)[..]);
+            b.commit_received(got).unwrap();
+        }
+    }
+
+    #[test]
+    fn in_place_round_trips_with_copying_paths() {
+        let (mut a, mut b) = make_pair();
+        let recv = b.recv_cipher();
+        for len in [0usize, 1, 40, 1380, 1500, 9000] {
+            let ip = ip_payload(len);
+            for padding_len in [0usize, 5, 128] {
+                // seal_in_place -> open_in_place
+                let mut wire = seal_in_place_packet(&mut a, &ip, padding_len);
+                let header = recv.unmasked_header(&wire).unwrap();
+                let (counter, range) = recv.open_in_place(&header, &mut wire).unwrap();
+                assert_eq!(range, SEAL_HEADROOM..SEAL_HEADROOM + len);
+                assert_eq!(&wire[range.clone()], &ip[..]);
+                // Only the IP packet stays as plaintext.
+                assert!(is_zeroed(&wire[DATA_HEADER_LEN..SEAL_HEADROOM]));
+                assert!(is_zeroed(&wire[range.end..wire.len() - AEAD_TAG_LEN]));
+                b.commit_received(counter).unwrap();
+
+                // seal -> open_in_place
+                let mut wire = Vec::new();
+                let sent = a
+                    .send_cipher()
+                    .seal(next_counter(&mut a), &ip, padding_len, &mut wire)
+                    .unwrap();
+                let header = recv.unmasked_header(&wire).unwrap();
+                let (counter, range) = recv.open_in_place(&header, &mut wire).unwrap();
+                assert_eq!(counter, sent);
+                assert_eq!(&wire[range], &ip[..]);
+                b.commit_received(counter).unwrap();
+
+                // seal_in_place -> open_with_header
+                let wire = seal_in_place_packet(&mut a, &ip, padding_len);
+                let header = recv.unmasked_header(&wire).unwrap();
+                let mut plain = Vec::new();
+                let counter = recv.open_with_header(&header, &wire, &mut plain).unwrap();
+                assert_eq!(plain, ip);
+                b.commit_received(counter).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn open_in_place_does_not_touch_replay_window() {
+        let (mut a, mut b) = make_pair();
+        let recv = b.recv_cipher();
+        let wire = seal_in_place_packet(&mut a, b"payload", 0);
+        let header = recv.unmasked_header(&wire).unwrap();
+        let (mut first, mut second) = (wire.clone(), wire.clone());
+        let (c1, _) = recv.open_in_place(&header, &mut first).unwrap();
+        let (c2, _) = recv.open_in_place(&header, &mut second).unwrap();
+        assert_eq!(c1, c2);
+        assert!(b.commit_received(c1).is_ok());
+        assert_eq!(b.commit_received(c2), Err(AlphaError::ReplayedPacket));
+    }
+
+    #[test]
+    fn negative_seal_in_place_rejects_counter_from_other_session_and_wipes() {
+        let (mut a, _) = make_pair();
+        let (b, _) = make_pair();
+        let mut buf = headroom_buf(b"secret plaintext");
+        assert_eq!(
+            b.send_cipher()
+                .seal_in_place(next_counter(&mut a), &mut buf, 0),
+            Err(AlphaError::UnknownSession)
+        );
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn negative_seal_in_place_rejects_bad_lengths_and_wipes() {
+        let (mut a, _) = make_pair();
+        let cipher = a.send_cipher();
+        // Shorter than the headroom: no room for header and length prefix.
+        for len in 0..SEAL_HEADROOM {
+            let mut buf = vec![0x55; len];
+            assert_eq!(
+                cipher.seal_in_place(next_counter(&mut a), &mut buf, 0),
+                Err(AlphaError::PacketTooShort)
+            );
+            assert!(buf.is_empty());
+        }
+        // An IP packet that does not fit the 16-bit length prefix.
+        let mut buf = headroom_buf(&vec![0x55; usize::from(u16::MAX) + 1]);
+        assert_eq!(
+            cipher.seal_in_place(next_counter(&mut a), &mut buf, 0),
+            Err(AlphaError::InvalidFrame)
+        );
+        assert!(buf.is_empty());
+        // Padding that overflows the length, or cannot be allocated.
+        for padding_len in [usize::MAX, usize::MAX - AEAD_TAG_LEN, usize::MAX / 2] {
+            let mut buf = headroom_buf(b"secret");
+            assert_eq!(
+                cipher.seal_in_place(next_counter(&mut a), &mut buf, padding_len),
+                Err(AlphaError::PacketTooLong)
+            );
+            assert!(buf.is_empty());
+        }
+        // `seal` reports the same errors for the same input.
+        let mut out = Vec::new();
+        assert_eq!(
+            cipher.seal(
+                next_counter(&mut a),
+                &vec![0; usize::from(u16::MAX) + 1],
+                0,
+                &mut out
+            ),
+            Err(AlphaError::InvalidFrame)
+        );
+        for padding_len in [usize::MAX, usize::MAX / 2] {
+            assert_eq!(
+                cipher.seal(next_counter(&mut a), b"secret", padding_len, &mut out),
+                Err(AlphaError::PacketTooLong)
+            );
+        }
+    }
+
+    #[test]
+    fn negative_open_in_place_rejects_tampered_tag_and_ciphertext() {
+        let (mut a, b) = make_pair();
+        let recv = b.recv_cipher();
+        let wire = seal_in_place_packet(&mut a, b"secret payload", 9);
+        let header = recv.unmasked_header(&wire).unwrap();
+        // Every ciphertext and tag byte; the header comes from the caller.
+        for pos in DATA_HEADER_LEN..wire.len() {
+            let mut buf = wire.clone();
+            buf[pos] ^= 0x01;
+            assert_eq!(
+                recv.open_in_place(&header, &mut buf),
+                Err(AlphaError::AuthenticationFailed),
+                "tampered byte {pos}"
+            );
+            assert!(is_zeroed(&buf), "byte {pos}: buf not wiped");
+        }
+        // The untouched datagram still opens.
+        let mut buf = wire.clone();
+        assert!(recv.open_in_place(&header, &mut buf).is_ok());
+    }
+
+    #[test]
+    fn negative_open_in_place_rejects_tampered_header() {
+        let (mut a, b) = make_pair();
+        let recv = b.recv_cipher();
+        let wire = seal_in_place_packet(&mut a, b"secret payload", 0);
+        let header = recv.unmasked_header(&wire).unwrap();
+        // A tampered header argument: a foreign index is refused before AEAD,
+        // another counter breaks the AAD and the nonce.
+        for pos in 0..DATA_HEADER_LEN {
+            for bit in 0..8 {
+                let mut forged = header;
+                forged[pos] ^= 1 << bit;
+                let expected = if pos < SESSION_INDEX_LEN {
+                    AlphaError::UnknownSession
+                } else {
+                    AlphaError::AuthenticationFailed
+                };
+                let mut buf = wire.clone();
+                assert_eq!(recv.open_in_place(&forged, &mut buf), Err(expected));
+                assert!(is_zeroed(&buf));
+            }
+        }
+        // A tampered masked header or sample on the wire: the lookup either
+        // finds no session or yields a header that fails authentication.
+        for pos in 0..DATA_HEADER_LEN + HEADER_SAMPLE_LEN {
+            let mut buf = wire.clone();
+            buf[pos] ^= 0x01;
+            if let Some(h) = recv.unmasked_header(&buf) {
+                assert!(recv.open_in_place(&h, &mut buf).is_err(), "byte {pos}");
+                assert!(is_zeroed(&buf));
+            }
+        }
+    }
+
+    #[test]
+    fn negative_open_in_place_rejects_truncated_datagrams() {
+        let (mut a, b) = make_pair();
+        let recv = b.recv_cipher();
+        let wire = seal_in_place_packet(&mut a, b"truncate me", 4);
+        let header = recv.unmasked_header(&wire).unwrap();
+        // Every length below the minimum, with junk and with a real prefix.
+        for len in 0..DATA_PACKET_OVERHEAD {
+            for mut buf in [vec![0x55; len], wire[..len].to_vec()] {
+                assert_eq!(
+                    recv.open_in_place(&header, &mut buf),
+                    Err(AlphaError::PacketTooShort),
+                    "len {len}"
+                );
+                assert!(is_zeroed(&buf));
+            }
+        }
+        // Long enough but cut short: the tag no longer matches.
+        for len in DATA_PACKET_OVERHEAD..wire.len() {
+            let mut buf = wire[..len].to_vec();
+            assert_eq!(
+                recv.open_in_place(&header, &mut buf),
+                Err(AlphaError::AuthenticationFailed),
+                "len {len}"
+            );
+            assert!(is_zeroed(&buf));
+        }
+    }
+
+    #[test]
+    fn negative_open_in_place_rejects_wrong_key() {
+        let (mut a, _) = make_pair();
+        // Right index and header key, wrong AEAD key.
+        let wrong = Session::new(
+            0xA1A2_A3A4,
+            0x0102_0304,
+            SessionKey::from_bytes([0x22; KEY_LEN]),
+            SessionKey::from_bytes([0x99; KEY_LEN]),
+            SessionKey::from_bytes([0x44; KEY_LEN]),
+            SessionKey::from_bytes([0x33; KEY_LEN]),
+        );
+        let recv = wrong.recv_cipher();
+        let mut buf = seal_in_place_packet(&mut a, b"secret", 0);
+        let header = recv.unmasked_header(&buf).unwrap();
+        assert_eq!(
+            recv.open_in_place(&header, &mut buf),
+            Err(AlphaError::AuthenticationFailed)
+        );
+        assert!(is_zeroed(&buf));
+    }
+
+    #[test]
+    fn negative_open_in_place_rejects_header_from_another_packet() {
+        let (mut a, b) = make_pair();
+        let recv = b.recv_cipher();
+        let first = seal_in_place_packet(&mut a, b"first", 0);
+        let mut second = seal_in_place_packet(&mut a, b"second", 0);
+        let header = recv.unmasked_header(&first).unwrap();
+        assert_eq!(
+            recv.open_in_place(&header, &mut second),
+            Err(AlphaError::AuthenticationFailed)
+        );
+        assert!(is_zeroed(&second));
+    }
+
+    #[test]
+    fn negative_open_in_place_rejects_malformed_inner_frame_and_wipes() {
+        // Authenticated, but the length prefix claims more than was sent.
+        let (initiator, b) = make_pair();
+        let recv = b.recv_cipher();
+        let counter = 3u64;
+        let mut header = [0u8; DATA_HEADER_LEN];
+        header[..SESSION_INDEX_LEN].copy_from_slice(&initiator.remote_index.to_le_bytes());
+        header[SESSION_INDEX_LEN..].copy_from_slice(&counter.to_le_bytes());
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&100u16.to_le_bytes());
+        frame.extend_from_slice(b"hi, plaintext");
+        let tag = initiator
+            .send
+            .aead
+            .seal_in_place_separate_tag(counter_to_nonce(counter), Aad::from(&header), &mut frame)
+            .unwrap();
+        let mut wire = header.to_vec();
+        wire.extend_from_slice(&frame);
+        wire.extend_from_slice(tag.as_ref());
+        mask_header(&initiator.send.hp, &mut wire).unwrap();
+
+        let unmasked = recv.unmasked_header(&wire).unwrap();
+        let mut plain = Vec::new();
+        assert_eq!(
+            recv.open_with_header(&unmasked, &wire, &mut plain),
+            Err(AlphaError::InvalidFrame)
+        );
+        assert_eq!(
+            recv.open_in_place(&unmasked, &mut wire),
+            Err(AlphaError::InvalidFrame)
+        );
+        assert!(is_zeroed(&wire));
     }
 }
