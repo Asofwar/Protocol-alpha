@@ -421,31 +421,12 @@ fn install_client_routes_windows(
     }
 
     if has_default_v6 {
-        let gw = detect_default_gateway_v6()
+        let (gw, if_index) = detect_default_gateway_v6()
             .ok_or("full tunnel ::/0 requested, but no IPv6 default gateway found")?;
         for ip in server_endpoints {
             if let IpAddr::V6(v6) = ip {
-                let host = format!("{v6}/128");
-                installed.add_route(
-                    "netsh",
-                    vec![
-                        "interface".to_owned(),
-                        "ipv6".to_owned(),
-                        "add".to_owned(),
-                        "route".to_owned(),
-                        host.clone(),
-                        ifname.to_owned(),
-                        gw.clone(),
-                    ],
-                    vec![
-                        "interface".to_owned(),
-                        "ipv6".to_owned(),
-                        "delete".to_owned(),
-                        "route".to_owned(),
-                        host,
-                        ifname.to_owned(),
-                    ],
-                )?;
+                let (add, del) = server_bypass_route_v6(*v6, &gw, if_index);
+                installed.add_route("netsh", add, del)?;
             }
         }
         // Split /1 routes avoid overwriting the host's IPv6 default route.
@@ -593,18 +574,112 @@ fn detect_default_gateway_v4() -> Option<String> {
     None
 }
 
-fn detect_default_gateway_v6() -> Option<String> {
+/// Finds the IPv6 default route of the host: its gateway and the index of
+/// the physical interface it goes through.
+fn detect_default_gateway_v6() -> Option<(String, u32)> {
     let out = Command::new("netsh")
         .args(["interface", "ipv6", "show", "route"])
         .output()
         .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
+    parse_default_gateway_v6(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Parses `netsh interface ipv6 show route`:
+/// `Publish Type Met Prefix Idx Gateway/Interface Name`. A default route
+/// whose last column is an interface name (on-link) has no gateway and is
+/// skipped.
+fn parse_default_gateway_v6(text: &str) -> Option<(String, u32)> {
+    text.lines().find_map(|line| {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        // Format: Publish Type Met Prefix Idx Gateway/Interface Name
-        if cols.len() >= 6 && cols[3] == "::/0" && cols[5].contains(':') {
-            return Some(cols[5].to_owned());
+        match cols.as_slice() {
+            [_, _, _, "::/0", idx, gw, ..] if gw.parse::<std::net::Ipv6Addr>().is_ok() => {
+                Some(((*gw).to_owned(), idx.parse().ok()?))
+            }
+            _ => None,
         }
+    })
+}
+
+/// `netsh` arguments that add and delete the host route to a server's IPv6
+/// address through the physical interface `if_index` and its gateway, so
+/// that tunnel packets bypass the tunnel. The interface must be named: the
+/// gateway is usually link-local (`fe80::1`), valid only on that interface.
+fn server_bypass_route_v6(
+    server: std::net::Ipv6Addr,
+    gw: &str,
+    if_index: u32,
+) -> (Vec<String>, Vec<String>) {
+    let prefix = format!("prefix={server}/128");
+    let interface = format!("interface={if_index}");
+    let add = vec![
+        "interface".to_owned(),
+        "ipv6".to_owned(),
+        "add".to_owned(),
+        "route".to_owned(),
+        prefix.clone(),
+        interface.clone(),
+        format!("nexthop={gw}"),
+    ];
+    let del = vec![
+        "interface".to_owned(),
+        "ipv6".to_owned(),
+        "delete".to_owned(),
+        "route".to_owned(),
+        prefix,
+        interface,
+        format!("nexthop={gw}"),
+    ];
+    (add, del)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROUTES: &str = "\r
+Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name\r
+-------  --------  ---  ------------------------  ---  ------------------------\r
+No       System    256  ::/0                       21  alpha0\r
+No       Manual    256  ::/0                       12  fe80::1\r
+No       System    256  ::1/128                     1  Loopback Pseudo-Interface 1\r
+";
+
+    #[test]
+    fn default_gateway_v6_takes_gateway_and_interface_index() {
+        assert_eq!(
+            parse_default_gateway_v6(ROUTES),
+            Some(("fe80::1".to_owned(), 12))
+        );
     }
-    None
+
+    #[test]
+    fn negative_default_gateway_v6_skips_on_link_and_garbage() {
+        assert_eq!(parse_default_gateway_v6(""), None);
+        assert_eq!(
+            parse_default_gateway_v6("No System 256 ::/0 21 alpha0\n"),
+            None
+        );
+        assert_eq!(
+            parse_default_gateway_v6("No Manual 256 ::/0 x fe80::1\n"),
+            None
+        );
+        assert_eq!(
+            parse_default_gateway_v6("No Manual 256 ::1/128 1 fe80::1\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn bypass_route_v6_goes_through_physical_interface() {
+        let (add, del) = server_bypass_route_v6("2001:db8::10".parse().unwrap(), "fe80::1", 12);
+        assert_eq!(
+            add.join(" "),
+            "interface ipv6 add route prefix=2001:db8::10/128 interface=12 nexthop=fe80::1"
+        );
+        assert_eq!(
+            del.join(" "),
+            "interface ipv6 delete route prefix=2001:db8::10/128 interface=12 nexthop=fe80::1"
+        );
+        assert!(!add.iter().any(|a| a.contains("alpha0")));
+    }
 }
