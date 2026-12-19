@@ -1,4 +1,7 @@
-//! Hybrid X25519 + ML-KEM-768 handshake (`SPEC.md` v0.1.1, §3.1, §3.2, §4.1–4.6).
+//! Hybrid X25519 + ML-KEM-768 handshake v0.1 (`SPEC.md` v0.2.0, §3.1, §3.2, §4.1–4.6).
+//!
+//! The post-quantum handshake v0.2 (§4.7) lives in [`crate::handshake_v2`] and
+//! reuses the timestamp, key and AEAD helpers from this module.
 //!
 //! Built on Noise IK with an ephemeral ML-KEM-768 key exchange and optional
 //! 32-byte preshared key (`psk`). All secret state is zeroized on drop and
@@ -6,8 +9,8 @@
 
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
-use ml_kem::kem::{Decapsulate, DecapsulationKey, Encapsulate, EncapsulationKey};
-use ml_kem::{Encoded, EncodedSizeUser, KemCore, MlKem768, MlKem768Params};
+use ml_kem::kem::{Decapsulate, DecapsulationKey};
+use ml_kem::{EncodedSizeUser, KemCore, MlKem768, MlKem768Params};
 use rand_core::CryptoRngCore;
 use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -18,6 +21,7 @@ use crate::constants::{
     RESP_LEN, SESSION_INDEX_LEN, TIMESTAMP_LEN, X25519_KEY_LEN,
 };
 use crate::kdf::{hash, hash_three, hash_two, kdf1, kdf2, kdf3, kdf4};
+use crate::kem::{encapsulate, parse_encapsulation_key, PqPublicKey};
 use crate::{AlphaError, PresharedKey, Session, SessionKey};
 
 // Init field offsets (`SPEC.md` §4.2).
@@ -132,7 +136,7 @@ fn abs_diff(a: Tai64n, b: Tai64n) -> (u64, u32) {
 /// Static X25519 key pair held by an initiator or responder (`SPEC.md` §4.1).
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct StaticKeyPair {
-    secret: StaticSecret,
+    pub(crate) secret: StaticSecret,
     #[zeroize(skip)]
     public: PublicKey,
 }
@@ -216,6 +220,10 @@ pub struct PeerHandshakeState {
     pub psk: Option<PresharedKey>,
     /// Last accepted TAI64N timestamp for this peer, if any.
     pub last_timestamp: Option<Tai64n>,
+    /// The peer's static ML-KEM-768 public key `P_i.pub`, if configured
+    /// (`SPEC.md` §4.7.4). A peer with this key must use handshake v0.2:
+    /// [`respond`] (v0.1) rejects it, [`crate::handshake_v2::respond2`] requires it.
+    pub pq_public_key: Option<PqPublicKey>,
 }
 
 /// Initiator state waiting for a matching `Resp` message (`SPEC.md` §4.2–4.3).
@@ -485,6 +493,12 @@ where
     *h = hash_two(&*h, enc_static);
 
     let peer_state = lookup_peer(&s_i_bytes).ok_or(AlphaError::AuthenticationFailed)?;
+    // Downgrade protection: a peer with a configured ML-KEM key may only use
+    // handshake v0.2. Checked before the timestamp is validated or saved
+    // (`SPEC.md` §4.7.4).
+    if peer_state.pq_public_key.is_some() {
+        return Err(AlphaError::AuthenticationFailed);
+    }
     let s_i_pub = PublicKey::from(*s_i_bytes);
 
     // ss = DH(S_r.priv, S_i.pub)
@@ -518,16 +532,12 @@ where
     *ck = kdf1(&ck, &*se);
     drop(e_r_priv);
 
-    // ML-KEM-768 encapsulation.
-    let encoded_ek = Encoded::<EncapsulationKey<MlKem768Params>>::try_from(k_i_bytes)
-        .map_err(|_| AlphaError::AuthenticationFailed)?;
-    let kem_ek = EncapsulationKey::<MlKem768Params>::from_bytes(&encoded_ek);
-    let (kem_ct, mut ss_pq) = kem_ek
-        .encapsulate(&mut *rng)
-        .map_err(|_| AlphaError::AuthenticationFailed)?;
-    *h = hash_two(&*h, kem_ct.as_slice());
-    *ck = kdf1(&ck, ss_pq.as_slice());
-    ss_pq.zeroize();
+    // ML-KEM-768 encapsulation to the checked ephemeral key (`SPEC.md` §3).
+    let kem_ek = parse_encapsulation_key(k_i_bytes)?;
+    let (kem_ct, ss_pq) = encapsulate(&kem_ek, &mut *rng)?;
+    *h = hash_two(&*h, &kem_ct);
+    *ck = kdf1(&ck, &*ss_pq);
+    drop(ss_pq);
 
     let psk = peer_state.psk.unwrap_or_else(PresharedKey::zero);
     let (new_ck, tau_raw, k_raw) = kdf3(&ck, psk.as_bytes());
@@ -559,7 +569,7 @@ where
     resp_msg[..RESP_SENDER_IDX_END].copy_from_slice(&local_idx_bytes);
     resp_msg[RESP_SENDER_IDX_END..RESP_RECV_IDX_END].copy_from_slice(&sender_idx_bytes);
     resp_msg[RESP_RECV_IDX_END..RESP_EPUB_END].copy_from_slice(&e_r_pub);
-    resp_msg[RESP_EPUB_END..RESP_KEM_CT_END].copy_from_slice(kem_ct.as_slice());
+    resp_msg[RESP_EPUB_END..RESP_KEM_CT_END].copy_from_slice(&kem_ct);
     resp_msg[RESP_KEM_CT_END..RESP_ENC_EMPTY_END].copy_from_slice(&enc_empty);
 
     Ok((resp_msg, result, timestamp))
@@ -567,7 +577,10 @@ where
 
 /// Computes X25519 DH and rejects all-zero (low-order point) outputs in constant
 /// time (`SPEC.md` §3.1, `CLAUDE.md` §6.5).
-fn dh(secret: &StaticSecret, peer: &PublicKey) -> Result<[u8; X25519_KEY_LEN], AlphaError> {
+pub(crate) fn dh(
+    secret: &StaticSecret,
+    peer: &PublicKey,
+) -> Result<[u8; X25519_KEY_LEN], AlphaError> {
     let shared = secret.diffie_hellman(peer);
     let bytes = *shared.as_bytes();
     if bool::from(bytes.ct_eq(&[0u8; X25519_KEY_LEN])) {
@@ -578,7 +591,7 @@ fn dh(secret: &StaticSecret, peer: &PublicKey) -> Result<[u8; X25519_KEY_LEN], A
 
 /// ChaCha20-Poly1305 with a zero 12-byte nonce (`SPEC.md` §3.1).
 /// Safe because every handshake key is used exactly once.
-fn aead_seal<const N: usize, const M: usize>(
+pub(crate) fn aead_seal<const N: usize, const M: usize>(
     key: &[u8; KEY_LEN],
     plaintext: &[u8; N],
     aad: &[u8],
@@ -598,7 +611,10 @@ fn aead_seal<const N: usize, const M: usize>(
     Ok(buf)
 }
 
-fn aead_seal_empty(key: &[u8; KEY_LEN], aad: &[u8]) -> Result<[u8; AEAD_TAG_LEN], AlphaError> {
+pub(crate) fn aead_seal_empty(
+    key: &[u8; KEY_LEN],
+    aad: &[u8],
+) -> Result<[u8; AEAD_TAG_LEN], AlphaError> {
     let cipher = ChaCha20Poly1305::new(key.into());
     let nonce = Nonce::from_slice(&[0u8; 12]);
     let mut empty = [];
@@ -610,7 +626,7 @@ fn aead_seal_empty(key: &[u8; KEY_LEN], aad: &[u8]) -> Result<[u8; AEAD_TAG_LEN]
     Ok(out)
 }
 
-fn aead_open<const N: usize>(
+pub(crate) fn aead_open<const N: usize>(
     key: &[u8; KEY_LEN],
     ciphertext_and_tag: &[u8],
     aad: &[u8],
@@ -640,7 +656,11 @@ fn aead_open<const N: usize>(
     Ok(())
 }
 
-fn aead_open_empty(key: &[u8; KEY_LEN], tag_bytes: &[u8], aad: &[u8]) -> Result<(), AlphaError> {
+pub(crate) fn aead_open_empty(
+    key: &[u8; KEY_LEN],
+    tag_bytes: &[u8],
+    aad: &[u8],
+) -> Result<(), AlphaError> {
     if tag_bytes.len() != AEAD_TAG_LEN {
         return Err(AlphaError::PacketTooShort);
     }
@@ -747,6 +767,7 @@ mod tests {
                     Some(PeerHandshakeState {
                         psk: psk_r.map(PresharedKey::from_bytes),
                         last_timestamp: None,
+                        pq_public_key: None,
                     })
                 } else {
                     None
@@ -822,6 +843,7 @@ mod tests {
                 Some(PeerHandshakeState {
                     psk: Some(PresharedKey::from_bytes([0x22; PSK_LEN])),
                     last_timestamp: None,
+                    pq_public_key: None,
                 })
             },
         )
@@ -877,6 +899,7 @@ mod tests {
                 Some(PeerHandshakeState {
                     psk: None,
                     last_timestamp: None,
+                    pq_public_key: None,
                 })
             },
         );
@@ -905,6 +928,7 @@ mod tests {
                 Some(PeerHandshakeState {
                     psk: None,
                     last_timestamp: None,
+                    pq_public_key: None,
                 })
             },
         )
@@ -922,6 +946,7 @@ mod tests {
                 Some(PeerHandshakeState {
                     psk: None,
                     last_timestamp: Some(ts),
+                    pq_public_key: None,
                 })
             },
         );
@@ -941,6 +966,7 @@ mod tests {
                 Some(PeerHandshakeState {
                     psk: None,
                     last_timestamp: None,
+                    pq_public_key: None,
                 })
             },
         );
@@ -972,6 +998,7 @@ mod tests {
                     Some(PeerHandshakeState {
                         psk: None,
                         last_timestamp: None,
+                        pq_public_key: None,
                     })
                 },
             );
@@ -989,6 +1016,7 @@ mod tests {
                 Some(PeerHandshakeState {
                     psk: None,
                     last_timestamp: None,
+                    pq_public_key: None,
                 })
             },
         )

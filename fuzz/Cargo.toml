@@ -73,3 +73,17 @@ path = "fuzz_targets/diagnose_status_line.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "handshake_init2"
+path = "fuzz_targets/handshake_init2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "handshake_resp2"
+path = "fuzz_targets/handshake_resp2.rs"
+test = false
+doc = false
+bench = false

@@ -863,6 +863,8 @@ impl Endpoint {
                         .as_ref()
                         .map(|p| PresharedKey::from_bytes(*p.as_bytes())),
                     last_timestamp: peer.last_timestamp,
+                    // Peers with ML-KEM keys are wired up in T-18.3 (`SPEC.md` §4.7.4).
+                    pq_public_key: None,
                 })
             },
         ) else {

@@ -12,7 +12,7 @@ chacha20 = "0.9"
 chacha20poly1305 = "0.10"
 hkdf = "0.12"
 hmac = "0.12"
-ml-kem = { version = "0.2", features = ["zeroize"] }
+ml-kem = { version = "0.2", features = ["zeroize", "deterministic"] }
 rand_core = "0.6"
 ring = "0.17"
 subtle = "2.6"

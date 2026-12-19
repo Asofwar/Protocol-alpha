@@ -1,7 +1,11 @@
-//! Protocol constants matching `SPEC.md` v0.1.4 (§8.1).
+//! Protocol constants matching `SPEC.md` v0.2.0 (§8.1).
 
 /// Protocol initialization label used in the handshake key schedule (`SPEC.md` §4.2, §8.1).
 pub const PROTOCOL_INFO: &[u8] = b"ProtocolAlpha v0.1";
+
+/// Protocol initialization label of the post-quantum handshake v0.2
+/// (`SPEC.md` §4.7.2, §8.1).
+pub const PROTOCOL_INFO_V2: &[u8] = b"ProtocolAlpha v0.2";
 
 /// Label used to derive the obfuscation key from the server static public key (`SPEC.md` §6.1, §8.1).
 pub const OBFS_INFO: &[u8] = b"ProtocolAlpha obfs";
@@ -14,6 +18,10 @@ pub const ML_KEM_768_PUB_KEY_LEN: usize = 1184;
 
 /// Size of an ML-KEM-768 ciphertext in bytes (`SPEC.md` §4.3).
 pub const ML_KEM_768_CT_LEN: usize = 1088;
+
+/// Size of the seed `d || z` from which a static ML-KEM-768 key pair is
+/// regenerated with `ML-KEM.KeyGen_internal` (`SPEC.md` §3, §4.1, §8.1).
+pub const ML_KEM_SEED_LEN: usize = 64;
 
 /// Size of an optional preshared key in bytes (`SPEC.md` §4.1).
 pub const PSK_LEN: usize = 32;
@@ -44,6 +52,40 @@ pub const INIT_LEN: usize = 1296;
 
 /// Size of an unwrapped Resp message in bytes (`SPEC.md` §4.3, §8.1).
 pub const RESP_LEN: usize = 1144;
+
+/// Size of an unwrapped Init2 message of handshake v0.2 in bytes
+/// (`SPEC.md` §4.7.2, §8.1).
+pub const INIT2_LEN: usize = INIT_LEN + ML_KEM_768_CT_LEN;
+
+/// Size of an unwrapped Resp2 message of handshake v0.2 in bytes
+/// (`SPEC.md` §4.7.3, §8.1).
+pub const RESP2_LEN: usize = RESP_LEN + ML_KEM_768_CT_LEN;
+
+/// Size of the `msg_id` prefix of every Init2 and Resp2 part (`SPEC.md` §6.2.1).
+pub const PART_MSG_ID_LEN: usize = 4;
+
+/// Bytes of Init2 carried by each of its two parts (`SPEC.md` §6.2.1).
+pub const INIT2_CHUNK_LEN: usize = INIT2_LEN / 2;
+
+/// Bytes of Resp2 carried by each of its two parts (`SPEC.md` §6.2.1).
+pub const RESP2_CHUNK_LEN: usize = RESP2_LEN / 2;
+
+/// `msg_len` of an Init2 part: `msg_id` plus one chunk (`SPEC.md` §6.2, §6.2.1, §8.1).
+pub const INIT2_PART_LEN: usize = PART_MSG_ID_LEN + INIT2_CHUNK_LEN;
+
+/// `msg_len` of a Resp2 part: `msg_id` plus one chunk (`SPEC.md` §6.2, §6.2.1, §8.1).
+pub const RESP2_PART_LEN: usize = PART_MSG_ID_LEN + RESP2_CHUNK_LEN;
+
+/// Seconds an incomplete Init2 assembly is kept by the responder
+/// (`SPEC.md` §6.2.1, §8.1).
+pub const HANDSHAKE_PART_TIMEOUT_SECS: u64 = 5;
+
+/// Maximum incomplete Init2 assemblies per source IP address, across
+/// transports (`SPEC.md` §6.2.1, §8.1).
+pub const MAX_PART_ASSEMBLIES_PER_IP: usize = 8;
+
+/// Maximum incomplete Init2 assemblies in total (`SPEC.md` §6.2.1, §8.1).
+pub const MAX_PART_ASSEMBLIES: usize = 1024;
 
 /// Fixed overhead of a data packet excluding padding (`SPEC.md` §5):
 /// `receiver_index (4) + counter (8) + AEAD tag (16) + inner len (2)`.
@@ -145,6 +187,20 @@ mod tests {
         assert_eq!(INIT_LEN, 1296);
         assert_eq!(RESP_LEN, 1144);
         assert_eq!(MAX_HANDSHAKE_PAYLOAD, 1400);
+    }
+
+    #[test]
+    fn handshake_v2_sizes_match_spec() {
+        assert_eq!(INIT2_LEN, 2384);
+        assert_eq!(RESP2_LEN, 2232);
+        assert_eq!(INIT2_CHUNK_LEN * 2, INIT2_LEN);
+        assert_eq!(RESP2_CHUNK_LEN * 2, RESP2_LEN);
+        assert_eq!(INIT2_PART_LEN, 1196);
+        assert_eq!(RESP2_PART_LEN, 1120);
+        assert_eq!(ML_KEM_SEED_LEN, 64);
+        assert_eq!(HANDSHAKE_PART_TIMEOUT_SECS, 5);
+        assert_eq!(MAX_PART_ASSEMBLIES_PER_IP, 8);
+        assert_eq!(MAX_PART_ASSEMBLIES, 1024);
     }
 
     #[test]
