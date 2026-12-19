@@ -30,7 +30,9 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
 use crate::transport::https::ws_path;
-use crate::transport::https_client::{start_client, HttpsClient, HttpsClientSettings};
+use crate::transport::https_client::{
+    start_client, HttpsClient, HttpsClientSettings, HttpsFraming,
+};
 
 /// Default time limit of one step.
 pub const DEFAULT_STEP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1048,6 +1050,7 @@ async fn https_handshake(
             .clone()
             .unwrap_or_else(|| ws_path(server_public)),
         tls: Arc::clone(&opts.tls),
+        framing: HttpsFraming::WebSocket,
         // The address the TCP and TLS steps reached: test the same server.
         addrs: vec![addr],
     };
@@ -1512,6 +1515,7 @@ mod tests {
             tls: server_tls_config(&cert_path, &key_path).unwrap(),
             ws_path: ws_path(&server_pub),
             site_dir: None,
+            http2: false,
         };
         let (tx, rx) = sync_channel::<(SocketAddr, Vec<u8>)>(64);
         let hub = start_server(settings, tx).await.unwrap();

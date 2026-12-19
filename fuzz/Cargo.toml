@@ -13,6 +13,7 @@ chacha20poly1305 = "0.10"
 rand_core = "0.6"
 alpha-core = { path = "../crates/alpha-core" }
 alpha-cli = { path = "../crates/alpha-cli" }
+bytes = "1"
 http = "1"
 
 [[bin]]
@@ -84,6 +85,13 @@ bench = false
 [[bin]]
 name = "handshake_resp2"
 path = "fuzz_targets/handshake_resp2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h2_records"
+path = "fuzz_targets/h2_records.rs"
 test = false
 doc = false
 bench = false

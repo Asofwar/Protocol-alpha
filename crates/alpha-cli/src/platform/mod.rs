@@ -14,7 +14,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use alpha_cli::transport::https::ws_path;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use alpha_cli::transport::https_client::{
-    client_tls_config, client_tls_config_with_ca_file, HttpsClientSettings,
+    client_tls_config, client_tls_config_with_ca_file, HttpsClientSettings, HttpsFraming,
 };
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use alpha_cli::transport::select::TransportMode;
@@ -97,6 +97,7 @@ pub(crate) fn https_client_settings(
             Some(ca) => client_tls_config_with_ca_file(ca)?,
             None => client_tls_config(),
         },
+        framing: HttpsFraming::WebSocket,
     }))
 }
 
