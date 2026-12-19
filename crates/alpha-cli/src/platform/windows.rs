@@ -8,13 +8,13 @@ use std::net::{IpAddr, SocketAddr};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use alpha_core::endpoint::{Action, Endpoint, EndpointConfig, EndpointRole, PeerConfig};
+use alpha_core::endpoint::{Action, Endpoint, EndpointConfig, EndpointRole, PeerAddr, PeerConfig};
 use alpha_core::Tai64n;
 use ipnet::IpNet;
 use rand_core::OsRng;
 use tokio::net::UdpSocket;
 use tokio::time::{sleep_until, Instant};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use tun_rs::DeviceBuilder;
 
 use crate::config::Config;
@@ -97,7 +97,7 @@ async fn run_async(config: Config, ifname: &str) -> Result<(), Box<dyn std::erro
         peer_configs.push(PeerConfig {
             public_key,
             psk,
-            endpoint: peer.endpoint,
+            endpoint: peer.endpoint.map(PeerAddr::Udp),
             keepalive_secs: peer.keepalive,
         });
     }
@@ -183,7 +183,7 @@ async fn run_async(config: Config, ifname: &str) -> Result<(), Box<dyn std::erro
                     warn!("system clock unavailable");
                     continue;
                 };
-                let actions = endpoint.handle_datagram(now, unix_now, src, &udp_buf[..len], &mut OsRng);
+                let actions = endpoint.handle_datagram(now, unix_now, PeerAddr::Udp(src), &udp_buf[..len], &mut OsRng);
                 dispatch_actions(actions, &udp, &dev, &routing, start, &mut next_tick_at).await;
             }
             res = dev.recv(&mut tun_buf) => {
@@ -376,8 +376,14 @@ async fn dispatch_actions(
     for action in actions {
         match action {
             Action::SendDatagram { addr, bytes } => {
-                if let Err(err) = udp.send_to(&bytes, addr).await {
-                    warn!(%addr, %err, "failed to send UDP datagram");
+                // Only UDP exists here so far; a datagram for an HTTPS
+                // address is dropped like a lost UDP packet (`SPEC.md` §12.5).
+                let PeerAddr::Udp(dst) = addr else {
+                    debug!(%addr, "no HTTPS transport, dropping datagram");
+                    continue;
+                };
+                if let Err(err) = udp.send_to(&bytes, dst).await {
+                    warn!(addr = %dst, %err, "failed to send UDP datagram");
                 }
             }
             Action::DeliverIpPacket { peer_id, bytes } => {

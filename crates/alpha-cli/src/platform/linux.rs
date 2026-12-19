@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
-use alpha_core::endpoint::{Endpoint, EndpointConfig, EndpointRole, PeerConfig};
+use alpha_core::endpoint::{Endpoint, EndpointConfig, EndpointRole, PeerAddr, PeerConfig};
 use ipnet::IpNet;
 use tokio::signal::unix::{signal, SignalKind};
 use tracing::{info, warn};
@@ -124,7 +124,7 @@ fn run(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
         peer_configs.push(PeerConfig {
             public_key,
             psk,
-            endpoint: peer.endpoint,
+            endpoint: peer.endpoint.map(PeerAddr::Udp),
             keepalive_secs: peer.keepalive,
         });
     }

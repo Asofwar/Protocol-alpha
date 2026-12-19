@@ -7,7 +7,9 @@ use alpha_core::constants::{
     HANDSHAKE_RATE_LIMIT_PER_IP, REJECT_AFTER_SECS, REKEY_AFTER_SECS, REKEY_TIMEOUT_SECS,
     X25519_KEY_LEN,
 };
-use alpha_core::endpoint::{Action, Endpoint, EndpointConfig, EndpointRole, PeerConfig, PeerId};
+use alpha_core::endpoint::{
+    Action, Endpoint, EndpointConfig, EndpointRole, PeerAddr, PeerConfig, PeerId,
+};
 use alpha_core::handshake::{StaticKeyPair, Tai64n};
 use alpha_core::obfs::{derive_obfs_key, wrap_handshake, MSG_TYPE_INIT};
 use alpha_core::PresharedKey;
@@ -50,13 +52,18 @@ impl RngCore for TestRng {
 
 impl CryptoRng for TestRng {}
 
+/// Parses a UDP peer address.
+fn udp(addr: &str) -> PeerAddr {
+    PeerAddr::Udp(addr.parse::<SocketAddr>().unwrap())
+}
+
 fn unix_at(now: Duration) -> Tai64n {
     Tai64n::from_unix(1_700_000_000 + now.as_secs(), now.subsec_nanos()).expect("valid ts")
 }
 
 fn make_pair(
-    client_addr: SocketAddr,
-    server_addr: SocketAddr,
+    client_addr: PeerAddr,
+    server_addr: PeerAddr,
     psk: Option<[u8; 32]>,
 ) -> (Endpoint, Endpoint, TestRng) {
     let mut rng = TestRng::new(0xDEAD_BEEF_CAFE_BABE);
@@ -88,7 +95,7 @@ fn make_pair(
 }
 
 fn deliver_all(
-    from_addr: SocketAddr,
+    from_addr: PeerAddr,
     dst: &mut Endpoint,
     actions: Vec<Action>,
     now: Duration,
@@ -118,8 +125,8 @@ fn deliver_all(
 
 #[test]
 fn first_connection_and_bidirectional_data() {
-    let c_addr: SocketAddr = "192.0.2.10:40000".parse().unwrap();
-    let s_addr: SocketAddr = "203.0.113.1:51820".parse().unwrap();
+    let c_addr = udp("192.0.2.10:40000");
+    let s_addr = udp("203.0.113.1:51820");
     let (mut client, mut server, mut rng) = make_pair(c_addr, s_addr, Some([0x77; 32]));
     let now = Duration::from_secs(0);
 
@@ -139,8 +146,8 @@ fn first_connection_and_bidirectional_data() {
 
 #[test]
 fn rekey_after_120s_without_packet_loss() {
-    let c_addr: SocketAddr = "192.0.2.10:40000".parse().unwrap();
-    let s_addr: SocketAddr = "203.0.113.1:51820".parse().unwrap();
+    let c_addr = udp("192.0.2.10:40000");
+    let s_addr = udp("203.0.113.1:51820");
     let (mut client, mut server, mut rng) = make_pair(c_addr, s_addr, None);
 
     // Establish initial session at t = 0.
@@ -174,8 +181,8 @@ fn rekey_after_120s_without_packet_loss() {
 
 #[test]
 fn lost_resp_triggers_retry_and_recovers() {
-    let c_addr: SocketAddr = "192.0.2.10:40000".parse().unwrap();
-    let s_addr: SocketAddr = "203.0.113.1:51820".parse().unwrap();
+    let c_addr = udp("192.0.2.10:40000");
+    let s_addr = udp("203.0.113.1:51820");
     let (mut client, mut server, mut rng) = make_pair(c_addr, s_addr, None);
 
     let t0 = Duration::from_secs(0);
@@ -197,9 +204,9 @@ fn lost_resp_triggers_retry_and_recovers() {
 
 #[test]
 fn client_roaming_updates_server_peer_address() {
-    let c_addr1: SocketAddr = "192.0.2.10:40000".parse().unwrap();
-    let c_addr2: SocketAddr = "198.51.100.77:51234".parse().unwrap();
-    let s_addr: SocketAddr = "203.0.113.1:51820".parse().unwrap();
+    let c_addr1 = udp("192.0.2.10:40000");
+    let c_addr2 = udp("198.51.100.77:51234");
+    let s_addr = udp("203.0.113.1:51820");
     let (mut client, mut server, mut rng) = make_pair(c_addr1, s_addr, None);
 
     let t0 = Duration::from_secs(0);
@@ -217,10 +224,45 @@ fn client_roaming_updates_server_peer_address() {
     assert_eq!(server.peer_addr(PeerId(0)), Some(c_addr2));
 }
 
+/// `SPEC.md` §12.5: the same IP:port on another transport is a different
+/// address. A data packet arriving over HTTPS still finds its session by
+/// roaming, and the peer address moves to the HTTPS address.
+#[test]
+fn transport_change_with_same_socket_addr_roams() {
+    let c_udp = udp("192.0.2.10:40000");
+    let c_https = PeerAddr::Https(c_udp.socket_addr());
+    let s_addr = udp("203.0.113.1:51820");
+    let (mut client, mut server, mut rng) = make_pair(c_udp, s_addr, None);
+
+    let t0 = Duration::from_secs(0);
+    let a = client.send_ip_packet(t0, unix_at(t0), PeerId(0), b"udp", &mut rng);
+    let (a, _) = deliver_all(c_udp, &mut server, a, t0, &mut rng);
+    let (a, _) = deliver_all(s_addr, &mut client, a, t0, &mut rng);
+    deliver_all(c_udp, &mut server, a, t0, &mut rng);
+    assert_eq!(server.peer_addr(PeerId(0)), Some(c_udp));
+
+    let t1 = Duration::from_secs(1);
+    let moved = client.send_ip_packet(t1, unix_at(t1), PeerId(0), b"https", &mut rng);
+    let (_, s_deliv) = deliver_all(c_https, &mut server, moved, t1, &mut rng);
+    assert_eq!(s_deliv, vec![(PeerId(0), b"https".to_vec())]);
+    assert_eq!(server.peer_addr(PeerId(0)), Some(c_https));
+
+    // Replies now go to the HTTPS address, not the UDP one.
+    let reply = server.send_ip_packet(t1, unix_at(t1), PeerId(0), b"back", &mut rng);
+    let dests: Vec<PeerAddr> = reply
+        .iter()
+        .filter_map(|a| match a {
+            Action::SendDatagram { addr, .. } => Some(*addr),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dests, vec![c_https]);
+}
+
 #[test]
 fn garbage_and_probes_produce_zero_datagrams() {
-    let c_addr: SocketAddr = "192.0.2.10:40000".parse().unwrap();
-    let s_addr: SocketAddr = "203.0.113.1:51820".parse().unwrap();
+    let c_addr = udp("192.0.2.10:40000");
+    let s_addr = udp("203.0.113.1:51820");
     let (_, mut server, mut rng) = make_pair(c_addr, s_addr, None);
     let now = Duration::from_secs(0);
 
@@ -239,7 +281,7 @@ fn garbage_and_probes_produce_zero_datagrams() {
 
 #[test]
 fn init_flood_rate_limited_per_ip() {
-    let c_addr: SocketAddr = "192.0.2.10:40000".parse().unwrap();
+    let c_addr = udp("192.0.2.10:40000");
     let mut rng = TestRng::new(999);
     let client_static = StaticKeyPair::generate(&mut rng);
     let server_static = StaticKeyPair::generate(&mut rng);
@@ -278,7 +320,7 @@ fn init_flood_rate_limited_per_ip() {
 
 #[test]
 fn server_with_1000_clients_connects_and_routes() {
-    let s_addr: SocketAddr = "203.0.113.1:51820".parse().unwrap();
+    let s_addr = udp("203.0.113.1:51820");
     let mut rng = TestRng::new(0x1234_5678);
     let server_static = StaticKeyPair::generate(&mut rng);
     let server_pub = server_static.public_bytes();
@@ -313,7 +355,7 @@ fn server_with_1000_clients_connects_and_routes() {
             keepalive_secs: None,
         }],
     );
-    let c_addr: SocketAddr = "192.0.2.250:45000".parse().unwrap();
+    let c_addr = udp("192.0.2.250:45000");
     let now = Duration::from_secs(0);
     let a = client.send_ip_packet(now, unix_at(now), PeerId(0), b"client-999", &mut rng);
     let (a, _) = deliver_all(c_addr, &mut server, a, now, &mut rng);
@@ -324,8 +366,8 @@ fn server_with_1000_clients_connects_and_routes() {
 
 #[test]
 fn server_restart_accepts_new_handshake_with_fresh_timestamp() {
-    let c_addr: SocketAddr = "192.0.2.10:40000".parse().unwrap();
-    let s_addr: SocketAddr = "203.0.113.1:51820".parse().unwrap();
+    let c_addr = udp("192.0.2.10:40000");
+    let s_addr = udp("203.0.113.1:51820");
     let mut rng = TestRng::new(777);
     let c_sk = StaticKeyPair::generate(&mut rng);
     let s_sk_bytes = [0x55u8; X25519_KEY_LEN];
@@ -386,8 +428,8 @@ fn server_restart_accepts_new_handshake_with_fresh_timestamp() {
 
 #[test]
 fn idle_session_rekeys_via_tick_without_data() {
-    let c_addr: SocketAddr = "192.0.2.10:40000".parse().unwrap();
-    let s_addr: SocketAddr = "203.0.113.1:51820".parse().unwrap();
+    let c_addr = udp("192.0.2.10:40000");
+    let s_addr = udp("203.0.113.1:51820");
     let (mut client, mut server, mut rng) = make_pair(c_addr, s_addr, None);
 
     // Establish session at t = 0.
@@ -419,8 +461,8 @@ fn idle_session_rekeys_via_tick_without_data() {
 
 #[test]
 fn duplicate_reordered_and_lost_packets_handled_correctly() {
-    let c_addr: SocketAddr = "192.0.2.10:40000".parse().unwrap();
-    let s_addr: SocketAddr = "203.0.113.1:51820".parse().unwrap();
+    let c_addr = udp("192.0.2.10:40000");
+    let s_addr = udp("203.0.113.1:51820");
     let (mut client, mut server, mut rng) = make_pair(c_addr, s_addr, None);
 
     let t0 = Duration::from_secs(0);
@@ -453,8 +495,8 @@ fn duplicate_reordered_and_lost_packets_handled_correctly() {
 
 #[test]
 fn forged_resp_does_not_destroy_pending_handshake() {
-    let c_addr: SocketAddr = "192.0.2.10:40000".parse().unwrap();
-    let s_addr: SocketAddr = "203.0.113.1:51820".parse().unwrap();
+    let c_addr = udp("192.0.2.10:40000");
+    let s_addr = udp("203.0.113.1:51820");
     let mut rng = TestRng::new(4242);
     let client_static = StaticKeyPair::generate(&mut rng);
     let server_static = StaticKeyPair::generate(&mut rng);
@@ -507,8 +549,8 @@ fn forged_resp_does_not_destroy_pending_handshake() {
 
 #[test]
 fn previous_session_expires_after_60s_grace_period() {
-    let c_addr: SocketAddr = "192.0.2.10:40000".parse().unwrap();
-    let s_addr: SocketAddr = "203.0.113.1:51820".parse().unwrap();
+    let c_addr = udp("192.0.2.10:40000");
+    let s_addr = udp("203.0.113.1:51820");
     let (mut client, mut server, mut rng) = make_pair(c_addr, s_addr, None);
 
     // Establish session #1 at t = 0.

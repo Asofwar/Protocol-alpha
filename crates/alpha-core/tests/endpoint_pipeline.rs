@@ -5,7 +5,9 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use alpha_core::endpoint::{Action, Endpoint, EndpointConfig, EndpointRole, PeerConfig, PeerId};
+use alpha_core::endpoint::{
+    Action, Endpoint, EndpointConfig, EndpointRole, PeerAddr, PeerConfig, PeerId,
+};
 use alpha_core::handshake::{StaticKeyPair, Tai64n};
 use alpha_core::PresharedKey;
 use rand_core::{CryptoRng, RngCore};
@@ -47,13 +49,18 @@ impl RngCore for TestRng {
 
 impl CryptoRng for TestRng {}
 
+/// Parses a UDP peer address.
+fn udp(addr: &str) -> PeerAddr {
+    PeerAddr::Udp(addr.parse::<SocketAddr>().unwrap())
+}
+
 fn unix_at(now: Duration) -> Tai64n {
     Tai64n::from_unix(1_700_000_000 + now.as_secs(), now.subsec_nanos()).expect("valid ts")
 }
 
 fn make_pair(
-    client_addr: SocketAddr,
-    server_addr: SocketAddr,
+    client_addr: PeerAddr,
+    server_addr: PeerAddr,
     psk: Option<[u8; 32]>,
 ) -> (Endpoint, Endpoint, TestRng) {
     let mut rng = TestRng::new(0xDEAD_BEEF_CAFE_BABE);
@@ -89,7 +96,7 @@ fn make_pair(
 /// to `handle_datagram`. Returns outgoing actions and delivered IP packets.
 fn receive(
     dst: &mut Endpoint,
-    from: SocketAddr,
+    from: PeerAddr,
     bytes: &[u8],
     now: Duration,
     rng: &mut TestRng,
@@ -161,8 +168,8 @@ const S_ADDR: &str = "203.0.113.1:51820";
 /// with established sessions on both sides; the server's session is confirmed
 /// by the client's queued packets.
 fn establish() -> (Endpoint, Endpoint, TestRng, Duration) {
-    let c_addr: SocketAddr = C_ADDR.parse().unwrap();
-    let s_addr: SocketAddr = S_ADDR.parse().unwrap();
+    let c_addr = udp(C_ADDR);
+    let s_addr = udp(S_ADDR);
     let (mut client, mut server, mut rng) = make_pair(c_addr, s_addr, Some([0x42; 32]));
     let now = Duration::from_secs(1);
 
@@ -210,14 +217,14 @@ fn handshake_and_flush_through_pipeline_promotes_unconfirmed_session() {
     let prepared = server
         .prepare_send(now, unix_at(now), PeerId(0), &[b"reply"], &mut rng)
         .unwrap_or_else(|_| panic!("server session must be confirmed"));
-    assert_eq!(prepared.addr, C_ADDR.parse::<SocketAddr>().unwrap());
+    assert_eq!(prepared.addr, udp(C_ADDR));
 }
 
 #[test]
 fn bidirectional_batches_including_reverse_seal_order() {
     let (mut client, mut server, mut rng, now) = establish();
-    let c_addr: SocketAddr = C_ADDR.parse().unwrap();
-    let s_addr: SocketAddr = S_ADDR.parse().unwrap();
+    let c_addr = udp(C_ADDR);
+    let s_addr = udp(S_ADDR);
 
     let packets: [&[u8]; 4] = [b"a", b"bb", b"ccc", b""];
     let wires = seal_batch(&mut client, &packets, now, &mut rng, true);
@@ -238,7 +245,7 @@ fn bidirectional_batches_including_reverse_seal_order() {
 #[test]
 fn duplicate_in_one_batch_delivered_once() {
     let (mut client, mut server, mut rng, now) = establish();
-    let c_addr: SocketAddr = C_ADDR.parse().unwrap();
+    let c_addr = udp(C_ADDR);
     let wires = seal_batch(&mut client, &[b"once"], now, &mut rng, false);
 
     // Both copies open (open is stateless) before either is committed.
@@ -255,8 +262,8 @@ fn duplicate_in_one_batch_delivered_once() {
 #[test]
 fn garbage_and_probes_produce_nothing() {
     let (mut client, mut server, mut rng, now) = establish();
-    let c_addr: SocketAddr = C_ADDR.parse().unwrap();
-    let stranger: SocketAddr = "198.51.100.7:9999".parse().unwrap();
+    let c_addr = udp(C_ADDR);
+    let stranger = udp("198.51.100.7:9999");
 
     let mut probes: Vec<Vec<u8>> = vec![Vec::new(), vec![0u8; 1], vec![0xFF; 40]];
     for len in [16usize, 64, 148, 600, 1200] {
@@ -287,11 +294,40 @@ fn garbage_and_probes_produce_nothing() {
 #[test]
 fn roaming_commit_updates_peer_address() {
     let (mut client, mut server, mut rng, now) = establish();
-    let new_addr: SocketAddr = "192.0.2.99:41000".parse().unwrap();
+    let new_addr = udp("192.0.2.99:41000");
     let wires = seal_batch(&mut client, &[b"moved"], now, &mut rng, false);
     let (_, delivered) = receive(&mut server, new_addr, &wires[0], now, &mut rng);
     assert_eq!(delivered, vec![(PeerId(0), b"moved".to_vec())]);
     assert_eq!(server.peer_addr(PeerId(0)), Some(new_addr));
+}
+
+/// `SPEC.md` §12.5: a packet from `Https(x)` for a peer known at `Udp(x)`
+/// is a different address. The session is still found (roaming) and, after
+/// the commit, the peer address is `Https(x)`.
+#[test]
+fn https_source_with_same_socket_addr_roams_after_commit() {
+    let (mut client, mut server, mut rng, now) = establish();
+    let c_udp = udp(C_ADDR);
+    let c_https = PeerAddr::Https(c_udp.socket_addr());
+    assert_ne!(c_udp, c_https);
+    assert_eq!(server.peer_addr(PeerId(0)), Some(c_udp));
+
+    let wires = seal_batch(&mut client, &[b"over-https"], now, &mut rng, false);
+    let target = server
+        .data_target(now, c_https, &wires[0])
+        .expect("session found by roaming");
+    let mut plain = Vec::new();
+    let counter = target.cipher.open(&wires[0], &mut plain).unwrap();
+    assert_eq!(plain, b"over-https");
+    // Nothing moves before the commit.
+    assert_eq!(server.peer_addr(PeerId(0)), Some(c_udp));
+    assert!(server.commit_data(now, &target, counter, c_https));
+    assert_eq!(server.peer_addr(PeerId(0)), Some(c_https));
+
+    let prepared = server
+        .prepare_send(now, unix_at(now), PeerId(0), &[b"reply"], &mut rng)
+        .unwrap_or_else(|_| panic!("session still current"));
+    assert_eq!(prepared.addr, c_https);
 }
 
 #[test]

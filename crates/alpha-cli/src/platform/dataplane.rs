@@ -30,14 +30,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use alpha_core::endpoint::{Action, DataTarget, Endpoint, PeerId, PreparedSend};
+use alpha_core::endpoint::{Action, DataTarget, Endpoint, PeerAddr, PeerId, PreparedSend};
 use alpha_core::Tai64n;
 use nix::sys::socket::{
     recvmsg, sendmsg, setsockopt, sockopt, ControlMessage, ControlMessageOwned, MsgFlags,
     SockaddrStorage,
 };
 use rand_core::OsRng;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use tun_rs::{GROTable, SyncDevice, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN};
 use zeroize::Zeroize;
 
@@ -281,8 +281,11 @@ impl Shared {
         for action in actions {
             match action {
                 Action::SendDatagram { addr, bytes } => {
-                    if let Err(err) = self.udp.send_to(&bytes, addr) {
-                        warn!(%addr, %err, "failed to send UDP datagram");
+                    let Some(dst) = udp_destination(addr) else {
+                        continue;
+                    };
+                    if let Err(err) = self.udp.send_to(&bytes, dst) {
+                        warn!(addr = %dst, %err, "failed to send UDP datagram");
                     }
                 }
                 Action::DeliverIpPacket { peer_id, bytes } => {
@@ -403,9 +406,23 @@ enum TxItem {
     Actions(Vec<Action>),
 }
 
+/// Returns the UDP socket address to send to, or `None` (and logs) for an
+/// address on another transport. Only UDP exists in the CLI so far; a
+/// datagram for an HTTPS address is dropped like a lost UDP packet
+/// (`SPEC.md` §12.5).
+fn udp_destination(addr: PeerAddr) -> Option<SocketAddr> {
+    match addr {
+        PeerAddr::Udp(dst) => Some(dst),
+        PeerAddr::Https(_) => {
+            debug!(%addr, "no HTTPS transport, dropping datagram");
+            None
+        }
+    }
+}
+
 /// One datagram of a UDP -> TUN batch.
 struct RxItem {
-    src: SocketAddr,
+    src: PeerAddr,
     bytes: Vec<u8>,
     target: Option<DataTarget>,
     plain: Vec<u8>,
@@ -505,8 +522,13 @@ fn tun_reader(shared: &Shared, fifo: &SyncSender<TxItem>) {
             };
             match planned {
                 Ok(prepared) => {
+                    // A peer on another transport gets nothing sealed; its
+                    // reserved counters are skipped, never reused (`SPEC.md` §5).
+                    let Some(dst) = udp_destination(prepared.addr) else {
+                        continue;
+                    };
                     let item =
-                        TxItem::Sealed(seal_on_pool(&shared.pool, &mut spare, prepared, &run));
+                        TxItem::Sealed(seal_on_pool(&shared.pool, &mut spare, dst, prepared, &run));
                     if fifo.send(item).is_err() {
                         return;
                     }
@@ -521,19 +543,17 @@ fn tun_reader(shared: &Shared, fifo: &SyncSender<TxItem>) {
     }
 }
 
-/// Copies a planned batch and seals it on the crypto pool.
+/// Copies a planned batch and seals it on the crypto pool; the datagrams go
+/// to `addr`, the UDP address of `prepared.addr`.
 fn seal_on_pool(
     pool: &CryptoPool,
     bufs: &mut LocalBufs,
+    addr: SocketAddr,
     prepared: PreparedSend,
     packets: &[&[u8]],
 ) -> Receiver<Sealed> {
     let (done, result) = mpsc::sync_channel(1);
-    let PreparedSend {
-        addr,
-        cipher,
-        slots,
-    } = prepared;
+    let PreparedSend { cipher, slots, .. } = prepared;
     let jobs: Vec<_> = slots
         .into_iter()
         .zip(packets.iter().map(|p| {
@@ -642,12 +662,15 @@ fn udp_reader(shared: &Shared, fifo: &SyncSender<Receiver<Vec<RxItem>>>) {
             let endpoint = shared.endpoint();
             batch
                 .into_iter()
-                .map(|(src, bytes)| RxItem {
-                    target: endpoint.data_target(now, src, &bytes),
-                    src,
-                    bytes,
-                    plain: spare.take(),
-                    counter: None,
+                .map(|(src, bytes)| {
+                    let src = PeerAddr::Udp(src);
+                    RxItem {
+                        target: endpoint.data_target(now, src, &bytes),
+                        src,
+                        bytes,
+                        plain: spare.take(),
+                        counter: None,
+                    }
                 })
                 .collect()
         };
@@ -717,7 +740,11 @@ fn tun_writer(shared: &Shared, order: &Receiver<Receiver<Vec<RxItem>>>) {
                         );
                         for action in actions {
                             match action {
-                                Action::SendDatagram { addr, bytes } => udp_out.push((addr, bytes)),
+                                Action::SendDatagram { addr, bytes } => {
+                                    if let Some(dst) = udp_destination(addr) {
+                                        udp_out.push((dst, bytes));
+                                    }
+                                }
                                 Action::DeliverIpPacket { peer_id, bytes } => {
                                     shared.queue_tun(peer_id, &bytes, &mut tun_out);
                                 }
