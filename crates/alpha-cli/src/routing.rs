@@ -182,4 +182,17 @@ mod tests {
         assert!(table.is_allowed_source(PeerId(0), &v6_ok));
         assert!(!table.is_allowed_source(PeerId(1), &v6_ok));
     }
+
+    #[test]
+    fn parse_ip_packet_addrs_never_panics_on_arbitrary_lengths() {
+        for len in 0..=64 {
+            for first in [0x00u8, 0x45, 0x60, 0x7f, 0xff] {
+                let mut buf = vec![first; len];
+                if len > 0 {
+                    buf[0] = first;
+                }
+                let _ = parse_ip_packet_addrs(&buf);
+            }
+        }
+    }
 }

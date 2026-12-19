@@ -3,8 +3,6 @@
 #[cfg(target_os = "linux")]
 mod linux;
 
-use std::path::Path;
-
 use crate::config::Config;
 
 /// Default TUN interface name.
@@ -42,5 +40,5 @@ pub fn down(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
 /// Path to the PID file used by `alpha up` / `alpha down`.
 #[cfg(target_os = "linux")]
 pub(crate) fn pid_file_path(ifname: &str) -> std::path::PathBuf {
-    Path::new("/run").join(format!("alpha-{ifname}.pid"))
+    std::path::Path::new("/run").join(format!("alpha-{ifname}.pid"))
 }
