@@ -37,6 +37,7 @@
 | T-16 | Клиент для Android: ядро и VpnService | T-13 | `crates/alpha-android/*`, `apps/{settings,build}.gradle.kts`, `apps/gradle/*`, `apps/tunnel-api/*`, `apps/tunnel/*`, `docs/android.md` | in progress |
 | T-17 | HTTPS-транспорт и автопереход на Windows | T-13 | `crates/alpha-cli/src/platform/{mod,windows}.rs`, `crates/alpha-cli/src/transport/select.rs` | done |
 | T-18 | Постквантовая аутентификация (SPEC 0.2) | T-13 | `SPEC.md`, `crates/alpha-core/src/{handshake,obfs,constants,keys}.rs`, `crates/alpha-core/src/endpoint/*`, `crates/alpha-cli/src/{keys,config}.rs`, `fuzz/*` | in progress |
+| T-20 | GUI-клиент в духе WG Tunnel (Android и компьютеры) | T-15, T-16 | `apps/{autotunnel,ui,app,desktop}/*`, `apps/settings.gradle.kts`, `apps/gradle/libs.versions.toml`, `crates/alpha-cli/src/service*`, `docs/gui.md` | in progress |
 
 ## Задачи
 
@@ -281,7 +282,7 @@ keepalive = 25
 
 Задача делится на PR:
 
-- `[T-16.1]` Скелет Gradle-проекта `apps/` (wrapper, `settings.gradle.kts`, каталог версий) и модуль `:tunnel-api` с тестами. Сборка `apps/` в CI появляется в T-16.4.
+- `[T-16.1]` Скелет Gradle-проекта `apps/` (wrapper, `settings.gradle.kts`, каталог версий) и модуль `:tunnel-api` с тестами. Сборка `apps/` в CI появляется в T-20.1, T-16.4 добавляет в неё сборку `.so`.
 - `[T-16.2]` Crate `alpha-android`: JNI для ключей и профиля (`generateKeyPair`, `publicKeyOf`, `parseProfile`, `toToml`), тесты, формат профиля в `docs/android.md`.
 - `[T-16.3]` Запуск туннеля из JNI: `start(fd, profile)`, `stop`, состояние и счётчики на `alpha_cli::client`.
 - `[T-16.4]` Модуль `:tunnel` (Android library: `AlphaVpnService`, реализация `TunnelBackend`), сборка `.so` и модуля в CI. Меняет `.github/`, сливает владелец.
@@ -314,6 +315,28 @@ keepalive = 25
 - `[T-18.4]` CLI: команды `alpha genpqkey` и `alpha pqpubkey`, `pq_private_key_file` в `[interface]` и `pq_public_key` у собеседника, проверка ключей в `alpha check-config`, `alpha diagnose` с v0.2, README и сквозной тест в netns с ключами ML-KEM.
 
 **Совместимость:** собеседники без ключей ML-KEM работают по v0.1 без изменений. Пакеты данных и транспорт HTTPS не меняются.
+
+### T-20. GUI-клиент в духе WG Tunnel
+
+Решение владельца от 19.12.2026 (тред проекта): графический клиент как WG Tunnel, на Android и на всех компьютерах (Windows, macOS, Linux). Протокол не меняется, SPEC.md не правится.
+
+Принципы:
+- Экраны пишутся один раз на Compose Multiplatform в модуле `:ui` (Kotlin Multiplatform, цели Android и JVM). Приложение для Android `:app` и настольное `:desktop` только подключают платформу: хранилище, выбор файла, камеру для QR-кода, уведомления.
+- GUI работает с туннелем только через `:tunnel-api` (T-16). На Android его реализует `:tunnel` с `VpnService`. На компьютерах туннелю нужны права администратора, поэтому туннель держит служба `alpha service` (служба Windows, launchd, systemd) на `alpha_cli::client` из T-15, а GUI без прав управляет ею по локальному каналу: named pipe на Windows, Unix-сокет на macOS и Linux. Доступ к каналу есть только у администраторов и группы `alpha`. Профили с ключами на компьютерах хранит служба в каталоге, закрытом от обычных пользователей.
+- Правила автовключения лежат в модуле `:autotunnel` на чистом Kotlin, без Android и без часов: на входе сеть и настройки, на выходе действия «запустить», «остановить», «поставить таймер». Правила как у WG Tunnel: доверенные сети Wi-Fi, свой туннель для сети, отдельные переключатели для Wi-Fi, мобильной сети и Ethernet, шаблоны `*`, `?`, `!`, задержка отключения на доверенной сети, ручное переключение отменяет автоматику до смены сети.
+- Ключи в памяти GUI живут как можно меньше и затираются после передачи туннелю. На Android профили хранятся зашифрованными ключом из Android Keystore, экраны с ключами закрыты от снимков экрана (`FLAG_SECURE`). Ключи и PSK не попадают в логи, сообщения об ошибках и вывод тестов (CLAUDE.md, раздел 6).
+
+Возможности на Android: список туннелей с переключателем, импорт из файла, QR-кода и буфера обмена, создание и правка профиля, экспорт, состояние и счётчики, автовключение по сетям, раздельное туннелирование по приложениям, плитка в быстрых настройках, запуск при загрузке, режим «всегда включён» через системные настройки VPN.
+
+Задача делится на PR:
+
+- `[T-20.1]` Модуль `:autotunnel` с тестами и сборка `apps/` в CI (job `apps`: `./gradlew build`). Меняет `.github/`, сливает владелец.
+- `[T-20.2]` Модуль `:ui`: общие экраны, логика приложения, тесты логики и снимки экранов на JVM, снимки выкладываются артефактом CI.
+- `[T-20.3]` Приложение для Android `:app` поверх `:tunnel`, после T-16.4.
+- `[T-20.4]` Служба `alpha service` и локальный канал управления в `alpha-cli`, после T-15.1. Тесты протокола канала и проверки прав доступа.
+- `[T-20.5]` Настольное приложение `:desktop` для Windows, macOS и Linux, установщики в CI релизов. Меняет `.github/`, сливает владелец.
+
+**Проверка:** unit-тесты правил автовключения и логики приложения, снимки экранов в CI, ручная проверка на устройствах перед релизом.
 
 ## После версии 0.1
 
