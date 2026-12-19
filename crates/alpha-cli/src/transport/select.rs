@@ -79,7 +79,8 @@ pub enum SupervisorAction {
 ///   live connection.
 /// * `auto`: on UDP, once the handshake has sent
 ///   `HTTPS_FALLBACK_INIT_ATTEMPTS` Init messages without an answer (a
-///   first handshake or a rekey of a live session alike), turns HTTPS on and, when connected, moves the peer there with a new
+///   first handshake, or a rekey or dead peer handshake of a live session
+///   alike, `SPEC.md` §5), turns HTTPS on and, when connected, moves the peer there with a new
 ///   handshake. On HTTPS, every `UDP_RETRY_SECS` with no handshake in
 ///   progress, probes UDP; the endpoint moves the peer back to UDP when the
 ///   probe's Resp arrives. Back on UDP with a session for
@@ -638,6 +639,7 @@ mod tests {
 #[cfg(test)]
 mod sim_tests {
     use super::*;
+    use alpha_core::constants::{REJECT_AFTER_SECS, REKEY_AFTER_SECS, REKEY_TIMEOUT_SECS};
     use alpha_core::endpoint::{
         Action, Endpoint, EndpointConfig, EndpointRole, PeerConfig, PeerId,
     };
@@ -664,6 +666,9 @@ mod sim_tests {
         udp_blocked: bool,
         /// The HTTPS client is on and its connection is up.
         https_up: bool,
+        /// The client sends one data packet every second (one-way traffic;
+        /// the server answers only with keepalives, `SPEC.md` §5).
+        send_data: bool,
         /// Data packets the server delivered, with the transport.
         delivered_udp: usize,
         delivered_https: usize,
@@ -704,6 +709,7 @@ mod sim_tests {
                 sup: Supervisor::new(mode, Some(sa(S_UDP))),
                 udp_blocked: false,
                 https_up: false,
+                send_data: true,
                 delivered_udp: 0,
                 delivered_https: 0,
                 now: Duration::ZERO,
@@ -764,17 +770,50 @@ mod sim_tests {
             }
         }
 
+        /// Carries messages the server sent on its own (keepalives) to the
+        /// client, and everything that follows.
+        fn deliver_from_server(&mut self, from_server: Vec<Action>) {
+            let mut to_server = Vec::new();
+            for action in from_server {
+                let Action::SendDatagram { addr, bytes } = action else {
+                    continue;
+                };
+                let src = match addr {
+                    PeerAddr::Udp(_) if self.udp_blocked => continue,
+                    PeerAddr::Https(_) if !self.https_up => continue,
+                    PeerAddr::Udp(_) => PeerAddr::Udp(sa(S_UDP)),
+                    PeerAddr::Https(_) => PeerAddr::Https(sa(S_TCP)),
+                };
+                let now = self.now;
+                to_server.extend(self.client.handle_datagram(
+                    now,
+                    unix_at(now),
+                    src,
+                    &bytes,
+                    &mut OsRng,
+                ));
+            }
+            self.deliver(to_server);
+        }
+
         /// One simulated second: a data packet, timers, one supervisor step.
         fn second(&mut self) {
             self.now += Duration::from_secs(1);
             let now = self.now;
-            let mut out =
-                self.client
-                    .send_ip_packet(now, unix_at(now), PeerId(0), b"data", &mut OsRng);
+            let mut out = Vec::new();
+            if self.send_data {
+                out.extend(self.client.send_ip_packet(
+                    now,
+                    unix_at(now),
+                    PeerId(0),
+                    b"data",
+                    &mut OsRng,
+                ));
+            }
             out.extend(self.client.tick(now, unix_at(now), &mut OsRng));
             self.deliver(out);
             let server_out = self.server.tick(now, unix_at(now), &mut OsRng);
-            drop(server_out); // keepalives only; nothing the test needs
+            self.deliver_from_server(server_out);
 
             let input = SupervisorInput {
                 now,
@@ -871,20 +910,77 @@ mod sim_tests {
         assert!(net.sup.https_enabled());
     }
 
+    /// Runs until the client is on HTTPS, at most `limit` seconds, and
+    /// returns the moment of the switch.
+    fn run_until_https(net: &mut Net, limit: u64) -> Option<Duration> {
+        for _ in 0..limit {
+            net.second();
+            if net.on_https() {
+                return Some(net.now);
+            }
+        }
+        None
+    }
+
     #[test]
-    fn auto_udp_blocked_mid_session_falls_back_at_rekey() {
+    fn auto_udp_blocked_mid_session_falls_back_within_25s() {
         let mut net = Net::new(TransportMode::Auto);
-        net.run(20);
+        net.run(30);
         assert!(net.on_udp());
+        assert_eq!(net.delivered_https, 0);
         net.udp_blocked = true;
-        // The first rekey Init goes out at REKEY_AFTER_SECS (120 s), the
-        // second REKEY_TIMEOUT_SECS later; the switch must not wait for the
-        // session to expire at REJECT_AFTER_SECS (180 s).
-        net.run(115);
-        assert!(net.on_https(), "fell back at the rekey, before 180 s");
+        // Data goes unanswered: the dead peer rule (SPEC §5) starts a
+        // handshake at most DEAD_PEER_SECS later, the second Init follows
+        // REKEY_TIMEOUT_SECS after it, then the switch (SPEC §12.8). No
+        // waiting for the rekey at REKEY_AFTER_SECS.
+        let switched = run_until_https(&mut net, 60).expect("fell back to HTTPS");
+        let took = switched - Duration::from_secs(30);
+        assert!(took <= Duration::from_secs(25), "took {took:?}");
+        assert!(
+            took >= Duration::from_secs(REKEY_TIMEOUT_SECS),
+            "two Inits are needed, took {took:?}"
+        );
         let before = net.delivered_https;
         net.run(10);
         assert!(net.delivered_https >= before + 9, "data flows over HTTPS");
+    }
+
+    #[test]
+    fn auto_idle_tunnel_blocked_mid_session_falls_back_at_rekey() {
+        let mut net = Net::new(TransportMode::Auto);
+        net.run(30);
+        assert!(net.on_udp());
+        // Keepalives only: the dead peer rule does not apply (SPEC §5), so
+        // the block shows at the rekey (REKEY_AFTER_SECS after the first
+        // handshake at 1 s), which must not wait for the session to expire
+        // at REJECT_AFTER_SECS.
+        net.send_data = false;
+        // The last data packets are answered by a passive keepalive first.
+        net.run(15);
+        net.udp_blocked = true;
+        let switched = run_until_https(&mut net, 200).expect("fell back to HTTPS");
+        assert!(
+            switched > Duration::from_secs(REKEY_AFTER_SECS),
+            "switched at {switched:?}"
+        );
+        assert!(switched < Duration::from_secs(REJECT_AFTER_SECS));
+    }
+
+    #[test]
+    fn negative_auto_one_way_data_on_udp_needs_no_extra_handshake() {
+        let mut net = Net::new(TransportMode::Auto);
+        // One-way data for less than REKEY_AFTER_SECS: the server's passive
+        // keepalives (SPEC §5) keep the dead peer rule quiet.
+        net.run(REKEY_AFTER_SECS - 5);
+        assert!(net.on_udp());
+        assert_eq!(
+            net.client
+                .handshake_status(net.now, PeerId(0))
+                .unwrap()
+                .pending_attempts,
+            0
+        );
+        assert!(!net.sup.https_enabled());
     }
 
     #[test]
