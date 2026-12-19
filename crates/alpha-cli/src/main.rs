@@ -20,9 +20,10 @@ use alpha_cli::transport::https_client::client_tls_config;
 use clap::{Parser, Subcommand};
 use zeroize::Zeroizing;
 
-use config::load_and_check_config;
+use config::{load_and_check_config, peer_pq_public_keys};
 use keys::{
-    derive_public_key_b64, generate_private_key_b64, generate_psk_b64, parse_public_key_b64,
+    derive_pq_public_key_b64, derive_public_key_b64, generate_pq_private_key_b64,
+    generate_private_key_b64, generate_psk_b64, parse_public_key_b64, read_pq_private_key_file,
     read_private_key_file, read_psk_file, write_secret_file,
 };
 use platform::DEFAULT_INTERFACE_NAME;
@@ -51,6 +52,16 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Generate a new ML-KEM-768 private key (its 64-byte seed) in base64,
+    /// for the post-quantum handshake (SPEC.md §4.7).
+    Genpqkey {
+        /// Write the key to a file (mode 0600 on Unix) instead of stdout.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Derive the ML-KEM-768 public key from a base64 ML-KEM private key
+    /// read from stdin.
+    Pqpubkey,
     /// Parse and validate a TOML configuration file and its referenced key files.
     CheckConfig {
         /// Path to the TOML configuration file.
@@ -144,10 +155,29 @@ fn run(cmd: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 println!("{}", psk.as_str());
             }
         }
+        Command::Genpqkey { output } => {
+            let key = generate_pq_private_key_b64();
+            if let Some(path) = output {
+                write_secret_file(&path, &key)?;
+            } else {
+                println!("{}", key.as_str());
+            }
+        }
+        Command::Pqpubkey => {
+            let mut input = Zeroizing::new(String::new());
+            io::stdin().read_to_string(&mut input)?;
+            let pub_b64 = derive_pq_public_key_b64(&input)?;
+            println!("{pub_b64}");
+        }
         Command::CheckConfig { file } => {
             let cfg = load_and_check_config(&file)?;
+            let pq_peers = cfg
+                .peers
+                .iter()
+                .filter(|p| p.pq_public_key.is_some())
+                .count();
             println!(
-                "config OK ({} peer(s), mtu={}, padding={:?})",
+                "config OK ({} peer(s), {pq_peers} post-quantum, mtu={}, padding={:?})",
                 cfg.peers.len(),
                 cfg.interface.effective_mtu(),
                 cfg.interface.effective_padding()
@@ -205,6 +235,13 @@ fn run_diagnose(
         server_public: parse_public_key_b64(&peer.public_key)?,
         psk: peer.psk_file.as_deref().map(read_psk_file).transpose()?,
         udp_endpoint: peer.endpoint,
+        local_pq: cfg
+            .interface
+            .pq_private_key_file
+            .as_deref()
+            .map(read_pq_private_key_file)
+            .transpose()?,
+        server_pq: peer_pq_public_keys(&cfg)?.into_iter().next().flatten(),
     };
     let mut opts = diagnose::DiagnoseOptions::new(client_tls_config());
     opts.https = https;
@@ -214,6 +251,11 @@ fn run_diagnose(
     match &peer.endpoint {
         Some(ep) => println!("UDP endpoint: {ep}"),
         None => println!("UDP endpoint: none"),
+    }
+    if peer.pq_public_key.is_some() {
+        println!("Handshake: v0.2 (post-quantum, SPEC.md §4.7)");
+    } else {
+        println!("Handshake: v0.1");
     }
     match &opts.https {
         Some(h) => {

@@ -22,7 +22,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use alpha_core::endpoint::{
     Action, Endpoint, EndpointConfig, EndpointRole, HandshakeStatus, PeerAddr, PeerConfig, PeerId,
 };
-use alpha_core::{PresharedKey, StaticKeyPair, Tai64n};
+use alpha_core::{PqPublicKey, PqStaticKeyPair, PresharedKey, StaticKeyPair, Tai64n};
 use ipnet::IpNet;
 use rand_core::OsRng;
 use tokio::net::UdpSocket;
@@ -30,8 +30,10 @@ use tokio::sync::{broadcast, mpsc, Notify};
 use tokio::time::{interval, sleep_until, Instant, MissedTickBehavior};
 use tracing::{debug, info, warn};
 
-use crate::config::{Config, HttpsEndpoint, PeerFileConfig};
-use crate::keys::{parse_public_key_b64, read_private_key_file, read_psk_file, KeyError};
+use crate::config::{peer_pq_public_keys, Config, HttpsEndpoint, PeerFileConfig};
+use crate::keys::{
+    parse_public_key_b64, read_pq_private_key_file, read_private_key_file, read_psk_file, KeyError,
+};
 use crate::routing::RoutingTable;
 use crate::transport::https::ws_path;
 use crate::transport::https_client::{
@@ -239,6 +241,22 @@ impl Control {
     }
 }
 
+/// Gives `endpoint` the ML-KEM public keys of its peers, `keys[i]` for
+/// `PeerId(i)` as [`peer_pq_public_keys`] returns them, and returns how many
+/// peers now use the post-quantum handshake v0.2 (`SPEC.md` §4.7.4).
+pub fn apply_peer_pq_keys(endpoint: &mut Endpoint, keys: Vec<Option<PqPublicKey>>) -> usize {
+    let mut pq_peers = 0;
+    for (idx, key) in keys.into_iter().enumerate() {
+        if key.is_some() {
+            endpoint.set_peer_pq_public_key(PeerId(idx), key);
+            if endpoint.peer_is_post_quantum(PeerId(idx)) == Some(true) {
+                pq_peers += 1;
+            }
+        }
+    }
+    pq_peers
+}
+
 /// The HTTPS transport peer of a client (`SPEC.md` §12.8).
 struct HttpsPeer {
     peer: PeerId,
@@ -265,16 +283,25 @@ impl TunnelSetup {
     /// Reads the key files the config names and builds the setup (`alpha up`).
     pub fn load(config: &Config) -> Result<Self, ClientError> {
         let local_static = read_private_key_file(&config.interface.private_key_file)?;
+        let local_pq = config
+            .interface
+            .pq_private_key_file
+            .as_deref()
+            .map(read_pq_private_key_file)
+            .transpose()?;
         let psks = config
             .peers
             .iter()
             .map(|p| p.psk_file.as_deref().map(read_psk_file).transpose())
             .collect::<Result<Vec<_>, KeyError>>()?;
-        Self::from_config(config, local_static, psks)
+        Self::from_config_with_pq(config, local_static, local_pq, psks)
     }
 
     /// Builds the setup from a checked config and keys that do not come
     /// from files (the Android profile): `psks[i]` belongs to `config.peers[i]`.
+    ///
+    /// Without an ML-KEM key of its own the setup cannot serve a peer with
+    /// `pq_public_key` and fails; use [`Self::from_config_with_pq`] then.
     ///
     /// Resolves the HTTPS server name once, see [`https_client_settings`].
     pub fn from_config(
@@ -282,8 +309,24 @@ impl TunnelSetup {
         local_static: StaticKeyPair,
         psks: Vec<Option<PresharedKey>>,
     ) -> Result<Self, ClientError> {
+        Self::from_config_with_pq(config, local_static, None, psks)
+    }
+
+    /// [`Self::from_config`] with the local static ML-KEM-768 key, for the
+    /// post-quantum handshake v0.2 with every peer that has `pq_public_key`
+    /// (`SPEC.md` §4.7.4).
+    pub fn from_config_with_pq(
+        config: &Config,
+        local_static: StaticKeyPair,
+        local_pq: Option<PqStaticKeyPair>,
+        psks: Vec<Option<PresharedKey>>,
+    ) -> Result<Self, ClientError> {
         if psks.len() != config.peers.len() {
             return Err("one PSK slot per peer expected".into());
+        }
+        let pq_keys = peer_pq_public_keys(config)?;
+        if local_pq.is_none() && pq_keys.iter().any(Option::is_some) {
+            return Err("a peer has pq_public_key but no local ML-KEM key was given".into());
         }
         let role = if config.interface.listen_port.is_some() {
             EndpointRole::Responder
@@ -338,9 +381,15 @@ impl TunnelSetup {
         let mut ep_cfg = EndpointConfig::new(role, local_static);
         ep_cfg.tun_mtu = mtu;
         ep_cfg.padding_mode = config.interface.effective_padding();
+        ep_cfg.local_pq = local_pq;
+        let mut endpoint = Endpoint::new(ep_cfg, peer_configs);
+        let pq_peers = apply_peer_pq_keys(&mut endpoint, pq_keys);
+        if pq_peers > 0 {
+            info!(peers = pq_peers, "post-quantum handshake v0.2 enabled");
+        }
         let bind = SocketAddr::from(([0, 0, 0, 0], config.interface.listen_port.unwrap_or(0)));
         Ok(Self {
-            endpoint: Endpoint::new(ep_cfg, peer_configs),
+            endpoint,
             routing: RoutingTable::new(allowed.clone()),
             allowed,
             https,

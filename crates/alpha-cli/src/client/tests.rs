@@ -194,6 +194,154 @@ async fn packets_cross_a_loopback_tunnel_both_ways() {
     }
 }
 
+/// Test-only ML-KEM seeds (`CLAUDE.md` §6.11).
+const CLIENT_PQ_SEED: [u8; 64] = [0x54; 64];
+const SERVER_PQ_SEED: [u8; 64] = [0x55; 64];
+
+fn pq_pair(seed: [u8; 64]) -> PqStaticKeyPair {
+    PqStaticKeyPair::from_seed(&alpha_core::PqSeed::from_bytes(seed))
+}
+
+fn pq_public_b64(seed: [u8; 64]) -> String {
+    STANDARD.encode(pq_pair(seed).public_key().as_bytes())
+}
+
+/// A post-quantum server (`client_pq`: whether it has the client's key).
+fn pq_server_setup(port: u16, client_pq: bool) -> TunnelSetup {
+    let pq_line = if client_pq {
+        format!("pq_public_key = \"{}\"\n", pq_public_b64(CLIENT_PQ_SEED))
+    } else {
+        String::new()
+    };
+    let config = parse_and_validate_config(&format!(
+        "[interface]\nprivate_key_file = \"/unused\"\npq_private_key_file = \"/unused\"\n\
+         listen_port = {port}\naddress = [\"10.77.0.1/24\"]\n\n\
+         [[peer]]\npublic_key = \"{client}\"\n{pq_line}allowed_ips = [\"10.77.0.2/32\"]\n",
+        client = public_b64(CLIENT_KEY),
+    ))
+    .unwrap();
+    TunnelSetup::from_config_with_pq(
+        &config,
+        StaticKeyPair::from_secret_bytes(SERVER_KEY),
+        Some(pq_pair(SERVER_PQ_SEED)),
+        vec![None],
+    )
+    .unwrap()
+    .with_bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+}
+
+fn pq_client_config(port: u16) -> Config {
+    parse_and_validate_config(&format!(
+        "[interface]\nprivate_key_file = \"/unused\"\npq_private_key_file = \"/unused\"\n\
+         address = [\"10.77.0.2/32\"]\n\n\
+         [[peer]]\npublic_key = \"{server}\"\npq_public_key = \"{server_pq}\"\n\
+         endpoint = \"127.0.0.1:{port}\"\nallowed_ips = [\"10.77.0.0/24\"]\nkeepalive = 5\n",
+        server = public_b64(SERVER_KEY),
+        server_pq = pq_public_b64(SERVER_PQ_SEED),
+    ))
+    .unwrap()
+}
+
+fn pq_client_setup(port: u16) -> TunnelSetup {
+    TunnelSetup::from_config_with_pq(
+        &pq_client_config(port),
+        StaticKeyPair::from_secret_bytes(CLIENT_KEY),
+        Some(pq_pair(CLIENT_PQ_SEED)),
+        vec![None],
+    )
+    .unwrap()
+    .with_bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+}
+
+#[tokio::test]
+async fn packets_cross_a_post_quantum_loopback_tunnel() {
+    let port = free_udp_port();
+    let (server_tun, mut server_ends) = channel_tun();
+    let (client_tun, mut client_ends) = channel_tun();
+    let server_ctl = Control::new();
+    let client_ctl = Control::new();
+    let server_setup = pq_server_setup(port, true);
+    let client_setup = pq_client_setup(port);
+    assert_eq!(
+        client_setup.endpoint.peer_is_post_quantum(PeerId(0)),
+        Some(true)
+    );
+    assert_eq!(
+        server_setup.endpoint.peer_is_post_quantum(PeerId(0)),
+        Some(true)
+    );
+    let server = spawn(server_setup, server_tun, Arc::clone(&server_ctl));
+    let client = spawn(client_setup, client_tun, Arc::clone(&client_ctl));
+
+    let up = ipv4_packet(
+        Ipv4Addr::new(10, 77, 0, 2),
+        Ipv4Addr::new(10, 77, 0, 1),
+        b"pq-ping",
+    );
+    client_ends.send.send(up.clone()).await.unwrap();
+    assert_eq!(next_packet(&mut server_ends).await, up);
+    let down = ipv4_packet(
+        Ipv4Addr::new(10, 77, 0, 1),
+        Ipv4Addr::new(10, 77, 0, 2),
+        b"pq-pong",
+    );
+    server_ends.send.send(down.clone()).await.unwrap();
+    assert_eq!(next_packet(&mut client_ends).await, down);
+
+    client_ctl.stop();
+    server_ctl.stop();
+    assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
+    assert_eq!(timeout(WAIT, server).await.unwrap().unwrap(), Ok(()));
+}
+
+#[tokio::test]
+async fn negative_server_without_client_pq_key_never_comes_up() {
+    // The client insists on v0.2; the server does not know its ML-KEM key,
+    // so it drops the Init2 and the tunnel never comes up (`SPEC.md` §4.7.4).
+    let port = free_udp_port();
+    let (server_tun, mut server_ends) = channel_tun();
+    let (client_tun, client_ends) = channel_tun();
+    let server_ctl = Control::new();
+    let client_ctl = Control::new();
+    let server = spawn(
+        pq_server_setup(port, false),
+        server_tun,
+        Arc::clone(&server_ctl),
+    );
+    let client = spawn(pq_client_setup(port), client_tun, Arc::clone(&client_ctl));
+
+    let up = ipv4_packet(
+        Ipv4Addr::new(10, 77, 0, 2),
+        Ipv4Addr::new(10, 77, 0, 1),
+        b"nope",
+    );
+    client_ends.send.send(up).await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(1500), server_ends.recv.recv())
+            .await
+            .is_err()
+    );
+    assert!(client_ctl.stats().last_handshake.is_none());
+
+    client_ctl.stop();
+    server_ctl.stop();
+    assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
+    assert_eq!(timeout(WAIT, server).await.unwrap().unwrap(), Ok(()));
+}
+
+#[test]
+fn negative_pq_peer_needs_a_local_pq_key() {
+    // `from_config` has no ML-KEM key, so a peer with one cannot be served.
+    let err = TunnelSetup::from_config(
+        &pq_client_config(1),
+        StaticKeyPair::from_secret_bytes(CLIENT_KEY),
+        vec![None],
+    )
+    .err()
+    .expect("setup must fail");
+    assert!(err.to_string().contains("ML-KEM"), "{err}");
+}
+
 #[tokio::test]
 async fn negative_packets_outside_allowed_ips_are_dropped() {
     let port = free_udp_port();

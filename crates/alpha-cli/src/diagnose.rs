@@ -20,7 +20,7 @@ use alpha_core::constants::{REKEY_TIMEOUT_SECS, X25519_KEY_LEN};
 use alpha_core::endpoint::{
     Action, Endpoint, EndpointConfig, EndpointRole, PeerAddr, PeerConfig, PeerId,
 };
-use alpha_core::{PresharedKey, StaticKeyPair, Tai64n};
+use alpha_core::{PqPublicKey, PqStaticKeyPair, PresharedKey, StaticKeyPair, Tai64n};
 use rand_core::OsRng;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -62,6 +62,11 @@ pub struct DiagnoseTarget {
     pub psk: Option<PresharedKey>,
     /// The server's UDP endpoint, if the config has one.
     pub udp_endpoint: Option<SocketAddr>,
+    /// The client's static ML-KEM-768 key, if the config has one.
+    pub local_pq: Option<PqStaticKeyPair>,
+    /// The server's ML-KEM-768 public key, if the config has one. With both
+    /// keys the handshakes use v0.2 (`SPEC.md` §4.7.4, §12.9).
+    pub server_pq: Option<PqPublicKey>,
 }
 
 /// The HTTPS transport server to test.
@@ -595,8 +600,11 @@ fn build_endpoint(target: DiagnoseTarget) -> Endpoint {
         endpoint: target.udp_endpoint.map(PeerAddr::Udp),
         keepalive_secs: None,
     };
-    let cfg = EndpointConfig::new(EndpointRole::Initiator, target.local_static);
-    Endpoint::new(cfg, vec![peer])
+    let mut cfg = EndpointConfig::new(EndpointRole::Initiator, target.local_static);
+    cfg.local_pq = target.local_pq;
+    let mut endpoint = Endpoint::new(cfg, vec![peer]);
+    endpoint.set_peer_pq_public_key(SERVER, target.server_pq);
+    endpoint
 }
 
 async fn resolve(host: &str, port: u16, deadline: Instant) -> Result<Vec<SocketAddr>, String> {
@@ -1001,8 +1009,14 @@ async fn handshake(
                     .handshake_status(clock.now(), SERVER)
                     .is_some_and(|s| s.has_session && s.pending_attempts == 0);
                 if done {
+                    // Which handshake succeeded (`SPEC.md` §4.7.4, §12.9).
+                    let version = if ep.peer_is_post_quantum(SERVER) == Some(true) {
+                        "v0.2"
+                    } else {
+                        "v0.1"
+                    };
                     return Ok(format!(
-                        "session after {attempts} Init(s), {}",
+                        "session after {attempts} Init(s), {version}, {}",
                         fmt_duration(started.elapsed())
                     ));
                 }
@@ -1558,6 +1572,8 @@ mod tests {
             server_public: server_pub,
             psk: None,
             udp_endpoint: udp,
+            local_pq: None,
+            server_pq: None,
         }
     }
 
@@ -1604,6 +1620,138 @@ mod tests {
         assert_eq!(report.summary.udp, Status::Ok);
         assert_eq!(report.verdict(), Verdict::UdpWorks);
         assert!(report.success());
+        assert!(report
+            .rows
+            .iter()
+            .any(|r| r.step == "udp handshake" && r.detail.contains("v0.1")));
+    }
+
+    /// ML-KEM keys of a client and a server.
+    struct PqKeys {
+        client: PqStaticKeyPair,
+        server: PqStaticKeyPair,
+    }
+
+    fn pq_keys() -> PqKeys {
+        PqKeys {
+            client: PqStaticKeyPair::generate(&mut OsRng).0,
+            server: PqStaticKeyPair::generate(&mut OsRng).0,
+        }
+    }
+
+    /// A post-quantum responder: its own ML-KEM key and, if given, the
+    /// client's ML-KEM public key.
+    fn pq_responder(
+        server: StaticKeyPair,
+        server_pq: PqStaticKeyPair,
+        client_pub: [u8; 32],
+        client_pq: Option<PqPublicKey>,
+    ) -> Endpoint {
+        let peer = PeerConfig {
+            public_key: client_pub,
+            psk: None,
+            endpoint: None,
+            keepalive_secs: None,
+        };
+        let mut cfg = EndpointConfig::new(EndpointRole::Responder, server);
+        cfg.local_pq = Some(server_pq);
+        let mut ep = Endpoint::new(cfg, vec![peer]);
+        ep.set_peer_pq_public_key(PeerId(0), client_pq);
+        ep
+    }
+
+    fn pq_target(
+        client: StaticKeyPair,
+        client_pq: PqStaticKeyPair,
+        server_pub: [u8; 32],
+        server_pq: PqPublicKey,
+        udp: Option<SocketAddr>,
+    ) -> DiagnoseTarget {
+        DiagnoseTarget {
+            local_pq: Some(client_pq),
+            server_pq: Some(server_pq),
+            ..target(client, server_pub, udp)
+        }
+    }
+
+    #[tokio::test]
+    async fn pq_handshakes_over_udp_and_https() {
+        let k = keys();
+        let pq = pq_keys();
+        let client_pub = k.client.public_bytes();
+        let client_pq_pub = pq.client.public_key().clone();
+        // One server identity behind both responders (as in the full test).
+        let mut secret = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut secret);
+        let server_pub = StaticKeyPair::from_secret_bytes(secret).public_bytes();
+        let mut pq_secret = [0u8; 64];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut pq_secret);
+        let server_pq = || PqStaticKeyPair::from_seed(&alpha_core::PqSeed::from_bytes(pq_secret));
+        let server_pq_pub_shared = server_pq().public_key().clone();
+        let (udp_addr, _udp) = spawn_udp_responder(pq_responder(
+            StaticKeyPair::from_secret_bytes(secret),
+            server_pq(),
+            client_pub,
+            Some(client_pq_pub.clone()),
+        ));
+        let srv = spawn_https_server(
+            pq_responder(
+                StaticKeyPair::from_secret_bytes(secret),
+                server_pq(),
+                client_pub,
+                Some(client_pq_pub),
+            ),
+            server_pub,
+        )
+        .await;
+        let mut opts = fast_opts(Arc::clone(&srv.tls));
+        opts.https = Some(HttpsTarget {
+            host: "localhost".to_owned(),
+            port: srv.port,
+            path: None,
+        });
+        let t = pq_target(
+            k.client,
+            pq.client,
+            server_pub,
+            server_pq_pub_shared,
+            Some(udp_addr),
+        );
+        let report = run_collect(t, &opts).await;
+        assert_eq!(report.summary.udp, Status::Ok, "{:?}", report.rows);
+        assert_eq!(report.summary.https, Status::Ok, "{:?}", report.rows);
+        for step in ["udp handshake", "https handshake"] {
+            assert!(report
+                .rows
+                .iter()
+                .any(|r| r.step == step && r.detail.contains("v0.2")));
+        }
+    }
+
+    #[tokio::test]
+    async fn negative_pq_key_on_client_only_fails_handshake() {
+        // The server has its own ML-KEM key but not the client's: it drops
+        // the client's Init2 (`SPEC.md` §4.7.4) and diagnose reports it.
+        let k = keys();
+        let pq = pq_keys();
+        let server_pub = k.server.public_bytes();
+        let server_pq_pub = pq.server.public_key().clone();
+        let (addr, _guard) = spawn_udp_responder(pq_responder(
+            k.server,
+            pq.server,
+            k.client.public_bytes(),
+            None,
+        ));
+        let tls = client_tls_config_with_roots(rustls::RootCertStore::empty());
+        let opts = DiagnoseOptions {
+            step_timeout: Duration::from_millis(400),
+            init_retry: Duration::from_millis(150),
+            ..fast_opts(tls)
+        };
+        let t = pq_target(k.client, pq.client, server_pub, server_pq_pub, Some(addr));
+        let report = run_collect(t, &opts).await;
+        assert_eq!(report.summary.udp, Status::Failed);
+        assert!(!report.success());
     }
 
     #[tokio::test]
