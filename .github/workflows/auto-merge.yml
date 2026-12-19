@@ -1,0 +1,79 @@
+name: Auto merge
+
+# Squash-merges a PR into main without the owner when ALL of these hold:
+#   - the PR has the label `ready-to-merge` (set only by the Claude review for the current head commit)
+#   - the PR does not have the label `needs-owner`
+#   - the PR targets main, is open and not a draft
+#   - the CI job `check` and the Claude job `review` succeeded on the current head commit
+#   - the PR does not touch SPEC.md, CLAUDE.md, AGENTS.md or .github/ (those always need the owner)
+# Anything else leaves the PR for the owner. The job fails closed: on doubt it does nothing.
+
+on:
+  workflow_run:
+    workflows: [CI, Claude review]
+    types: [completed]
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: auto-merge-${{ github.event.pull_request.number || github.event.workflow_run.head_sha }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      R: ${{ github.repository }}
+      EVENT_PR: ${{ github.event.pull_request.number }}
+      EVENT_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Merge if every condition holds
+        run: |
+          set -euo pipefail
+
+          PR="${EVENT_PR:-}"
+          if [ -z "$PR" ]; then
+            PR=$(gh api "repos/$R/commits/$EVENT_SHA/pulls" --jq '[.[] | select(.state == "open")][0].number // empty')
+          fi
+          if [ -z "$PR" ]; then echo "No open PR for this event."; exit 0; fi
+          echo "PR #$PR"
+
+          pr=$(gh api "repos/$R/pulls/$PR")
+          state=$(jq -r .state <<<"$pr")
+          draft=$(jq -r .draft <<<"$pr")
+          base=$(jq -r .base.ref <<<"$pr")
+          head=$(jq -r .head.sha <<<"$pr")
+          branch=$(jq -r .head.ref <<<"$pr")
+          same_repo=$(jq -r '.head.repo.full_name == .base.repo.full_name' <<<"$pr")
+          labels=$(jq -r '[.labels[].name] | join(",")' <<<"$pr")
+
+          [ "$state" = open ] || { echo "Not open."; exit 0; }
+          [ "$draft" = false ] || { echo "Draft."; exit 0; }
+          [ "$base" = main ] || { echo "Base is $base, not main."; exit 0; }
+          [ "$same_repo" = true ] || { echo "Fork PR."; exit 0; }
+          [[ ",$labels," == *",ready-to-merge,"* ]] || { echo "No ready-to-merge label."; exit 0; }
+          [[ ",$labels," != *",needs-owner,"* ]] || { echo "needs-owner label present."; exit 0; }
+
+          files=$(gh api "repos/$R/pulls/$PR/files?per_page=100&page=1" --jq '.[].filename')
+          count=$(gh api "repos/$R/pulls/$PR" --jq .changed_files)
+          if [ "$count" -gt 100 ]; then echo "Too many files ($count) for automatic merge."; exit 0; fi
+          if grep -Eq '^(\.github/|SPEC\.md$|CLAUDE\.md$|AGENTS\.md$)' <<<"$files"; then
+            echo "PR touches protected files; leaving it for the owner."
+            gh api "repos/$R/issues/$PR/labels" -f 'labels[]=needs-owner' >/dev/null
+            exit 0
+          fi
+
+          runs=$(gh api "repos/$R/commits/$head/check-runs?per_page=100")
+          ok() { jq -e --arg n "$1" '[.check_runs[] | select(.name == $n)] | length > 0 and all(.status == "completed" and .conclusion == "success")' <<<"$runs" >/dev/null; }
+          ok check  || { echo "CI job 'check' is not green on $head."; exit 0; }
+          ok review || { echo "Claude job 'review' is not green on $head."; exit 0; }
+          if jq -e '[.check_runs[] | select(.name != "merge") | select(.status != "completed" or (.conclusion | IN("success","skipped","neutral") | not))] | length > 0' <<<"$runs" >/dev/null; then
+            echo "Another check is pending or failed."; exit 0
+          fi
+
+          echo "All conditions hold; merging $head."
+          gh api -X PUT "repos/$R/pulls/$PR/merge" -f merge_method=squash -f sha="$head" --jq .message
+          gh api -X DELETE "repos/$R/git/refs/heads/$branch" >/dev/null 2>&1 || true
