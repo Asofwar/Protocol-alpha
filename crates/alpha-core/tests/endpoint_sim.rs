@@ -504,3 +504,48 @@ fn forged_resp_does_not_destroy_pending_handshake() {
     let (_, d) = deliver_all(c_addr, &mut server, c_flush, now, &mut rng);
     assert_eq!(d, vec![(PeerId(0), b"secret".to_vec())]);
 }
+
+#[test]
+fn previous_session_expires_after_60s_grace_period() {
+    let c_addr: SocketAddr = "192.0.2.10:40000".parse().unwrap();
+    let s_addr: SocketAddr = "203.0.113.1:51820".parse().unwrap();
+    let (mut client, mut server, mut rng) = make_pair(c_addr, s_addr, None);
+
+    // Establish session #1 at t = 0.
+    let t0 = Duration::from_secs(0);
+    let a = client.send_ip_packet(t0, unix_at(t0), PeerId(0), b"s1-init", &mut rng);
+    let (a, _) = deliver_all(c_addr, &mut server, a, t0, &mut rng);
+    let (a, _) = deliver_all(s_addr, &mut client, a, t0, &mut rng);
+    deliver_all(c_addr, &mut server, a, t0, &mut rng);
+
+    // Capture two in-flight packets encrypted under session #1.
+    let old_pkt_in_grace = client.send_ip_packet(t0, unix_at(t0), PeerId(0), b"in-grace", &mut rng);
+    let old_pkt_after_grace =
+        client.send_ip_packet(t0, unix_at(t0), PeerId(0), b"after-grace", &mut rng);
+
+    // Trigger rekey at t = 10s? Wait: trigger at t = REKEY_AFTER_SECS (120s) - NO,
+    // wait: at t = 120s + 60s = 180s both grace and REJECT_AFTER_SECS expire at once.
+    // Using a quick tick at t = 120s promotes session #2 while #1 has 60s grace.
+    let t_rekey = Duration::from_secs(REKEY_AFTER_SECS);
+    let rekey_init = client.tick(t_rekey, unix_at(t_rekey), &mut rng);
+    let (s_resp, _) = deliver_all(c_addr, &mut server, rekey_init, t_rekey, &mut rng);
+    let (c_confirm, _) = deliver_all(s_addr, &mut client, s_resp, t_rekey, &mut rng);
+    deliver_all(c_addr, &mut server, c_confirm, t_rekey, &mut rng);
+
+    // At t_rekey + 59s: old session #1 packet is still accepted.
+    let t_in_grace = t_rekey + Duration::from_secs(59);
+    let (_, d1) = deliver_all(c_addr, &mut server, old_pkt_in_grace, t_in_grace, &mut rng);
+    assert_eq!(d1, vec![(PeerId(0), b"in-grace".to_vec())]);
+
+    // At t_rekey + 60s: old session #1 is expired and dropped silently.
+    let t_after_grace = t_rekey + Duration::from_secs(60);
+    let (out, d2) = deliver_all(
+        c_addr,
+        &mut server,
+        old_pkt_after_grace,
+        t_after_grace,
+        &mut rng,
+    );
+    assert!(d2.is_empty());
+    assert!(!out.iter().any(|a| matches!(a, Action::SendDatagram { .. })));
+}

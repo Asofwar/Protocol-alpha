@@ -14,8 +14,8 @@ use rand_core::CryptoRngCore;
 
 use crate::constants::{
     DATA_PACKET_OVERHEAD, DEFAULT_TUN_MTU, HANDSHAKE_CLOCK_SKEW_SECS, HANDSHAKE_RATE_LIMIT_PER_IP,
-    KEEPALIVE_SECS, REJECT_AFTER_SECS, REKEY_AFTER_SECS, REKEY_ATTEMPT_TIME_SECS,
-    REKEY_TIMEOUT_JITTER_MS, REKEY_TIMEOUT_SECS, X25519_KEY_LEN,
+    KEEPALIVE_SECS, OLD_SESSION_GRACE_SECS, REJECT_AFTER_SECS, REKEY_AFTER_SECS,
+    REKEY_ATTEMPT_TIME_SECS, REKEY_TIMEOUT_JITTER_MS, REKEY_TIMEOUT_SECS, X25519_KEY_LEN,
 };
 use crate::handshake::{
     respond, HandshakeResult, Initiator, PeerHandshakeState, StaticKeyPair, Tai64n,
@@ -129,6 +129,11 @@ struct SessionSlot {
 impl SessionSlot {
     fn is_expired(&self, now: Duration) -> bool {
         now.saturating_sub(self.created_at) >= Duration::from_secs(REJECT_AFTER_SECS)
+    }
+
+    fn is_grace_expired(&self, now: Duration) -> bool {
+        self.is_expired(now)
+            || now.saturating_sub(self.promoted_at) >= Duration::from_secs(OLD_SESSION_GRACE_SECS)
     }
 
     fn needs_rekey(&self, now: Duration) -> bool {
@@ -370,14 +375,16 @@ impl Endpoint {
             }
         }
 
-        // No usable session yet: queue packet (bounded) and initiate handshake.
+        // No usable session yet: queue packet (bounded) and initiate handshake on client.
         if let Some(p) = self.peers.get_mut(peer_id.0) {
             if p.pending_queue.len() >= self.max_pending_queue {
                 let _ = p.pending_queue.pop_front();
             }
             p.pending_queue.push_back(ip_packet.to_vec());
         }
-        self.maybe_start_handshake(peer_id, now, unix_now, rng, &mut actions);
+        if self.role == EndpointRole::Initiator {
+            self.maybe_start_handshake(peer_id, now, unix_now, rng, &mut actions);
+        }
         self.push_next_tick(now, &mut actions);
         actions
     }
@@ -554,7 +561,11 @@ impl Endpoint {
         let queued: Vec<Vec<u8>> = {
             let peer = &mut self.peers[peer_id.0];
             peer.pending_handshake = None;
-            peer.previous = peer.current.replace(slot);
+            let mut old = peer.current.replace(slot);
+            if let Some(prev) = &mut old {
+                prev.promoted_at = now;
+            }
+            peer.previous = old;
             peer.pending_queue.drain(..).collect()
         };
         self.update_peer_addr(peer_id, src_addr);
@@ -645,7 +656,11 @@ impl Endpoint {
                     slot.last_received = now;
                     slot.promoted_at = now;
                     let confirmed = peer.unconfirmed.take();
-                    peer.previous = peer.current.take();
+                    let mut old = peer.current.take();
+                    if let Some(prev) = &mut old {
+                        prev.promoted_at = now;
+                    }
+                    peer.previous = old;
                     peer.current = confirmed;
                     true
                 } else {
@@ -778,7 +793,11 @@ impl Endpoint {
             if peer.current.as_ref().is_some_and(|s| s.is_expired(now)) {
                 peer.current = None;
             }
-            if peer.previous.as_ref().is_some_and(|s| s.is_expired(now)) {
+            if peer
+                .previous
+                .as_ref()
+                .is_some_and(|s| s.is_grace_expired(now))
+            {
                 peer.previous = None;
             }
             if peer.unconfirmed.as_ref().is_some_and(|s| s.is_expired(now)) {
@@ -833,7 +852,8 @@ impl Endpoint {
             }
             if let Some(slot) = &peer.previous {
                 let reject_at = slot.created_at + Duration::from_secs(REJECT_AFTER_SECS);
-                earliest = min_opt(earliest, reject_at);
+                let grace_at = slot.promoted_at + Duration::from_secs(OLD_SESSION_GRACE_SECS);
+                earliest = min_opt(earliest, reject_at.min(grace_at));
             }
             if let Some(slot) = &peer.unconfirmed {
                 let reject_at = slot.created_at + Duration::from_secs(REJECT_AFTER_SECS);
