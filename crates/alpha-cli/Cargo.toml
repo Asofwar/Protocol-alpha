@@ -30,6 +30,7 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["h
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std"] }
+webpki-roots = "1"
 zeroize = "1.8"
 
 [dev-dependencies]

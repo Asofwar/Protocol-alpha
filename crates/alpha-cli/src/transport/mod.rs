@@ -4,3 +4,4 @@
 //! HTTPS/WebSocket transport, which knows nothing about the protocol itself.
 
 pub mod https;
+pub mod https_client;
