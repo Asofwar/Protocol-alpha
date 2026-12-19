@@ -1,0 +1,11 @@
+# Build flags for every cargo command run inside this repository.
+#
+# `poly1305_force_soft` selects the portable backend of the RustCrypto
+# `poly1305` crate. Its AVX2 backend spends ~1.4 us on per-key setup, and
+# ChaCha20-Poly1305 rekeys Poly1305 for every packet, so for packets up to
+# the MTU the portable backend is faster (see docs/benchmarks.md, T-10.4).
+# Same crate and algorithm, both backends constant-time.
+#
+# Note: a RUSTFLAGS environment variable replaces this list entirely.
+[build]
+rustflags = ["--cfg", "poly1305_force_soft"]
