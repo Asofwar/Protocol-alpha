@@ -4,8 +4,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use alpha_core::constants::{
-    HANDSHAKE_RATE_LIMIT_PER_IP, REJECT_AFTER_SECS, REKEY_AFTER_SECS, REKEY_TIMEOUT_SECS,
-    X25519_KEY_LEN,
+    HANDSHAKE_RATE_LIMIT_PER_IP, HTTPS_FALLBACK_INIT_ATTEMPTS, REJECT_AFTER_SECS, REKEY_AFTER_SECS,
+    REKEY_TIMEOUT_SECS, X25519_KEY_LEN,
 };
 use alpha_core::endpoint::{
     Action, Endpoint, EndpointConfig, EndpointRole, PeerAddr, PeerConfig, PeerId,
@@ -590,4 +590,126 @@ fn previous_session_expires_after_60s_grace_period() {
     );
     assert!(d2.is_empty());
     assert!(!out.iter().any(|a| matches!(a, Action::SendDatagram { .. })));
+}
+
+fn send_dests(actions: &[Action]) -> Vec<PeerAddr> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::SendDatagram { addr, .. } => Some(*addr),
+            _ => None,
+        })
+        .collect()
+}
+
+/// SPEC §12.8: unanswered UDP Init messages are counted, and the client can
+/// move the peer to HTTPS and complete a handshake there.
+#[test]
+fn unanswered_udp_inits_counted_then_handshake_over_https() {
+    let c_udp = udp("192.0.2.10:40000");
+    let c_https = PeerAddr::Https(c_udp.socket_addr());
+    let s_udp = udp("203.0.113.1:51820");
+    let s_https = PeerAddr::Https("203.0.113.1:443".parse().unwrap());
+    let (mut client, mut server, mut rng) = make_pair(c_udp, s_udp, None);
+
+    let t0 = Duration::from_secs(0);
+    let first = client.send_ip_packet(t0, unix_at(t0), PeerId(0), b"queued", &mut rng);
+    assert_eq!(send_dests(&first), vec![s_udp]);
+    let st = client.handshake_status(t0, PeerId(0)).unwrap();
+    assert_eq!(
+        (st.has_session, st.pending_attempts, st.pending_via),
+        (false, 1, None)
+    );
+
+    // The UDP Init is lost; the retry is the second attempt.
+    let t1 = Duration::from_secs(REKEY_TIMEOUT_SECS + 1);
+    let retry = client.tick(t1, unix_at(t1), &mut rng);
+    assert_eq!(send_dests(&retry), vec![s_udp]);
+    let st = client.handshake_status(t1, PeerId(0)).unwrap();
+    assert_eq!(st.pending_attempts, HTTPS_FALLBACK_INIT_ATTEMPTS);
+
+    // Fall back: move the peer to HTTPS and start over there.
+    client.set_peer_addr(PeerId(0), s_https);
+    let init = client.start_handshake_via(t1, unix_at(t1), PeerId(0), s_https, &mut rng);
+    assert_eq!(send_dests(&init), vec![s_https]);
+    let st = client.handshake_status(t1, PeerId(0)).unwrap();
+    assert_eq!((st.pending_attempts, st.pending_via), (1, None));
+
+    let (resp, _) = deliver_all(c_https, &mut server, init, t1, &mut rng);
+    let (flush, _) = deliver_all(s_https, &mut client, resp, t1, &mut rng);
+    assert_eq!(send_dests(&flush), vec![s_https]);
+    let (_, delivered) = deliver_all(c_https, &mut server, flush, t1, &mut rng);
+    assert_eq!(delivered, vec![(PeerId(0), b"queued".to_vec())]);
+    assert!(client.handshake_status(t1, PeerId(0)).unwrap().has_session);
+    assert_eq!(server.peer_addr(PeerId(0)), Some(c_https));
+}
+
+/// Establishes a session with the client's peer on `s_https`.
+fn pair_over_https() -> (Endpoint, Endpoint, TestRng, PeerAddr, PeerAddr) {
+    let c_https = PeerAddr::Https("192.0.2.10:40000".parse().unwrap());
+    let s_https = PeerAddr::Https("203.0.113.1:443".parse().unwrap());
+    let (mut client, mut server, mut rng) = make_pair(c_https, s_https, None);
+    let t0 = Duration::from_secs(0);
+    let init = client.send_ip_packet(t0, unix_at(t0), PeerId(0), b"hello", &mut rng);
+    let (resp, _) = deliver_all(c_https, &mut server, init, t0, &mut rng);
+    let (flush, _) = deliver_all(s_https, &mut client, resp, t0, &mut rng);
+    let (_, delivered) = deliver_all(c_https, &mut server, flush, t0, &mut rng);
+    assert_eq!(delivered, vec![(PeerId(0), b"hello".to_vec())]);
+    (client, server, rng, c_https, s_https)
+}
+
+/// SPEC §12.8: a UDP probe does not move data until its Resp arrives, and
+/// a successful probe moves both sides to UDP.
+#[test]
+fn udp_probe_moves_tunnel_to_udp_only_after_resp() {
+    let (mut client, mut server, mut rng, _c_https, s_https) = pair_over_https();
+    let c_udp = udp("192.0.2.10:40001");
+    let s_udp = udp("203.0.113.1:51820");
+
+    let t1 = Duration::from_secs(10);
+    let probe = client.start_handshake_via(t1, unix_at(t1), PeerId(0), s_udp, &mut rng);
+    assert_eq!(send_dests(&probe), vec![s_udp]);
+    let st = client.handshake_status(t1, PeerId(0)).unwrap();
+    assert_eq!((st.has_session, st.pending_via), (true, Some(s_udp)));
+    // Data still goes over HTTPS while the probe is in flight.
+    let data = client.send_ip_packet(t1, unix_at(t1), PeerId(0), b"still-https", &mut rng);
+    assert_eq!(send_dests(&data), vec![s_https]);
+
+    let (resp, _) = deliver_all(c_udp, &mut server, probe, t1, &mut rng);
+    let (confirm, _) = deliver_all(s_udp, &mut client, resp, t1, &mut rng);
+    assert_eq!(client.peer_addr(PeerId(0)), Some(s_udp));
+    assert_eq!(send_dests(&confirm), vec![s_udp]);
+    deliver_all(c_udp, &mut server, confirm, t1, &mut rng);
+    assert_eq!(server.peer_addr(PeerId(0)), Some(c_udp));
+
+    let data = client.send_ip_packet(t1, unix_at(t1), PeerId(0), b"now-udp", &mut rng);
+    assert_eq!(send_dests(&data), vec![s_udp]);
+    let (_, delivered) = deliver_all(c_udp, &mut server, data, t1, &mut rng);
+    assert_eq!(delivered, vec![(PeerId(0), b"now-udp".to_vec())]);
+}
+
+/// SPEC §12.8: an unanswered probe gives up after
+/// `HTTPS_FALLBACK_INIT_ATTEMPTS` Init messages and leaves the HTTPS
+/// session alone.
+#[test]
+fn negative_unanswered_udp_probe_gives_up_and_keeps_https() {
+    let (mut client, _server, mut rng, _c_https, s_https) = pair_over_https();
+    let s_udp = udp("203.0.113.1:51820");
+
+    let t1 = Duration::from_secs(10);
+    let probe = client.start_handshake_via(t1, unix_at(t1), PeerId(0), s_udp, &mut rng);
+    assert_eq!(send_dests(&probe), vec![s_udp]);
+    let t2 = t1 + Duration::from_secs(REKEY_TIMEOUT_SECS + 1);
+    let retry = client.tick(t2, unix_at(t2), &mut rng);
+    assert_eq!(send_dests(&retry), vec![s_udp]);
+    let t3 = t2 + Duration::from_secs(REKEY_TIMEOUT_SECS + 1);
+    let after = client.tick(t3, unix_at(t3), &mut rng);
+    assert!(!send_dests(&after).contains(&s_udp));
+    let st = client.handshake_status(t3, PeerId(0)).unwrap();
+    assert_eq!(
+        (st.has_session, st.pending_attempts, st.pending_via),
+        (true, 0, None)
+    );
+    assert_eq!(client.peer_addr(PeerId(0)), Some(s_https));
+    assert!(client.handshake_status(t3, PeerId(99)).is_none());
 }

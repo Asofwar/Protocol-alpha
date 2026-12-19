@@ -24,7 +24,8 @@ pub use data::{
     DATA_HEADER_LEN,
 };
 pub use endpoint::{
-    Action, DataTarget, Endpoint, EndpointConfig, EndpointRole, PeerConfig, PeerId, PreparedSend,
+    Action, DataTarget, Endpoint, EndpointConfig, EndpointRole, HandshakeStatus, PeerConfig,
+    PeerId, PreparedSend,
 };
 pub use error::AlphaError;
 pub use handshake::{
