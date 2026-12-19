@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/alpha-core",
+    "crates/alpha-cli",
 ]
 
 [workspace.package]
