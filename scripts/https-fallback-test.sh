@@ -290,8 +290,8 @@ else
 fi
 # A client starting in a network that drops UDP: with no session, two Init
 # messages go unanswered and it moves to HTTPS (`SPEC.md` §12.8). A session
-# that was already up only notices at its rekey (`REKEY_AFTER_SECS`), which
-# is too slow for this test.
+# that was already up and carries data notices by the dead peer rule
+# (`SPEC.md` §5) in about 20-25 s; this step covers the fresh start.
 stop_client
 start_client "$WORKDIR/cli-https.log"
 if secs="$(wait_for_ping "$FALLBACK_LIMIT_SECS")"; then

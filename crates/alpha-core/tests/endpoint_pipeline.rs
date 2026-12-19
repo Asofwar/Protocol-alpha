@@ -106,7 +106,7 @@ fn receive(
         let Ok(counter) = target.cipher.open(bytes, &mut plain) else {
             return (Vec::new(), Vec::new());
         };
-        if !dst.commit_data(now, &target, counter, from) || plain.is_empty() {
+        if !dst.commit_data(now, &target, counter, from, plain.is_empty()) || plain.is_empty() {
             return (Vec::new(), Vec::new());
         }
         return (Vec::new(), vec![(target.peer_id, plain)]);
@@ -255,8 +255,8 @@ fn duplicate_in_one_batch_delivered_once() {
     let mut p2 = Vec::new();
     let c1 = t1.cipher.open(&wires[0], &mut p1).unwrap();
     let c2 = t2.cipher.open(&wires[0], &mut p2).unwrap();
-    assert!(server.commit_data(now, &t1, c1, c_addr));
-    assert!(!server.commit_data(now, &t2, c2, c_addr));
+    assert!(server.commit_data(now, &t1, c1, c_addr, false));
+    assert!(!server.commit_data(now, &t2, c2, c_addr, false));
 }
 
 #[test]
@@ -321,7 +321,7 @@ fn https_source_with_same_socket_addr_roams_after_commit() {
     assert_eq!(plain, b"over-https");
     // Nothing moves before the commit.
     assert_eq!(server.peer_addr(PeerId(0)), Some(c_udp));
-    assert!(server.commit_data(now, &target, counter, c_https));
+    assert!(server.commit_data(now, &target, counter, c_https, false));
     assert_eq!(server.peer_addr(PeerId(0)), Some(c_https));
 
     let prepared = server
@@ -340,4 +340,51 @@ fn timer_deadline_matches_schedule_tick() {
     });
     assert_eq!(scheduled, client.timer_deadline(now));
     assert!(client.timer_deadline(now).is_some_and(|at| at >= now));
+}
+
+/// `SPEC.md` §5: on the split data path, `prepare_send` starts the dead
+/// peer timer and `commit_data` starts the passive keepalive timer for data
+/// but not for keepalives, and stops the dead peer timer for both.
+#[test]
+fn split_path_drives_dead_peer_and_passive_keepalive_timers() {
+    use alpha_core::constants::{DEAD_PEER_SECS, KEEPALIVE_SECS, PASSIVE_KEEPALIVE_SECS};
+
+    let (mut client, mut server, mut rng, now) = establish();
+    let (c_addr, s_addr) = (udp(C_ADDR), udp(S_ADDR));
+    let t1 = now + Duration::from_secs(2);
+
+    // The server answers: its passive timer stops, the client's dead peer
+    // timer stops.
+    let reply = seal_batch(&mut server, &[b"reply"], t1, &mut rng, false);
+    receive(&mut client, s_addr, &reply[0], t1, &mut rng);
+    assert_eq!(
+        server.timer_deadline(t1),
+        Some(t1 + Duration::from_secs(KEEPALIVE_SECS))
+    );
+
+    // A keepalive from the client does not start the passive timer. The
+    // server sends data at the same moment, so its own keepalive is not due.
+    let t2 = t1 + Duration::from_secs(KEEPALIVE_SECS);
+    let ka = datagrams(client.tick(t2, unix_at(t2), &mut rng));
+    assert_eq!(ka.len(), 1);
+    let reply = seal_batch(&mut server, &[b"reply-2"], t2, &mut rng, false);
+    receive(&mut server, c_addr, &ka[0], t2, &mut rng);
+    assert_eq!(
+        server.timer_deadline(t2),
+        Some(t2 + Duration::from_secs(KEEPALIVE_SECS))
+    );
+    receive(&mut client, s_addr, &reply[0], t2, &mut rng);
+
+    // Data from the client starts the client's dead peer timer and the
+    // server's passive keepalive timer.
+    let data = seal_batch(&mut client, &[b"data"], t2, &mut rng, false);
+    assert_eq!(
+        client.timer_deadline(t2),
+        Some(t2 + Duration::from_secs(DEAD_PEER_SECS))
+    );
+    receive(&mut server, c_addr, &data[0], t2, &mut rng);
+    assert_eq!(
+        server.timer_deadline(t2),
+        Some(t2 + Duration::from_secs(PASSIVE_KEEPALIVE_SECS))
+    );
 }

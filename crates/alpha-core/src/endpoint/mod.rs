@@ -14,10 +14,10 @@ use rand_core::CryptoRngCore;
 
 pub use crate::addr::PeerAddr;
 use crate::constants::{
-    DATA_PACKET_OVERHEAD, DEFAULT_TUN_MTU, HANDSHAKE_CLOCK_SKEW_SECS, HANDSHAKE_RATE_LIMIT_PER_IP,
-    HTTPS_FALLBACK_INIT_ATTEMPTS, KEEPALIVE_SECS, OLD_SESSION_GRACE_SECS, REJECT_AFTER_SECS,
-    REKEY_AFTER_SECS, REKEY_ATTEMPT_TIME_SECS, REKEY_TIMEOUT_JITTER_MS, REKEY_TIMEOUT_SECS,
-    X25519_KEY_LEN,
+    DATA_PACKET_OVERHEAD, DEAD_PEER_SECS, DEFAULT_TUN_MTU, HANDSHAKE_CLOCK_SKEW_SECS,
+    HANDSHAKE_RATE_LIMIT_PER_IP, HTTPS_FALLBACK_INIT_ATTEMPTS, KEEPALIVE_SECS,
+    OLD_SESSION_GRACE_SECS, PASSIVE_KEEPALIVE_SECS, REJECT_AFTER_SECS, REKEY_AFTER_SECS,
+    REKEY_ATTEMPT_TIME_SECS, REKEY_TIMEOUT_JITTER_MS, REKEY_TIMEOUT_SECS, X25519_KEY_LEN,
 };
 use crate::data::DATA_HEADER_LEN;
 use crate::handshake::{
@@ -214,6 +214,36 @@ struct Peer {
     unconfirmed: Option<SessionSlot>,
     pending_handshake: Option<PendingHandshake>,
     pending_queue: VecDeque<Vec<u8>>,
+    /// Time of the first data packet (not keepalive) sent since the last
+    /// valid packet received; the dead peer timer (`SPEC.md` §5).
+    unanswered_sent_at: Option<Duration>,
+    /// Time of the first data packet (not keepalive) received since the
+    /// last data packet or keepalive sent; the passive keepalive timer
+    /// (`SPEC.md` §5).
+    unanswered_received_at: Option<Duration>,
+}
+
+impl Peer {
+    /// Records a data packet (or keepalive, `is_data = false`) sent to the
+    /// peer: stops the passive keepalive timer and, for data, starts the
+    /// dead peer timer unless it already runs (`SPEC.md` §5).
+    fn note_sent(&mut self, now: Duration, is_data: bool) {
+        self.unanswered_received_at = None;
+        if is_data && self.unanswered_sent_at.is_none() {
+            self.unanswered_sent_at = Some(now);
+        }
+    }
+
+    /// Records a valid packet received from the peer (a data packet that
+    /// passed AEAD and the replay window, or a valid Resp): stops the dead
+    /// peer timer and, for data, starts the passive keepalive timer unless
+    /// it already runs (`SPEC.md` §5).
+    fn note_received(&mut self, now: Duration, is_data: bool) {
+        self.unanswered_sent_at = None;
+        if is_data && self.unanswered_received_at.is_none() {
+            self.unanswered_received_at = Some(now);
+        }
+    }
 }
 
 /// Sans-IO Protocol Alpha endpoint managing peers, sessions, timers, and
@@ -269,6 +299,8 @@ impl Endpoint {
                 unconfirmed: None,
                 pending_handshake: None,
                 pending_queue: VecDeque::new(),
+                unanswered_sent_at: None,
+                unanswered_received_at: None,
             });
         }
 
@@ -547,12 +579,14 @@ impl Endpoint {
             paddings.push(compute_padding_len(packet.len(), padding_mode, tun_mtu, rng).ok()?);
         }
         let reservation = slot.session.reserve_send_counters(packets.len()).ok()?;
+        let cipher = slot.session.send_cipher();
         if !packets.is_empty() {
             slot.last_sent = now;
+            peer.note_sent(now, true);
         }
         Some(PreparedSend {
             addr,
-            cipher: slot.session.send_cipher(),
+            cipher,
             slots: reservation.zip(paddings).collect(),
         })
     }
@@ -599,7 +633,11 @@ impl Endpoint {
 
     /// Commits a data packet that was successfully opened with
     /// `target.cipher`: updates the replay window, receive time, unconfirmed
-    /// session promotion and the peer address (`SPEC.md` §4.5, §5, §6.5).
+    /// session promotion, the dead peer and passive keepalive timers and the
+    /// peer address (`SPEC.md` §4.5, §5, §6.5).
+    ///
+    /// `keepalive` is `true` when the opened inner frame carried no IP
+    /// packet (`len = 0`, `SPEC.md` §5).
     ///
     /// Must be called only after AEAD succeeded. Returns `false` and changes
     /// nothing when the session is gone or `counter` is a replay; the packet
@@ -610,6 +648,7 @@ impl Endpoint {
         target: &DataTarget,
         counter: u64,
         src: PeerAddr,
+        keepalive: bool,
     ) -> bool {
         self.expire_sessions(now);
         let Some(peer) = self.peers.get_mut(target.peer_id.0) else {
@@ -650,12 +689,14 @@ impl Endpoint {
         } else {
             return false;
         }
+        peer.note_received(now, !keepalive);
         self.update_peer_addr(target.peer_id, src);
         true
     }
 
-    /// Advances timers: expires old sessions, retries pending handshakes, and
-    /// emits keepalives (`SPEC.md` §4.5, §5).
+    /// Advances timers: expires old sessions, retries pending handshakes,
+    /// starts a handshake when the peer looks dead, and emits keepalives
+    /// (`SPEC.md` §4.5, §5).
     pub fn tick(
         &mut self,
         now: Duration,
@@ -708,6 +749,20 @@ impl Endpoint {
                 None => {}
             }
 
+            // Dead peer: data sent and nothing valid received for
+            // DEAD_PEER_SECS. The timer fires once; the next data packet
+            // sent starts it again. Initiator only, and never over a
+            // handshake in progress (`SPEC.md` §5).
+            let dead_peer = self.peers[idx]
+                .unanswered_sent_at
+                .is_some_and(|at| now >= at + Duration::from_secs(DEAD_PEER_SECS));
+            if dead_peer {
+                self.peers[idx].unanswered_sent_at = None;
+                if self.role == EndpointRole::Initiator {
+                    self.maybe_start_handshake(peer_id, now, unix_now, rng, &mut actions);
+                }
+            }
+
             // Proactive rekey on initiator even when idle (keepalive-only session, `SPEC.md` §5).
             if self.role == EndpointRole::Initiator {
                 let needs_rekey = self.peers[idx]
@@ -716,6 +771,20 @@ impl Endpoint {
                     .is_some_and(|slot| slot.needs_rekey(now));
                 if needs_rekey {
                     self.maybe_start_handshake(peer_id, now, unix_now, rng, &mut actions);
+                }
+            }
+
+            // Passive keepalive: data received and nothing sent for
+            // PASSIVE_KEEPALIVE_SECS, whatever the keepalive setting
+            // (`SPEC.md` §5). The timer fires once even if no session can
+            // carry the keepalive.
+            let passive_due = self.peers[idx]
+                .unanswered_received_at
+                .is_some_and(|at| now >= at + Duration::from_secs(PASSIVE_KEEPALIVE_SECS));
+            if passive_due {
+                self.peers[idx].unanswered_received_at = None;
+                if let Some(action) = self.encrypt_for_peer(peer_id, now, &[], rng) {
+                    actions.push(action);
                 }
             }
 
@@ -836,6 +905,8 @@ impl Endpoint {
         let queued: Vec<Vec<u8>> = {
             let peer = &mut self.peers[peer_id.0];
             peer.pending_handshake = None;
+            // A valid Resp is a valid packet received (`SPEC.md` §5).
+            peer.note_received(now, false);
             let mut old = peer.current.replace(slot);
             if let Some(prev) = &mut old {
                 prev.promoted_at = now;
@@ -900,8 +971,7 @@ impl Endpoint {
             }
         };
         if accepted {
-            self.update_peer_addr(peer_id, src_addr);
-            return Some((!plain.is_empty()).then_some(plain));
+            return Some(self.accept_data(peer_id, now, src_addr, plain));
         }
 
         let accepted_prev = {
@@ -919,8 +989,7 @@ impl Endpoint {
             }
         };
         if accepted_prev {
-            self.update_peer_addr(peer_id, src_addr);
-            return Some((!plain.is_empty()).then_some(plain));
+            return Some(self.accept_data(peer_id, now, src_addr, plain));
         }
 
         let accepted_unconfirmed = {
@@ -946,11 +1015,26 @@ impl Endpoint {
             }
         };
         if accepted_unconfirmed {
-            self.update_peer_addr(peer_id, src_addr);
-            return Some((!plain.is_empty()).then_some(plain));
+            return Some(self.accept_data(peer_id, now, src_addr, plain));
         }
 
         None
+    }
+
+    /// Bookkeeping after a data packet passed AEAD and the replay window:
+    /// timers (`SPEC.md` §5) and roaming. Returns the IP packet, or `None`
+    /// for a keepalive.
+    fn accept_data(
+        &mut self,
+        peer_id: PeerId,
+        now: Duration,
+        src_addr: PeerAddr,
+        plain: Vec<u8>,
+    ) -> Option<Vec<u8>> {
+        let is_data = !plain.is_empty();
+        self.peers[peer_id.0].note_received(now, is_data);
+        self.update_peer_addr(peer_id, src_addr);
+        is_data.then_some(plain)
     }
 
     fn encrypt_for_peer(
@@ -971,13 +1055,12 @@ impl Endpoint {
             compute_padding_len(ip_packet.len(), self.padding_mode, self.tun_mtu, rng).ok()?;
         let mut out = Vec::new();
         match slot.session.encrypt_packet(ip_packet, pad_len, &mut out) {
-            Ok(_) => {
-                slot.last_sent = now;
-                Some(Action::SendDatagram { addr, bytes: out })
-            }
-            Err(AlphaError::RekeyRequired) => None,
-            Err(_) => None,
+            Ok(_) => slot.last_sent = now,
+            Err(AlphaError::RekeyRequired) => return None,
+            Err(_) => return None,
         }
+        peer.note_sent(now, !ip_packet.is_empty());
+        Some(Action::SendDatagram { addr, bytes: out })
     }
 
     fn maybe_start_handshake(
@@ -1126,6 +1209,14 @@ impl Endpoint {
     pub fn timer_deadline(&self, now: Duration) -> Option<Duration> {
         let mut earliest: Option<Duration> = None;
         for peer in &self.peers {
+            if let Some(at) = peer.unanswered_received_at {
+                earliest = min_opt(earliest, at + Duration::from_secs(PASSIVE_KEEPALIVE_SECS));
+            }
+            if self.role == EndpointRole::Initiator {
+                if let Some(at) = peer.unanswered_sent_at {
+                    earliest = min_opt(earliest, at + Duration::from_secs(DEAD_PEER_SECS));
+                }
+            }
             if let Some(ph) = &peer.pending_handshake {
                 earliest = min_opt(earliest, ph.next_retry_at);
             }

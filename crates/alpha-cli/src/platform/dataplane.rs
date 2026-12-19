@@ -836,7 +836,8 @@ fn tun_writer(shared: &Shared, order: &Receiver<Receiver<Vec<RxItem>>>) {
                     (Some(target), Some(counter)) => {
                         // A replay inside the window fails the commit and is
                         // dropped silently (`SPEC.md` §5, §6.6).
-                        if endpoint.commit_data(now, target, counter, item.src) {
+                        let keepalive = item.plain.is_empty();
+                        if endpoint.commit_data(now, target, counter, item.src, keepalive) {
                             committed = true;
                             note_valid_https(&mut valid_https, item.src);
                             shared.queue_tun(target.peer_id, &item.plain, &mut tun_out);

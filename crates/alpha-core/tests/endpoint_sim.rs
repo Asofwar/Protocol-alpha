@@ -4,14 +4,15 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use alpha_core::constants::{
-    HANDSHAKE_RATE_LIMIT_PER_IP, HTTPS_FALLBACK_INIT_ATTEMPTS, REJECT_AFTER_SECS, REKEY_AFTER_SECS,
-    REKEY_TIMEOUT_SECS, X25519_KEY_LEN,
+    DEAD_PEER_SECS, HANDSHAKE_RATE_LIMIT_PER_IP, HTTPS_FALLBACK_INIT_ATTEMPTS,
+    PASSIVE_KEEPALIVE_SECS, REJECT_AFTER_SECS, REKEY_AFTER_SECS, REKEY_TIMEOUT_SECS,
+    X25519_KEY_LEN,
 };
 use alpha_core::endpoint::{
     Action, Endpoint, EndpointConfig, EndpointRole, PeerAddr, PeerConfig, PeerId,
 };
 use alpha_core::handshake::{StaticKeyPair, Tai64n};
-use alpha_core::obfs::{derive_obfs_key, wrap_handshake, MSG_TYPE_INIT};
+use alpha_core::obfs::{derive_obfs_key, wrap_handshake, MIN_WRAPPED_INIT_LEN, MSG_TYPE_INIT};
 use alpha_core::PresharedKey;
 use rand_core::{CryptoRng, RngCore};
 
@@ -788,4 +789,285 @@ fn handle_datagram_yields_actions_iff_message_accepted() {
     assert!(server
         .handle_datagram(t2, unix_at(t2), c_https, &forged[0], &mut rng)
         .is_empty());
+}
+
+/// Step of the [`Link`] simulation: both endpoints tick this often.
+const STEP: Duration = Duration::from_millis(100);
+
+/// Two endpoints on a link that can be cut, driven in [`STEP`]s with the
+/// timers of both sides, for the dead peer and passive keepalive rules
+/// (`SPEC.md` §5). Records when each side sent what.
+struct Link {
+    client: Endpoint,
+    server: Endpoint,
+    rng: TestRng,
+    c_addr: PeerAddr,
+    s_addr: PeerAddr,
+    now: Duration,
+    /// Everything sent is lost while set.
+    cut: bool,
+    /// Times at which the client sent an Init.
+    client_inits: Vec<Duration>,
+    /// Times at which the server sent any datagram.
+    server_sent: Vec<Duration>,
+    /// Times at which the server sent an Init (must stay empty).
+    server_inits: Vec<Duration>,
+}
+
+impl Link {
+    /// Establishes a session at t = 0 with one data packet from the client.
+    fn new() -> Self {
+        let c_addr = udp("192.0.2.10:40000");
+        let s_addr = udp("203.0.113.1:51820");
+        let (client, server, rng) = make_pair(c_addr, s_addr, None);
+        let mut link = Self {
+            client,
+            server,
+            rng,
+            c_addr,
+            s_addr,
+            now: Duration::ZERO,
+            cut: false,
+            client_inits: Vec::new(),
+            server_sent: Vec::new(),
+            server_inits: Vec::new(),
+        };
+        link.client_send(b"hello");
+        assert!(
+            link.client
+                .handshake_status(link.now, PeerId(0))
+                .unwrap()
+                .has_session
+        );
+        link.client_inits.clear();
+        link.server_sent.clear();
+        link.server_inits.clear(); // the Resp may be as long as an Init
+        link
+    }
+
+    fn is_init(bytes: &[u8]) -> bool {
+        bytes.len() >= MIN_WRAPPED_INIT_LEN
+    }
+
+    /// Carries datagrams both ways until nothing is in flight.
+    fn pump(&mut self, mut from_client: Vec<Action>, mut from_server: Vec<Action>) {
+        let now = self.now;
+        for _ in 0..16 {
+            let mut to_client = Vec::new();
+            for action in from_server.drain(..) {
+                if let Action::SendDatagram { bytes, .. } = action {
+                    self.server_sent.push(now);
+                    if Self::is_init(&bytes) {
+                        self.server_inits.push(now);
+                    }
+                    if !self.cut {
+                        to_client.push(bytes);
+                    }
+                }
+            }
+            let mut to_server = Vec::new();
+            for action in from_client.drain(..) {
+                if let Action::SendDatagram { bytes, .. } = action {
+                    if Self::is_init(&bytes) {
+                        self.client_inits.push(now);
+                    }
+                    if !self.cut {
+                        to_server.push(bytes);
+                    }
+                }
+            }
+            if to_client.is_empty() && to_server.is_empty() {
+                return;
+            }
+            for bytes in to_server {
+                from_server.extend(self.server.handle_datagram(
+                    now,
+                    unix_at(now),
+                    self.c_addr,
+                    &bytes,
+                    &mut self.rng,
+                ));
+            }
+            for bytes in to_client {
+                from_client.extend(self.client.handle_datagram(
+                    now,
+                    unix_at(now),
+                    self.s_addr,
+                    &bytes,
+                    &mut self.rng,
+                ));
+            }
+        }
+    }
+
+    fn client_send(&mut self, payload: &[u8]) {
+        let now = self.now;
+        let out = self
+            .client
+            .send_ip_packet(now, unix_at(now), PeerId(0), payload, &mut self.rng);
+        self.pump(out, Vec::new());
+    }
+
+    fn server_send(&mut self, payload: &[u8]) {
+        let now = self.now;
+        let out = self
+            .server
+            .send_ip_packet(now, unix_at(now), PeerId(0), payload, &mut self.rng);
+        self.pump(Vec::new(), out);
+    }
+
+    /// Advances to `until` in [`STEP`]s, ticking both sides at each step.
+    fn run_until(&mut self, until: Duration) {
+        while self.now < until {
+            self.now += STEP;
+            let now = self.now;
+            let c = self.client.tick(now, unix_at(now), &mut self.rng);
+            let s = self.server.tick(now, unix_at(now), &mut self.rng);
+            self.pump(c, s);
+        }
+    }
+
+    /// Sends one client data packet every second until `until`.
+    fn client_data_until(&mut self, until: Duration) {
+        while self.now < until {
+            self.client_send(b"one-way");
+            let next = self.now + Duration::from_secs(1);
+            self.run_until(next);
+        }
+    }
+}
+
+fn secs(s: u64) -> Duration {
+    Duration::from_secs(s)
+}
+
+/// SPEC §5 (dead peer): data sent into a cut link starts a handshake
+/// exactly `DEAD_PEER_SECS` after the first unanswered data packet, not
+/// before, and the retries follow the rekey rules (§4.5).
+#[test]
+fn dead_peer_starts_handshake_after_15s_of_unanswered_data() {
+    let mut link = Link::new();
+    // The server's passive keepalive at 10 s answers the first packet.
+    link.run_until(secs(20));
+    assert!(link.client_inits.is_empty());
+
+    link.cut = true;
+    link.client_send(b"into-the-void");
+    // More data does not move the timer: it runs from the first packet.
+    link.run_until(secs(25));
+    link.client_send(b"still-nothing");
+    link.run_until(secs(20 + DEAD_PEER_SECS) - STEP);
+    assert!(link.client_inits.is_empty(), "no handshake before 15 s");
+    link.run_until(secs(20 + DEAD_PEER_SECS));
+    assert_eq!(link.client_inits, vec![secs(20 + DEAD_PEER_SECS)]);
+
+    // Retries as for a rekey: the second Init REKEY_TIMEOUT (+ jitter) later,
+    // which is what the `auto` client counts for the HTTPS fallback (§12.8).
+    link.run_until(secs(20 + DEAD_PEER_SECS + REKEY_TIMEOUT_SECS + 1));
+    assert_eq!(link.client_inits.len(), 2);
+    let gap = link.client_inits[1] - link.client_inits[0];
+    assert!(gap >= secs(REKEY_TIMEOUT_SECS) && gap <= secs(REKEY_TIMEOUT_SECS) + STEP * 4);
+    let st = link.client.handshake_status(link.now, PeerId(0)).unwrap();
+    assert_eq!(st.pending_attempts, HTTPS_FALLBACK_INIT_ATTEMPTS);
+
+    // The link comes back: the next retry completes and data flows again.
+    link.cut = false;
+    link.run_until(secs(20 + DEAD_PEER_SECS + 2 * REKEY_TIMEOUT_SECS + 2));
+    let st = link.client.handshake_status(link.now, PeerId(0)).unwrap();
+    assert_eq!((st.has_session, st.pending_attempts), (true, 0));
+}
+
+/// SPEC §5 (passive keepalive): with one-way client -> server data on a
+/// working link the server answers with a keepalive 10 s after the first
+/// unanswered packet, so the client never starts an extra handshake.
+#[test]
+fn negative_one_way_data_gets_passive_keepalive_and_no_handshake() {
+    let mut link = Link::new();
+    link.client_data_until(secs(100));
+    // "hello" at t = 0 was the first unanswered data packet.
+    assert_eq!(
+        link.server_sent.first(),
+        Some(&secs(PASSIVE_KEEPALIVE_SECS))
+    );
+    for pair in link.server_sent.windows(2) {
+        assert!(pair[1] - pair[0] <= secs(PASSIVE_KEEPALIVE_SECS + 1));
+    }
+    assert!(link.client_inits.is_empty(), "no extra handshake in 100 s");
+}
+
+/// SPEC §5: an idle tunnel (keepalives only) does not trigger the dead peer
+/// rule even when the link is cut; only the rekey at 120 s does.
+#[test]
+fn negative_idle_tunnel_never_triggers_dead_peer() {
+    let mut link = Link::new();
+    // Let the passive keepalive answer "hello", then cut the link.
+    link.run_until(secs(PASSIVE_KEEPALIVE_SECS + 1));
+    link.cut = true;
+    link.run_until(secs(REKEY_AFTER_SECS) - STEP);
+    assert!(link.client_inits.is_empty());
+    link.run_until(secs(REKEY_AFTER_SECS));
+    assert_eq!(link.client_inits, vec![secs(REKEY_AFTER_SECS)]);
+}
+
+/// SPEC §5: the responder never initiates, even when its data goes
+/// unanswered.
+#[test]
+fn negative_responder_never_starts_dead_peer_handshake() {
+    let mut link = Link::new();
+    link.run_until(secs(PASSIVE_KEEPALIVE_SECS + 1));
+    link.cut = true;
+    while link.now < secs(100) {
+        link.server_send(b"to-nobody");
+        let next = link.now + Duration::from_secs(1);
+        link.run_until(next);
+        let st = link.server.handshake_status(link.now, PeerId(0)).unwrap();
+        assert_eq!(st.pending_attempts, 0);
+    }
+    assert!(link.server_inits.is_empty());
+}
+
+/// SPEC §5: no passive keepalive when the side sent something within
+/// `PASSIVE_KEEPALIVE_SECS` of the data it received.
+#[test]
+fn negative_passive_keepalive_skipped_after_own_send() {
+    let mut link = Link::new();
+    link.run_until(secs(20));
+    link.client_send(b"request");
+    link.run_until(secs(25));
+    link.server_send(b"reply");
+    let sent_before = link.server_sent.len();
+    link.run_until(secs(40));
+    assert_eq!(link.server_sent.len(), sent_before, "no keepalive at 30 s");
+    // New data starts the timer again.
+    link.client_send(b"request-2");
+    link.run_until(secs(40 + PASSIVE_KEEPALIVE_SECS));
+    assert_eq!(
+        link.server_sent.last(),
+        Some(&secs(40 + PASSIVE_KEEPALIVE_SECS))
+    );
+    assert!(link.client_inits.is_empty());
+}
+
+/// SPEC §5: `timer_deadline` covers both new timers, so a caller that only
+/// ticks at the scheduled deadline wakes in time.
+#[test]
+fn timer_deadline_covers_dead_peer_and_passive_keepalive() {
+    let mut link = Link::new();
+    link.run_until(secs(20));
+    link.cut = true;
+    link.client_send(b"x");
+    // Client: the dead peer timer comes before the keepalive (45 s).
+    assert_eq!(
+        link.client.timer_deadline(link.now),
+        Some(secs(20 + DEAD_PEER_SECS))
+    );
+
+    link.cut = false;
+    let mut link = Link::new();
+    link.run_until(secs(20));
+    link.client_send(b"y");
+    assert_eq!(
+        link.server.timer_deadline(link.now),
+        Some(secs(20 + PASSIVE_KEEPALIVE_SECS))
+    );
 }

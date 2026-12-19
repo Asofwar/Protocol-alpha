@@ -1,4 +1,4 @@
-//! Protocol constants matching `SPEC.md` v0.1.3 (§8.1).
+//! Protocol constants matching `SPEC.md` v0.1.4 (§8.1).
 
 /// Protocol initialization label used in the handshake key schedule (`SPEC.md` §4.2, §8.1).
 pub const PROTOCOL_INFO: &[u8] = b"ProtocolAlpha v0.1";
@@ -81,6 +81,15 @@ pub const REKEY_ATTEMPT_TIME_SECS: u64 = 90;
 /// Default keepalive interval in seconds (`SPEC.md` §5, §8.1).
 pub const KEEPALIVE_SECS: u64 = 25;
 
+/// Seconds after the first data packet received without any packet sent
+/// since, after which a side sends a passive keepalive (`SPEC.md` §5, §8.1).
+pub const PASSIVE_KEEPALIVE_SECS: u64 = 10;
+
+/// Seconds after the first data packet sent without any valid packet
+/// received since, after which the initiator starts a new handshake
+/// (`SPEC.md` §5, §8.1).
+pub const DEAD_PEER_SECS: u64 = PASSIVE_KEEPALIVE_SECS + REKEY_TIMEOUT_SECS;
+
 /// Default maximum allowed clock skew for handshake timestamps in seconds (`SPEC.md` §4.4, §8.1).
 pub const HANDSHAKE_CLOCK_SKEW_SECS: u64 = 180;
 
@@ -152,6 +161,8 @@ mod tests {
         assert_eq!(REKEY_TIMEOUT_JITTER_MS, 333);
         assert_eq!(REKEY_ATTEMPT_TIME_SECS, 90);
         assert_eq!(KEEPALIVE_SECS, 25);
+        assert_eq!(PASSIVE_KEEPALIVE_SECS, 10);
+        assert_eq!(DEAD_PEER_SECS, 15);
         assert_eq!(HANDSHAKE_CLOCK_SKEW_SECS, 180);
     }
 
