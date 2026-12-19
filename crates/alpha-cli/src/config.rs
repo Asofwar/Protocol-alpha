@@ -177,8 +177,9 @@ pub struct PeerFileConfig {
     /// `host[:port]`, where `host` is a DNS name, an IPv4 address or a
     /// bracketed IPv6 address; the port defaults to 443.
     pub https_endpoint: Option<HttpsEndpoint>,
-    /// Secret WebSocket path overriding the one derived from the server's
-    /// public key (`SPEC.md` §12.3); must match the server's `https.path`.
+    /// Secret path of the WebSocket and the HTTP/2 tunnel stream overriding
+    /// the one derived from the server's public key (`SPEC.md` §12.3); must
+    /// match the server's `https.path`.
     pub https_path: Option<String>,
     /// PEM file of extra trusted root certificates for the HTTPS transport
     /// (client only): an own CA or a test certificate. They are added to the

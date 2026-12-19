@@ -79,7 +79,8 @@ enum Command {
         /// HTTPS transport server, for example vpn.example.com:443.
         #[arg(long, value_name = "HOST:PORT")]
         https: Option<String>,
-        /// Custom secret WebSocket path (defaults to the one derived from the server key).
+        /// Custom secret path of the WebSocket and the HTTP/2 stream (defaults
+        /// to the one derived from the server key).
         #[arg(long, value_name = "PATH")]
         path: Option<String>,
         /// Framing of the HTTPS handshake: auto, h2 or websocket (defaults to
