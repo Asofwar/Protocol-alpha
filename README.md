@@ -1,0 +1,142 @@
+# Protocol Alpha
+
+VPN-протокол на Rust с постквантовым обменом ключами и маскировкой трафика.
+
+- **Шифрование**: ChaCha20-Poly1305, ключи сеанса из гибридного обмена X25519 + ML-KEM-768. Перехваченный сегодня трафик не расшифровать и с квантовым компьютером в будущем.
+- **Маскировка**: рукопожатие и заголовки пакетов выглядят как случайные байты, длины выравниваются паддингом. Сервер молчит в ответ на любой пакет, который не прошёл проверку, поэтому его не найти сканированием.
+- **Транспорт**: UDP, интерфейс TUN (L3). Linux (клиент и сервер) и Windows (клиент через Wintun).
+
+Протокол описан в [SPEC.md](SPEC.md), план работ в [ROADMAP.md](ROADMAP.md). Версия 0.1, внешнего аудита ещё не было.
+
+## Установка
+
+Готовые бинарники для Linux x86_64 и Windows x86_64 будут прикладываться к [релизам](https://github.com/Asofwar/Protocol-alpha/releases) по тегу `v*`. Сборка из исходников:
+
+```bash
+git clone https://github.com/Asofwar/Protocol-alpha.git
+cd Protocol-alpha
+cargo build --release --bin alpha
+sudo install -m 0755 target/release/alpha /usr/local/bin/alpha
+```
+
+Нужен Rust, версию из `rust-toolchain.toml` rustup поставит сам. На Linux нужен `iproute2` (команда `ip`), запуск туннеля требует root или `CAP_NET_ADMIN`.
+
+## Ключи
+
+```bash
+sudo mkdir -p /etc/alpha
+sudo alpha genkey --output /etc/alpha/server.key     # закрытый ключ, права 0600
+sudo alpha pubkey < /etc/alpha/server.key            # открытый ключ, его отдают клиентам
+sudo alpha genpsk --output /etc/alpha/client1.psk    # общий ключ PSK для пары сервер-клиент
+```
+
+PSK необязателен, но рекомендуется: в версии 0.1 именно он защищает аутентификацию от квантового противника (SPEC.md, раздел 4.6). Один и тот же файл PSK кладётся на сервер и на клиента.
+
+## Конфигурация сервера
+
+`/etc/alpha/server.toml`:
+
+```toml
+[interface]
+private_key_file = "/etc/alpha/server.key"
+listen_port = 51820
+address = ["10.77.0.1/24"]
+mtu = 1380
+padding = "bucket"          # none | bucket | random
+
+[[peer]]
+public_key = "<открытый ключ клиента>"
+psk_file = "/etc/alpha/client1.psk"
+allowed_ips = ["10.77.0.2/32"]
+```
+
+Пересылка пакетов и NAT на сервере описаны в [docs/server-setup.md](docs/server-setup.md).
+
+## Конфигурация клиента
+
+`/etc/alpha/client.toml`:
+
+```toml
+[interface]
+private_key_file = "/etc/alpha/client.key"
+address = ["10.77.0.2/32"]
+mtu = 1380
+padding = "bucket"
+
+[[peer]]
+public_key = "<открытый ключ сервера>"
+psk_file = "/etc/alpha/client1.psk"
+allowed_ips = ["0.0.0.0/0", "::/0"]   # весь трафик через туннель
+endpoint = "203.0.113.10:51820"
+keepalive = 25
+```
+
+`allowed_ips = ["0.0.0.0/0"]` заворачивает в туннель весь трафик, маршрут до самого сервера при этом идёт мимо туннеля. Чтобы пускать в туннель только сеть VPN, укажите `["10.77.0.0/24"]`.
+
+## Запуск
+
+```bash
+sudo alpha check-config /etc/alpha/client.toml
+sudo alpha up /etc/alpha/client.toml            # интерфейс alpha0, Ctrl+C останавливает
+sudo alpha up /etc/alpha/client.toml -i alpha1  # другое имя интерфейса
+sudo alpha down                                  # остановить запущенный туннель
+```
+
+Журнал пишется в stderr, уровень задаётся `RUST_LOG` (по умолчанию `info`, подробнее `RUST_LOG=debug`). Ключи и содержимое пакетов в журнал не попадают.
+
+## systemd
+
+`/etc/systemd/system/alpha@.service`:
+
+```ini
+[Unit]
+Description=Protocol Alpha tunnel %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/alpha up /etc/alpha/%i.toml --interface alpha-%i
+Restart=on-failure
+RestartSec=5
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/run
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now alpha@server   # читает /etc/alpha/server.toml
+journalctl -u alpha@server -f
+```
+
+## Windows
+
+Клиент для Windows и установка `wintun.dll`: [docs/windows.md](docs/windows.md).
+
+## Производительность
+
+Около 1.5 Гбит/с на одном TCP-потоке на 4-ядерной машине, это 35–50% от `wireguard-go` на том же стенде. Методика и цифры: [docs/benchmarks.md](docs/benchmarks.md).
+
+## Разработка
+
+Правила для людей и агентов: [CLAUDE.md](CLAUDE.md). Перед каждым push:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Сквозные тесты в сетевых пространствах имён (нужен root): `scripts/netns-test.sh`, `scripts/obfs-probe-test.sh`.
+
+## Лицензия
+
+MIT или Apache-2.0 на выбор (поле `license` в `Cargo.toml`).

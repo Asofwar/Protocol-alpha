@@ -74,6 +74,20 @@ fn main() -> ExitCode {
     }
 }
 
+/// Sends `tracing` events of the running tunnel to stderr.
+///
+/// The level comes from `RUST_LOG` (for example `RUST_LOG=debug`) and
+/// defaults to `info`. Log lines never contain keys, PSKs or packet
+/// contents (`CLAUDE.md` §6.6).
+fn init_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(io::stderr)
+        .try_init();
+}
+
 fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
     match cmd {
         Command::Genkey { output } => {
@@ -108,6 +122,7 @@ fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Command::Up { file, interface } => {
+            init_logging();
             let cfg = load_and_check_config(&file)?;
             platform::up(cfg, &interface)?;
         }
@@ -116,4 +131,18 @@ fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_logging_can_run_twice() {
+        // `alpha up` may be reached after a subscriber exists (tests, embedding);
+        // a second init must not panic.
+        init_logging();
+        init_logging();
+        tracing::info!("logging initialised");
+    }
 }
