@@ -23,7 +23,7 @@
 | T-02 | Каркас `alpha-core` и пакеты данных | T-01 | `crates/alpha-core/*`, `fuzz/*` | done (PR #1) |
 | T-03 | Рукопожатие | T-02 | `crates/alpha-core/src/{kdf,handshake}.rs` | done (PR #5) |
 | T-04 | Обфускация | T-03 | `crates/alpha-core/src/{obfs,header,padding}.rs`, `fuzz/*` | done (PR #8) |
-| T-05 | Endpoint: сеансы, таймеры, разбор входящих пакетов | T-04 | `crates/alpha-core/src/endpoint/*` | done (PR #9) |
+| T-05 | Endpoint: сеансы, таймеры, разбор входящих пакетов | T-04 | `crates/alpha-core/src/endpoint/*` | done (PR #10) |
 | T-06 | CLI: ключи и конфигурация | T-02 | `crates/alpha-cli/*` | todo |
 | T-07 | Linux: UDP, TUN, клиент и сервер | T-05, T-06 | `crates/alpha-cli/*`, `scripts/*` | todo |
 | T-08 | Windows-клиент через wintun | T-07 | `crates/alpha-cli/src/platform/windows*` | todo |
