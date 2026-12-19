@@ -388,3 +388,91 @@ fn split_path_drives_dead_peer_and_passive_keepalive_timers() {
         Some(t2 + Duration::from_secs(PASSIVE_KEEPALIVE_SECS))
     );
 }
+
+#[test]
+fn negative_commit_rejects_packet_of_session_expired_since_lookup() {
+    let (mut client, mut server, mut rng, now) = establish();
+    let c_addr = udp(C_ADDR);
+    let wires = seal_batch(&mut client, &[b"late"], now, &mut rng, false);
+    let target = server.data_target(now, c_addr, &wires[0]).unwrap();
+    let mut plain = Vec::new();
+    let counter = target.cipher.open(&wires[0], &mut plain).unwrap();
+
+    // The session expires between lookup and commit: the per-packet expiry
+    // of the target peer must still drop it (`SPEC.md` §5).
+    let later = now + Duration::from_secs(alpha_core::constants::REJECT_AFTER_SECS);
+    assert!(!server.commit_data(later, &target, counter, c_addr, false));
+    assert!(server.data_target(later, c_addr, &wires[0]).is_none());
+}
+
+/// A server with many configured peers, of which only the last one talks.
+fn make_crowded_server(extra_peers: usize) -> (Endpoint, Endpoint, TestRng) {
+    let mut rng = TestRng::new(0x5EED_C0FF_EE00);
+    let client_static = StaticKeyPair::generate(&mut rng);
+    let server_static = StaticKeyPair::generate(&mut rng);
+    let client_pub = client_static.public_bytes();
+    let server_pub = server_static.public_bytes();
+    let mut peers: Vec<PeerConfig> = (0..extra_peers)
+        .map(|_| PeerConfig {
+            public_key: StaticKeyPair::generate(&mut rng).public_bytes(),
+            psk: None,
+            endpoint: None,
+            keepalive_secs: None,
+        })
+        .collect();
+    peers.push(PeerConfig {
+        public_key: client_pub,
+        psk: None,
+        endpoint: None,
+        keepalive_secs: None,
+    });
+    let server = Endpoint::new(
+        EndpointConfig::new(EndpointRole::Responder, server_static),
+        peers,
+    );
+    let client = Endpoint::new(
+        EndpointConfig::new(EndpointRole::Initiator, client_static),
+        vec![PeerConfig {
+            public_key: server_pub,
+            psk: None,
+            endpoint: Some(udp(S_ADDR)),
+            keepalive_secs: None,
+        }],
+    );
+    (client, server, rng)
+}
+
+#[test]
+fn data_path_works_for_one_peer_among_many_and_expires_it() {
+    let extra = 300;
+    let (mut client, mut server, mut rng) = make_crowded_server(extra);
+    let c_addr = udp(C_ADDR);
+    let s_addr = udp(S_ADDR);
+    let now = Duration::from_secs(1);
+    let peer = PeerId(extra);
+
+    let Err(actions) = client.prepare_send(now, unix_at(now), PeerId(0), &[b"hi"], &mut rng) else {
+        panic!("no session yet: slow path expected");
+    };
+    let (resp, _) = receive(&mut server, c_addr, &datagrams(actions)[0], now, &mut rng);
+    let (flushed, _) = receive(&mut client, s_addr, &datagrams(resp)[0], now, &mut rng);
+    let (_, delivered) = receive(&mut server, c_addr, &datagrams(flushed)[0], now, &mut rng);
+    assert_eq!(delivered, vec![(peer, b"hi".to_vec())]);
+
+    let wires = seal_batch(&mut client, &[b"more"], now, &mut rng, false);
+    let (_, delivered) = receive(&mut server, c_addr, &wires[0], now, &mut rng);
+    assert_eq!(delivered, vec![(peer, b"more".to_vec())]);
+    assert!(server
+        .prepare_send(now, unix_at(now), peer, &[b"down"], &mut rng)
+        .is_ok());
+
+    // After the session lifetime the same peer's send path drops the
+    // session and falls back to a handshake.
+    let later = now + Duration::from_secs(alpha_core::constants::REJECT_AFTER_SECS);
+    let wires = seal_batch(&mut client, &[b"stale"], now, &mut rng, false);
+    let (_, delivered) = receive(&mut server, c_addr, &wires[0], later, &mut rng);
+    assert!(delivered.is_empty());
+    assert!(server
+        .prepare_send(later, unix_at(later), peer, &[b"down"], &mut rng)
+        .is_err());
+}

@@ -4,16 +4,19 @@
 //! of the server peer, its current address and the state of the HTTPS
 //! connection once a second, and answers with [`SupervisorAction`]s. It does
 //! no I/O and reads no clock, so every transition is unit-tested without a
-//! TUN device or a network. The Linux data plane runs it and carries the
-//! actions out.
+//! TUN device or a network. [`Supervisor::drive`] applies one step to an
+//! [`Endpoint`]; the Linux and Windows clients call it once a second and
+//! carry out the rest (HTTPS on or off, sending the messages).
 
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use alpha_core::constants::{HTTPS_FALLBACK_INIT_ATTEMPTS, UDP_RETRY_SECS};
-use alpha_core::endpoint::{HandshakeStatus, PeerAddr};
-
+use alpha_core::endpoint::{Action, Endpoint, HandshakeStatus, PeerAddr, PeerId};
+use alpha_core::Tai64n;
+use rand_core::CryptoRngCore;
 use serde::Deserialize;
+use tracing::info;
 
 /// How long the tunnel must work over UDP again before the HTTPS connection
 /// is closed. Keeps the connection through the moment of the switch, when
@@ -70,6 +73,18 @@ pub enum SupervisorAction {
     /// Probe UDP: start a handshake via `PeerAddr::Udp(addr)` while data
     /// keeps flowing over HTTPS (`SPEC.md` §12.8).
     ProbeUdp(SocketAddr),
+}
+
+/// What the caller must still do after [`Supervisor::drive`].
+#[derive(Debug, Default)]
+pub struct Driven {
+    /// Turn the HTTPS client on (`true`) or off (`false`), in this order.
+    pub https_toggles: Vec<bool>,
+    /// Messages to send (handshakes the step started), like the actions of
+    /// any other `Endpoint` call.
+    pub actions: Vec<Action>,
+    /// The peer's address after the step.
+    pub peer_addr: Option<PeerAddr>,
 }
 
 /// Client transport state machine (`SPEC.md` §12.8).
@@ -143,6 +158,63 @@ impl Supervisor {
             }
         }
         out
+    }
+
+    /// Runs one [`step`](Self::step) for `peer` of `endpoint` and applies
+    /// its address moves and handshakes to the endpoint (`SPEC.md` §12.8).
+    /// `https_remote` is the server address of the live HTTPS connection.
+    /// Returns `None` for an unknown peer. Logs carry modes and addresses
+    /// only.
+    pub fn drive(
+        &mut self,
+        endpoint: &mut Endpoint,
+        peer: PeerId,
+        now: Duration,
+        unix_now: Tai64n,
+        https_remote: Option<SocketAddr>,
+        rng: &mut impl CryptoRngCore,
+    ) -> Option<Driven> {
+        let status = endpoint.handshake_status(now, peer)?;
+        let input = SupervisorInput {
+            now,
+            status,
+            peer_addr: endpoint.peer_addr(peer),
+            https_remote,
+        };
+        let mut out = Driven::default();
+        for action in self.step(&input) {
+            match action {
+                SupervisorAction::EnableHttps => {
+                    info!(mode = ?self.mode, "enabling HTTPS transport");
+                    out.https_toggles.push(true);
+                }
+                SupervisorAction::DisableHttps => {
+                    info!("tunnel works over UDP again, closing HTTPS transport");
+                    out.https_toggles.push(false);
+                }
+                SupervisorAction::UseHttps { remote, handshake } => {
+                    info!(%remote, handshake, "moving tunnel to HTTPS transport");
+                    let addr = PeerAddr::Https(remote);
+                    endpoint.set_peer_addr(peer, addr);
+                    if handshake {
+                        out.actions
+                            .extend(endpoint.start_handshake_via(now, unix_now, peer, addr, rng));
+                    }
+                }
+                SupervisorAction::ProbeUdp(udp) => {
+                    info!(%udp, "probing UDP transport");
+                    out.actions.extend(endpoint.start_handshake_via(
+                        now,
+                        unix_now,
+                        peer,
+                        PeerAddr::Udp(udp),
+                        rng,
+                    ));
+                }
+            }
+        }
+        out.peer_addr = endpoint.peer_addr(peer);
+        Some(out)
     }
 
     fn enable(&mut self, out: &mut Vec<SupervisorAction>) {
@@ -815,42 +887,24 @@ mod sim_tests {
             let server_out = self.server.tick(now, unix_at(now), &mut OsRng);
             self.deliver_from_server(server_out);
 
-            let input = SupervisorInput {
-                now,
-                status: self.client.handshake_status(now, PeerId(0)).unwrap(),
-                peer_addr: self.client.peer_addr(PeerId(0)),
-                https_remote: self.https_up.then(|| sa(S_TCP)),
-            };
-            let mut out = Vec::new();
-            for action in self.sup.step(&input) {
-                match action {
-                    // The connection comes up by the next step.
-                    SupervisorAction::EnableHttps => self.https_up = true,
-                    SupervisorAction::DisableHttps => self.https_up = false,
-                    SupervisorAction::UseHttps { remote, handshake } => {
-                        let addr = PeerAddr::Https(remote);
-                        self.client.set_peer_addr(PeerId(0), addr);
-                        if handshake {
-                            out.extend(self.client.start_handshake_via(
-                                now,
-                                unix_at(now),
-                                PeerId(0),
-                                addr,
-                                &mut OsRng,
-                            ));
-                        }
-                    }
-                    SupervisorAction::ProbeUdp(udp) => {
-                        out.extend(self.client.start_handshake_via(
-                            now,
-                            unix_at(now),
-                            PeerId(0),
-                            PeerAddr::Udp(udp),
-                            &mut OsRng,
-                        ));
-                    }
-                }
+            let https_remote = self.https_up.then(|| sa(S_TCP));
+            let driven = self
+                .sup
+                .drive(
+                    &mut self.client,
+                    PeerId(0),
+                    now,
+                    unix_at(now),
+                    https_remote,
+                    &mut OsRng,
+                )
+                .unwrap();
+            assert_eq!(driven.peer_addr, self.client.peer_addr(PeerId(0)));
+            // The connection comes up by the next step.
+            for on in driven.https_toggles {
+                self.https_up = on;
             }
+            let out = driven.actions;
             self.deliver(out);
         }
 
@@ -912,6 +966,61 @@ mod sim_tests {
 
     /// Runs until the client is on HTTPS, at most `limit` seconds, and
     /// returns the moment of the switch.
+    #[test]
+    fn negative_drive_unknown_peer_does_nothing() {
+        let mut net = Net::new(TransportMode::Https);
+        let now = Duration::from_secs(1);
+        let driven = net.sup.drive(
+            &mut net.client,
+            PeerId(7),
+            now,
+            unix_at(now),
+            Some(sa(S_TCP)),
+            &mut OsRng,
+        );
+        assert!(driven.is_none());
+        assert_eq!(net.client.peer_addr(PeerId(0)), None);
+    }
+
+    #[test]
+    fn drive_https_mode_enables_then_moves_peer_and_handshakes() {
+        let mut net = Net::new(TransportMode::Https);
+        let now = Duration::from_secs(1);
+        let first = net
+            .sup
+            .drive(
+                &mut net.client,
+                PeerId(0),
+                now,
+                unix_at(now),
+                None,
+                &mut OsRng,
+            )
+            .unwrap();
+        assert_eq!(first.https_toggles, vec![true]);
+        assert!(first.actions.is_empty());
+        assert_eq!(first.peer_addr, None);
+
+        let now = Duration::from_secs(2);
+        let second = net
+            .sup
+            .drive(
+                &mut net.client,
+                PeerId(0),
+                now,
+                unix_at(now),
+                Some(sa(S_TCP)),
+                &mut OsRng,
+            )
+            .unwrap();
+        assert!(second.https_toggles.is_empty());
+        assert_eq!(second.peer_addr, Some(PeerAddr::Https(sa(S_TCP))));
+        assert!(second.actions.iter().any(|a| matches!(
+            a,
+            Action::SendDatagram { addr: PeerAddr::Https(dst), .. } if *dst == sa(S_TCP)
+        )));
+    }
+
     fn run_until_https(net: &mut Net, limit: u64) -> Option<Duration> {
         for _ in 0..limit {
             net.second();

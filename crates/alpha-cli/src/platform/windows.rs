@@ -3,24 +3,37 @@
 //!
 //! Requires `wintun.dll` next to `alpha.exe` (or in `System32`) and Administrator
 //! privileges. See `docs/windows.md` for installation instructions.
+//!
+//! The client also speaks the HTTPS transport (`SPEC.md` §12) with the same
+//! automatic UDP ↔ HTTPS switch as on Linux (`ROADMAP.md` T-17): one tokio
+//! loop runs the packets, the timers and the transport supervisor.
 
 use std::net::{IpAddr, SocketAddr};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use alpha_cli::transport::select::TransportMode;
-use alpha_core::endpoint::{Action, Endpoint, EndpointConfig, EndpointRole, PeerAddr, PeerConfig};
+use alpha_cli::transport::https_client::{start_client, HttpsClient, HttpsClientSettings};
+use alpha_cli::transport::select::{Supervisor, TransportMode};
+use alpha_core::endpoint::{
+    Action, Endpoint, EndpointConfig, EndpointRole, PeerAddr, PeerConfig, PeerId,
+};
 use alpha_core::Tai64n;
 use ipnet::IpNet;
 use rand_core::OsRng;
 use tokio::net::UdpSocket;
-use tokio::time::{sleep_until, Instant};
+use tokio::sync::mpsc;
+use tokio::time::{interval, sleep_until, Instant, MissedTickBehavior};
 use tracing::{debug, info, warn};
 use tun_rs::DeviceBuilder;
 
 use crate::config::Config;
 use crate::keys::{parse_public_key_b64, read_private_key_file, read_psk_file};
+use crate::platform::{https_client_settings, HTTPS_INBOUND_DEPTH};
 use crate::routing::RoutingTable;
+
+/// How often the transport supervisor runs (`SPEC.md` §12.8), as on Linux.
+const SUPERVISOR_PERIOD: Duration = Duration::from_secs(1);
 
 /// Maximum UDP datagram receive buffer size.
 const MAX_UDP_BUF: usize = 2048;
@@ -66,18 +79,6 @@ pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>
     if config.https.is_some() {
         return Err("the HTTPS transport server ([https]) runs on Linux only".into());
     }
-    // SPEC §12.8: the HTTPS transport client is Linux-only for now.
-    if config
-        .peers
-        .iter()
-        .any(|p| p.effective_transport() != TransportMode::Udp)
-    {
-        return Err(
-            "the HTTPS transport client (transport = \"https\" or \"auto\", the default \
-             with https_endpoint) runs on Linux only; set transport = \"udp\""
-                .into(),
-        );
-    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -100,23 +101,39 @@ async fn run_async(config: Config, ifname: &str) -> Result<(), Box<dyn std::erro
     let mut peer_configs = Vec::with_capacity(config.peers.len());
     let mut allowed_lists = Vec::with_capacity(config.peers.len());
     let mut server_endpoints = Vec::new();
-    for peer in &config.peers {
+    // The peer reached over HTTPS too (config validation allows one).
+    let mut https_peer = None;
+    for (idx, peer) in config.peers.iter().enumerate() {
         let public_key = parse_public_key_b64(&peer.public_key)?;
         let psk = match &peer.psk_file {
             Some(path) => Some(read_psk_file(path)?),
             None => None,
         };
+        let mode = peer.effective_transport();
         if let Some(ep) = peer.endpoint {
-            server_endpoints.push(ep.ip());
+            if mode != TransportMode::Https {
+                server_endpoints.push(ep.ip());
+            }
+        }
+        if let Some(settings) = https_client_settings(peer, &public_key)? {
+            server_endpoints.extend(settings.addrs.iter().map(SocketAddr::ip));
+            https_peer = Some((PeerId(idx), mode, peer.endpoint, settings));
         }
         allowed_lists.push(peer.allowed_ips.clone());
         peer_configs.push(PeerConfig {
             public_key,
             psk,
-            endpoint: peer.endpoint.map(PeerAddr::Udp),
+            // SPEC §12.8: `https` never uses UDP; its address is set by the
+            // supervisor once the HTTPS connection is up.
+            endpoint: match mode {
+                TransportMode::Https => None,
+                TransportMode::Udp | TransportMode::Auto => peer.endpoint.map(PeerAddr::Udp),
+            },
             keepalive_secs: peer.keepalive,
         });
     }
+    server_endpoints.sort_unstable();
+    server_endpoints.dedup();
 
     let mut ep_cfg = EndpointConfig::new(role, local_static);
     ep_cfg.tun_mtu = mtu;
@@ -131,6 +148,15 @@ async fn run_async(config: Config, ifname: &str) -> Result<(), Box<dyn std::erro
     };
     let udp = UdpSocket::bind(bind_addr).await?;
     info!(ifname, bind = %udp.local_addr()?, "UDP socket bound");
+
+    let mut https = match https_peer {
+        Some((peer, mode, udp_endpoint, settings)) => {
+            let https = ClientHttps::start(peer, mode, udp_endpoint, settings)?;
+            info!(?mode, "HTTPS transport client ready");
+            Some(https)
+        }
+        None => None,
+    };
 
     let dev = DeviceBuilder::new().name(ifname).mtu(mtu).build_async()?;
 
@@ -177,9 +203,12 @@ async fn run_async(config: Config, ifname: &str) -> Result<(), Box<dyn std::erro
     let mut next_tick_at = Instant::now() + Duration::from_secs(1);
     let mut udp_buf = vec![0u8; MAX_UDP_BUF];
     let mut tun_buf = vec![0u8; usize::from(mtu) + 64];
+    let mut supervisor_tick = interval(SUPERVISOR_PERIOD);
+    supervisor_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     info!(ifname, mtu, "Windows wintun interface is up");
 
+    let client = https.as_ref().map(|h| Arc::clone(&h.client));
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -200,7 +229,7 @@ async fn run_async(config: Config, ifname: &str) -> Result<(), Box<dyn std::erro
                     continue;
                 };
                 let actions = endpoint.handle_datagram(now, unix_now, PeerAddr::Udp(src), &udp_buf[..len], &mut OsRng);
-                dispatch_actions(actions, &udp, &dev, &routing, start, &mut next_tick_at).await;
+                dispatch_actions(actions, &udp, client.as_deref(), &dev, &routing, start, &mut next_tick_at).await;
             }
             res = dev.recv(&mut tun_buf) => {
                 let len = match res {
@@ -218,8 +247,27 @@ async fn run_async(config: Config, ifname: &str) -> Result<(), Box<dyn std::erro
                         continue;
                     };
                     let actions = endpoint.send_ip_packet(now, unix_now, peer_id, pkt, &mut OsRng);
-                    dispatch_actions(actions, &udp, &dev, &routing, start, &mut next_tick_at).await;
+                    dispatch_actions(actions, &udp, client.as_deref(), &dev, &routing, start, &mut next_tick_at).await;
                 }
+            }
+            Some((src, bytes)) = recv_https(&mut https) => {
+                let now = start.elapsed();
+                let Ok(unix_now) = current_tai64n() else {
+                    warn!("system clock unavailable");
+                    continue;
+                };
+                // SPEC §12.4: each message is parsed like a UDP datagram.
+                let actions = endpoint.handle_datagram(now, unix_now, PeerAddr::Https(src), &bytes, &mut OsRng);
+                dispatch_actions(actions, &udp, client.as_deref(), &dev, &routing, start, &mut next_tick_at).await;
+            }
+            _ = supervisor_tick.tick(), if https.is_some() => {
+                let Some(https) = https.as_mut() else { continue };
+                let Ok(unix_now) = current_tai64n() else {
+                    warn!("system clock unavailable");
+                    continue;
+                };
+                let actions = https.step(&mut endpoint, start.elapsed(), unix_now);
+                dispatch_actions(actions, &udp, client.as_deref(), &dev, &routing, start, &mut next_tick_at).await;
             }
             _ = sleep_until(next_tick_at) => {
                 let now = start.elapsed();
@@ -230,12 +278,88 @@ async fn run_async(config: Config, ifname: &str) -> Result<(), Box<dyn std::erro
                 };
                 let actions = endpoint.tick(now, unix_now, &mut OsRng);
                 next_tick_at = Instant::now() + Duration::from_secs(1);
-                dispatch_actions(actions, &udp, &dev, &routing, start, &mut next_tick_at).await;
+                dispatch_actions(actions, &udp, client.as_deref(), &dev, &routing, start, &mut next_tick_at).await;
             }
         }
     }
 
     Ok(())
+}
+
+/// The HTTPS transport client of a Windows tunnel (`SPEC.md` §12): the
+/// connection, the messages it received and the transport supervisor.
+struct ClientHttps {
+    client: Arc<HttpsClient>,
+    inbound: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+    peer: PeerId,
+    sup: Supervisor,
+    was_on_https: Option<bool>,
+}
+
+impl ClientHttps {
+    /// Starts the client on the current tokio runtime, initially disabled;
+    /// the supervisor turns it on.
+    fn start(
+        peer: PeerId,
+        mode: TransportMode,
+        udp_endpoint: Option<SocketAddr>,
+        settings: HttpsClientSettings,
+    ) -> std::io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(HTTPS_INBOUND_DEPTH);
+        let client = start_client(settings, tx);
+        // `start_client` hands messages to a std channel so that the Linux
+        // packet threads can block on it; this thread moves them into the
+        // tokio loop. It ends when the client or the loop goes away.
+        let (fwd, inbound) = mpsc::channel(HTTPS_INBOUND_DEPTH);
+        std::thread::Builder::new()
+            .name("alpha-https-in".into())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    if fwd.blocking_send(msg).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            client,
+            inbound,
+            peer,
+            sup: Supervisor::new(mode, udp_endpoint),
+            was_on_https: None,
+        })
+    }
+
+    /// One supervisor step (`SPEC.md` §12.8): turns the HTTPS client on or
+    /// off and returns the messages to send.
+    fn step(&mut self, endpoint: &mut Endpoint, now: Duration, unix_now: Tai64n) -> Vec<Action> {
+        let https_remote = self.client.remote_addr();
+        let Some(driven) =
+            self.sup
+                .drive(endpoint, self.peer, now, unix_now, https_remote, &mut OsRng)
+        else {
+            return Vec::new();
+        };
+        for on in driven.https_toggles {
+            self.client.set_enabled(on);
+        }
+        // A successful UDP probe moves the peer inside the endpoint.
+        let on_https = driven.peer_addr.map(|a| !a.is_udp());
+        if on_https.is_some() && on_https != self.was_on_https {
+            if let Some(addr) = driven.peer_addr {
+                info!(%addr, "tunnel transport");
+            }
+            self.was_on_https = on_https;
+        }
+        driven.actions
+    }
+}
+
+/// Next message received over HTTPS; never resolves without a client.
+async fn recv_https(https: &mut Option<ClientHttps>) -> Option<(SocketAddr, Vec<u8>)> {
+    match https {
+        Some(h) => h.inbound.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 fn install_client_routes_windows(
@@ -297,31 +421,12 @@ fn install_client_routes_windows(
     }
 
     if has_default_v6 {
-        let gw = detect_default_gateway_v6()
+        let (gw, if_index) = detect_default_gateway_v6()
             .ok_or("full tunnel ::/0 requested, but no IPv6 default gateway found")?;
         for ip in server_endpoints {
             if let IpAddr::V6(v6) = ip {
-                let host = format!("{v6}/128");
-                installed.add_route(
-                    "netsh",
-                    vec![
-                        "interface".to_owned(),
-                        "ipv6".to_owned(),
-                        "add".to_owned(),
-                        "route".to_owned(),
-                        host.clone(),
-                        ifname.to_owned(),
-                        gw.clone(),
-                    ],
-                    vec![
-                        "interface".to_owned(),
-                        "ipv6".to_owned(),
-                        "delete".to_owned(),
-                        "route".to_owned(),
-                        host,
-                        ifname.to_owned(),
-                    ],
-                )?;
+                let (add, del) = server_bypass_route_v6(*v6, &gw, if_index);
+                installed.add_route("netsh", add, del)?;
             }
         }
         // Split /1 routes avoid overwriting the host's IPv6 default route.
@@ -384,6 +489,7 @@ fn install_client_routes_windows(
 async fn dispatch_actions(
     actions: Vec<Action>,
     udp: &UdpSocket,
+    https: Option<&HttpsClient>,
     dev: &tun_rs::AsyncDevice,
     routing: &RoutingTable,
     start: Instant,
@@ -391,15 +497,24 @@ async fn dispatch_actions(
 ) {
     for action in actions {
         match action {
-            Action::SendDatagram { addr, bytes } => {
-                // Only UDP exists here so far; a datagram for an HTTPS
-                // address is dropped like a lost UDP packet (`SPEC.md` §12.5).
-                let PeerAddr::Udp(dst) = addr else {
-                    debug!(%addr, "no HTTPS transport, dropping datagram");
-                    continue;
-                };
+            Action::SendDatagram {
+                addr: PeerAddr::Udp(dst),
+                bytes,
+            } => {
                 if let Err(err) = udp.send_to(&bytes, dst).await {
                     warn!(addr = %dst, %err, "failed to send UDP datagram");
+                }
+            }
+            Action::SendDatagram {
+                addr: PeerAddr::Https(dst),
+                bytes,
+            } => {
+                // One connection: `dst` is its server address, which the
+                // supervisor keeps the peer on (`SPEC.md` §12.5). A message
+                // that cannot be queued is dropped like a lost datagram.
+                let sent = https.is_some_and(|c| c.remote_addr() == Some(dst) && c.send(&bytes));
+                if !sent {
+                    debug!(addr = %dst, "HTTPS connection gone or queue full, dropping message");
                 }
             }
             Action::DeliverIpPacket { peer_id, bytes } => {
@@ -459,18 +574,112 @@ fn detect_default_gateway_v4() -> Option<String> {
     None
 }
 
-fn detect_default_gateway_v6() -> Option<String> {
+/// Finds the IPv6 default route of the host: its gateway and the index of
+/// the physical interface it goes through.
+fn detect_default_gateway_v6() -> Option<(String, u32)> {
     let out = Command::new("netsh")
         .args(["interface", "ipv6", "show", "route"])
         .output()
         .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
+    parse_default_gateway_v6(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Parses `netsh interface ipv6 show route`:
+/// `Publish Type Met Prefix Idx Gateway/Interface Name`. A default route
+/// whose last column is an interface name (on-link) has no gateway and is
+/// skipped.
+fn parse_default_gateway_v6(text: &str) -> Option<(String, u32)> {
+    text.lines().find_map(|line| {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        // Format: Publish Type Met Prefix Idx Gateway/Interface Name
-        if cols.len() >= 6 && cols[3] == "::/0" && cols[5].contains(':') {
-            return Some(cols[5].to_owned());
+        match cols.as_slice() {
+            [_, _, _, "::/0", idx, gw, ..] if gw.parse::<std::net::Ipv6Addr>().is_ok() => {
+                Some(((*gw).to_owned(), idx.parse().ok()?))
+            }
+            _ => None,
         }
+    })
+}
+
+/// `netsh` arguments that add and delete the host route to a server's IPv6
+/// address through the physical interface `if_index` and its gateway, so
+/// that tunnel packets bypass the tunnel. The interface must be named: the
+/// gateway is usually link-local (`fe80::1`), valid only on that interface.
+fn server_bypass_route_v6(
+    server: std::net::Ipv6Addr,
+    gw: &str,
+    if_index: u32,
+) -> (Vec<String>, Vec<String>) {
+    let prefix = format!("prefix={server}/128");
+    let interface = format!("interface={if_index}");
+    let add = vec![
+        "interface".to_owned(),
+        "ipv6".to_owned(),
+        "add".to_owned(),
+        "route".to_owned(),
+        prefix.clone(),
+        interface.clone(),
+        format!("nexthop={gw}"),
+    ];
+    let del = vec![
+        "interface".to_owned(),
+        "ipv6".to_owned(),
+        "delete".to_owned(),
+        "route".to_owned(),
+        prefix,
+        interface,
+        format!("nexthop={gw}"),
+    ];
+    (add, del)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROUTES: &str = "\r
+Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name\r
+-------  --------  ---  ------------------------  ---  ------------------------\r
+No       System    256  ::/0                       21  alpha0\r
+No       Manual    256  ::/0                       12  fe80::1\r
+No       System    256  ::1/128                     1  Loopback Pseudo-Interface 1\r
+";
+
+    #[test]
+    fn default_gateway_v6_takes_gateway_and_interface_index() {
+        assert_eq!(
+            parse_default_gateway_v6(ROUTES),
+            Some(("fe80::1".to_owned(), 12))
+        );
     }
-    None
+
+    #[test]
+    fn negative_default_gateway_v6_skips_on_link_and_garbage() {
+        assert_eq!(parse_default_gateway_v6(""), None);
+        assert_eq!(
+            parse_default_gateway_v6("No System 256 ::/0 21 alpha0\n"),
+            None
+        );
+        assert_eq!(
+            parse_default_gateway_v6("No Manual 256 ::/0 x fe80::1\n"),
+            None
+        );
+        assert_eq!(
+            parse_default_gateway_v6("No Manual 256 ::1/128 1 fe80::1\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn bypass_route_v6_goes_through_physical_interface() {
+        let (add, del) = server_bypass_route_v6("2001:db8::10".parse().unwrap(), "fe80::1", 12);
+        assert_eq!(
+            add.join(" "),
+            "interface ipv6 add route prefix=2001:db8::10/128 interface=12 nexthop=fe80::1"
+        );
+        assert_eq!(
+            del.join(" "),
+            "interface ipv6 delete route prefix=2001:db8::10/128 interface=12 nexthop=fe80::1"
+        );
+        assert!(!add.iter().any(|a| a.contains("alpha0")));
+    }
 }
