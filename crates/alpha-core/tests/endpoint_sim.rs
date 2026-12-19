@@ -713,3 +713,79 @@ fn negative_unanswered_udp_probe_gives_up_and_keeps_https() {
     assert_eq!(client.peer_addr(PeerId(0)), Some(s_https));
     assert!(client.handshake_status(t3, PeerId(99)).is_none());
 }
+
+fn sent_bytes(actions: &[Action]) -> Vec<Vec<u8>> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::SendDatagram { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The HTTPS server keeps a connection open only while the core accepts
+/// messages from it (`SPEC.md` §12.6), and the data plane reads "accepted"
+/// as "`handle_datagram` returned any action". This pins that contract:
+/// every accepted message yields at least one action, and every rejected
+/// one (junk, replayed Init, replayed data, keepalive replay) yields none.
+#[test]
+fn handle_datagram_yields_actions_iff_message_accepted() {
+    let c_https = PeerAddr::Https("192.0.2.10:40000".parse().unwrap());
+    let s_https = PeerAddr::Https("203.0.113.1:443".parse().unwrap());
+    let (mut client, mut server, mut rng) = make_pair(c_https, s_https, None);
+    let t0 = Duration::from_secs(0);
+    let ts = unix_at(t0);
+
+    // Junk of every interesting length: no actions.
+    for len in [0usize, 1, 29, 30, 128, 1186, 1296, 1400] {
+        let mut garbage = vec![0u8; len];
+        rng.fill_bytes(&mut garbage);
+        assert!(server
+            .handle_datagram(t0, ts, c_https, &garbage, &mut rng)
+            .is_empty());
+    }
+
+    // A valid Init: accepted. Its replay: rejected.
+    let init = sent_bytes(&client.send_ip_packet(t0, ts, PeerId(0), b"hello", &mut rng));
+    assert_eq!(init.len(), 1);
+    let resp = server.handle_datagram(t0, ts, c_https, &init[0], &mut rng);
+    assert!(!resp.is_empty());
+    assert!(server
+        .handle_datagram(t0, ts, c_https, &init[0], &mut rng)
+        .is_empty());
+
+    // Data on the new session (confirms it): accepted. Its replay: rejected.
+    let resp = sent_bytes(&resp);
+    let flush = client.handle_datagram(t0, ts, s_https, &resp[0], &mut rng);
+    let data = sent_bytes(&flush);
+    assert_eq!(data.len(), 1);
+    assert!(!server
+        .handle_datagram(t0, ts, c_https, &data[0], &mut rng)
+        .is_empty());
+    assert!(server
+        .handle_datagram(t0, ts, c_https, &data[0], &mut rng)
+        .is_empty());
+
+    // A keepalive (empty payload) delivers nothing but is still accepted.
+    let t1 = Duration::from_secs(1);
+    let keepalive = sent_bytes(&client.send_ip_packet(t1, unix_at(t1), PeerId(0), b"", &mut rng));
+    assert_eq!(keepalive.len(), 1);
+    let accepted = server.handle_datagram(t1, unix_at(t1), c_https, &keepalive[0], &mut rng);
+    assert!(!accepted.is_empty());
+    assert!(!accepted
+        .iter()
+        .any(|a| matches!(a, Action::DeliverIpPacket { .. })));
+    assert!(server
+        .handle_datagram(t1, unix_at(t1), c_https, &keepalive[0], &mut rng)
+        .is_empty());
+
+    // A data packet with one flipped bit fails AEAD: rejected.
+    let t2 = Duration::from_secs(2);
+    let mut forged = sent_bytes(&client.send_ip_packet(t2, unix_at(t2), PeerId(0), b"x", &mut rng));
+    let last = forged[0].len() - 1;
+    forged[0][last] ^= 1;
+    assert!(server
+        .handle_datagram(t2, unix_at(t2), c_https, &forged[0], &mut rng)
+        .is_empty());
+}

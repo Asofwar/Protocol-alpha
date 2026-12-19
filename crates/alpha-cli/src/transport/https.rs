@@ -204,10 +204,11 @@ pub struct HttpsServerSettings {
 /// Timers of one server, split out so tests can shorten them.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Timeouts {
-    /// Close a WebSocket if the server sent nothing this long after Upgrade.
+    /// Close a WebSocket if no valid message arrived this long after Upgrade
+    /// (`WS_HANDSHAKE_TIMEOUT`).
     pub(crate) ws_handshake: Duration,
-    /// Close a WebSocket if the server sent nothing this long after its last
-    /// message.
+    /// Close a WebSocket if no valid message arrived this long after the last
+    /// one (`REJECT_AFTER_SECS`).
     pub(crate) reject_after: Duration,
     /// Limit on TLS handshake plus the plain HTTP phase.
     pub(crate) http_phase: Duration,
@@ -228,7 +229,12 @@ struct ConnEntry {
     /// Distinguishes a connection from a newer one with the same address.
     id: u64,
     tx: mpsc::Sender<Bytes>,
+    /// Time of the last valid inbound message, see [`HttpsHub::touch`].
+    last_valid: Arc<AtomicU64>,
 }
+
+/// Value of a connection's `last_valid` before any valid message arrived.
+const NEVER_VALID: u64 = 0;
 
 /// Registry of live WebSocket connections keyed by the client's remote TCP
 /// address (`SPEC.md` §12.5).
@@ -236,6 +242,8 @@ pub struct HttpsHub {
     conns: Mutex<HashMap<SocketAddr, ConnEntry>>,
     next_id: AtomicU64,
     local_addr: SocketAddr,
+    /// Origin of the `last_valid` timestamps of all connections.
+    epoch: std::time::Instant,
 }
 
 impl HttpsHub {
@@ -244,6 +252,39 @@ impl HttpsHub {
             conns: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
             local_addr,
+            epoch: std::time::Instant::now(),
+        }
+    }
+
+    /// Records that the protocol core accepted a message that arrived over
+    /// the connection from `remote`: a valid Init, or a packet that passed
+    /// AEAD and the replay check. This keeps the connection open for
+    /// another `REJECT_AFTER_SECS` (`SPEC.md` §12.6).
+    ///
+    /// Must be called only after the message passed verification
+    /// (`CLAUDE.md` §6.9), so unauthenticated junk cannot keep a connection
+    /// alive. Never blocks for long: one short map lookup and one atomic
+    /// store, so the data plane calls it at most once per connection and
+    /// receive batch. Unknown addresses are ignored.
+    pub fn touch(&self, remote: SocketAddr) {
+        // Stored as milliseconds since `epoch`, plus one so that zero stays
+        // "never". A millisecond is far finer than the 180 s timer needs.
+        let stamp = u64::try_from(self.epoch.elapsed().as_millis())
+            .unwrap_or(u64::MAX - 1)
+            .saturating_add(1);
+        if let Some(entry) = self.lock().get(&remote) {
+            entry.last_valid.fetch_max(stamp, Ordering::Relaxed);
+        }
+    }
+
+    /// Instant of the last valid message recorded in `last_valid`, or `None`
+    /// if there was none.
+    fn last_valid_at(&self, last_valid: &AtomicU64) -> Option<Instant> {
+        match last_valid.load(Ordering::Relaxed) {
+            NEVER_VALID => None,
+            stamp => Some(Instant::from_std(
+                self.epoch + Duration::from_millis(stamp - 1),
+            )),
         }
     }
 
@@ -272,14 +313,22 @@ impl HttpsHub {
         self.lock().len()
     }
 
-    /// Registers a connection and returns its id and receive side. A previous
-    /// connection with the same address is replaced (cannot happen for TCP,
-    /// but the newer one wins to be safe).
-    fn register(&self, remote: SocketAddr) -> (u64, mpsc::Receiver<Bytes>) {
+    /// Registers a connection and returns its id, receive side and
+    /// `last_valid` cell. A previous connection with the same address is
+    /// replaced (cannot happen for TCP, but the newer one wins to be safe).
+    fn register(&self, remote: SocketAddr) -> (u64, mpsc::Receiver<Bytes>, Arc<AtomicU64>) {
         let (tx, rx) = mpsc::channel(WS_SEND_QUEUE);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.lock().insert(remote, ConnEntry { id, tx });
-        (id, rx)
+        let last_valid = Arc::new(AtomicU64::new(NEVER_VALID));
+        self.lock().insert(
+            remote,
+            ConnEntry {
+                id,
+                tx,
+                last_valid: Arc::clone(&last_valid),
+            },
+        );
+        (id, rx, last_valid)
     }
 
     /// Removes the connection `id` from `remote`, unless a newer one took
@@ -540,22 +589,32 @@ async fn run_websocket(
         .max_frame_size(Some(MAX_WS_MESSAGE));
     let mut ws =
         WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
-    let (id, mut outbound) = shared.hub.register(remote);
+    let (id, mut outbound, last_valid) = shared.hub.register(remote);
 
-    // Idle rules (SPEC §12.6). The server only emits messages for a
-    // connection whose Init passed all checks, and afterwards only for valid
-    // traffic (replies, keepalives), so "the server sent something" is the
-    // observable proxy for "a valid Init / valid traffic arrived". Hence:
-    // nothing sent within WS_HANDSHAKE_TIMEOUT after Upgrade, or nothing sent
-    // for REJECT_AFTER_SECS afterwards, closes the TCP connection without a
-    // close frame (dropping the stream).
-    let mut deadline = Instant::now() + shared.timeouts.ws_handshake;
+    // Idle rules (SPEC §12.6): only valid inbound messages count, as
+    // reported by the data plane through `HttpsHub::touch` after the core
+    // accepted them. No valid message within WS_HANDSHAKE_TIMEOUT after
+    // Upgrade, or none for REJECT_AFTER_SECS after the last one, closes the
+    // TCP connection without a close frame (dropping the stream). What the
+    // server sends does not count: a peer that is gone must not be kept
+    // alive by our own keepalives; a live client sends keepalives
+    // (SPEC §8.1) and rekeys on its own.
+    //
+    // The timer only wakes at the current deadline and then re-reads
+    // `last_valid`, so touches cost this task nothing.
+    let upgraded_at = Instant::now();
+    let deadline_for = |valid: Option<Instant>| match valid {
+        Some(at) => at + shared.timeouts.reject_after,
+        None => upgraded_at + shared.timeouts.ws_handshake,
+    };
+    let mut deadline = deadline_for(None);
     loop {
         tokio::select! {
             msg = outbound.recv() => {
                 let Some(msg) = msg else { break };
-                deadline = Instant::now() + shared.timeouts.reject_after;
-                match tokio::time::timeout_at(deadline, ws.send(Message::Binary(msg))).await {
+                // A send stalled this long means the client is gone.
+                let stall = shared.timeouts.reject_after;
+                match tokio::time::timeout(stall, ws.send(Message::Binary(msg))).await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
                         tracing::debug!(error = %e, "websocket send failed");
@@ -584,8 +643,11 @@ async fn run_websocket(
                 None => break,
             },
             _ = tokio::time::sleep_until(deadline) => {
-                tracing::debug!("websocket idle timeout, closing");
-                break;
+                deadline = deadline_for(shared.hub.last_valid_at(&last_valid));
+                if deadline <= Instant::now() {
+                    tracing::debug!("websocket idle timeout, closing");
+                    break;
+                }
             }
         }
     }
@@ -884,7 +946,7 @@ mod tests {
         let remote: SocketAddr = "127.0.0.1:2".parse().unwrap();
         assert!(!hub.send(remote, b"x"));
 
-        let (id, mut rx) = hub.register(remote);
+        let (id, mut rx, _) = hub.register(remote);
         for _ in 0..WS_SEND_QUEUE {
             assert!(hub.send(remote, b"m"));
         }
@@ -894,7 +956,7 @@ mod tests {
 
         // A newer connection on the same address replaces the older one, and
         // the older one's cleanup does not remove it.
-        let (id2, _rx2) = hub.register(remote);
+        let (id2, _rx2, _) = hub.register(remote);
         hub.unregister(remote, id);
         assert!(hub.send(remote, b"new"));
         hub.unregister(remote, id2);
@@ -1086,17 +1148,67 @@ mod tests {
         assert!(gone.is_ok());
     }
 
-    #[tokio::test]
-    async fn websocket_closed_when_server_stays_silent() {
-        let timeouts = Timeouts {
+    fn short_timeouts() -> Timeouts {
+        Timeouts {
             ws_handshake: Duration::from_millis(300),
             reject_after: Duration::from_millis(600),
             http_phase: Duration::from_secs(30),
-        };
-        let server = start(None, timeouts).await;
+        }
+    }
+
+    /// Sends `rounds` binary messages 150 ms apart; each one is touched on
+    /// the hub (as the data plane does for accepted messages) if `touch`.
+    async fn send_rounds(
+        server: &Server,
+        ws: &mut WebSocketStream<TlsStream<TcpStream>>,
+        local: SocketAddr,
+        rounds: usize,
+        touch: bool,
+    ) {
+        for _ in 0..rounds {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            ws.send(Message::Binary(Bytes::from_static(b"msg")))
+                .await
+                .unwrap();
+            let (remote, _) = recv_inbound(server).await;
+            assert_eq!(remote, local);
+            if touch {
+                server.hub.touch(remote);
+            }
+        }
+    }
+
+    #[test]
+    fn hub_touch_records_only_known_connections() {
+        let hub = HttpsHub::new("127.0.0.1:1".parse().unwrap());
+        let remote: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let other: SocketAddr = "127.0.0.1:3".parse().unwrap();
+        // Unknown address: ignored, nothing to panic about.
+        hub.touch(remote);
+
+        let (_, _rx, cell) = hub.register(remote);
+        assert_eq!(hub.last_valid_at(&cell), None);
+        hub.touch(other);
+        assert_eq!(hub.last_valid_at(&cell), None);
+        let before = Instant::now();
+        hub.touch(remote);
+        let at = hub.last_valid_at(&cell).expect("touched");
+        // Millisecond resolution: within a few ms of the call.
+        assert!(at <= Instant::now() && at + Duration::from_millis(5) >= before);
+
+        // A newer connection on the same address gets the touches.
+        let (_, _rx2, cell2) = hub.register(remote);
+        hub.touch(remote);
+        assert!(hub.last_valid_at(&cell2).is_some());
+    }
+
+    #[tokio::test]
+    async fn websocket_closed_without_valid_messages() {
+        let server = start(None, short_timeouts()).await;
         let path = server.ws_path.clone();
 
-        // No hub.send at all: closed after ws_handshake, without close frame.
+        // Junk only, never accepted by the core: closed after ws_handshake,
+        // without a close frame.
         let (mut ws, _) = ws_connect(&server, &path).await.unwrap();
         ws.send(Message::Binary(Bytes::from_static(b"junk")))
             .await
@@ -1105,20 +1217,59 @@ mod tests {
         assert!(!wait_closed(&mut ws).await, "close frame was sent");
         assert!(started.elapsed() < Duration::from_secs(3));
 
-        // With replies the connection outlives ws_handshake, then is closed
-        // reject_after past the last reply.
+        // What the server sends does not count either (SPEC §12.6: only
+        // valid inbound messages do).
         let (mut ws, local) = ws_connect(&server, &path).await.unwrap();
-        for _ in 0..4 {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            assert!(server.hub.send(local, b"keepalive"));
-            let got = tokio::time::timeout(Duration::from_secs(5), ws.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            assert_eq!(got, Message::Binary(Bytes::from_static(b"keepalive")));
-        }
+        let started = std::time::Instant::now();
+        let outlived = tokio::time::timeout(Duration::from_secs(5), async {
+            while server.hub.send(local, b"keepalive") {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        assert!(outlived.is_ok(), "server sends kept the connection open");
+        assert!(started.elapsed() < Duration::from_secs(2));
         assert!(!wait_closed(&mut ws).await, "close frame was sent");
+    }
+
+    #[tokio::test]
+    async fn websocket_kept_open_by_valid_inbound_messages() {
+        let timeouts = short_timeouts();
+        let server = start(None, timeouts).await;
+        let path = server.ws_path.clone();
+        let (mut ws, local) = ws_connect(&server, &path).await.unwrap();
+
+        // 12 x 150 ms = 1.8 s: three times reject_after, while the server
+        // sends nothing at all.
+        let started = std::time::Instant::now();
+        send_rounds(&server, &mut ws, local, 12, true).await;
+        assert!(started.elapsed() > timeouts.reject_after * 2);
+        assert_eq!(server.hub.connection_count(), 1);
+
+        // Once the messages stop being valid, the connection is closed
+        // reject_after past the last valid one, without a close frame.
+        let last_valid = std::time::Instant::now();
+        let gone = tokio::time::timeout(Duration::from_secs(5), async {
+            while server.hub.connection_count() > 0 {
+                // Errors are expected once the server dropped the socket.
+                let _ = ws.send(Message::Binary(Bytes::from_static(b"junk"))).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(gone.is_ok(), "junk kept the connection open");
+        let lived = last_valid.elapsed();
+        assert!(
+            lived >= timeouts.reject_after,
+            "closed too early: {lived:?}"
+        );
+        assert!(
+            lived < timeouts.reject_after * 3,
+            "closed too late: {lived:?}"
+        );
+        // The junk did reach the inbound channel: it was dropped by the
+        // (absent) core, not by the transport.
+        assert!(server.inbound.try_recv().is_ok());
     }
 
     #[test]

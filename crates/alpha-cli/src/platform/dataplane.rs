@@ -364,6 +364,18 @@ impl Shared {
         }
     }
 
+    /// Tells the HTTPS server which connections carried messages that the
+    /// core accepted in the last batch, so they stay open (`SPEC.md` §12.6).
+    /// Empties `valid`. One hub lookup per connection and batch.
+    fn touch_https(&self, valid: &mut Vec<SocketAddr>) {
+        if let Some(HttpsSide::Server(hub)) = &self.https {
+            for remote in valid.iter() {
+                hub.touch(*remote);
+            }
+        }
+        valid.clear();
+    }
+
     /// Sends messages in order. Runs of equal-size UDP datagrams to one
     /// address go out with one UDP GSO `sendmsg`; HTTPS messages go one by
     /// one to their connection's queue.
@@ -781,6 +793,16 @@ fn open_on_pool(
     fifo.send(result).is_ok()
 }
 
+/// Remembers that a message from `src` was accepted by the core, if it came
+/// over HTTPS; each connection is listed once per batch.
+fn note_valid_https(valid: &mut Vec<SocketAddr>, src: PeerAddr) {
+    if let PeerAddr::Https(remote) = src {
+        if !valid.contains(&remote) {
+            valid.push(remote);
+        }
+    }
+}
+
 /// UDP -> TUN, stage 2: in arrival order, commit authenticated packets
 /// (replay window, roaming, session confirmation) and write them to TUN;
 /// everything else goes through the regular `handle_datagram` path.
@@ -790,6 +812,8 @@ fn tun_writer(shared: &Shared, order: &Receiver<Receiver<Vec<RxItem>>>) {
     let mut udp_out: Sealed = Vec::new();
     let mut spare = LocalBufs::new(&shared.bufs);
     let mut next: Option<Receiver<Vec<RxItem>>> = None;
+    // HTTPS connections that carried an accepted message (`SPEC.md` §12.6).
+    let mut valid_https: Vec<SocketAddr> = Vec::new();
     loop {
         let batch = match next.take() {
             Some(batch) => batch,
@@ -814,6 +838,7 @@ fn tun_writer(shared: &Shared, order: &Receiver<Receiver<Vec<RxItem>>>) {
                         // dropped silently (`SPEC.md` §5, §6.6).
                         if endpoint.commit_data(now, target, counter, item.src) {
                             committed = true;
+                            note_valid_https(&mut valid_https, item.src);
                             shared.queue_tun(target.peer_id, &item.plain, &mut tun_out);
                         }
                     }
@@ -825,6 +850,14 @@ fn tun_writer(shared: &Shared, order: &Receiver<Receiver<Vec<RxItem>>>) {
                             &item.bytes,
                             &mut OsRng,
                         );
+                        // The core answers an invalid message with no
+                        // actions at all (`SPEC.md` §6.6). An accepted one
+                        // always yields some: a Resp for a valid Init, or a
+                        // timer tick for a data packet that passed AEAD and
+                        // the replay window (its session has an expiry).
+                        if !actions.is_empty() {
+                            note_valid_https(&mut valid_https, item.src);
+                        }
                         for action in actions {
                             match action {
                                 Action::SendDatagram { addr, bytes } => {
@@ -849,6 +882,8 @@ fn tun_writer(shared: &Shared, order: &Receiver<Receiver<Vec<RxItem>>>) {
                 }
             }
         }
+        // Outside the endpoint lock: the hub takes its own.
+        shared.touch_https(&mut valid_https);
         // Batches already queued behind this one join the same
         // `send_multiple`, so TUN GRO merges across UDP reads.
         if tun_out.len() < IDEAL_BATCH_SIZE && udp_out.is_empty() {
@@ -1188,6 +1223,23 @@ mod tests {
         }
         assert_eq!(pool.get.len(), BUF_POOL_CHUNKS);
         assert!(bufs.cache.len() < 2 * BUF_CHUNK);
+    }
+
+    #[test]
+    fn note_valid_https_lists_each_connection_once_and_skips_udp() {
+        let a: SocketAddr = "192.0.2.1:40000".parse().unwrap();
+        let b: SocketAddr = "192.0.2.2:40000".parse().unwrap();
+        let mut valid = Vec::new();
+        for src in [
+            PeerAddr::Https(a),
+            PeerAddr::Udp(b),
+            PeerAddr::Https(a),
+            PeerAddr::Https(b),
+            PeerAddr::Https(a),
+        ] {
+            note_valid_https(&mut valid, src);
+        }
+        assert_eq!(valid, vec![a, b]);
     }
 
     #[test]
