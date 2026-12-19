@@ -10,6 +10,7 @@
 //! and the caller sends through [`HttpsClient::send`].
 
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -17,7 +18,8 @@ use std::time::Duration;
 use alpha_core::constants::{MAX_WS_MESSAGE, WS_SEND_QUEUE};
 use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
-use rustls::pki_types::ServerName;
+use rustls::pki_types::pem::PemObject as _;
+use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -27,7 +29,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
-use super::https::ring_provider;
+use super::https::{ring_provider, HttpsError};
 
 /// Time limit for one TCP connect attempt to one resolved address.
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -63,6 +65,39 @@ pub fn client_tls_config() -> Arc<rustls::ClientConfig> {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
     client_tls_config_with_roots(roots)
+}
+
+/// [`client_tls_config`] that also trusts the certificates of a PEM file
+/// (the `https_ca_file` setting of `[[peer]]`): an own CA or a test
+/// certificate. The `webpki-roots` anchors stay trusted, and the certificate
+/// and name are verified as usual; only the set of roots grows.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read, holds no `CERTIFICATE`
+/// section, or a certificate is not a usable trust anchor.
+pub fn client_tls_config_with_ca_file(
+    ca_pem: &Path,
+) -> Result<Arc<rustls::ClientConfig>, HttpsError> {
+    let bad = || HttpsError::Certificate {
+        path: ca_pem.to_path_buf(),
+    };
+    let certs = CertificateDer::pem_file_iter(ca_pem)
+        .map_err(|_| bad())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| bad())?;
+    if certs.is_empty() {
+        return Err(HttpsError::NoCertificates {
+            path: ca_pem.to_path_buf(),
+        });
+    }
+    let mut roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    for cert in certs {
+        roots.add(cert).map_err(|_| bad())?;
+    }
+    Ok(client_tls_config_with_roots(roots))
 }
 
 /// [`client_tls_config`] with explicit trust anchors (tests trust a
@@ -927,5 +962,84 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(!c.client.is_connected());
         assert_eq!(server.hub.connection_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn ca_file_adds_a_trusted_root() {
+        let server = start_server(Timeouts::default()).await;
+        let dir = TempDir::new("ca");
+        let ca = dir.0.join("ca.pem");
+        std::fs::write(&ca, pem_of(&server.cert_der)).unwrap();
+        let tls = client_tls_config_with_ca_file(&ca).unwrap();
+        assert_eq!(tls.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        let c = client_for(&server, &server.ws_path, tls);
+        c.client.set_enabled(true);
+        wait_for("connection", || c.client.is_connected()).await;
+        let _ = client_addr_at_server(&server, &c).await;
+    }
+
+    #[tokio::test]
+    async fn negative_ca_file_with_other_root_fails() {
+        let server = start_server(Timeouts::default()).await;
+        let other = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let dir = TempDir::new("ca-other");
+        let ca = dir.0.join("ca.pem");
+        std::fs::write(&ca, other.cert.pem()).unwrap();
+        let c = client_for(
+            &server,
+            &server.ws_path,
+            client_tls_config_with_ca_file(&ca).unwrap(),
+        );
+        c.client.set_enabled(true);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!c.client.is_connected());
+        assert_eq!(server.hub.connection_count(), 0);
+    }
+
+    #[test]
+    fn negative_ca_file_rejects_bad_files() {
+        let dir = TempDir::new("ca-bad");
+        let missing = dir.0.join("missing.pem");
+        assert!(matches!(
+            client_tls_config_with_ca_file(&missing),
+            Err(HttpsError::Certificate { .. })
+        ));
+        let empty = dir.0.join("empty.pem");
+        std::fs::write(&empty, "no pem sections here\n").unwrap();
+        assert!(matches!(
+            client_tls_config_with_ca_file(&empty),
+            Err(HttpsError::NoCertificates { .. })
+        ));
+        // A key alone is not a certificate.
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let key_only = dir.0.join("key.pem");
+        std::fs::write(&key_only, ck.signing_key.serialize_pem()).unwrap();
+        assert!(matches!(
+            client_tls_config_with_ca_file(&key_only),
+            Err(HttpsError::NoCertificates { .. })
+        ));
+        // A CERTIFICATE section that is not a certificate.
+        let junk = dir.0.join("junk.pem");
+        std::fs::write(
+            &junk,
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            client_tls_config_with_ca_file(&junk),
+            Err(HttpsError::Certificate { .. })
+        ));
+    }
+
+    fn pem_of(der: &CertificateDer<'_>) -> String {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
+        let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            out.push_str(std::str::from_utf8(chunk).unwrap());
+            out.push('\n');
+        }
+        out.push_str("-----END CERTIFICATE-----\n");
+        out
     }
 }
