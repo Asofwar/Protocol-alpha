@@ -72,6 +72,7 @@ pub(crate) struct Shared {
     udp_gso: AtomicBool,
     timer: Timer,
     pool: CryptoPool,
+    bufs: Arc<BufPool>,
     stopped_tx: mpsc::Sender<&'static str>,
     stopped_rx: Mutex<Option<Receiver<&'static str>>>,
 }
@@ -118,24 +119,19 @@ type Job = Box<dyn FnOnce() + Send>;
 /// work-stealing pool (rayon) gave the same throughput in
 /// `scripts/bench-netns.sh` but spun in `sched_yield` while idle.
 struct CryptoPool {
-    jobs: mpsc::Sender<Job>,
+    jobs: crossbeam_channel::Sender<Job>,
 }
 
 impl CryptoPool {
     fn new(stopped: &mpsc::Sender<&'static str>) -> std::io::Result<Self> {
         let workers = thread::available_parallelism().map_or(2, usize::from);
-        let (tx, rx) = mpsc::channel::<Job>();
-        let rx = Arc::new(Mutex::new(rx));
+        let (tx, rx) = crossbeam_channel::unbounded::<Job>();
         for _ in 0..workers {
-            let rx = Arc::clone(&rx);
-            spawn_watched("alpha-crypto", stopped, move || loop {
-                let job = {
-                    let rx = rx.lock().unwrap_or_else(PoisonError::into_inner);
-                    rx.recv()
-                };
-                match job {
-                    Ok(job) => job(),
-                    Err(_) => return, // pool dropped
+            let rx = rx.clone();
+            spawn_watched("alpha-crypto", stopped, move || {
+                // Ends when the pool (the only sender) is dropped.
+                while let Ok(job) = rx.recv() {
+                    job();
                 }
             })?;
         }
@@ -146,6 +142,42 @@ impl CryptoPool {
         // Workers only exit when the sender is dropped, so this cannot fail
         // while `self` is alive.
         let _ = self.jobs.send(Box::new(job));
+    }
+}
+
+/// Most packet buffers kept for reuse across threads.
+const BUF_POOL_MAX: usize = 4096;
+
+/// Recycles packet-sized buffers between threads. A buffer is usually
+/// allocated on one thread and freed on another; with plain `Vec`s that
+/// cross-thread `free` cost more than the copy itself.
+struct BufPool {
+    put: crossbeam_channel::Sender<Vec<u8>>,
+    get: crossbeam_channel::Receiver<Vec<u8>>,
+}
+
+impl BufPool {
+    fn new() -> Self {
+        let (put, get) = crossbeam_channel::bounded(BUF_POOL_MAX);
+        Self { put, get }
+    }
+
+    /// An empty buffer, reused if one is available.
+    fn take(&self) -> Vec<u8> {
+        self.get.try_recv().unwrap_or_default()
+    }
+
+    /// Returns a buffer that held ciphertext only.
+    fn give(&self, mut buf: Vec<u8>) {
+        buf.clear();
+        let _ = self.put.try_send(buf);
+    }
+
+    /// Returns a buffer that held plaintext; it is wiped first
+    /// (`CLAUDE.md` §6.4).
+    fn give_secret(&self, mut buf: Vec<u8>) {
+        buf.as_mut_slice().zeroize();
+        self.give(buf);
     }
 }
 
@@ -177,6 +209,7 @@ impl Shared {
         let (stopped_tx, stopped_rx) = mpsc::channel();
         Ok(Self {
             pool: CryptoPool::new(&stopped_tx)?,
+            bufs: Arc::new(BufPool::new()),
             stopped_tx,
             stopped_rx: Mutex::new(Some(stopped_rx)),
             endpoint: Mutex::new(endpoint),
@@ -438,7 +471,8 @@ fn tun_reader(shared: &Shared, fifo: &SyncSender<TxItem>) {
             };
             match planned {
                 Ok(prepared) => {
-                    let item = TxItem::Sealed(seal_on_pool(&shared.pool, prepared, &run));
+                    let item =
+                        TxItem::Sealed(seal_on_pool(&shared.pool, &shared.bufs, prepared, &run));
                     if fifo.send(item).is_err() {
                         return;
                     }
@@ -454,7 +488,12 @@ fn tun_reader(shared: &Shared, fifo: &SyncSender<TxItem>) {
 }
 
 /// Copies a planned batch and seals it on the crypto pool.
-fn seal_on_pool(pool: &CryptoPool, prepared: PreparedSend, packets: &[&[u8]]) -> Receiver<Sealed> {
+fn seal_on_pool(
+    pool: &CryptoPool,
+    bufs: &Arc<BufPool>,
+    prepared: PreparedSend,
+    packets: &[&[u8]],
+) -> Receiver<Sealed> {
     let (done, result) = mpsc::sync_channel(1);
     let PreparedSend {
         addr,
@@ -463,15 +502,23 @@ fn seal_on_pool(pool: &CryptoPool, prepared: PreparedSend, packets: &[&[u8]]) ->
     } = prepared;
     let jobs: Vec<_> = slots
         .into_iter()
-        .zip(packets.iter().map(|p| p.to_vec()))
+        .zip(packets.iter().map(|p| {
+            let mut copy = bufs.take();
+            copy.extend_from_slice(p);
+            copy
+        }))
         .collect();
+    let bufs = Arc::clone(bufs);
     pool.run(move || {
         let mut sealed = Vec::with_capacity(jobs.len());
         for ((counter, pad), packet) in jobs {
-            let mut out = Vec::with_capacity(packet.len() + pad + 64);
+            let mut out = bufs.take();
             if cipher.seal(counter, &packet, pad, &mut out).is_ok() {
                 sealed.push((addr, out));
+            } else {
+                bufs.give(out);
             }
+            bufs.give_secret(packet);
         }
         let _ = done.send(sealed);
     });
@@ -514,7 +561,9 @@ fn udp_sender(shared: &Shared, order: &Receiver<TxItem>) {
                     }
                 }
                 shared.send_udp(&out, &mut gso_buf);
-                out.clear();
+                for (_, datagram) in out.drain(..) {
+                    shared.bufs.give(datagram);
+                }
             }
             TxItem::Actions(actions) => shared.dispatch(actions, &mut gro),
         }
@@ -534,7 +583,11 @@ fn udp_reader(shared: &Shared, fifo: &SyncSender<Receiver<Vec<RxItem>>>) {
             match recv_coalesced(fd, &mut buf, &mut cmsg, flags) {
                 Ok((src, len, segment)) => {
                     let data = buf.get(..len).unwrap_or(&[]);
-                    split_segments(data, segment, |d| batch.push((src, d.to_vec())));
+                    split_segments(data, segment, |d| {
+                        let mut copy = shared.bufs.take();
+                        copy.extend_from_slice(d);
+                        batch.push((src, copy));
+                    });
                 }
                 Err(err) if err.kind() == ErrorKind::WouldBlock => break,
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
@@ -559,7 +612,7 @@ fn udp_reader(shared: &Shared, fifo: &SyncSender<Receiver<Vec<RxItem>>>) {
                     target: endpoint.data_target(now, src, &bytes),
                     src,
                     bytes,
-                    plain: Vec::new(),
+                    plain: shared.bufs.take(),
                     counter: None,
                 })
                 .collect()
@@ -615,7 +668,6 @@ fn tun_writer(shared: &Shared, order: &Receiver<Receiver<Vec<RxItem>>>) {
                             committed = true;
                             shared.queue_tun(target.peer_id, &item.plain, &mut tun_out);
                         }
-                        item.plain.zeroize();
                     }
                     _ => {
                         let actions = endpoint.handle_datagram(
@@ -638,6 +690,8 @@ fn tun_writer(shared: &Shared, order: &Receiver<Receiver<Vec<RxItem>>>) {
                         }
                     }
                 }
+                shared.bufs.give_secret(std::mem::take(&mut item.plain));
+                shared.bufs.give(std::mem::take(&mut item.bytes));
             }
             if committed {
                 if let Some(at) = endpoint.timer_deadline(now) {
@@ -872,6 +926,31 @@ mod tests {
         assert!(queue.push(&routing(), PeerId(0), &pkt));
         queue.recycle();
         assert!(queue.spare[0].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn buf_pool_reuses_buffers_empty() {
+        let pool = BufPool::new();
+        let mut buf = pool.take();
+        buf.extend_from_slice(&[0xAA; 1500]);
+        let cap = buf.capacity();
+        pool.give_secret(buf);
+        let again = pool.take();
+        assert!(again.is_empty());
+        assert_eq!(again.capacity(), cap);
+        assert!(
+            pool.take().capacity() == 0,
+            "pool holds only what was given"
+        );
+    }
+
+    #[test]
+    fn buf_pool_is_bounded() {
+        let pool = BufPool::new();
+        for _ in 0..BUF_POOL_MAX + 10 {
+            pool.give(vec![0u8; 8]);
+        }
+        assert_eq!(pool.get.len(), BUF_POOL_MAX);
     }
 
     #[test]

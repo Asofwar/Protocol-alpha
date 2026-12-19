@@ -27,6 +27,7 @@ zeroize = "1.8"
 tun-rs = { version = "2", features = ["async"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+crossbeam-channel = "0.5"
 nix = { version = "0.30", default-features = false, features = ["net", "socket", "uio"] }
 
 [lints]
