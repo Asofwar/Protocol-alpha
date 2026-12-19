@@ -1,0 +1,34 @@
+name: E2E
+
+on:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "scripts/**"
+      - ".github/workflows/e2e.yml"
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "scripts/**"
+      - ".github/workflows/e2e.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  netns:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (version from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Install network tools
+        run: sudo apt-get update && sudo apt-get install -y iproute2 iputils-ping tcpdump
+      - name: Build alpha binary
+        run: cargo build --bin alpha
+      - name: Run netns tunnel test
+        run: sudo bash scripts/netns-test.sh
+      - name: Run active probing test
+        run: sudo bash scripts/obfs-probe-test.sh
