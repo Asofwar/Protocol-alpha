@@ -8,9 +8,18 @@
 //! mask   = ChaCha20(key = hp, counter = u32_le(sample[0..4]), nonce = sample[4..16])[0..12]
 //! masked_header = header XOR mask
 //! ```
+//!
+//! Uses [`ChaChaCore`] directly to generate a single 64-byte keystream block at
+//! the requested 32-bit block counter. This avoids a `StreamCipherError` panic
+//! in `chacha20` 0.9's `StreamCipher::apply_keystream` when `counter == u32::MAX`
+//! (`remaining_blocks()` returns `Some(0)` even though block `u32::MAX` is valid).
 
-use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
-use chacha20::ChaCha20;
+use chacha20::cipher::consts::U10;
+use chacha20::cipher::{
+    Block, BlockSizeUser, KeyIvInit, StreamBackend, StreamCipherCore, StreamCipherSeekCore,
+    StreamClosure,
+};
+use chacha20::ChaChaCore;
 
 use crate::constants::{HEADER_SAMPLE_LEN, SESSION_INDEX_LEN};
 use crate::data::DATA_HEADER_LEN;
@@ -18,8 +27,25 @@ use crate::{AlphaError, SessionKey};
 
 const SAMPLE_END: usize = DATA_HEADER_LEN + HEADER_SAMPLE_LEN; // 28
 
+/// Generates a single 64-byte ChaCha20 keystream block without checking
+/// `remaining_blocks()`, so `counter == u32::MAX` succeeds without panicking.
+struct SingleBlock<'a>(&'a mut Block<ChaChaCore<U10>>);
+
+impl BlockSizeUser for SingleBlock<'_> {
+    type BlockSize = <ChaChaCore<U10> as BlockSizeUser>::BlockSize;
+}
+
+impl StreamClosure for SingleBlock<'_> {
+    fn call<B: StreamBackend<BlockSize = Self::BlockSize>>(self, backend: &mut B) {
+        backend.gen_ks_block(self.0);
+    }
+}
+
 /// Computes the 12-byte header protection mask from a 16-byte ciphertext sample
 /// (`SPEC.md` §6.3).
+///
+/// Handles every possible 32-bit block counter including `u32::MAX` without
+/// panicking (`CLAUDE.md` §6.7).
 pub fn compute_header_mask(
     hp_key: &SessionKey,
     sample: &[u8],
@@ -38,12 +64,14 @@ pub fn compute_header_mask(
         .ok_or(AlphaError::PacketTooShort)?;
 
     let counter = u32::from_le_bytes(counter_bytes);
-    let mut cipher = ChaCha20::new(hp_key.as_bytes().into(), (&nonce_bytes).into());
-    // RFC 8439 ChaCha20 blocks are 64 bytes; seeking sets the 32-bit block counter.
-    cipher.seek(u64::from(counter) * 64);
+    let mut core = ChaChaCore::<U10>::new(hp_key.as_bytes().into(), (&nonce_bytes).into());
+    core.set_block_pos(counter);
+
+    let mut block = Block::<ChaChaCore<U10>>::default();
+    core.process_with_backend(SingleBlock(&mut block));
 
     let mut mask = [0u8; DATA_HEADER_LEN];
-    cipher.apply_keystream(&mut mask);
+    mask.copy_from_slice(&block[..DATA_HEADER_LEN]);
     Ok(mask)
 }
 
@@ -113,9 +141,8 @@ mod tests {
             0x1e, 0x1f,
         ]);
 
-        // Independently computed with OpenSSL/Python `cryptography` ChaCha20:
-        // key = [0x42; 32], sample = [0x10..=0x1f] (counter LE || 12-byte nonce),
-        // original = [0x01..=0x0c].
+        // Reproduce with Python `cryptography`:
+        // `Cipher(algorithms.ChaCha20(b"\x42"*32, bytes(range(0x10, 0x20))), None).encryptor().update(b"\x00"*12)`
         let expected_mask: [u8; DATA_HEADER_LEN] = [
             0x25, 0xc3, 0x13, 0xe5, 0xed, 0xb9, 0x54, 0x77, 0x59, 0x14, 0xf2, 0xb3,
         ];
@@ -135,6 +162,26 @@ mod tests {
         let mut second = pkt;
         mask_header(&hp, &mut second).unwrap();
         assert_eq!(&second[..DATA_HEADER_LEN], &original);
+    }
+
+    #[test]
+    fn max_u32_counter_does_not_panic_and_matches_openssl() {
+        let hp = SessionKey::from_bytes([0x42u8; KEY_LEN]);
+        let sample: [u8; HEADER_SAMPLE_LEN] = [
+            0xff, 0xff, 0xff, 0xff, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+            0x1e, 0x1f,
+        ];
+        // Reproduce with Python `cryptography`:
+        // `Cipher(algorithms.ChaCha20(b"\x42"*32, b"\xff"*4 + bytes(range(0x14, 0x20))), None).encryptor().update(b"\x00"*12)`
+        let expected_mask: [u8; DATA_HEADER_LEN] = [
+            0xd5, 0x9a, 0x34, 0x11, 0x48, 0xfa, 0x65, 0x19, 0x9b, 0x2b, 0x60, 0x95,
+        ];
+        assert_eq!(compute_header_mask(&hp, &sample).unwrap(), expected_mask);
+
+        let mut pkt = [0u8; 30];
+        pkt[DATA_HEADER_LEN..SAMPLE_END].copy_from_slice(&sample);
+        assert!(mask_header(&hp, &mut pkt).is_ok());
+        assert_eq!(unmask_header(&hp, &pkt).unwrap(), [0u8; DATA_HEADER_LEN]);
     }
 
     #[test]
