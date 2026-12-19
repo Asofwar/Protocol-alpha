@@ -24,8 +24,8 @@ use crate::handshake::{
     respond, HandshakeResult, Initiator, PeerHandshakeState, StaticKeyPair, Tai64n,
 };
 use crate::obfs::{
-    derive_obfs_key, unwrap_handshake, wrap_handshake, UnwrappedHandshake, MIN_WRAPPED_RESP_LEN,
-    MSG_TYPE_INIT, MSG_TYPE_RESP,
+    derive_obfs_key, unwrap_handshake, wrap_handshake, UnwrappedHandshake,
+    MIN_WRAPPED_HANDSHAKE_LEN, MSG_TYPE_INIT, MSG_TYPE_RESP,
 };
 use crate::padding::{compute_padding_len, PaddingMode};
 use crate::{AlphaError, ObfsKey, PresharedKey, RecvCipher, ReservedCounter, SendCipher, Session};
@@ -459,7 +459,7 @@ impl Endpoint {
         }
 
         // Step 3: Handshake wrapper (`SPEC.md` §6.5).
-        if bytes.len() >= MIN_WRAPPED_RESP_LEN {
+        if bytes.len() >= MIN_WRAPPED_HANDSHAKE_LEN {
             if let Ok(unwrapped) = unwrap_handshake(&self.obfs_key, bytes) {
                 match (self.role, unwrapped) {
                     (EndpointRole::Responder, UnwrappedHandshake::Init(init_msg)) => {
@@ -478,6 +478,12 @@ impl Endpoint {
                     }
                     (EndpointRole::Initiator, UnwrappedHandshake::Resp(resp_msg)) => {
                         self.handle_resp(now, src_addr, resp_msg.as_slice(), rng, &mut actions);
+                    }
+                    (
+                        _,
+                        UnwrappedHandshake::Init2Part { .. } | UnwrappedHandshake::Resp2Part { .. },
+                    ) => {
+                        // Handshake v0.2 parts are handled in T-18.3.
                     }
                     _ => {
                         // Wrong message type for this role: silently drop.

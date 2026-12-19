@@ -87,3 +87,10 @@ path = "fuzz_targets/handshake_resp2.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "handshake_parts"
+path = "fuzz_targets/handshake_parts.rs"
+test = false
+doc = false
+bench = false
