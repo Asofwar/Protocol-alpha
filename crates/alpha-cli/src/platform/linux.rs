@@ -242,6 +242,7 @@ fn start_https(
         tls,
         ws_path: https.path.clone().unwrap_or_else(|| ws_path(server_public)),
         site_dir: https.site_dir.clone(),
+        http2: false,
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

@@ -1,0 +1,442 @@
+//! Record framing of the HTTP/2 transport stream (`SPEC.md` §12.4.2).
+//!
+//! Inside the body of the tunnel stream every protocol message travels as one
+//! record: a 2-byte big-endian length, then exactly that many message bytes.
+//! HTTP/2 does not keep DATA frame boundaries, so a record may span several
+//! DATA frames and one DATA frame may carry several records.
+//!
+//! The decoder is fed raw body chunks straight from the network and is
+//! therefore hostile-input code (`CLAUDE.md` §6.7): it never panics, never
+//! indexes without a length check and keeps at most one chunk plus one
+//! partial record buffered.
+//!
+//! The module also holds what the server and the client share for sending:
+//! [`encode_batch`], which packs queued messages into one body chunk, and
+//! the channel-backed body that carries those chunks.
+
+use std::convert::Infallible;
+use std::fmt;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use alpha_core::constants::MAX_WS_MESSAGE;
+use bytes::{Buf as _, BufMut as _, Bytes, BytesMut};
+use hyper::body::{Body, Frame};
+use tokio::sync::mpsc;
+
+/// Size of the record length prefix.
+pub const RECORD_HEADER_LEN: usize = 2;
+
+/// Largest message a record may carry: the same limit as one WebSocket
+/// message (`MAX_WS_MESSAGE`, `SPEC.md` §12.4).
+pub const MAX_RECORD: usize = MAX_WS_MESSAGE;
+
+/// Largest body chunk [`encode_batch`] builds: one HTTP/2 DATA frame at the
+/// default `SETTINGS_MAX_FRAME_SIZE` (16 KiB), so a batch normally leaves in
+/// a single frame (`SPEC.md` §12.7).
+pub const BATCH_LIMIT: usize = 16 * 1024;
+
+/// A record the decoder refuses. Either one ends the stream: a legitimate
+/// peer never sends it (`SPEC.md` §12.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordError {
+    /// Length prefix 0.
+    Empty,
+    /// Length prefix above [`MAX_RECORD`]; carries the announced length.
+    TooLong(usize),
+}
+
+impl fmt::Display for RecordError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RecordError::Empty => write!(f, "empty record"),
+            RecordError::TooLong(len) => {
+                write!(f, "record of {len} bytes exceeds {MAX_RECORD}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RecordError {}
+
+/// Appends `msg` as one record to `out`.
+///
+/// Returns `false` and leaves `out` unchanged if `msg` is empty or longer
+/// than [`MAX_RECORD`]; the caller drops such a message like a lost UDP
+/// packet. The protocol core never produces one.
+pub fn encode_record(msg: &[u8], out: &mut BytesMut) -> bool {
+    let Ok(len) = u16::try_from(msg.len()) else {
+        return false;
+    };
+    if msg.is_empty() || msg.len() > MAX_RECORD {
+        return false;
+    }
+    out.reserve(RECORD_HEADER_LEN + msg.len());
+    out.put_u16(len);
+    out.extend_from_slice(msg);
+    true
+}
+
+/// Encodes `first` and then further messages taken from `next` as records
+/// into one body chunk (`SPEC.md` §12.7: several records may share a DATA
+/// frame).
+///
+/// Another message is taken only while a record of the largest size still
+/// fits into [`BATCH_LIMIT`], so the chunk never exceeds it. `next` is a
+/// non-blocking poll of the send queue (`try_recv`); messages it does not
+/// hand out stay queued for the next batch. Messages that cannot be encoded
+/// (empty or longer than [`MAX_RECORD`]) are dropped like lost UDP packets.
+/// The result is empty only if every message taken was dropped.
+pub fn encode_batch(first: &[u8], mut next: impl FnMut() -> Option<Bytes>) -> Bytes {
+    let mut out = BytesMut::with_capacity(RECORD_HEADER_LEN + first.len());
+    encode_record(first, &mut out);
+    while out.len() + RECORD_HEADER_LEN + MAX_RECORD <= BATCH_LIMIT {
+        let Some(msg) = next() else { break };
+        encode_record(&msg, &mut out);
+    }
+    out.freeze()
+}
+
+/// Incremental record decoder for one direction of one stream.
+#[derive(Default)]
+pub struct RecordDecoder {
+    buf: BytesMut,
+    /// Set after the first error; the stream is dead from then on.
+    failed: Option<RecordError>,
+}
+
+impl RecordDecoder {
+    /// A decoder with an empty buffer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends one body chunk as received from the network.
+    pub fn push(&mut self, chunk: &[u8]) {
+        if self.failed.is_none() {
+            self.buf.extend_from_slice(chunk);
+        }
+    }
+
+    /// Takes the next complete record, if any.
+    ///
+    /// `Ok(None)` means more bytes are needed. After an error every later
+    /// call returns the same error: the caller must end the stream.
+    ///
+    /// # Errors
+    ///
+    /// [`RecordError`] for a length prefix of 0 or above [`MAX_RECORD`].
+    pub fn next_record(&mut self) -> Result<Option<Bytes>, RecordError> {
+        if let Some(e) = self.failed {
+            return Err(e);
+        }
+        let Some(&[hi, lo]) = self.buf.get(..RECORD_HEADER_LEN) else {
+            return Ok(None);
+        };
+        let len = usize::from(u16::from_be_bytes([hi, lo]));
+        let error = match len {
+            0 => Some(RecordError::Empty),
+            n if n > MAX_RECORD => Some(RecordError::TooLong(n)),
+            _ => None,
+        };
+        if let Some(e) = error {
+            self.failed = Some(e);
+            self.buf = BytesMut::new();
+            return Err(e);
+        }
+        // `len` is at most MAX_RECORD here, so the sum cannot overflow.
+        if self.buf.len() < RECORD_HEADER_LEN + len {
+            return Ok(None);
+        }
+        self.buf.advance(RECORD_HEADER_LEN);
+        Ok(Some(self.buf.split_to(len).freeze()))
+    }
+
+    /// Appends `chunk` and hands every complete record to `deliver`, in
+    /// order, until `deliver` returns `false`.
+    ///
+    /// Returns `Ok(true)` once all complete records were delivered and
+    /// `Ok(false)` if `deliver` asked to stop.
+    ///
+    /// # Errors
+    ///
+    /// [`RecordError`] as from [`RecordDecoder::next_record`]; records
+    /// before the bad one have been delivered.
+    pub fn push_and_drain(
+        &mut self,
+        chunk: &[u8],
+        mut deliver: impl FnMut(Bytes) -> bool,
+    ) -> Result<bool, RecordError> {
+        self.push(chunk);
+        while let Some(record) = self.next_record()? {
+            if !deliver(record) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Bytes buffered but not yet returned as a record.
+    #[must_use]
+    pub fn buffered(&self) -> usize {
+        self.buf.len()
+    }
+}
+
+/// Body of one direction of the HTTP/2 tunnel stream: chunks of records
+/// (see [`encode_batch`]) handed over through a channel.
+///
+/// hyper polls the body only while the stream has send capacity, so a full
+/// channel means the peer stopped reading. The body ends (`END_STREAM`) once
+/// every sender is dropped and the channel is drained.
+pub(crate) struct ChannelBody {
+    rx: mpsc::Receiver<Bytes>,
+}
+
+impl ChannelBody {
+    /// A body that yields the chunks sent into `rx`.
+    pub(crate) fn new(rx: mpsc::Receiver<Bytes>) -> Self {
+        Self { rx }
+    }
+}
+
+/// Waits for room in the body channel `tx`, then sends the batch held in
+/// `pending` and clears it. Returns `false` if the body is gone (the stream
+/// ended). Cancel-safe: `pending` is taken only together with the send.
+pub(crate) async fn send_pending(tx: &mpsc::Sender<Bytes>, pending: &mut Option<Bytes>) -> bool {
+    let Ok(permit) = tx.reserve().await else {
+        return false;
+    };
+    if let Some(batch) = pending.take() {
+        permit.send(batch);
+    }
+    true
+}
+
+impl Body for ChannelBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        self.rx
+            .poll_recv(cx)
+            .map(|chunk| chunk.map(|data| Ok(Frame::data(data))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_all(msgs: &[&[u8]]) -> Vec<u8> {
+        let mut out = BytesMut::new();
+        for m in msgs {
+            assert!(encode_record(m, &mut out));
+        }
+        out.to_vec()
+    }
+
+    fn drain(dec: &mut RecordDecoder) -> Vec<Vec<u8>> {
+        let mut got = Vec::new();
+        while let Some(r) = dec.next_record().unwrap() {
+            got.push(r.to_vec());
+        }
+        got
+    }
+
+    #[test]
+    fn encodes_big_endian_length_prefix() {
+        let mut out = BytesMut::new();
+        assert!(encode_record(&[0xaa; 0x0102], &mut out));
+        assert_eq!(&out[..2], &[0x01, 0x02]);
+        assert_eq!(out.len(), 2 + 0x0102);
+    }
+
+    #[test]
+    fn round_trip_in_one_chunk() {
+        let a = [1u8; 1];
+        let b = [2u8; 1410];
+        let c = [3u8; MAX_RECORD];
+        let wire = encode_all(&[&a, &b, &c]);
+        let mut dec = RecordDecoder::new();
+        dec.push(&wire);
+        assert_eq!(drain(&mut dec), vec![a.to_vec(), b.to_vec(), c.to_vec()]);
+        assert_eq!(dec.buffered(), 0);
+    }
+
+    #[test]
+    fn round_trip_byte_by_byte() {
+        let msgs: Vec<Vec<u8>> = (1..40u8).map(|n| vec![n; usize::from(n) * 37]).collect();
+        let refs: Vec<&[u8]> = msgs.iter().map(Vec::as_slice).collect();
+        let wire = encode_all(&refs);
+        let mut dec = RecordDecoder::new();
+        let mut got = Vec::new();
+        for byte in &wire {
+            dec.push(std::slice::from_ref(byte));
+            got.extend(drain(&mut dec));
+        }
+        assert_eq!(got, msgs);
+    }
+
+    #[test]
+    fn partial_record_waits_for_more() {
+        let wire = encode_all(&[&[7u8; 100]]);
+        let mut dec = RecordDecoder::new();
+        dec.push(&wire[..1]);
+        assert_eq!(dec.next_record(), Ok(None));
+        dec.push(&wire[1..50]);
+        assert_eq!(dec.next_record(), Ok(None));
+        dec.push(&wire[50..]);
+        assert_eq!(dec.next_record().unwrap().unwrap().len(), 100);
+    }
+
+    #[test]
+    fn negative_encode_rejects_empty_and_oversized() {
+        let mut out = BytesMut::new();
+        assert!(!encode_record(&[], &mut out));
+        assert!(!encode_record(&vec![0u8; MAX_RECORD + 1], &mut out));
+        assert!(!encode_record(&vec![0u8; 70_000], &mut out));
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn negative_zero_length_is_an_error_and_sticks() {
+        let mut dec = RecordDecoder::new();
+        dec.push(&[0, 0, 1, 2, 3]);
+        assert_eq!(dec.next_record(), Err(RecordError::Empty));
+        dec.push(&encode_all(&[&[1u8; 5]]));
+        assert_eq!(dec.next_record(), Err(RecordError::Empty));
+        assert_eq!(dec.buffered(), 0);
+    }
+
+    #[test]
+    fn negative_oversized_length_is_an_error_before_the_body_arrives() {
+        let mut dec = RecordDecoder::new();
+        let len = u16::try_from(MAX_RECORD + 1).unwrap();
+        dec.push(&len.to_be_bytes());
+        assert_eq!(dec.next_record(), Err(RecordError::TooLong(MAX_RECORD + 1)));
+        let mut dec = RecordDecoder::new();
+        dec.push(&[0xff, 0xff]);
+        assert_eq!(dec.next_record(), Err(RecordError::TooLong(0xffff)));
+    }
+
+    #[test]
+    fn batch_packs_queued_messages_into_one_frame() {
+        let mut queue: std::collections::VecDeque<Bytes> = (0..20)
+            .map(|_| Bytes::from(vec![5u8; MAX_RECORD]))
+            .collect();
+        let first = vec![4u8; 1];
+        let batch = encode_batch(&first, || queue.pop_front());
+        assert!(batch.len() <= BATCH_LIMIT);
+        // One small record plus as many full ones as still fit.
+        let full = RECORD_HEADER_LEN + MAX_RECORD;
+        let taken = (BATCH_LIMIT - (RECORD_HEADER_LEN + 1)) / full;
+        assert_eq!(batch.len(), RECORD_HEADER_LEN + 1 + taken * full);
+        assert_eq!(queue.len(), 20 - taken);
+
+        let mut dec = RecordDecoder::new();
+        dec.push(&batch);
+        let got = drain(&mut dec);
+        assert_eq!(got.len(), 1 + taken);
+        assert_eq!(got[0], first);
+        assert!(got[1..].iter().all(|r| r == &vec![5u8; MAX_RECORD]));
+        assert_eq!(dec.buffered(), 0);
+    }
+
+    #[test]
+    fn batch_of_small_messages_and_empty_queue() {
+        let mut queue: std::collections::VecDeque<Bytes> =
+            (1..=50u8).map(|n| Bytes::from(vec![n; 100])).collect();
+        let batch = encode_batch(b"first", || queue.pop_front());
+        assert!(queue.is_empty());
+        let mut dec = RecordDecoder::new();
+        dec.push(&batch);
+        let got = drain(&mut dec);
+        assert_eq!(got.len(), 51);
+        assert_eq!(got[50], vec![50u8; 100]);
+
+        let alone = encode_batch(b"x", || None);
+        assert_eq!(&alone[..], &[0, 1, b'x']);
+    }
+
+    #[test]
+    fn negative_batch_drops_messages_that_cannot_be_records() {
+        let mut queue: std::collections::VecDeque<Bytes> = [
+            Bytes::new(),
+            Bytes::from(vec![1u8; MAX_RECORD + 1]),
+            Bytes::from_static(b"ok"),
+        ]
+        .into_iter()
+        .collect();
+        let batch = encode_batch(&[], || queue.pop_front());
+        assert_eq!(&batch[..], &[0, 2, b'o', b'k']);
+        assert!(encode_batch(&[], || None).is_empty());
+    }
+
+    #[test]
+    fn push_and_drain_delivers_until_told_to_stop() {
+        let wire = encode_all(&[b"a", b"bb", b"ccc"]);
+        let mut dec = RecordDecoder::new();
+        let mut got = Vec::new();
+        let all = dec.push_and_drain(&wire, |r| {
+            got.push(r.to_vec());
+            true
+        });
+        assert_eq!(all, Ok(true));
+        assert_eq!(got, vec![b"a".to_vec(), b"bb".to_vec(), b"ccc".to_vec()]);
+
+        let mut dec = RecordDecoder::new();
+        let mut count = 0;
+        assert_eq!(
+            dec.push_and_drain(&wire, |_| {
+                count += 1;
+                false
+            }),
+            Ok(false)
+        );
+        assert_eq!(count, 1);
+
+        // Records before a bad one are delivered, then the error.
+        let mut bad = encode_all(&[b"good"]);
+        bad.extend_from_slice(&[0, 0, 1]);
+        let mut dec = RecordDecoder::new();
+        let mut got = Vec::new();
+        let res = dec.push_and_drain(&bad, |r| {
+            got.push(r.to_vec());
+            true
+        });
+        assert_eq!(res, Err(RecordError::Empty));
+        assert_eq!(got, vec![b"good".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn channel_body_yields_chunks_then_ends() {
+        use http_body_util::BodyExt as _;
+        let (tx, rx) = mpsc::channel(4);
+        let mut body = ChannelBody::new(rx);
+        tx.send(Bytes::from_static(b"one")).await.unwrap();
+        tx.send(Bytes::from_static(b"two")).await.unwrap();
+        drop(tx);
+        let mut got = Vec::new();
+        while let Some(frame) = body.frame().await {
+            got.push(frame.unwrap().into_data().unwrap());
+        }
+        assert_eq!(
+            got,
+            vec![Bytes::from_static(b"one"), Bytes::from_static(b"two")]
+        );
+    }
+
+    #[test]
+    fn negative_truncated_stream_yields_nothing() {
+        let wire = encode_all(&[&[9u8; 300]]);
+        let mut dec = RecordDecoder::new();
+        dec.push(&wire[..wire.len() - 1]);
+        assert_eq!(dec.next_record(), Ok(None));
+        assert_eq!(dec.buffered(), wire.len() - 1);
+    }
+}

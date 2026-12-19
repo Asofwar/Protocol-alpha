@@ -1,13 +1,16 @@
 #![no_main]
 
-//! Drives the HTTPS transport's request routing (`SPEC.md` §12.3, §12.6)
-//! with arbitrary method, path and headers: it must never panic, must only
-//! pick the WebSocket on the exact secret path, and must never map a path
-//! outside the decoy site directory.
+//! Drives the HTTPS transport's request routing (`SPEC.md` §12.3, §12.4.2,
+//! §12.6) with arbitrary method, path and headers: it must never panic, must
+//! only pick the WebSocket (HTTP/1.1) or the tunnel stream (HTTP/2) on the
+//! exact secret path, and must never map a path outside the decoy site
+//! directory.
 
 use std::path::Component;
 
-use alpha_cli::transport::https::{classify_request, site_relative_path, RequestRoute};
+use alpha_cli::transport::https::{
+    classify_h2_request, classify_request, site_relative_path, RequestRoute,
+};
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::Method;
 use libfuzzer_sys::fuzz_target;
@@ -39,12 +42,24 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    if let RequestRoute::WebSocket { accept } = classify_request(&method, &path, &headers, WS_PATH)
-    {
-        assert_eq!(path, WS_PATH);
-        assert_eq!(method, Method::GET);
-        assert!(!accept.is_empty());
+    match classify_request(&method, &path, &headers, WS_PATH) {
+        RequestRoute::WebSocket { accept } => {
+            assert_eq!(path, WS_PATH);
+            assert_eq!(method, Method::GET);
+            assert!(!accept.is_empty());
+        }
+        // Over HTTP/1.1 the tunnel is the WebSocket only.
+        RequestRoute::Stream => panic!("HTTP/1.1 request routed to the HTTP/2 stream"),
+        RequestRoute::Decoy => {}
     }
+    // HTTP/2: the tunnel stream exactly for POST on the secret path.
+    let h2 = classify_h2_request(&method, &path, WS_PATH);
+    let expected = if method == Method::POST && path == WS_PATH {
+        RequestRoute::Stream
+    } else {
+        RequestRoute::Decoy
+    };
+    assert_eq!(h2, expected);
     if let Some(rel) = site_relative_path(&path) {
         assert!(rel.components().all(|c| matches!(c, Component::Normal(_))));
     }
