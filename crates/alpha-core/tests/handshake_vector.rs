@@ -62,10 +62,9 @@ fn from_hex(hex: &str) -> Vec<u8> {
     assert_eq!(hex.len() % 2, 0, "hex string must have even length");
     let mut out = Vec::with_capacity(hex.len() / 2);
     let bytes = hex.as_bytes();
-    for pair in bytes.chunks_exact(2) {
-        let hi = hex_nibble(pair[0]);
-        let lo = hex_nibble(pair[1]);
-        out.push((hi << 4) | lo);
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for &[hi, lo] in pairs {
+        out.push((hex_nibble(hi) << 4) | hex_nibble(lo));
     }
     out
 }
