@@ -1,0 +1,670 @@
+use super::*;
+
+use std::net::{Ipv4Addr, UdpSocket as StdUdpSocket};
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::timeout;
+
+use crate::config::parse_and_validate_config;
+
+/// Test-only static keys (`CLAUDE.md` §6.11).
+const CLIENT_KEY: [u8; 32] = [0x51; 32];
+const SERVER_KEY: [u8; 32] = [0x52; 32];
+const TEST_PSK: [u8; 32] = [0x53; 32];
+
+const WAIT: Duration = Duration::from_secs(15);
+
+fn public_b64(secret: [u8; 32]) -> String {
+    STANDARD.encode(StaticKeyPair::from_secret_bytes(secret).public_bytes())
+}
+
+/// A TUN device made of two channels: the test writes what the "system"
+/// sends into the tunnel and reads what the tunnel delivers.
+struct ChannelTun {
+    from_system: AsyncMutex<mpsc::Receiver<Vec<u8>>>,
+    to_system: mpsc::Sender<Vec<u8>>,
+}
+
+struct TunEnds {
+    send: mpsc::Sender<Vec<u8>>,
+    recv: mpsc::Receiver<Vec<u8>>,
+}
+
+fn channel_tun() -> (Arc<ChannelTun>, TunEnds) {
+    let (send, from_system) = mpsc::channel(64);
+    let (to_system, recv) = mpsc::channel(64);
+    let tun = ChannelTun {
+        from_system: AsyncMutex::new(from_system),
+        to_system,
+    };
+    (Arc::new(tun), TunEnds { send, recv })
+}
+
+impl TunIo for ChannelTun {
+    async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        let packet = self
+            .from_system
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        let len = packet.len().min(buf.len());
+        buf[..len].copy_from_slice(&packet[..len]);
+        Ok(len)
+    }
+
+    async fn send(&self, packet: &[u8]) -> io::Result<usize> {
+        self.to_system
+            .send(packet.to_vec())
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        Ok(packet.len())
+    }
+}
+
+/// A minimal IPv4/UDP packet with a correct total length.
+fn ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
+    let total = 20 + 8 + payload.len();
+    let mut p = vec![0u8; total];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&u16::try_from(total).unwrap().to_be_bytes());
+    p[8] = 64;
+    p[9] = 17;
+    p[12..16].copy_from_slice(&src.octets());
+    p[16..20].copy_from_slice(&dst.octets());
+    p[20..22].copy_from_slice(&4000u16.to_be_bytes());
+    p[22..24].copy_from_slice(&4001u16.to_be_bytes());
+    p[24..26].copy_from_slice(&u16::try_from(8 + payload.len()).unwrap().to_be_bytes());
+    p[28..].copy_from_slice(payload);
+    p
+}
+
+fn free_udp_port() -> u16 {
+    StdUdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn server_setup(port: u16, psk: bool) -> TunnelSetup {
+    let psk_line = if psk { "psk_file = \"/unused\"\n" } else { "" };
+    let config = parse_and_validate_config(&format!(
+        "[interface]\nprivate_key_file = \"/unused\"\nlisten_port = {port}\naddress = [\"10.77.0.1/24\"]\n\n\
+         [[peer]]\npublic_key = \"{client}\"\n{psk_line}allowed_ips = [\"10.77.0.2/32\"]\n",
+        client = public_b64(CLIENT_KEY),
+    ))
+    .unwrap();
+    let psks = vec![psk.then(|| PresharedKey::from_bytes(TEST_PSK))];
+    TunnelSetup::from_config(&config, StaticKeyPair::from_secret_bytes(SERVER_KEY), psks)
+        .unwrap()
+        .with_bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+}
+
+fn client_setup(port: u16, psk: bool) -> TunnelSetup {
+    let psk_line = if psk { "psk_file = \"/unused\"\n" } else { "" };
+    let config = parse_and_validate_config(&format!(
+        "[interface]\nprivate_key_file = \"/unused\"\naddress = [\"10.77.0.2/32\"]\n\n\
+         [[peer]]\npublic_key = \"{server}\"\n{psk_line}endpoint = \"127.0.0.1:{port}\"\n\
+         allowed_ips = [\"10.77.0.0/24\"]\nkeepalive = 5\n",
+        server = public_b64(SERVER_KEY),
+    ))
+    .unwrap();
+    let psks = vec![psk.then(|| PresharedKey::from_bytes(TEST_PSK))];
+    TunnelSetup::from_config(&config, StaticKeyPair::from_secret_bytes(CLIENT_KEY), psks)
+        .unwrap()
+        .with_bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+}
+
+type Running = tokio::task::JoinHandle<Result<(), String>>;
+
+fn spawn(setup: TunnelSetup, tun: Arc<ChannelTun>, control: Arc<Control>) -> Running {
+    tokio::spawn(async move { run(setup, &*tun, &control).await.map_err(|e| e.to_string()) })
+}
+
+async fn next_packet(ends: &mut TunEnds) -> Vec<u8> {
+    timeout(WAIT, ends.recv.recv())
+        .await
+        .expect("no packet through the tunnel")
+        .expect("tunnel closed")
+}
+
+async fn next_event(events: &mut broadcast::Receiver<TunnelEvent>) -> TunnelEvent {
+    timeout(WAIT, events.recv())
+        .await
+        .expect("no event")
+        .expect("events closed")
+}
+
+#[tokio::test]
+async fn packets_cross_a_loopback_tunnel_both_ways() {
+    for psk in [false, true] {
+        let port = free_udp_port();
+        let (server_tun, mut server_ends) = channel_tun();
+        let (client_tun, mut client_ends) = channel_tun();
+        let server_ctl = Control::new();
+        let client_ctl = Control::new();
+        let mut events = client_ctl.subscribe();
+        let server = spawn(server_setup(port, psk), server_tun, Arc::clone(&server_ctl));
+        let client = spawn(client_setup(port, psk), client_tun, Arc::clone(&client_ctl));
+
+        assert_eq!(next_event(&mut events).await, TunnelEvent::Connecting);
+
+        let up = ipv4_packet(
+            Ipv4Addr::new(10, 77, 0, 2),
+            Ipv4Addr::new(10, 77, 0, 1),
+            b"ping",
+        );
+        client_ends.send.send(up.clone()).await.unwrap();
+        assert_eq!(next_packet(&mut server_ends).await, up);
+
+        let down = ipv4_packet(
+            Ipv4Addr::new(10, 77, 0, 1),
+            Ipv4Addr::new(10, 77, 0, 2),
+            b"pong!",
+        );
+        server_ends.send.send(down.clone()).await.unwrap();
+        assert_eq!(next_packet(&mut client_ends).await, down);
+
+        assert_eq!(
+            next_event(&mut events).await,
+            TunnelEvent::Up {
+                transport: Transport::Udp
+            }
+        );
+        let stats = client_ctl.stats();
+        assert_eq!(stats.tx_bytes, up.len() as u64);
+        assert_eq!(stats.rx_bytes, down.len() as u64);
+        assert_eq!(stats.transport, Some(Transport::Udp));
+        assert_eq!(stats.endpoint, Some(format!("udp://127.0.0.1:{port}")));
+        assert!(stats.last_handshake.is_some());
+        assert_eq!(server_ctl.stats().rx_bytes, up.len() as u64);
+
+        client_ctl.stop();
+        server_ctl.stop();
+        assert_eq!(
+            next_event(&mut events).await,
+            TunnelEvent::Stopped { error: None }
+        );
+        assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
+        assert_eq!(timeout(WAIT, server).await.unwrap().unwrap(), Ok(()));
+    }
+}
+
+#[tokio::test]
+async fn negative_packets_outside_allowed_ips_are_dropped() {
+    let port = free_udp_port();
+    let (server_tun, mut server_ends) = channel_tun();
+    let (client_tun, client_ends) = channel_tun();
+    let server_ctl = Control::new();
+    let client_ctl = Control::new();
+    let server = spawn(
+        server_setup(port, false),
+        server_tun,
+        Arc::clone(&server_ctl),
+    );
+    let client = spawn(
+        client_setup(port, false),
+        client_tun,
+        Arc::clone(&client_ctl),
+    );
+
+    // Spoofed source: the server allows only 10.77.0.2 from this client.
+    let spoofed = ipv4_packet(
+        Ipv4Addr::new(10, 77, 0, 9),
+        Ipv4Addr::new(10, 77, 0, 1),
+        b"spoof",
+    );
+    // Not routed to any peer at the client: never leaves.
+    let unrouted = ipv4_packet(
+        Ipv4Addr::new(10, 77, 0, 2),
+        Ipv4Addr::new(192, 0, 2, 1),
+        b"elsewhere",
+    );
+    let good = ipv4_packet(
+        Ipv4Addr::new(10, 77, 0, 2),
+        Ipv4Addr::new(10, 77, 0, 1),
+        b"good",
+    );
+    client_ends.send.send(spoofed).await.unwrap();
+    client_ends.send.send(unrouted).await.unwrap();
+    client_ends.send.send(good.clone()).await.unwrap();
+    // Only the good packet arrives, and it arrives after the others were
+    // handled, so nothing else is queued before it.
+    assert_eq!(next_packet(&mut server_ends).await, good);
+    assert!(server_ends.recv.try_recv().is_err());
+    // The client counts what it sent into the tunnel, not the unrouted one.
+    assert_eq!(server_ctl.stats().rx_bytes, good.len() as u64);
+
+    client_ctl.stop();
+    server_ctl.stop();
+    timeout(WAIT, client).await.unwrap().unwrap().unwrap();
+    timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn negative_wrong_server_key_never_comes_up() {
+    let port = free_udp_port();
+    let (server_tun, _server_ends) = channel_tun();
+    let (client_tun, client_ends) = channel_tun();
+    let server_ctl = Control::new();
+    let client_ctl = Control::new();
+    let mut events = client_ctl.subscribe();
+    // The server expects a PSK the client does not have: every Init fails
+    // silently (`SPEC.md` §6.6) and the client keeps retrying.
+    let server = spawn(
+        server_setup(port, true),
+        server_tun,
+        Arc::clone(&server_ctl),
+    );
+    let client = spawn(
+        client_setup(port, false),
+        client_tun,
+        Arc::clone(&client_ctl),
+    );
+    assert_eq!(next_event(&mut events).await, TunnelEvent::Connecting);
+    let packet = ipv4_packet(
+        Ipv4Addr::new(10, 77, 0, 2),
+        Ipv4Addr::new(10, 77, 0, 1),
+        b"lost",
+    );
+    client_ends.send.send(packet).await.unwrap();
+    // REKEY_TIMEOUT is 5 s: the second Init is a retry.
+    assert_eq!(
+        next_event(&mut events).await,
+        TunnelEvent::HandshakeRetry { attempt: 2 }
+    );
+    let stats = client_ctl.stats();
+    assert_eq!(stats.transport, None);
+    assert_eq!(stats.last_handshake, None);
+    assert_eq!(stats.rx_bytes, 0);
+
+    client_ctl.stop();
+    server_ctl.stop();
+    timeout(WAIT, client).await.unwrap().unwrap().unwrap();
+    timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn bind_failure_ends_with_an_error_event() {
+    let taken = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let (tun, _ends) = channel_tun();
+    let control = Control::new();
+    let mut events = control.subscribe();
+    let err = run(server_setup(port, false), &*tun, &control)
+        .await
+        .unwrap_err();
+    let Ok(TunnelEvent::Stopped { error: Some(msg) }) = events.try_recv() else {
+        panic!("Stopped with an error expected");
+    };
+    assert_eq!(msg, err.to_string());
+    drop(taken);
+}
+
+#[tokio::test]
+async fn closed_tun_ends_the_loop_with_an_error() {
+    let (tun, ends) = channel_tun();
+    let control = Control::new();
+    let mut events = control.subscribe();
+    drop(ends);
+    let err = timeout(
+        WAIT,
+        run(client_setup(free_udp_port(), false), &*tun, &control),
+    )
+    .await
+    .expect("the loop must not spin on a dead TUN")
+    .unwrap_err();
+    assert!(err.to_string().contains("TUN device failed"), "{err}");
+    assert_eq!(next_event(&mut events).await, TunnelEvent::Connecting);
+    assert!(matches!(
+        next_event(&mut events).await,
+        TunnelEvent::Stopped { error: Some(_) }
+    ));
+}
+
+#[test]
+fn stop_before_start_is_remembered() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let control = Control::new();
+    control.stop();
+    control.stop();
+    assert!(control.is_stopping());
+    let (tun, _ends) = channel_tun();
+    let setup = client_setup(free_udp_port(), false);
+    rt.block_on(async {
+        timeout(WAIT, run(setup, &*tun, &control))
+            .await
+            .unwrap()
+            .unwrap();
+    });
+}
+
+fn status(has_session: bool, pending_attempts: u32) -> Option<HandshakeStatus> {
+    Some(HandshakeStatus {
+        has_session,
+        pending_attempts,
+        pending_via: None,
+    })
+}
+
+fn drain(events: &mut broadcast::Receiver<TunnelEvent>) -> Vec<TunnelEvent> {
+    std::iter::from_fn(|| events.try_recv().ok()).collect()
+}
+
+#[test]
+fn tracker_reports_handshakes_transports_and_loss() {
+    let control = Control::new();
+    let mut events = control.subscribe();
+    let mut tracker = StatusTracker::new(Some(PeerId(0)));
+    let udp = Some(PeerAddr::Udp("198.51.100.1:51820".parse().unwrap()));
+    let https = Some(PeerAddr::Https("198.51.100.1:443".parse().unwrap()));
+    let t = |s: u64| UNIX_EPOCH + Duration::from_secs(s);
+
+    tracker.observe(status(false, 1), udp, t(1), &control);
+    assert!(drain(&mut events).is_empty());
+    tracker.observe(status(false, 2), udp, t(6), &control);
+    assert_eq!(
+        drain(&mut events),
+        [TunnelEvent::HandshakeRetry { attempt: 2 }]
+    );
+    assert_eq!(control.stats().transport, None);
+
+    tracker.observe(status(true, 0), udp, t(7), &control);
+    assert_eq!(
+        drain(&mut events),
+        [TunnelEvent::Up {
+            transport: Transport::Udp
+        }]
+    );
+    let stats = control.stats();
+    assert_eq!(stats.last_handshake, Some(t(7)));
+    assert_eq!(stats.transport, Some(Transport::Udp));
+    assert_eq!(stats.endpoint.as_deref(), Some("udp://198.51.100.1:51820"));
+
+    // A rekey: one Init, then done. No event, but a new handshake time.
+    tracker.observe(status(true, 1), udp, t(130), &control);
+    tracker.observe(status(true, 0), udp, t(131), &control);
+    assert!(drain(&mut events).is_empty());
+    assert_eq!(control.stats().last_handshake, Some(t(131)));
+
+    // The supervisor moves the peer to HTTPS and handshakes there.
+    tracker.observe(status(true, 1), https, t(140), &control);
+    tracker.observe(status(true, 0), https, t(141), &control);
+    assert_eq!(
+        drain(&mut events),
+        [TunnelEvent::TransportChanged {
+            from: Transport::Udp,
+            to: Transport::Https
+        }]
+    );
+    assert_eq!(control.stats().transport, Some(Transport::Https));
+
+    // The session expires with no new handshake.
+    tracker.observe(status(false, 1), https, t(400), &control);
+    assert_eq!(drain(&mut events), [TunnelEvent::Connecting]);
+    assert_eq!(control.stats().transport, None);
+    assert_eq!(control.stats().last_handshake, Some(t(141)));
+}
+
+#[test]
+fn tracker_ignores_servers_and_unknown_peers() {
+    let control = Control::new();
+    let mut events = control.subscribe();
+    let mut server_side = StatusTracker::new(None);
+    server_side.observe(status(true, 0), None, UNIX_EPOCH, &control);
+    let mut client = StatusTracker::new(Some(PeerId(3)));
+    client.observe(None, None, UNIX_EPOCH, &control);
+    assert!(drain(&mut events).is_empty());
+    assert_eq!(control.stats(), TunnelStats::default());
+}
+
+#[test]
+fn setup_reports_routes_and_role() {
+    let client = client_setup(51820, false);
+    assert_eq!(client.role(), EndpointRole::Initiator);
+    assert_eq!(client.server, Some(PeerId(0)));
+    assert_eq!(client.server_addrs(), [IpAddr::from(Ipv4Addr::LOCALHOST)]);
+    assert_eq!(client.allowed_ips()[0][0].to_string(), "10.77.0.0/24");
+    assert_eq!(client.mtu(), alpha_core::constants::DEFAULT_TUN_MTU);
+    let server = server_setup(51820, false);
+    assert_eq!(server.role(), EndpointRole::Responder);
+    assert_eq!(server.server, None);
+    assert_eq!(server.bind_addr().port(), 51820);
+}
+
+#[test]
+fn negative_setup_needs_one_psk_slot_per_peer() {
+    let config = parse_and_validate_config(&format!(
+        "[interface]\nprivate_key_file = \"/unused\"\naddress = [\"10.77.0.2/32\"]\n\n\
+         [[peer]]\npublic_key = \"{}\"\nendpoint = \"127.0.0.1:1\"\nallowed_ips = [\"10.77.0.0/24\"]\n",
+        public_b64(SERVER_KEY),
+    ))
+    .unwrap();
+    assert!(TunnelSetup::from_config(
+        &config,
+        StaticKeyPair::from_secret_bytes(CLIENT_KEY),
+        vec![]
+    )
+    .is_err());
+}
+
+// The HTTPS settings tests moved here with `https_client_settings` from
+// `platform/mod.rs`.
+const SERVER_PUB: [u8; 32] = [0x66; 32];
+
+fn peer(extra: &str) -> PeerFileConfig {
+    let pk = STANDARD.encode(SERVER_PUB);
+    let config = parse_and_validate_config(&format!(
+        "[interface]\nprivate_key_file = \"/k\"\naddress = [\"10.77.0.2/32\"]\n\n\
+         [[peer]]\npublic_key = \"{pk}\"\nallowed_ips = [\"0.0.0.0/0\"]\n{extra}\n"
+    ))
+    .unwrap();
+    config.peers.into_iter().next().unwrap()
+}
+
+#[test]
+fn https_settings_for_auto_and_https_peers() {
+    let auto = peer("endpoint = \"203.0.113.1:51820\"\nhttps_endpoint = \"203.0.113.1\"");
+    let settings = https_client_settings(&auto, &SERVER_PUB).unwrap().unwrap();
+    assert_eq!(settings.host, "203.0.113.1");
+    assert_eq!(settings.port, 443);
+    // An IP host resolves to itself, without DNS (tests stay offline).
+    assert_eq!(settings.addrs, vec!["203.0.113.1:443".parse().unwrap()]);
+    assert_eq!(settings.ws_path, ws_path(&SERVER_PUB));
+
+    let https = peer("https_endpoint = \"[2001:db8::1]:8443\"\nhttps_path = \"/own\"");
+    let settings = https_client_settings(&https, &SERVER_PUB).unwrap().unwrap();
+    assert_eq!(settings.addrs, vec!["[2001:db8::1]:8443".parse().unwrap()]);
+    assert_eq!(settings.ws_path, "/own");
+}
+
+#[test]
+fn negative_no_https_settings_for_udp_peers() {
+    let udp = peer("endpoint = \"203.0.113.1:51820\"");
+    assert!(https_client_settings(&udp, &SERVER_PUB).unwrap().is_none());
+    let forced_udp = peer(
+        "endpoint = \"203.0.113.1:51820\"\nhttps_endpoint = \"203.0.113.1\"\n\
+         transport = \"udp\"",
+    );
+    assert!(https_client_settings(&forced_udp, &SERVER_PUB)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn negative_missing_ca_file_is_an_error() {
+    let bad =
+        peer("https_endpoint = \"203.0.113.1\"\nhttps_ca_file = \"/nonexistent/alpha-ca.pem\"");
+    assert!(https_client_settings(&bad, &SERVER_PUB).is_err());
+}
+
+/// A temporary directory removed on drop.
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        use std::sync::atomic::AtomicUsize;
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("alpha-client-{tag}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A responder reached only over the HTTPS transport: the real HTTPS server
+/// of `transport::https` and an `Endpoint`, pumped by a test task.
+struct HttpsServer {
+    port: u16,
+    ca_file: std::path::PathBuf,
+    delivered: mpsc::Receiver<Vec<u8>>,
+    _dir: TempDir,
+    _pump: tokio::task::JoinHandle<()>,
+}
+
+async fn start_https_server() -> HttpsServer {
+    use crate::transport::https::{server_tls_config, start_server, HttpsServerSettings};
+
+    let dir = TempDir::new("https");
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert = dir.0.join("cert.pem");
+    let key = dir.0.join("key.pem");
+    std::fs::write(&cert, ck.cert.pem()).unwrap();
+    std::fs::write(&key, ck.signing_key.serialize_pem()).unwrap();
+    let server_static = StaticKeyPair::from_secret_bytes(SERVER_KEY);
+    let settings = HttpsServerSettings {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        tls: server_tls_config(&cert, &key).unwrap(),
+        ws_path: ws_path(&server_static.public_bytes()),
+        site_dir: None,
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel(64);
+    let hub = start_server(settings, tx).await.unwrap();
+    let port = hub.local_addr().port();
+
+    let (msg_tx, mut msgs) = mpsc::channel(64);
+    std::thread::spawn(move || {
+        while let Ok(msg) = rx.recv() {
+            if msg_tx.blocking_send(msg).is_err() {
+                break;
+            }
+        }
+    });
+    let mut endpoint = Endpoint::new(
+        EndpointConfig::new(EndpointRole::Responder, server_static),
+        vec![PeerConfig {
+            public_key: StaticKeyPair::from_secret_bytes(CLIENT_KEY).public_bytes(),
+            psk: None,
+            endpoint: None,
+            keepalive_secs: None,
+        }],
+    );
+    let (deliver, delivered) = mpsc::channel(64);
+    let start = Instant::now();
+    let pump = tokio::spawn(async move {
+        while let Some((src, bytes)) = msgs.recv().await {
+            let unix_now = current_tai64n().unwrap();
+            let actions = endpoint.handle_datagram(
+                start.elapsed(),
+                unix_now,
+                PeerAddr::Https(src),
+                &bytes,
+                &mut OsRng,
+            );
+            for action in actions {
+                match action {
+                    Action::SendDatagram {
+                        addr: PeerAddr::Https(dst),
+                        bytes,
+                    } => {
+                        hub.send(dst, &bytes);
+                    }
+                    Action::DeliverIpPacket { bytes, .. } => {
+                        let _ = deliver.send(bytes).await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+    HttpsServer {
+        port,
+        ca_file: cert,
+        delivered,
+        _dir: dir,
+        _pump: pump,
+    }
+}
+
+#[tokio::test]
+async fn client_runs_over_the_https_transport() {
+    let mut server = start_https_server().await;
+    let config = parse_and_validate_config(&format!(
+        "[interface]\nprivate_key_file = \"/unused\"\naddress = [\"10.77.0.2/32\"]\n\n\
+         [[peer]]\npublic_key = \"{server}\"\nhttps_endpoint = \"localhost:{port}\"\n\
+         https_ca_file = \"{ca}\"\ntransport = \"https\"\nallowed_ips = [\"10.77.0.0/24\"]\n",
+        server = public_b64(SERVER_KEY),
+        port = server.port,
+        ca = server.ca_file.display(),
+    ))
+    .unwrap();
+    let setup = TunnelSetup::from_config(
+        &config,
+        StaticKeyPair::from_secret_bytes(CLIENT_KEY),
+        vec![None],
+    )
+    .unwrap()
+    .with_bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+    assert!(setup
+        .server_addrs()
+        .contains(&IpAddr::from(Ipv4Addr::LOCALHOST)));
+
+    let (tun, ends) = channel_tun();
+    let control = Control::new();
+    let mut events = control.subscribe();
+    let client = spawn(setup, tun, Arc::clone(&control));
+    assert_eq!(next_event(&mut events).await, TunnelEvent::Connecting);
+
+    // With `transport = "https"` the peer has no address until the
+    // connection is up, so wait for the session before sending.
+    assert_eq!(
+        next_event(&mut events).await,
+        TunnelEvent::Up {
+            transport: Transport::Https
+        }
+    );
+    let packet = ipv4_packet(
+        Ipv4Addr::new(10, 77, 0, 2),
+        Ipv4Addr::new(10, 77, 0, 1),
+        b"over https",
+    );
+    ends.send.send(packet.clone()).await.unwrap();
+    let got = timeout(WAIT, server.delivered.recv())
+        .await
+        .expect("no packet over HTTPS")
+        .unwrap();
+    assert_eq!(got, packet);
+    let stats = control.stats();
+    assert_eq!(stats.transport, Some(Transport::Https));
+    assert!(stats
+        .endpoint
+        .as_deref()
+        .is_some_and(|e| e.starts_with("https://")));
+
+    control.stop();
+    timeout(WAIT, client).await.unwrap().unwrap().unwrap();
+}

@@ -36,7 +36,7 @@ zeroize = "1.8"
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 
-[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))'.dependencies]
 tun-rs = { version = "2", features = ["async"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
