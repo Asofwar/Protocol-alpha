@@ -35,7 +35,7 @@ jobs:
       issues: write
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - name: Detect Claude credential type
@@ -52,7 +52,7 @@ jobs:
             sk-ant-admin*) echo "kind=none" >> "$GITHUB_OUTPUT"; echo "::error::CLAUDE_CODE_OAUTH_TOKEN holds an Admin API key, which cannot run Claude. Use a regular API key (sk-ant-api...) or a token from 'claude setup-token' (sk-ant-oat...)." ;;
             *) echo "kind=oauth" >> "$GITHUB_OUTPUT"; echo "::warning::CLAUDE_CODE_OAUTH_TOKEN has an unexpected format." ;;
           esac
-      - uses: anthropics/claude-code-action@v1
+      - uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1
         with:
           # Workload identity federation (preferred, no stored secret). Identifiers live in repository variables.
           # A static secret below, if set, takes precedence over federation.

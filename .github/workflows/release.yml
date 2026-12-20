@@ -4,10 +4,19 @@ name: Release
 # when a `v*` tag is pushed, with the installers of the desktop app from
 # desktop-packages.yml, and publishes them as a GitHub release (ROADMAP T-11,
 # T-20.5c).
+#
+# A pull request that changes this file, and a manual run, go through the same
+# tests, builds and packages as a tag, then check the archives and stop before
+# the release: the `dry-run` job runs instead of `publish`. So a broken release
+# shows up before the first tag, not after it.
 
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -39,13 +48,21 @@ jobs:
         shell: bash
         run: rustup show active-toolchain || rustup toolchain install
       - name: Check tag matches workspace version
+        id: version
         shell: bash
         run: |
           version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
-          if [[ "${GITHUB_REF_NAME}" != "v${version}" ]]; then
+          if [[ -z "$version" ]]; then
+            echo "no version in [workspace.package] of Cargo.toml" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF}" == refs/tags/* && "${GITHUB_REF_NAME}" != "v${version}" ]]; then
             echo "tag ${GITHUB_REF_NAME} does not match workspace version ${version}" >&2
             exit 1
           fi
+          # A tag build is named after the tag, which equals v<version> here;
+          # a dry run gets the same name, as the next tag would.
+          echo "tag=v${version}" >> "$GITHUB_OUTPUT"
       - name: Refuse RUSTFLAGS
         # RUSTFLAGS would silently replace .cargo/config.toml, which selects
         # the faster Poly1305 backend (docs/benchmarks.md).
@@ -61,10 +78,12 @@ jobs:
         run: cargo build --release --locked --bin alpha --target ${{ matrix.target }}
       - name: Package
         shell: bash
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
-          name="alpha-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          name="alpha-${TAG}-${{ matrix.target }}"
           mkdir -p "dist/$name/docs"
-          cp README.md SPEC.md "dist/$name/"
+          cp README.md SPEC.md SECURITY.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
           cp docs/*.md "dist/$name/docs/"
           if [[ "${{ matrix.archive }}" == "zip" ]]; then
             cp "target/${{ matrix.target }}/release/alpha.exe" "dist/$name/"
@@ -84,7 +103,60 @@ jobs:
       contents: read
     uses: ./.github/workflows/desktop-packages.yml
 
+  # Everything `publish` does except the release itself: checksums, plus a
+  # look inside each archive for the program and the licence files.
+  dry-run:
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    needs: [build, desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Check the archives and installers
+        run: |
+          set -euo pipefail
+          cd dist
+          check() { # archive, listing, file inside the top folder
+            grep -qE "^[^/]+/$3\$" <<<"$2" || { echo "$1 lacks $3" >&2; exit 1; }
+          }
+          for a in alpha-*.tar.gz alpha-*.zip; do
+            if [[ "$a" == *.zip ]]; then
+              list="$(unzip -Z1 "$a")"; bin=alpha.exe
+            else
+              list="$(tar -tzf "$a")"; bin=alpha
+            fi
+            for f in "$bin" LICENSE-MIT LICENSE-APACHE README.md SPEC.md SECURITY.md docs/install.md; do
+              check "$a" "$list" "$f"
+            done
+            echo "$a: ok"
+          done
+          n() { compgen -G "$1" | wc -l; }
+          for pattern in 'alpha-*-x86_64-unknown-linux-gnu.tar.gz' 'alpha-*-x86_64-pc-windows-msvc.zip' \
+                         'alpha-*-aarch64-apple-darwin.tar.gz' '*.msi' '*.dmg' '*.deb' '*.rpm'; do
+            [[ "$(n "$pattern")" -eq 1 ]] || { echo "expected one $pattern" >&2; ls -l; exit 1; }
+          done
+          ls -l
+      - name: Run the Linux build
+        # Built on the older ubuntu-22.04, started here on a newer image.
+        run: |
+          set -euo pipefail
+          mkdir run
+          tar -C run -xzf dist/alpha-*-x86_64-unknown-linux-gnu.tar.gz
+          alpha="$(echo run/*/alpha)"
+          "$alpha" --version
+          "$alpha" genkey | "$alpha" pubkey > /dev/null
+          "$alpha" genpqkey | "$alpha" pqpubkey > /dev/null
+          echo "alpha runs"
+
   publish:
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [build, desktop]
     runs-on: ubuntu-latest
     permissions:
@@ -106,5 +178,5 @@ jobs:
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --title "Protocol Alpha $GITHUB_REF_NAME" \
-            --notes "Программа alpha для Linux x86_64, Windows x86_64 и macOS на Apple silicon; для Windows нужен wintun.dll, см. docs/windows.md. Настольное приложение: MSI для Windows, DMG для macOS, DEB и RPM для Linux; оно работает через службу alpha service, см. docs/desktop-app.md. Установщики не подписаны. Контрольные суммы в SHA256SUMS." \
+            --notes "Программа alpha для Linux x86_64, Windows x86_64 и macOS на Apple silicon; для Windows нужен wintun.dll, см. docs/windows.md. Настольное приложение: MSI для Windows, DMG для macOS, DEB и RPM для Linux; оно работает через службу alpha service, см. docs/desktop-app.md. Установщики не подписаны. Контрольные суммы в SHA256SUMS. Лицензия: MIT или Apache-2.0 на выбор." \
             --verify-tag
