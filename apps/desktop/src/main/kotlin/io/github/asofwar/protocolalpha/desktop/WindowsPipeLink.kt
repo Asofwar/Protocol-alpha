@@ -21,17 +21,18 @@ import java.io.IOException
  * Connects to the named pipe of the service on Windows, as
  * docs/desktop-service.md requires of a client:
  *
- * - access `GENERIC_READ | FILE_WRITE_DATA`, exactly: the pipe's DACL gives
- *   users no `FILE_CREATE_PIPE_INSTANCE`, which `GENERIC_WRITE` includes, so
- *   Windows would refuse `GENERIC_WRITE` as a whole;
+ * - access `GENERIC_READ | FILE_WRITE_DATA`, no more: the pipe's DACL gives
+ *   users no `FILE_CREATE_PIPE_INSTANCE`, which `GENERIC_WRITE` includes.
+ *   Windows drops that bit from a client's open, so `GENERIC_WRITE` would
+ *   get in too, but the app asks only for what it uses;
  * - `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, so the server of the
  *   pipe cannot act as this user;
  * - before anything is sent, the owner of the pipe must be SYSTEM or the
  *   Administrators group: another owner means a program created the pipe
  *   while the service was not running, and it would receive the profiles.
  *
- * Plain Java can do none of this (`RandomAccessFile` asks for
- * `GENERIC_WRITE`), hence JNA. The Foreign Function API would do too, but it is
+ * Plain Java can do neither of the last two (`RandomAccessFile` sets no
+ * security flags and gives no handle to ask for the owner), hence JNA. The Foreign Function API would do too, but it is
  * final only from JDK 22, and the apps build on JDK 21.
  */
 class WindowsPipeConnector(private val name: String = ServiceProtocol.WINDOWS_PIPE) : Connector {
