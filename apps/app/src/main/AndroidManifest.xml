@@ -18,6 +18,9 @@
     <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
     <!-- BootReceiver: auto-tunneling or the last tunnel after a reboot. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- QrScanActivity: importing a profile from a QR code; asked for at run
+         time, when the scanner opens. -->
+    <uses-permission android:name="android.permission.CAMERA" />
     <!-- Split tunneling must list every app that can use the network, also
          those without a launcher icon (sync services, system components), and
          VpnService.Builder resolves the apps of a profile through the same
@@ -34,6 +37,14 @@
         android:required="false" />
     <uses-feature
         android:name="android.hardware.location"
+        android:required="false" />
+    <!-- The camera permission would make Google Play require a back camera
+         with autofocus; without a camera the app only hides the scanner. -->
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.camera.autofocus"
         android:required="false" />
 
     <!-- No backup and no device transfer: the profiles hold private keys, and
@@ -58,6 +69,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- The QR code scanner; started only by MainActivity. -->
+        <activity
+            android:name=".app.QrScanActivity"
+            android:exported="false" />
 
         <!-- Auto-tunneling in the background. systemExempted as for the VPN
              service (from :tunnel, with its permission): Android allows the

@@ -179,4 +179,32 @@ class ScreenshotTest {
         assertTrue(rig.controller.tunnels.value.isEmpty())
         onNodeWithText(Strings.EMPTY_TITLE).assertExists()
     }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun exportOffersQrCodeAfterTheWarning() = runComposeUiTest {
+        val rig = Rig()
+        rig.add("Дом", "203.0.113.10:51820")
+        setContent { AlphaApp(rig.controller) }
+        onNodeWithTag("tunnel-Дом").performClick()
+        waitForIdle()
+        onNodeWithTag("export").performClick()
+        onNodeWithText(Strings.EXPORT_TEXT).assertExists()
+        onNodeWithTag("export-qr").performClick()
+        waitForIdle()
+        assertEquals("Дом", rig.platform.shownQr?.first)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun exportHasNoQrCodeWhereThePlatformCannotShowIt() = runComposeUiTest {
+        val rig = Rig(FakePlatform.DESKTOP)
+        rig.add("Дом", "203.0.113.10:51820")
+        setContent { AlphaApp(rig.controller) }
+        onNodeWithTag("tunnel-Дом").performClick()
+        waitForIdle()
+        onNodeWithTag("export").performClick()
+        onNodeWithTag("export-qr").assertDoesNotExist()
+        onNodeWithTag("export-file").assertExists()
+    }
 }

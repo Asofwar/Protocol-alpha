@@ -190,6 +190,8 @@ class FakePlatform(
     var pickedFile: PickedFile? = null
     var qrText: String? = null
     var savedFile: Pair<String, String>? = null
+    var shownQr: Pair<String, String>? = null
+    var qrFits = true
     val manualToggles = mutableListOf<String?>()
     var lastSettings: AppSettings? = null
     var apps: List<AppInfo> = listOf(
@@ -214,6 +216,11 @@ class FakePlatform(
         savedFile = suggestedName to text
         return true
     }
+    override suspend fun showQrCode(title: String, text: String): Boolean {
+        if (!qrFits) return false
+        shownQr = title to text
+        return true
+    }
     override fun openSystemVpnSettings() {}
     override suspend fun listApps(): List<AppInfo> = apps
     override fun requestWifiAccess() {
@@ -236,6 +243,7 @@ class FakePlatform(
             reportsCaptivePortal = true,
             supportsStartOnBoot = true,
             hasSystemVpnSettings = true,
+            canShowQr = true,
         )
 
         /** Traits of a computer. */

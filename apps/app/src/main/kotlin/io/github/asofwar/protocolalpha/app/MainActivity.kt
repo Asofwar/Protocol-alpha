@@ -1,14 +1,20 @@
 package io.github.asofwar.protocolalpha.app
 
 import android.Manifest
+import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.res.Configuration
 import android.content.res.Resources
+import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.drawable.BitmapDrawable
 import android.os.Build
 import android.os.Bundle
+import android.view.Gravity
 import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.ImageView
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -19,6 +25,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import io.github.asofwar.protocolalpha.R
 import io.github.asofwar.protocolalpha.ui.AlphaApp
 import io.github.asofwar.protocolalpha.ui.ThemeMode
 
@@ -65,6 +72,10 @@ class MainActivity : ComponentActivity(), ActivityHost {
             app.platform.onLocationPermissionResult()
         }
 
+    // FLAG_SECURE is on while a screen shows keys or the QR code dialog is open.
+    private var keysOnScreen = false
+    private var qrDialog: AlertDialog? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         val controller = app.controller
         applySystemBars(controller.settings.value.theme)
@@ -76,11 +87,8 @@ class MainActivity : ComponentActivity(), ActivityHost {
             val secure = showsKeys(stack)
             LaunchedEffect(settings.theme) { applySystemBars(settings.theme) }
             LaunchedEffect(secure) {
-                if (secure) {
-                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                } else {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                }
+                keysOnScreen = secure
+                applySecure()
             }
             BackHandler(enabled = canGoBack(stack)) { controller.back() }
             AlphaApp(controller)
@@ -93,8 +101,18 @@ class MainActivity : ComponentActivity(), ActivityHost {
     }
 
     override fun onDestroy() {
+        // The dialog would leak its window; its dismissal erases the code.
+        qrDialog?.dismiss()
         app.platform.detach(this, finishing = isFinishing)
         super.onDestroy()
+    }
+
+    private fun applySecure() {
+        if (keysOnScreen || qrDialog != null) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
     }
 
     /**
@@ -148,6 +166,62 @@ class MainActivity : ComponentActivity(), ActivityHost {
 
     override fun startActivitySafely(intent: Intent): Boolean = launch { startActivity(intent) }
 
+    /**
+     * The QR code in a dialog: closed to screenshots and screen sharing like
+     * the screens with keys, the activity's window too while it is open, for
+     * the recent-apps preview; at full brightness for the other camera. The
+     * code goes away with the activity (rotation): it is shown again from the
+     * tunnel screen.
+     */
+    override fun showQrCode(title: String, code: Bitmap): Boolean {
+        if (isFinishing || isDestroyed) return false
+        qrDialog?.dismiss()
+        val drawable = BitmapDrawable(resources, code)
+        // Sharp modules: scaled pixel by pixel, not smoothed.
+        drawable.isFilterBitmap = false
+        val image = ImageView(this)
+        image.setImageDrawable(drawable)
+        image.scaleType = ImageView.ScaleType.FIT_CENTER
+        val frame = FrameLayout(this)
+        val side = qrSide(code.width)
+        frame.addView(image, FrameLayout.LayoutParams(side, side, Gravity.CENTER))
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(frame)
+            .setPositiveButton(R.string.qr_close, null)
+            .create()
+        dialog.window?.let { window ->
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            val attributes = window.attributes
+            attributes.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_FULL
+            window.attributes = attributes
+        }
+        dialog.setOnDismissListener {
+            image.setImageDrawable(null)
+            code.eraseColor(Color.WHITE)
+            code.recycle()
+            if (qrDialog === dialog) {
+                qrDialog = null
+                applySecure()
+            }
+        }
+        qrDialog = dialog
+        applySecure()
+        dialog.show()
+        return true
+    }
+
+    /**
+     * Side of the QR code on screen, in pixels: most of the width in portrait,
+     * room for the title and the button in landscape, and a whole number of
+     * pixels per module of a code [modules] wide.
+     */
+    private fun qrSide(modules: Int): Int {
+        val metrics = resources.displayMetrics
+        val room = minOf((metrics.widthPixels * QR_WIDTH_SHARE).toInt(), (metrics.heightPixels * QR_HEIGHT_SHARE).toInt())
+        return maxOf(1, room / modules) * modules
+    }
+
     /** Runs [block]; false when no app handles the intent (a device without a file picker). */
     private inline fun launch(block: () -> Unit): Boolean = try {
         block()
@@ -167,5 +241,9 @@ class MainActivity : ComponentActivity(), ActivityHost {
 
         val LIGHT_SCRIM: Int = Color.argb(0xe6, 0xFF, 0xFF, 0xFF)
         val DARK_SCRIM: Int = Color.argb(0x80, 0x1b, 0x1b, 0x1b)
+
+        /** Shares of the screen the QR code may take. */
+        const val QR_WIDTH_SHARE = 0.85
+        const val QR_HEIGHT_SHARE = 0.6
     }
 }

@@ -9,6 +9,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.database.Cursor
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
@@ -71,6 +73,13 @@ interface ActivityHost {
 
     /** Starts [intent] from the activity. */
     fun startActivitySafely(intent: Intent): Boolean
+
+    /**
+     * Shows [code], a profile's QR code, titled [title], in a window closed to
+     * screenshots; the host erases and recycles the bitmap when it closes.
+     * False when nothing was shown, and the bitmap is still the caller's.
+     */
+    fun showQrCode(title: String, code: Bitmap): Boolean
 }
 
 /**
@@ -98,6 +107,7 @@ internal class AndroidPlatformServices(
     private val notificationPermission = ResultRelay(false)
     private val openedDocument = ResultRelay<Uri?>(null)
     private val createdDocument = ResultRelay<Uri?>(null)
+    private val qrScan = ResultRelay<String?>(null)
 
     // shouldShowRequestPermissionRationale just before the last location
     // request, and whether that request was for background location.
@@ -115,14 +125,16 @@ internal class AndroidPlatformServices(
     override val traits: PlatformTraits = PlatformTraits(
         isAndroid = true,
         hasMobileData = this.context.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY),
-        // The camera scanner comes in a later PR (T-20.3).
-        canScanQr = false,
+        // QrScanActivity, with the back camera or else the front one.
+        canScanQr = this.context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY),
         supportsSplitTunneling = true,
         // NET_CAPABILITY_CAPTIVE_PORTAL and NET_CAPABILITY_VALIDATED.
         reportsCaptivePortal = true,
         // BootReceiver.
         supportsStartOnBoot = true,
         hasSystemVpnSettings = true,
+        // A dialog of MainActivity.
+        canShowQr = true,
     )
 
     override val appVersion: String = BuildConfig.VERSION_NAME
@@ -163,6 +175,7 @@ internal class AndroidPlatformServices(
             notificationPermission.cancel()
             openedDocument.cancel()
             createdDocument.cancel()
+            qrScan.cancel()
         }
     }
 
@@ -180,6 +193,20 @@ internal class AndroidPlatformServices(
     /** Result of [ActivityHost.launchCreateDocument]. */
     fun onDocumentCreated(uri: Uri?) {
         createdDocument.deliver(uri)
+    }
+
+    /** Whether [scanQrCode] waits for [QrScanActivity]. */
+    val qrScanPending: Boolean
+        get() = qrScan.isPending
+
+    /** [QrScanActivity] found [text]; it is a profile, so it never leaves the process. */
+    fun onQrScanned(text: String) {
+        qrScan.deliver(text)
+    }
+
+    /** [QrScanActivity] closed; a scan still waiting ends with nothing. */
+    fun onQrScanClosed() {
+        qrScan.cancel()
     }
 
     /** Result of [ActivityHost.launchNotificationPermission]. */
@@ -275,7 +302,44 @@ internal class AndroidPlatformServices(
         null
     }
 
-    override suspend fun scanQrCode(): String? = null
+    override suspend fun scanQrCode(): String? = withContext(Dispatchers.Main.immediate) {
+        val scanner = Intent(context, QrScanActivity::class.java)
+        qrScan.await { host?.startActivitySafely(scanner) ?: false }
+    }
+
+    override suspend fun showQrCode(title: String, text: String): Boolean {
+        val code = withContext(Dispatchers.Default) { qrBitmap(text) } ?: return false
+        // Set where the host takes the bitmap, so that a cancellation right
+        // after cannot erase a bitmap on screen.
+        var handedOver = false
+        try {
+            withContext(Dispatchers.Main.immediate) { handedOver = host?.showQrCode(title, code) ?: false }
+        } finally {
+            if (!handedOver) {
+                code.eraseColor(Color.WHITE)
+                code.recycle()
+            }
+        }
+        // No activity to show it on is not a reason to save a file instead.
+        return true
+    }
+
+    /**
+     * The QR code of [text], one pixel per module, or null when the text does
+     * not fit in one. Mutable, so that the host can erase it.
+     */
+    private fun qrBitmap(text: String): Bitmap? {
+        val matrix = QrCodes.encode(text) ?: return null
+        val pixels = QrCodes.pixels(matrix)
+        try {
+            val code = Bitmap.createBitmap(matrix.width, matrix.height, Bitmap.Config.ARGB_8888)
+            code.setPixels(pixels, 0, matrix.width, 0, 0, matrix.width, matrix.height)
+            return code
+        } finally {
+            pixels.fill(0)
+            matrix.clear()
+        }
+    }
 
     override fun readClipboardText(): String? {
         val clipboard: ClipboardManager? = context.getSystemService(ClipboardManager::class.java)

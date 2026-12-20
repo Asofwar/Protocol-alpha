@@ -16,4 +16,8 @@
     <string name="tile_down">Disconnected</string>
     <string name="tile_error">Error</string>
     <string name="tile_no_tunnels">No tunnels</string>
+    <string name="qr_scan_hint">Point the camera at the QR code of a profile</string>
+    <string name="qr_camera_denied">Scanning a QR code needs the camera</string>
+    <string name="qr_camera_failed">Could not open the camera</string>
+    <string name="qr_close">Close</string>
 </resources>
