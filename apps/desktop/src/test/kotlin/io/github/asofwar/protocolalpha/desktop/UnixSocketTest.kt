@@ -146,6 +146,15 @@ class UnixSocketTest {
     }
 
     @Test
+    fun pipeWritesFailWithoutProgress() {
+        assertEquals(10, PipeWrites.advance(0, 10, 10))
+        assertEquals(7, PipeWrites.advance(3, 10, 4))
+        for ((done, written) in listOf(0 to 0, 3 to -1, 3 to 8)) {
+            assertFailsWith<IOException> { PipeWrites.advance(done, 10, written) }
+        }
+    }
+
+    @Test
     fun connectorPerOs() {
         assertTrue(ServiceClient.connectorForThisOs("Windows 11") is WindowsPipeConnector)
         assertTrue(ServiceClient.connectorForThisOs("Mac OS X") is UnixSocketConnector)
