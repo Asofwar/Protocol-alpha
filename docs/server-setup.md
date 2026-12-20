@@ -418,9 +418,8 @@ ping -c 3 10.77.0.2                    # отвечает ли клиент че
 Туннель переносит и IPv4-, и IPv6-пакеты ([SPEC.md](../SPEC.md), раздел 2), но у текущей версии есть ограничения:
 
 - Внешний UDP-транспорт только IPv4 (см. «Требования»): в `endpoint` клиента указывается IPv4-адрес сервера. IPv6-адрес в `endpoint` проходит `check-config`, но работать не будет.
-- **Известная ошибка: клиент на Linux не запускается с IPv6-префиксом в `allowed_ips`.** Для каждого IPv6-префикса (в том числе для половин `::/1` и `8000::/1` от `::/0`) он вызывает `ip route add -6 <префикс> …`, а `ip` принимает `-6` только перед словом `route`. `ip` отвечает `Error: any valid prefix is expected rather than "-6".`, и `alpha up` завершается ошибкой вида `` `ip route add -6 ::/1 dev alpha0` exited with exit status: 1 ``. Пока ошибка не исправлена, держите у клиентов на Linux в `allowed_ips` только IPv4-префиксы: IPv6 через туннель на клиентах Linux сейчас не работает.
-- На сервере эта ошибка не проявляется. Маршрутов из `allowed_ips` сервер не ставит (этот код работает только у клиента), а IPv6-адрес из `address` он назначает командой `ip addr add`, которая работает правильно. Настройка ниже на сервере работает.
-- Клиенты на Windows и macOS ставят IPv6-маршруты своими командами (`netsh` и `route`), в которых этой ошибки нет. Сквозной проверки IPv6 на этих системах нет ни в CI, ни в тестах.
+- Клиенты на Linux до T-23.1 не запускались с IPv6-префиксом в `allowed_ips` (`Error: any valid prefix is expected rather than "-6".`); клиентам со старой сборкой обновите `alpha`. Полный туннель IPv6 на Linux проверяет сквозной тест `scripts/netns-test.sh`.
+- Клиенты на Windows и macOS ставят IPv6-маршруты своими командами (`netsh` и `route`). Сквозной проверки IPv6 на этих системах нет ни в CI, ни в тестах.
 
 Что нужно на сервере, чтобы клиенты получили IPv6 (адреса из любого ULA-префикса `fd00::/8`, в примере `fd77::/64`):
 
@@ -430,7 +429,7 @@ ping -c 3 10.77.0.2                    # отвечает ли клиент че
 4. Включена пересылка IPv6: `net.ipv6.conf.all.forwarding = 1` (см. «Пересылка пакетов», там же про `accept_ra`).
 5. В цепочку `postrouting` файла `alpha.nft` добавлен NAT для IPv6: `oifname "eth0" ip6 saddr fd77::/64 masquerade`. Для `iptables` это `sudo ip6tables -t nat -A POSTROUTING -s fd77::/64 -o eth0 -j MASQUERADE` и такие же правила `FORWARD`, как для IPv4, через `ip6tables`.
 
-У клиента на Windows или macOS тогда адрес `fd77::2/128` и `::/0` в `allowed_ips`. Для `::/0` клиенту нужен свой IPv6-маршрут по умолчанию, иначе `alpha up` завершится ошибкой (на Windows `full tunnel ::/0 requested, but no IPv6 default gateway found`, на macOS `full IPv6 tunnel requested, but no IPv6 default route found`). Клиентам на Linux, пока ошибка не исправлена, IPv6-адрес и IPv6-префиксы в `allowed_ips` не давайте.
+У клиента тогда адрес `fd77::2/128` и `::/0` в `allowed_ips`. Для `::/0` клиенту нужен свой IPv6-маршрут по умолчанию, иначе `alpha up` завершится ошибкой (на Linux и Windows `full tunnel ::/0 requested, but no IPv6 default gateway found`, на macOS `full IPv6 tunnel requested, but no IPv6 default route found`).
 
 ## Изменение конфигурации
 
