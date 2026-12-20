@@ -4,7 +4,9 @@
 #
 # The server has an ML-KEM key. The first client is post-quantum (handshake
 # v0.2, `SPEC.md` §4.7); after it, a classic client without ML-KEM keys
-# (v0.1) connects to the same server.
+# (v0.1) connects to the same server. Last, the classic client comes back as
+# a full tunnel (`0.0.0.0/0`, and `::/0` with an IPv6 ping inside the tunnel
+# if the kernel has IPv6).
 set -euo pipefail
 
 if [[ "$(id -u)" -ne 0 ]]; then
@@ -24,9 +26,11 @@ NS_CLI="alpha-cli"
 SRV_PID=""
 CLI_PID=""
 CLI2_PID=""
+CLI3_PID=""
 
 cleanup() {
     set +e
+    [[ -n "$CLI3_PID" ]] && kill -TERM "$CLI3_PID" 2>/dev/null || true
     [[ -n "$CLI2_PID" ]] && kill -TERM "$CLI2_PID" 2>/dev/null || true
     [[ -n "$CLI_PID" ]] && kill -TERM "$CLI_PID" 2>/dev/null || true
     [[ -n "$SRV_PID" ]] && kill -TERM "$SRV_PID" 2>/dev/null || true
@@ -52,6 +56,29 @@ ip -n "$NS_CLI" addr add 198.51.100.2/24 dev veth-cli
 ip -n "$NS_CLI" link set veth-cli up
 ip -n "$NS_CLI" link set lo up
 
+# IPv6 on the link and default routes of both families in the client, as on
+# a dual-stack host: a full tunnel needs a default gateway per family for the
+# route to the server that bypasses the tunnel. Kernels without IPv6 skip the
+# IPv6 part of the test.
+ip -n "$NS_CLI" route add default via 198.51.100.1
+HAVE_IPV6=0
+SRV_TUN_ADDRS='"10.77.0.1/24"'
+CLI2_ALLOWED='"10.77.0.3/32"'
+CLI3_ADDRS='"10.77.0.3/32"'
+CLI3_ALLOWED='"0.0.0.0/0"'
+if [[ -d /proc/sys/net/ipv6 ]]; then
+    HAVE_IPV6=1
+    SRV_TUN_ADDRS='"10.77.0.1/24", "fd77::1/64"'
+    CLI2_ALLOWED='"10.77.0.3/32", "fd77::3/128"'
+    CLI3_ADDRS='"10.77.0.3/32", "fd77::3/128"'
+    CLI3_ALLOWED='"0.0.0.0/0", "::/0"'
+    ip -n "$NS_SRV" addr add 2001:db8:77::1/64 dev veth-srv nodad
+    ip -n "$NS_CLI" addr add 2001:db8:77::2/64 dev veth-cli nodad
+    ip -n "$NS_CLI" -6 route add default via 2001:db8:77::1
+else
+    echo "note: no IPv6 in this kernel, the IPv6 full-tunnel part is skipped"
+fi
+
 # Generate keys.
 "$ALPHA_BIN" genkey --output "$WORKDIR/srv.key"
 "$ALPHA_BIN" genkey --output "$WORKDIR/cli.key"
@@ -70,7 +97,7 @@ cat > "$WORKDIR/srv.toml" <<EOF
 private_key_file = "$WORKDIR/srv.key"
 pq_private_key_file = "$WORKDIR/srv.pqkey"
 listen_port = 51820
-address = ["10.77.0.1/24"]
+address = [$SRV_TUN_ADDRS]
 mtu = 1380
 padding = "bucket"
 
@@ -85,7 +112,7 @@ keepalive = 25
 # Classic client without ML-KEM keys.
 [[peer]]
 public_key = "$CLI2_PUB"
-allowed_ips = ["10.77.0.3/32"]
+allowed_ips = [$CLI2_ALLOWED]
 keepalive = 25
 EOF
 
@@ -124,6 +151,22 @@ EOF
 "$ALPHA_BIN" check-config "$WORKDIR/cli.toml"
 "$ALPHA_BIN" check-config "$WORKDIR/cli2.toml"
 
+# The classic client again, as a full tunnel.
+cat > "$WORKDIR/cli3.toml" <<EOF
+[interface]
+private_key_file = "$WORKDIR/cli2.key"
+address = [$CLI3_ADDRS]
+mtu = 1380
+padding = "bucket"
+
+[[peer]]
+public_key = "$SRV_PUB"
+allowed_ips = [$CLI3_ALLOWED]
+endpoint = "198.51.100.1:51820"
+keepalive = 25
+EOF
+"$ALPHA_BIN" check-config "$WORKDIR/cli3.toml"
+
 # A peer ML-KEM key without an own one is a config error (SPEC.md §4.7.4).
 grep -v '^pq_private_key_file' "$WORKDIR/cli.toml" > "$WORKDIR/cli-bad.toml"
 if "$ALPHA_BIN" check-config "$WORKDIR/cli-bad.toml" 2>/dev/null; then
@@ -159,5 +202,37 @@ sleep 1.0
 
 echo "Running ping through the classic tunnel (handshake v0.1)..."
 ip netns exec "$NS_CLI" ping -c 5 -W 2 10.77.0.1
+
+# Full tunnel: `alpha up` installs the `/1` halves into the tunnel for each
+# family (`ip -6 route add ::/1 ...` for IPv6) and the route to the server
+# that bypasses the tunnel.
+kill -TERM "$CLI2_PID"
+wait "$CLI2_PID" 2>/dev/null || true
+CLI2_PID=""
+ip netns exec "$NS_CLI" "$ALPHA_BIN" up "$WORKDIR/cli3.toml" --interface alpha-c3 &
+CLI3_PID=$!
+sleep 1.0
+
+echo "Checking the full-tunnel routes..."
+ip -n "$NS_CLI" -4 route show 0.0.0.0/1 | grep -q 'dev alpha-c3'
+ip -n "$NS_CLI" -4 route show 128.0.0.0/1 | grep -q 'dev alpha-c3'
+ip -n "$NS_CLI" -4 route show 198.51.100.1/32 | grep -q 'dev veth-cli'
+echo "Running ping over IPv4 inside the full tunnel..."
+ip netns exec "$NS_CLI" ping -c 5 -W 2 10.77.0.1
+if [[ "$HAVE_IPV6" -eq 1 ]]; then
+    ip -n "$NS_CLI" -6 route show ::/1 | grep -q 'dev alpha-c3'
+    ip -n "$NS_CLI" -6 route show 8000::/1 | grep -q 'dev alpha-c3'
+    echo "Running ping over IPv6 inside the full tunnel..."
+    ip netns exec "$NS_CLI" ping -6 -c 5 -W 2 fd77::1
+fi
+
+# Stopping removes the route to the server outside the tunnel again.
+kill -TERM "$CLI3_PID"
+wait "$CLI3_PID" 2>/dev/null || true
+CLI3_PID=""
+if ip -n "$NS_CLI" -4 route show 198.51.100.1/32 | grep -q .; then
+    echo "error: the route to the server stayed after alpha stopped" >&2
+    exit 1
+fi
 
 echo "netns-test.sh OK"
