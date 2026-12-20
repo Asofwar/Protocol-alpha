@@ -1,12 +1,17 @@
 //! HTTPS transport, server side (`SPEC.md` §12).
 //!
-//! Stack: TCP -> TLS (`rustls`, ring provider) -> HTTP/1.1 (`hyper`) -> either
-//! a decoy static site or a WebSocket on the secret path -> binary messages.
+//! Stack: TCP -> TLS (`rustls`, ring provider) -> by ALPN either HTTP/1.1
+//! (`hyper`) with a WebSocket on the secret path, or HTTP/2 (`hyper`) with
+//! one tunnel stream (`POST` on the secret path) whose bodies carry records
+//! (`SPEC.md` §12.4.2) -> messages. Every other request gets a decoy static
+//! site, over either HTTP version.
 //!
 //! This module only moves opaque message bytes. It does not parse, check or
-//! answer protocol messages: every binary WebSocket message goes to the
-//! `inbound` channel together with the client's TCP address, and the caller
-//! answers through [`HttpsHub::send`].
+//! answer protocol messages: every message received (a binary WebSocket
+//! message or one record of the tunnel stream) goes to the `inbound` channel
+//! together with the client's TCP address, and the caller answers through
+//! [`HttpsHub::send`]. The caller does not know which framing a connection
+//! uses.
 
 // Only the Linux data plane runs the HTTPS server so far (`SPEC.md` §12);
 // on other targets the module is compiled for `check-config` and tests.
@@ -29,22 +34,25 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
-use http_body_util::Full;
+use http_body_util::{BodyExt as _, Either, Full};
 use hyper::body::Incoming;
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use subtle::ConstantTimeEq as _;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
+use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
+
+use super::records::{encode_batch, send_pending, ChannelBody, RecordDecoder};
 
 /// Time limit for the TLS handshake plus the whole plain HTTP phase of one
 /// connection (until it is upgraded to WebSocket or closed). Keeps idle or
@@ -63,6 +71,32 @@ const MAX_SITE_FILE: u64 = 16 * 1024 * 1024;
 /// Pause after a failed `accept` (for example, out of file descriptors), so
 /// the loop does not spin.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+/// HTTP/2 receive window of one stream (`SETTINGS_INITIAL_WINDOW_SIZE`).
+/// It caps the upload speed of the tunnel stream at about window / RTT, so
+/// it must not be smaller than what TCP itself allows (`SPEC.md` §12.4.2).
+/// Measured in netns (`docs/benchmarks.md`): with 4 MiB the stream was 15%
+/// slower than the WebSocket at 50 ms RTT; with 16 MiB both framings run
+/// at the same speed at 50 and 100 ms. The tunnel task reads the body as
+/// soon as it arrives, so the window is rarely filled and costs no memory.
+const H2_STREAM_WINDOW: u32 = 16 * 1024 * 1024;
+
+/// HTTP/2 receive window of the whole connection. Twice the stream window,
+/// so decoy requests on the tunnel's connection cannot starve the tunnel.
+const H2_CONN_WINDOW: u32 = 2 * H2_STREAM_WINDOW;
+
+/// `SETTINGS_MAX_CONCURRENT_STREAMS` of the server: enough for a browser
+/// loading the decoy site, small enough to bound one connection's work.
+const H2_MAX_CONCURRENT_STREAMS: u32 = 100;
+
+/// ALPN protocol id of HTTP/2.
+const ALPN_H2: &[u8] = b"h2";
+
+/// ALPN protocol id of HTTP/1.1.
+const ALPN_HTTP11: &[u8] = b"http/1.1";
+
+/// `content-type` of both bodies of the tunnel stream (`SPEC.md` §12.4.2).
+const TUNNEL_CONTENT_TYPE: &str = "application/octet-stream";
 
 /// Built-in neutral page served on `/` when no `site_dir` is configured
 /// (`SPEC.md` §12.6). Nothing in it hints at a VPN.
@@ -140,7 +174,8 @@ impl std::error::Error for HttpsError {
 /// Loads a PEM certificate chain and a PEM private key and builds the server
 /// TLS configuration: `rustls` with the ring provider, TLS 1.3 and TLS 1.2
 /// (the default AEAD, forward-secret suites), ALPN `["http/1.1"]`
-/// (`SPEC.md` §3, §12.2).
+/// (`SPEC.md` §3, §12.2). [`start_server`] replaces the ALPN list according
+/// to [`HttpsServerSettings::http2`].
 pub fn server_tls_config(
     cert_pem: &Path,
     key_pem: &Path,
@@ -170,9 +205,20 @@ pub fn server_tls_config(
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(HttpsError::Tls)?;
-    // SPEC §12.2: only http/1.1 until HTTP/2 is supported (ROADMAP T-13.6).
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    // SPEC §12.2: http/1.1 alone is always valid; `start_server` adds h2
+    // when HTTP/2 is enabled.
+    config.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
     Ok(Arc::new(config))
+}
+
+/// ALPN list of the server (`SPEC.md` §12.2): `h2, http/1.1` with HTTP/2
+/// enabled, otherwise `http/1.1` only.
+fn server_alpn(http2: bool) -> Vec<Vec<u8>> {
+    if http2 {
+        vec![ALPN_H2.to_vec(), ALPN_HTTP11.to_vec()]
+    } else {
+        vec![ALPN_HTTP11.to_vec()]
+    }
 }
 
 /// The `rustls` crypto provider backed by `ring` (`SPEC.md` §3).
@@ -199,18 +245,25 @@ pub struct HttpsServerSettings {
     /// Directory of the decoy static site. `None` serves a built-in neutral
     /// page on `/` and `404` elsewhere.
     pub site_dir: Option<PathBuf>,
+    /// Also serve HTTP/2: ALPN `h2, http/1.1`, the decoy site over HTTP/2 and
+    /// the tunnel stream (`SPEC.md` §12.2, §12.4). `false` keeps ALPN
+    /// `http/1.1` and the WebSocket only. Its ALPN list replaces the one in
+    /// `tls`.
+    pub http2: bool,
 }
 
 /// Timers of one server, split out so tests can shorten them.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Timeouts {
-    /// Close a WebSocket if no valid message arrived this long after Upgrade
-    /// (`WS_HANDSHAKE_TIMEOUT`).
+    /// Close a tunnel (WebSocket or HTTP/2 stream) if no valid message
+    /// arrived this long after it opened (`WS_HANDSHAKE_TIMEOUT`).
     pub(crate) ws_handshake: Duration,
-    /// Close a WebSocket if no valid message arrived this long after the last
-    /// one (`REJECT_AFTER_SECS`).
+    /// Close a tunnel if no valid message arrived this long after the last
+    /// one (`REJECT_AFTER_SECS`); also the limit on one stalled send.
     pub(crate) reject_after: Duration,
-    /// Limit on TLS handshake plus the plain HTTP phase.
+    /// Limit on TLS handshake plus the plain HTTP phase: an HTTP/1.1
+    /// connection until Upgrade, an HTTP/2 connection until its tunnel
+    /// stream opens.
     pub(crate) http_phase: Duration,
 }
 
@@ -224,7 +277,7 @@ impl Default for Timeouts {
     }
 }
 
-/// Send side of one live WebSocket connection.
+/// Send side of one live tunnel (WebSocket or HTTP/2 stream).
 struct ConnEntry {
     /// Distinguishes a connection from a newer one with the same address.
     id: u64,
@@ -236,8 +289,9 @@ struct ConnEntry {
 /// Value of a connection's `last_valid` before any valid message arrived.
 const NEVER_VALID: u64 = 0;
 
-/// Registry of live WebSocket connections keyed by the client's remote TCP
-/// address (`SPEC.md` §12.5).
+/// Registry of live tunnels keyed by the client's remote TCP address
+/// (`SPEC.md` §12.5). One TCP connection carries at most one tunnel,
+/// WebSocket or HTTP/2 stream, so the address is unambiguous.
 pub struct HttpsHub {
     conns: Mutex<HashMap<SocketAddr, ConnEntry>>,
     next_id: AtomicU64,
@@ -307,7 +361,7 @@ impl HttpsHub {
         self.local_addr
     }
 
-    /// Number of live WebSocket connections.
+    /// Number of live tunnels.
     #[cfg(test)]
     pub fn connection_count(&self) -> usize {
         self.lock().len()
@@ -350,9 +404,10 @@ impl HttpsHub {
 /// Binds `settings.listen` and spawns the accept loop on the current tokio
 /// runtime.
 ///
-/// Every binary WebSocket message received is passed as `(remote, bytes)`
-/// with `inbound.try_send`; if the channel is full the message is dropped, so
-/// the runtime never blocks.
+/// Every message received (a binary WebSocket message or one record of an
+/// HTTP/2 tunnel stream) is passed as `(remote, bytes)` with
+/// `inbound.try_send`; if the channel is full the message is dropped, so the
+/// runtime never blocks.
 pub async fn start_server(
     settings: HttpsServerSettings,
     inbound: SyncSender<(SocketAddr, Vec<u8>)>,
@@ -368,10 +423,13 @@ pub(crate) async fn start_server_with_timeouts(
 ) -> std::io::Result<Arc<HttpsHub>> {
     let listener = TcpListener::bind(settings.listen).await?;
     let hub = Arc::new(HttpsHub::new(listener.local_addr()?));
+    let mut tls = (*settings.tls).clone();
+    tls.alpn_protocols = server_alpn(settings.http2);
     let shared = Arc::new(Shared {
-        acceptor: TlsAcceptor::from(settings.tls),
+        acceptor: TlsAcceptor::from(Arc::new(tls)),
         ws_path: settings.ws_path,
         site_dir: settings.site_dir,
+        http2: settings.http2,
         hub: Arc::clone(&hub),
         inbound,
         timeouts,
@@ -385,6 +443,7 @@ struct Shared {
     acceptor: TlsAcceptor,
     ws_path: String,
     site_dir: Option<PathBuf>,
+    http2: bool,
     hub: Arc<HttpsHub>,
     inbound: SyncSender<(SocketAddr, Vec<u8>)>,
     timeouts: Timeouts,
@@ -419,50 +478,71 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
     }
 }
 
-/// TLS handshake and HTTP/1.1 phase of one TCP connection. An upgraded
-/// WebSocket continues in its own task, which keeps `permit`.
+/// One TCP connection: the TLS handshake, then HTTP/1.1 or HTTP/2 as ALPN
+/// picked (`SPEC.md` §12.2). `permit` is held for the connection's life; an
+/// upgraded WebSocket continues in its own task, which keeps it.
 async fn handle_connection(
     tcp: TcpStream,
     remote: SocketAddr,
     shared: Arc<Shared>,
     permit: Arc<OwnedSemaphorePermit>,
 ) {
-    let phase = shared.timeouts.http_phase;
-    let work = async {
-        let tls = match shared.acceptor.accept(tcp).await {
-            Ok(tls) => tls,
-            Err(e) => {
-                // SPEC §12.6: rustls handles TLS errors like any TLS server.
-                tracing::debug!(error = %e, "https tls handshake failed");
-                return;
-            }
-        };
-        let svc_shared = Arc::clone(&shared);
-        let svc_permit = Arc::clone(&permit);
-        let service = hyper::service::service_fn(move |req| {
-            let shared = Arc::clone(&svc_shared);
-            let permit = Arc::clone(&svc_permit);
-            async move { Ok::<_, Infallible>(handle_request(req, remote, shared, permit).await) }
-        });
-        let mut builder = hyper::server::conn::http1::Builder::new();
-        builder.timer(TokioTimer::new()).header_read_timeout(phase);
-        if let Err(e) = builder
-            .serve_connection(TokioIo::new(tls), service)
-            .with_upgrades()
-            .await
-        {
-            tracing::debug!(error = %e, "https connection error");
+    // One limit covers TLS and the plain HTTP phase of either version.
+    let deadline = Instant::now() + shared.timeouts.http_phase;
+    let tls = match tokio::time::timeout_at(deadline, shared.acceptor.accept(tcp)).await {
+        Ok(Ok(tls)) => tls,
+        Ok(Err(e)) => {
+            // SPEC §12.6: rustls handles TLS errors like any TLS server.
+            tracing::debug!(error = %e, "https tls handshake failed");
+            return;
+        }
+        Err(_) => {
+            tracing::debug!("https connection closed: http phase timeout");
+            return;
         }
     };
+    let h2 = shared.http2 && tls.get_ref().1.alpn_protocol() == Some(ALPN_H2);
+    if h2 {
+        serve_http2(tls, remote, &shared, deadline).await;
+        return;
+    }
     // After an upgrade `with_upgrades` resolves and the WebSocket lives on in
     // its own task, so this limit covers only TLS and plain HTTP.
-    if tokio::time::timeout(phase, work).await.is_err() {
+    let work = serve_http1(tls, remote, Arc::clone(&shared), permit);
+    if tokio::time::timeout_at(deadline, work).await.is_err() {
         tracing::debug!("https connection closed: http phase timeout");
     }
 }
 
-/// Answers one HTTP request: a WebSocket upgrade on the secret path, the decoy
-/// site for everything else (`SPEC.md` §12.6).
+/// HTTP/1.1 phase of one connection: the decoy site and the WebSocket
+/// Upgrade (`SPEC.md` §12.4.1).
+async fn serve_http1(
+    tls: TlsStream<TcpStream>,
+    remote: SocketAddr,
+    shared: Arc<Shared>,
+    permit: Arc<OwnedSemaphorePermit>,
+) {
+    let phase = shared.timeouts.http_phase;
+    let svc_shared = Arc::clone(&shared);
+    let service = hyper::service::service_fn(move |req| {
+        let shared = Arc::clone(&svc_shared);
+        let permit = Arc::clone(&permit);
+        async move { Ok::<_, Infallible>(handle_request(req, remote, shared, permit).await) }
+    });
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder.timer(TokioTimer::new()).header_read_timeout(phase);
+    if let Err(e) = builder
+        .serve_connection(TokioIo::new(tls), service)
+        .with_upgrades()
+        .await
+    {
+        tracing::debug!(error = %e, "https connection error");
+    }
+}
+
+/// Answers one HTTP/1.1 request: a WebSocket upgrade on the secret path, the
+/// decoy site for everything else, `POST` on the secret path included
+/// (`SPEC.md` §12.6).
 async fn handle_request(
     mut req: Request<Incoming>,
     remote: SocketAddr,
@@ -492,18 +572,30 @@ async fn handle_request(
 /// Where a request goes (`SPEC.md` §12.3, §12.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestRoute {
-    /// A valid WebSocket upgrade on the secret path; `accept` is the
-    /// `Sec-WebSocket-Accept` value.
+    /// A valid WebSocket upgrade on the secret path over HTTP/1.1; `accept`
+    /// is the `Sec-WebSocket-Accept` value.
     WebSocket {
         /// `Sec-WebSocket-Accept` header value for the 101 response.
         accept: String,
     },
+    /// `POST` on the secret path over HTTP/2: the tunnel stream
+    /// (`SPEC.md` §12.4.2), if it is the connection's first one.
+    Stream,
     /// Everything else: served by the decoy site.
     Decoy,
 }
 
-/// Decides between the WebSocket and the decoy site for one request. Pure,
-/// so the fuzz target can drive it with arbitrary input (`CLAUDE.md` §7).
+/// True if `path` is the secret path (`SPEC.md` §12.3): constant-time
+/// comparison; the query string is not part of `path`. A length mismatch
+/// may short-circuit, the length is public.
+fn is_secret_path(path: &str, ws_path: &str) -> bool {
+    bool::from(path.as_bytes().ct_eq(ws_path.as_bytes()))
+}
+
+/// Decides between the WebSocket and the decoy site for one HTTP/1.1
+/// request. Never returns [`RequestRoute::Stream`]: over HTTP/1.1 the tunnel
+/// is the WebSocket only (`SPEC.md` §12.4.2). Pure, so the fuzz target can
+/// drive it with arbitrary input (`CLAUDE.md` §7).
 #[must_use]
 pub fn classify_request(
     method: &Method,
@@ -511,15 +603,26 @@ pub fn classify_request(
     headers: &HeaderMap,
     ws_path: &str,
 ) -> RequestRoute {
-    // SPEC §12.3: constant-time comparison; the query string is not part of
-    // `path()`. A length mismatch may short-circuit, the length is public.
-    let on_secret_path = bool::from(path.as_bytes().ct_eq(ws_path.as_bytes()));
-    if on_secret_path {
+    if is_secret_path(path, ws_path) {
         if let Some(accept) = websocket_accept_key(method, headers) {
             return RequestRoute::WebSocket { accept };
         }
     }
     RequestRoute::Decoy
+}
+
+/// Decides between the tunnel stream and the decoy site for one HTTP/2
+/// request (`SPEC.md` §12.4.2, §12.6): [`RequestRoute::Stream`] for `POST`
+/// on the secret path, [`RequestRoute::Decoy`] for everything else. Whether
+/// the connection already has a tunnel is up to the caller. Pure, so the
+/// fuzz target can drive it with arbitrary input (`CLAUDE.md` §7).
+#[must_use]
+pub fn classify_h2_request(method: &Method, path: &str, ws_path: &str) -> RequestRoute {
+    if is_secret_path(path, ws_path) && method == Method::POST {
+        RequestRoute::Stream
+    } else {
+        RequestRoute::Decoy
+    }
 }
 
 /// Checks a request for a valid WebSocket upgrade (RFC 6455 §4.2.1) and
@@ -590,6 +693,7 @@ async fn run_websocket(
     let mut ws =
         WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
     let (id, mut outbound, last_valid) = shared.hub.register(remote);
+    tracing::debug!(framing = %"websocket", "https tunnel opened");
 
     // Idle rules (SPEC §12.6): only valid inbound messages count, as
     // reported by the data plane through `HttpsHub::touch` after the core
@@ -648,6 +752,216 @@ async fn run_websocket(
                     tracing::debug!("websocket idle timeout, closing");
                     break;
                 }
+            }
+        }
+    }
+    shared.hub.unregister(remote, id);
+}
+
+/// Response body over HTTP/2: a decoy page or the tunnel stream.
+type H2Body = Either<Full<Bytes>, ChannelBody>;
+
+/// The accepted tunnel stream, handed from the HTTP/2 service to the task
+/// of its connection.
+struct TunnelStart {
+    /// Request body: records from the client.
+    body: Incoming,
+    /// Response body: chunks of records to the client.
+    body_tx: mpsc::Sender<Bytes>,
+}
+
+/// Where the first tunnel stream of an HTTP/2 connection is handed over.
+/// Emptied by that stream, so later ones find nothing and get the decoy.
+type TunnelSlot = Arc<Mutex<Option<oneshot::Sender<TunnelStart>>>>;
+
+/// HTTP/2 connection (`SPEC.md` §12.4.2, §12.6): the decoy site on every
+/// stream but the first `POST` on the secret path, which becomes the tunnel.
+///
+/// Without a tunnel the connection is closed at `deadline` (the end of the
+/// plain HTTP phase), like an HTTP/1.1 connection without Upgrade. With one
+/// it lives exactly as long as the tunnel. Either way it is closed by
+/// dropping it: the TCP connection ends without GOAWAY.
+async fn serve_http2(
+    tls: TlsStream<TcpStream>,
+    remote: SocketAddr,
+    shared: &Arc<Shared>,
+    deadline: Instant,
+) {
+    let (start_tx, start_rx) = oneshot::channel();
+    let slot: TunnelSlot = Arc::new(Mutex::new(Some(start_tx)));
+    let svc_shared = Arc::clone(shared);
+    let service = hyper::service::service_fn(move |req| {
+        let shared = Arc::clone(&svc_shared);
+        let slot = Arc::clone(&slot);
+        async move { Ok::<_, Infallible>(handle_h2_request(req, &shared, &slot).await) }
+    });
+    let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+    builder
+        .timer(TokioTimer::new())
+        .initial_stream_window_size(H2_STREAM_WINDOW)
+        .initial_connection_window_size(H2_CONN_WINDOW)
+        .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS);
+    let conn = builder.serve_connection(TokioIo::new(tls), service);
+    tokio::pin!(conn);
+
+    let start = tokio::select! {
+        res = conn.as_mut() => {
+            if let Err(e) = res {
+                tracing::debug!(error = %e, "https connection error");
+            }
+            return;
+        }
+        Ok(start) = start_rx => start,
+        () = tokio::time::sleep_until(deadline) => {
+            tracing::debug!("https connection closed: http phase timeout");
+            return;
+        }
+    };
+    tokio::select! {
+        res = conn.as_mut() => {
+            if let Err(e) = res {
+                tracing::debug!(error = %e, "https connection error");
+            }
+        }
+        () = run_h2_tunnel(start, remote, shared) => {}
+    }
+    // Dropping `conn` here closes the TCP connection: no GOAWAY, nothing
+    // else is written (SPEC §12.6).
+}
+
+/// Answers one HTTP/2 request: the connection's first `POST` on the secret
+/// path opens the tunnel stream, everything else gets the decoy site
+/// (`SPEC.md` §12.4.2, §12.6).
+async fn handle_h2_request(
+    req: Request<Incoming>,
+    shared: &Shared,
+    slot: &TunnelSlot,
+) -> Response<H2Body> {
+    let (parts, body) = req.into_parts();
+    let path = parts.uri.path();
+    if classify_h2_request(&parts.method, path, &shared.ws_path) == RequestRoute::Stream {
+        // The slot stays consistent even if a holder panicked: the only
+        // critical section is this `take`.
+        let taken = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(start_tx) = taken {
+            // Capacity 1: a full channel means the client stopped reading,
+            // which the tunnel task notices as a stalled send.
+            let (body_tx, body_rx) = mpsc::channel(1);
+            if start_tx.send(TunnelStart { body, body_tx }).is_ok() {
+                return tunnel_response(body_rx);
+            }
+            // The connection is closing; answer like any other request.
+        }
+    }
+    decoy_response(path, shared.site_dir.as_deref())
+        .await
+        .map(Either::Left)
+}
+
+/// `200` with `content-type: application/octet-stream` and the streaming
+/// body of the tunnel (`SPEC.md` §12.4.2). hyper adds `date` as for every
+/// response and sends the headers at once.
+fn tunnel_response(body_rx: mpsc::Receiver<Bytes>) -> Response<H2Body> {
+    let mut resp = Response::new(Either::Right(ChannelBody::new(body_rx)));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(TUNNEL_CONTENT_TYPE),
+    );
+    resp
+}
+
+/// One HTTP/2 tunnel stream: records of the request body go to `inbound`,
+/// queued messages from [`HttpsHub::send`] go to the response body as
+/// records (`SPEC.md` §12.4.2, §12.5–12.7). Returns when the tunnel ends for
+/// any reason; the caller then closes the connection.
+async fn run_h2_tunnel(start: TunnelStart, remote: SocketAddr, shared: &Shared) {
+    let TunnelStart { mut body, body_tx } = start;
+    let (id, mut outbound, last_valid) = shared.hub.register(remote);
+    tracing::debug!(framing = %"h2", "https tunnel opened");
+
+    // Idle rules as for the WebSocket (SPEC §12.6): only messages the data
+    // plane accepted (`HttpsHub::touch`) count, from the start of the stream.
+    let timeouts = shared.timeouts;
+    let opened_at = Instant::now();
+    let deadline_for = |valid: Option<Instant>| match valid {
+        Some(at) => at + timeouts.reject_after,
+        None => opened_at + timeouts.ws_handshake,
+    };
+    let idle = tokio::time::sleep_until(deadline_for(None));
+    tokio::pin!(idle);
+    // Armed while a batch waits for the response body: a send stalled
+    // `reject_after` means the client is gone.
+    let stall = tokio::time::sleep_until(opened_at);
+    tokio::pin!(stall);
+    let mut pending: Option<Bytes> = None;
+    let mut decoder = RecordDecoder::new();
+    let inbound = &shared.inbound;
+
+    loop {
+        tokio::select! {
+            // A new batch only once the previous one was handed to hyper;
+            // meanwhile messages wait in the bounded queue (SPEC §12.7).
+            msg = outbound.recv(), if pending.is_none() => {
+                let Some(first) = msg else { break };
+                let batch = encode_batch(&first, || outbound.try_recv().ok());
+                if batch.is_empty() {
+                    continue;
+                }
+                match body_tx.try_send(batch) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(batch)) => {
+                        pending = Some(batch);
+                        stall.as_mut().reset(Instant::now() + timeouts.reject_after);
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                }
+            }
+            sent = send_pending(&body_tx, &mut pending), if pending.is_some() => {
+                if !sent {
+                    break;
+                }
+            }
+            () = &mut stall, if pending.is_some() => {
+                tracing::debug!("https tunnel send stalled, closing");
+                break;
+            }
+            frame = body.frame() => match frame {
+                Some(Ok(frame)) => {
+                    // Trailers carry nothing for the tunnel.
+                    let Ok(data) = frame.into_data() else { continue };
+                    let delivered = decoder.push_and_drain(&data, |record| {
+                        !matches!(
+                            inbound.try_send((remote, record.to_vec())),
+                            Err(TrySendError::Disconnected(_))
+                        )
+                    });
+                    match delivered {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(e) => {
+                            // SPEC §12.4.2: a bad record closes the
+                            // connection without an answer.
+                            tracing::debug!(error = %e, "https tunnel got a bad record, closing");
+                            break;
+                        }
+                    }
+                }
+                Some(Err(e)) => {
+                    tracing::debug!(error = %e, "https tunnel stream failed");
+                    break;
+                }
+                None => {
+                    tracing::debug!("https tunnel stream ended by the client");
+                    break;
+                }
+            },
+            () = &mut idle => {
+                let next = deadline_for(shared.hub.last_valid_at(&last_valid));
+                if next <= Instant::now() {
+                    tracing::debug!("https tunnel idle timeout, closing");
+                    break;
+                }
+                idle.as_mut().reset(next);
             }
         }
     }
@@ -763,6 +1077,9 @@ fn content_type_for(path: &Path) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::records::{encode_record, MAX_RECORD};
+    use bytes::BytesMut;
+    use hyper::client::conn::http2::SendRequest;
     use std::sync::mpsc::{sync_channel, Receiver};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_rustls::client::TlsStream;
@@ -797,14 +1114,27 @@ mod tests {
     struct Server {
         hub: Arc<HttpsHub>,
         inbound: Receiver<(SocketAddr, Vec<u8>)>,
+        /// Offers ALPN `http/1.1` only.
         client_tls: Arc<rustls::ClientConfig>,
+        /// Offers ALPN `h2, http/1.1`.
+        client_tls_h2: Arc<rustls::ClientConfig>,
         ws_path: String,
         _certs: TempDir,
     }
 
     const TEST_SERVER_PUB: [u8; 32] = [7u8; 32];
 
+    /// A server with HTTP/2 off, as before SPEC 0.1.5.
     async fn start(site_dir: Option<PathBuf>, timeouts: Timeouts) -> Server {
+        start_with(site_dir, timeouts, false).await
+    }
+
+    /// A server with HTTP/2 on.
+    async fn start_h2(site_dir: Option<PathBuf>, timeouts: Timeouts) -> Server {
+        start_with(site_dir, timeouts, true).await
+    }
+
+    async fn start_with(site_dir: Option<PathBuf>, timeouts: Timeouts, http2: bool) -> Server {
         let certs = TempDir::new("cert");
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let cert_path = certs.0.join("cert.pem");
@@ -821,6 +1151,8 @@ mod tests {
             .with_root_certificates(roots)
             .with_no_client_auth();
         client.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let mut client_h2 = client.clone();
+        client_h2.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
         let ws_path = ws_path(&TEST_SERVER_PUB);
         let (tx, rx) = sync_channel(64);
@@ -829,6 +1161,7 @@ mod tests {
             tls,
             ws_path: ws_path.clone(),
             site_dir,
+            http2,
         };
         let hub = start_server_with_timeouts(settings, tx, timeouts)
             .await
@@ -837,18 +1170,170 @@ mod tests {
             hub,
             inbound: rx,
             client_tls: Arc::new(client),
+            client_tls_h2: Arc::new(client_h2),
             ws_path,
             _certs: certs,
         }
     }
 
-    /// Opens a TLS connection; returns it with the client's local TCP address.
+    /// Opens a TLS connection offering ALPN `http/1.1`; returns it with the
+    /// client's local TCP address.
     async fn connect(server: &Server) -> (TlsStream<TcpStream>, SocketAddr) {
+        connect_with(server, &server.client_tls).await
+    }
+
+    async fn connect_with(
+        server: &Server,
+        tls: &Arc<rustls::ClientConfig>,
+    ) -> (TlsStream<TcpStream>, SocketAddr) {
         let tcp = TcpStream::connect(server.hub.local_addr()).await.unwrap();
         let local = tcp.local_addr().unwrap();
-        let connector = TlsConnector::from(Arc::clone(&server.client_tls));
+        let connector = TlsConnector::from(Arc::clone(tls));
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
         (connector.connect(name, tcp).await.unwrap(), local)
+    }
+
+    /// A raw HTTP/2 client on one TLS connection (hyper's connection API).
+    struct H2Client {
+        requests: SendRequest<ChannelBody>,
+        /// Finishes when the connection ends.
+        driver: tokio::task::JoinHandle<()>,
+        /// The client's TCP address, as the server sees it.
+        local: SocketAddr,
+    }
+
+    async fn h2_connect(server: &Server) -> H2Client {
+        let (tls, local) = connect_with(server, &server.client_tls_h2).await;
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+        let (requests, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .handshake::<_, ChannelBody>(TokioIo::new(tls))
+            .await
+            .unwrap();
+        let driver = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        H2Client {
+            requests,
+            driver,
+            local,
+        }
+    }
+
+    impl H2Client {
+        /// Sends a request whose body is fed through the returned sender;
+        /// dropping the sender ends the body.
+        async fn request(
+            &mut self,
+            method: Method,
+            path: &str,
+        ) -> (Response<Incoming>, mpsc::Sender<Bytes>) {
+            let (tx, rx) = mpsc::channel(64);
+            let req = Request::builder()
+                .method(method)
+                .uri(format!("https://localhost{path}"))
+                .header(header::CONTENT_TYPE, TUNNEL_CONTENT_TYPE)
+                .body(ChannelBody::new(rx))
+                .unwrap();
+            let resp =
+                tokio::time::timeout(Duration::from_secs(5), self.requests.send_request(req))
+                    .await
+                    .expect("response in time")
+                    .expect("response");
+            (resp, tx)
+        }
+
+        /// One request with an empty body: (status, headers without
+        /// `date`, body), in the format of [`http`].
+        async fn fetch(&mut self, method: Method, path: &str) -> (u16, Vec<String>, Vec<u8>) {
+            let (resp, tx) = self.request(method, path).await;
+            drop(tx);
+            let status = resp.status().as_u16();
+            let headers = header_lines(resp.headers());
+            let body = tokio::time::timeout(Duration::from_secs(5), resp.into_body().collect())
+                .await
+                .expect("body in time")
+                .expect("body")
+                .to_bytes()
+                .to_vec();
+            (status, headers, body)
+        }
+
+        /// Opens the tunnel stream on the secret path; returns the response
+        /// body and the request body sender.
+        async fn open_tunnel(&mut self, server: &Server) -> (Incoming, mpsc::Sender<Bytes>) {
+            let (resp, tx) = self.request(Method::POST, &server.ws_path).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                header_lines(resp.headers()),
+                vec!["content-type: application/octet-stream".to_string()]
+            );
+            (resp.into_body(), tx)
+        }
+
+        /// Waits until the server closed the connection.
+        async fn wait_closed(&mut self) {
+            let closed = tokio::time::timeout(Duration::from_secs(5), &mut self.driver).await;
+            assert!(closed.is_ok(), "connection was not closed");
+        }
+    }
+
+    /// Header lines as `name: value`, lowercase and sorted, without `date`.
+    fn header_lines(headers: &HeaderMap) -> Vec<String> {
+        let mut lines: Vec<String> = headers
+            .iter()
+            .map(|(name, value)| {
+                format!("{name}: {}", value.to_str().unwrap()).to_ascii_lowercase()
+            })
+            .filter(|h| !h.starts_with("date:"))
+            .collect();
+        lines.sort();
+        lines
+    }
+
+    /// Encodes messages as records, as one body chunk.
+    fn records(msgs: &[&[u8]]) -> Bytes {
+        let mut out = BytesMut::new();
+        for m in msgs {
+            assert!(encode_record(m, &mut out));
+        }
+        out.freeze()
+    }
+
+    /// Reads a tunnel response body until `n` records arrived; returns them
+    /// and the number of DATA frames they came in.
+    async fn read_records(
+        body: &mut Incoming,
+        dec: &mut RecordDecoder,
+        n: usize,
+    ) -> (Vec<Vec<u8>>, usize) {
+        let mut got = Vec::new();
+        let mut frames = 0;
+        let res = tokio::time::timeout(Duration::from_secs(5), async {
+            while got.len() < n {
+                let frame = body.frame().await.expect("stream open").expect("frame");
+                if let Ok(data) = frame.into_data() {
+                    frames += 1;
+                    dec.push(&data);
+                    while let Some(r) = dec.next_record().unwrap() {
+                        got.push(r.to_vec());
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(res.is_ok(), "records did not arrive");
+        (got, frames)
+    }
+
+    /// Reads a tunnel response body to its end; asserts it carried no data.
+    async fn assert_no_data_until_end(body: &mut Incoming) {
+        let res = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(Ok(frame)) = body.frame().await {
+                assert!(!frame.is_data(), "the server sent data");
+            }
+        })
+        .await;
+        assert!(res.is_ok(), "stream did not end");
     }
 
     /// Sends one raw HTTP/1.1 request and returns (status, headers without
@@ -1337,5 +1822,354 @@ mod tests {
             server_tls_config(&missing, &key),
             Err(HttpsError::Certificate { .. })
         ));
+    }
+
+    #[test]
+    fn h2_stream_only_for_post_on_exact_secret_path() {
+        let p = "/MURfGs3qREjqZ6pPuvcofg";
+        assert_eq!(
+            classify_h2_request(&Method::POST, p, p),
+            RequestRoute::Stream
+        );
+        for method in [
+            Method::GET,
+            Method::HEAD,
+            Method::PUT,
+            Method::OPTIONS,
+            Method::CONNECT,
+            Method::DELETE,
+        ] {
+            assert_eq!(
+                classify_h2_request(&method, p, p),
+                RequestRoute::Decoy,
+                "{method}"
+            );
+        }
+        for path in [
+            "",
+            "/",
+            "/MURfGs3qREjqZ6pPuvcof",
+            "/MURfGs3qREjqZ6pPuvcofgx",
+            "/murfgs3qrejqz6ppuvcofg",
+            "/MURfGs3qREjqZ6pPuvcofg/",
+        ] {
+            assert_eq!(
+                classify_h2_request(&Method::POST, path, p),
+                RequestRoute::Decoy,
+                "{path}"
+            );
+        }
+        // Over HTTP/1.1 a POST on the secret path is no tunnel.
+        assert_eq!(
+            classify_request(&Method::POST, p, &HeaderMap::new(), p),
+            RequestRoute::Decoy
+        );
+    }
+
+    #[tokio::test]
+    async fn alpn_follows_http2_flag() {
+        assert_eq!(
+            server_alpn(true),
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+        assert_eq!(server_alpn(false), vec![b"http/1.1".to_vec()]);
+
+        let server = start_h2(None, Timeouts::default()).await;
+        let (tls, _) = connect_with(&server, &server.client_tls_h2).await;
+        let (_, conn) = tls.get_ref();
+        assert_eq!(conn.alpn_protocol(), Some(&b"h2"[..]));
+        assert_eq!(
+            conn.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        // A client without h2 still gets HTTP/1.1.
+        let (tls, _) = connect(&server).await;
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
+
+        // HTTP/2 off: h2 is never picked, even when offered.
+        let server = start(None, Timeouts::default()).await;
+        let (tls, _) = connect_with(&server, &server.client_tls_h2).await;
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
+    }
+
+    #[tokio::test]
+    async fn h2_decoy_site_matches_http11() {
+        let server = start_h2(None, Timeouts::default()).await;
+        let mut c = h2_connect(&server).await;
+
+        let (status, headers, body) = c.fetch(Method::GET, "/").await;
+        assert_eq!(status, 200);
+        assert!(String::from_utf8(body.clone()).unwrap().contains("<html"));
+        // The same answer, header for header, as over HTTP/1.1.
+        assert_eq!(
+            (status, headers.clone(), body.clone()),
+            http11_answer(&server, "GET", "/").await
+        );
+        let nope = c.fetch(Method::GET, "/nope").await;
+        assert_eq!(nope.0, 404);
+        assert_eq!(nope, http11_answer(&server, "GET", "/nope").await);
+
+        // The secret path without POST, and POST elsewhere, look like any
+        // other unknown path.
+        assert_eq!(c.fetch(Method::GET, &server.ws_path).await, nope);
+        assert_eq!(c.fetch(Method::PUT, &server.ws_path).await, nope);
+        let q = format!("{}?x=1", server.ws_path);
+        assert_eq!(c.fetch(Method::GET, &q).await, nope);
+        assert_eq!(c.fetch(Method::POST, "/nope").await, nope);
+        assert_eq!(server.hub.connection_count(), 0);
+
+        // The first POST on the secret path opens the tunnel; a second one
+        // on the same connection gets the decoy and leaves the tunnel be.
+        let (_down, up) = c.open_tunnel(&server).await;
+        wait_hub(&server, 1).await;
+        assert_eq!(c.fetch(Method::POST, &server.ws_path).await, nope);
+        assert_eq!(server.hub.connection_count(), 1);
+        up.send(records(&[b"still here"])).await.unwrap();
+        assert_eq!(
+            recv_inbound(&server).await,
+            (c.local, b"still here".to_vec())
+        );
+
+        // Over HTTP/1.1 a POST on the secret path is the decoy too.
+        assert_eq!(
+            http(&server, "POST", &server.ws_path).await,
+            http(&server, "GET", "/nope").await
+        );
+    }
+
+    /// [`http`] without the `connection: close` the test request asked for
+    /// (HTTP/2 has no connection-specific headers).
+    async fn http11_answer(
+        server: &Server,
+        method: &str,
+        path: &str,
+    ) -> (u16, Vec<String>, Vec<u8>) {
+        let (status, mut headers, body) = http(server, method, path).await;
+        headers.retain(|h| h != "connection: close");
+        (status, headers, body)
+    }
+
+    /// Waits until the hub holds `n` tunnels.
+    async fn wait_hub(server: &Server, n: usize) {
+        let ok = tokio::time::timeout(Duration::from_secs(5), async {
+            while server.hub.connection_count() != n {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(ok.is_ok(), "hub never held {n} tunnels");
+    }
+
+    #[tokio::test]
+    async fn h2_tunnel_carries_records_both_ways() {
+        let server = start_h2(None, Timeouts::default()).await;
+        let mut c = h2_connect(&server).await;
+        let (mut down, up) = c.open_tunnel(&server).await;
+
+        // One record per chunk, smallest to largest.
+        for len in [1, 1410, MAX_RECORD] {
+            let msg = vec![0xA5; len];
+            up.send(records(&[&msg])).await.unwrap();
+            assert_eq!(recv_inbound(&server).await, (c.local, msg));
+        }
+        // One record split over three DATA frames.
+        let msg = vec![0x11; 1000];
+        let wire = records(&[&msg]);
+        for part in [wire.slice(..1), wire.slice(1..500), wire.slice(500..)] {
+            up.send(part).await.unwrap();
+        }
+        assert_eq!(recv_inbound(&server).await.1, msg);
+        // Many records in one DATA frame, in order.
+        let msgs: Vec<Vec<u8>> = (1..=40u8).map(|n| vec![n; usize::from(n) * 30]).collect();
+        let refs: Vec<&[u8]> = msgs.iter().map(Vec::as_slice).collect();
+        up.send(records(&refs)).await.unwrap();
+        for m in &msgs {
+            assert_eq!(&recv_inbound(&server).await.1, m);
+        }
+
+        // Server to client.
+        let mut dec = RecordDecoder::new();
+        let edge = [vec![0x01; 1], vec![0x02; MAX_RECORD]];
+        for m in &edge {
+            assert!(server.hub.send(c.local, m));
+        }
+        assert_eq!(read_records(&mut down, &mut dec, 2).await.0, edge);
+
+        // Messages queued together leave batched in a few DATA frames.
+        let msgs: Vec<Vec<u8>> = (0..100u8).map(|n| vec![n; 100]).collect();
+        for m in &msgs {
+            assert!(server.hub.send(c.local, m));
+        }
+        let (got, frames) = read_records(&mut down, &mut dec, msgs.len()).await;
+        assert_eq!(got, msgs);
+        assert!(frames <= 5, "{frames} DATA frames for 100 small messages");
+
+        let big: Vec<Vec<u8>> = (0..200u8).map(|n| vec![n; MAX_RECORD]).collect();
+        for m in &big {
+            assert!(server.hub.send(c.local, m));
+        }
+        let (got, _) = read_records(&mut down, &mut dec, big.len()).await;
+        assert_eq!(got, big);
+        assert_eq!(dec.buffered(), 0);
+    }
+
+    #[tokio::test]
+    async fn websocket_still_served_with_http2_enabled() {
+        let server = start_h2(None, Timeouts::default()).await;
+        let path = server.ws_path.clone();
+        let (mut ws, local) = ws_connect(&server, &path).await.unwrap();
+        ws.send(Message::Binary(Bytes::from_static(b"hello")))
+            .await
+            .unwrap();
+        assert_eq!(recv_inbound(&server).await, (local, b"hello".to_vec()));
+        assert!(server.hub.send(local, b"reply"));
+        let got = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, Message::Binary(Bytes::from_static(b"reply")));
+    }
+
+    #[tokio::test]
+    async fn negative_h2_bad_record_closes_connection() {
+        let server = start_h2(None, Timeouts::default()).await;
+        let too_long = u16::try_from(MAX_RECORD + 1).unwrap().to_be_bytes();
+        for bad in [vec![0u8, 0, 1, 2], too_long.to_vec(), vec![0xff, 0xff, 7]] {
+            let mut c = h2_connect(&server).await;
+            let (mut down, up) = c.open_tunnel(&server).await;
+            up.send(records(&[b"good"])).await.unwrap();
+            assert_eq!(recv_inbound(&server).await.1, b"good");
+
+            // SPEC §12.4.2: closed without an answer, nothing delivered.
+            up.send(Bytes::from(bad.clone())).await.unwrap();
+            c.wait_closed().await;
+            assert_no_data_until_end(&mut down).await;
+            wait_hub(&server, 0).await;
+            assert!(server.inbound.try_recv().is_err(), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn negative_h2_junk_and_truncated_records_get_no_reply() {
+        let server = start_h2(None, short_timeouts()).await;
+        let mut c = h2_connect(&server).await;
+        let started = std::time::Instant::now();
+        let (mut down, up) = c.open_tunnel(&server).await;
+
+        // A well-framed junk message reaches the data plane, which drops
+        // it; the server sends nothing back.
+        up.send(records(&[b"junk junk junk"])).await.unwrap();
+        assert_eq!(recv_inbound(&server).await.1, b"junk junk junk");
+        // A truncated record is never delivered.
+        let wire = records(&[&[0x42; 300]]);
+        up.send(wire.slice(..wire.len() - 1)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(server.inbound.try_recv().is_err());
+
+        // Nothing valid arrived: closed after ws_handshake, with no data
+        // on the stream at any point.
+        c.wait_closed().await;
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_no_data_until_end(&mut down).await;
+        wait_hub(&server, 0).await;
+        assert!(server.inbound.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn h2_tunnel_follows_idle_rules() {
+        let timeouts = short_timeouts();
+        let server = start_h2(None, timeouts).await;
+
+        // Server sends do not count (SPEC §12.6).
+        let mut c = h2_connect(&server).await;
+        let started = std::time::Instant::now();
+        let (_down, _up) = c.open_tunnel(&server).await;
+        wait_hub(&server, 1).await;
+        let outlived = tokio::time::timeout(Duration::from_secs(5), async {
+            while server.hub.send(c.local, b"keepalive") {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        assert!(outlived.is_ok(), "server sends kept the tunnel open");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        c.wait_closed().await;
+
+        // Valid inbound messages keep it open: 12 x 150 ms = 1.8 s, three
+        // times reject_after.
+        let mut c = h2_connect(&server).await;
+        let (_down, up) = c.open_tunnel(&server).await;
+        let started = std::time::Instant::now();
+        for _ in 0..12 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            up.send(records(&[b"msg"])).await.unwrap();
+            let (remote, _) = recv_inbound(&server).await;
+            assert_eq!(remote, c.local);
+            server.hub.touch(remote);
+        }
+        assert!(started.elapsed() > timeouts.reject_after * 2);
+        assert_eq!(server.hub.connection_count(), 1);
+        assert!(!c.driver.is_finished());
+
+        // Then junk only: closed reject_after past the last valid message.
+        let last_valid = std::time::Instant::now();
+        let gone = tokio::time::timeout(Duration::from_secs(5), async {
+            while server.hub.connection_count() > 0 {
+                // Errors are expected once the server dropped the socket.
+                let _ = up.try_send(records(&[b"junk"]));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(gone.is_ok(), "junk kept the tunnel open");
+        let lived = last_valid.elapsed();
+        assert!(
+            lived >= timeouts.reject_after,
+            "closed too early: {lived:?}"
+        );
+        assert!(
+            lived < timeouts.reject_after * 3,
+            "closed too late: {lived:?}"
+        );
+        c.wait_closed().await;
+    }
+
+    #[tokio::test]
+    async fn h2_connection_lives_as_long_as_its_tunnel() {
+        let timeouts = Timeouts {
+            ws_handshake: Duration::from_secs(5),
+            reject_after: Duration::from_secs(5),
+            http_phase: Duration::from_millis(400),
+        };
+        let server = start_h2(None, timeouts).await;
+
+        // Without a tunnel stream: closed after http_phase, decoy requests
+        // or not.
+        let mut c = h2_connect(&server).await;
+        let started = std::time::Instant::now();
+        assert_eq!(c.fetch(Method::GET, "/").await.0, 200);
+        c.wait_closed().await;
+        let lived = started.elapsed();
+        assert!(
+            lived >= timeouts.http_phase / 2,
+            "closed too early: {lived:?}"
+        );
+        assert!(lived < Duration::from_secs(2), "closed too late: {lived:?}");
+
+        // With one: it outlives http_phase.
+        let mut c = h2_connect(&server).await;
+        let (_down, up) = c.open_tunnel(&server).await;
+        tokio::time::sleep(timeouts.http_phase * 2).await;
+        assert!(!c.driver.is_finished());
+        assert_eq!(server.hub.connection_count(), 1);
+        up.send(records(&[b"alive"])).await.unwrap();
+        assert_eq!(recv_inbound(&server).await.1, b"alive");
+
+        // The client ending its request body ends the tunnel and the
+        // connection.
+        drop(up);
+        c.wait_closed().await;
+        wait_hub(&server, 0).await;
     }
 }

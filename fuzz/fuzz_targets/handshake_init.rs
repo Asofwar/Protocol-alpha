@@ -40,6 +40,7 @@ fuzz_target!(|data: &[u8]| {
             Some(PeerHandshakeState {
                 psk: None,
                 last_timestamp: None,
+                pq_public_key: None,
             })
         },
     );

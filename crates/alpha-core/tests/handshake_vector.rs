@@ -124,6 +124,7 @@ fn handshake_matches_v0_1_vector() {
                 Some(PeerHandshakeState {
                     psk: Some(PresharedKey::from_bytes(psk)),
                     last_timestamp: None,
+                    pq_public_key: None,
                 })
             } else {
                 None
