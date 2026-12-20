@@ -116,3 +116,10 @@ path = "fuzz_targets/app_profile.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "service_request"
+path = "fuzz_targets/service_request.rs"
+test = false
+doc = false
+bench = false

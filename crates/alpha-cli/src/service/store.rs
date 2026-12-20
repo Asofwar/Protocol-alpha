@@ -1,0 +1,333 @@
+//! Profiles kept by the service (`ROADMAP.md` T-20.4).
+//!
+//! On a desktop the GUI runs without administrator rights, so it cannot
+//! keep the keys anywhere ordinary users cannot read. The service keeps
+//! them instead: one file per profile in a directory that only the service
+//! account can read (mode `0700`, files `0600` on Unix). The GUI addresses
+//! a profile by an opaque id and treats the content as a blob.
+
+use std::fmt;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use rand_core::{OsRng, RngCore};
+use zeroize::Zeroizing;
+
+use super::protocol::MAX_PROFILE_LEN;
+
+/// Longest profile id.
+pub const MAX_ID_LEN: usize = 64;
+
+/// File name suffix of a stored profile.
+const SUFFIX: &str = ".profile";
+
+/// Why a store operation failed. Messages never hold profile content.
+#[derive(Debug)]
+pub enum StoreError {
+    /// The id is empty, too long or has characters other than ASCII
+    /// letters, digits, `-` and `_`.
+    BadId,
+    /// The profile is larger than [`MAX_PROFILE_LEN`].
+    TooLarge,
+    /// No profile with this id.
+    NotFound,
+    /// A file system error.
+    Io(io::Error),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadId => f.write_str("bad profile id"),
+            Self::TooLarge => f.write_str("profile too large"),
+            Self::NotFound => f.write_str("no such profile"),
+            Self::Io(err) => write!(f, "profile store: {}", err.kind()),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<io::Error> for StoreError {
+    fn from(err: io::Error) -> Self {
+        if err.kind() == io::ErrorKind::NotFound {
+            Self::NotFound
+        } else {
+            Self::Io(err)
+        }
+    }
+}
+
+/// A directory of profiles.
+#[derive(Debug)]
+pub struct ProfileStore {
+    dir: PathBuf,
+    // Serializes writes, so two clients saving the same id cannot interleave
+    // a rename with a half-written file.
+    write_lock: Mutex<()>,
+}
+
+impl ProfileStore {
+    /// Opens `dir`, creating it if needed. On Unix the directory is made
+    /// private to the service account (`0700`).
+    pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
+        let dir = dir.into();
+        fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(Self {
+            dir,
+            write_lock: Mutex::new(()),
+        })
+    }
+
+    /// The directory of the store.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Ids of all stored profiles, sorted.
+    pub fn list(&self) -> Result<Vec<String>, StoreError> {
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(id) = name.strip_suffix(SUFFIX) else {
+                continue;
+            };
+            if valid_id(id) && entry.file_type()?.is_file() {
+                ids.push(id.to_owned());
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// Reads the profile `id` into a zeroized buffer.
+    pub fn get(&self, id: &str) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+        let path = self.path(id)?;
+        let mut file = fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        let len = usize::try_from(len).map_err(|_| StoreError::TooLarge)?;
+        if len > MAX_PROFILE_LEN {
+            return Err(StoreError::TooLarge);
+        }
+        // Read into a buffer of the final size: growing a Vec would leave
+        // unzeroized copies behind. One extra byte detects a file that grew
+        // since `metadata`.
+        let mut buf = Zeroizing::new(vec![0u8; len + 1]);
+        let mut filled = 0;
+        while let Some(rest) = buf.get_mut(filled..) {
+            if rest.is_empty() {
+                return Err(StoreError::TooLarge);
+            }
+            let n = file.read(rest)?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        buf.truncate(filled);
+        Ok(buf)
+    }
+
+    /// Stores `data` under `id`, replacing an older profile atomically: a
+    /// crash leaves either the old or the new file.
+    pub fn put(&self, id: &str, data: &[u8]) -> Result<(), StoreError> {
+        let path = self.path(id)?;
+        if data.len() > MAX_PROFILE_LEN {
+            return Err(StoreError::TooLarge);
+        }
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = self
+            .dir
+            .join(format!(".{id}.{:016x}.tmp", OsRng.next_u64()));
+        let result = write_new_private(&tmp, data).and_then(|()| fs::rename(&tmp, &path));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        Ok(result?)
+    }
+
+    /// Deletes the profile `id`.
+    pub fn delete(&self, id: &str) -> Result<(), StoreError> {
+        let path = self.path(id)?;
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(fs::remove_file(path)?)
+    }
+
+    fn path(&self, id: &str) -> Result<PathBuf, StoreError> {
+        if !valid_id(id) {
+            return Err(StoreError::BadId);
+        }
+        Ok(self.dir.join(format!("{id}{SUFFIX}")))
+    }
+}
+
+/// An id names a file inside the store and nothing else: no separators, no
+/// dots, so no `..` and no hidden or temporary file.
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Creates `path` (which must not exist) readable only by its owner, writes
+/// `data` and flushes it to disk.
+fn write_new_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(data)?;
+    file.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store() -> (tempdir::Dir, ProfileStore) {
+        let dir = tempdir::Dir::new();
+        let store = ProfileStore::open(dir.path().join("profiles")).expect("open store");
+        (dir, store)
+    }
+
+    /// Minimal self-cleaning temp directory (no extra dev-dependency).
+    mod tempdir {
+        use std::path::{Path, PathBuf};
+
+        use rand_core::{OsRng, RngCore};
+
+        pub struct Dir(PathBuf);
+
+        impl Dir {
+            pub fn new() -> Self {
+                let path =
+                    std::env::temp_dir().join(format!("alpha-store-{:016x}", OsRng.next_u64()));
+                std::fs::create_dir_all(&path).expect("create temp dir");
+                Self(path)
+            }
+
+            pub fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn put_get_list_delete() {
+        let (_dir, store) = temp_store();
+        assert!(store.list().expect("list").is_empty());
+        store.put("b-2", b"second").expect("put");
+        store.put("a_1", b"first").expect("put");
+        assert_eq!(store.list().expect("list"), ["a_1", "b-2"]);
+        assert_eq!(store.get("a_1").expect("get").as_slice(), b"first");
+        store.put("a_1", b"replaced").expect("replace");
+        assert_eq!(store.get("a_1").expect("get").as_slice(), b"replaced");
+        store.delete("a_1").expect("delete");
+        assert_eq!(store.list().expect("list"), ["b-2"]);
+        assert!(matches!(store.get("a_1"), Err(StoreError::NotFound)));
+        assert!(matches!(store.delete("a_1"), Err(StoreError::NotFound)));
+    }
+
+    #[test]
+    fn empty_profile_round_trips() {
+        let (_dir, store) = temp_store();
+        store.put("empty", b"").expect("put");
+        assert!(store.get("empty").expect("get").is_empty());
+    }
+
+    #[test]
+    fn negative_bad_ids_never_touch_the_file_system() {
+        let (dir, store) = temp_store();
+        std::fs::write(dir.path().join("outside.profile"), b"x").expect("write");
+        let long = "a".repeat(MAX_ID_LEN + 1);
+        for id in [
+            "",
+            "../outside",
+            "..",
+            "a/b",
+            "a\\b",
+            "a.b",
+            ".hidden",
+            "имя",
+            "a b",
+            &long,
+        ] {
+            assert!(matches!(store.get(id), Err(StoreError::BadId)), "{id:?}");
+            assert!(
+                matches!(store.put(id, b"x"), Err(StoreError::BadId)),
+                "{id:?}"
+            );
+            assert!(matches!(store.delete(id), Err(StoreError::BadId)), "{id:?}");
+        }
+        assert!(dir.path().join("outside.profile").exists());
+        assert!(store.list().expect("list").is_empty());
+        assert!(store.put(&"a".repeat(MAX_ID_LEN), b"x").is_ok());
+    }
+
+    #[test]
+    fn negative_too_large_profiles_are_refused() {
+        let (_dir, store) = temp_store();
+        let big = vec![b'x'; MAX_PROFILE_LEN + 1];
+        assert!(matches!(store.put("big", &big), Err(StoreError::TooLarge)));
+        assert!(store.put("max", &big[..MAX_PROFILE_LEN]).is_ok());
+        // A file planted next to the store that is too big is not read.
+        std::fs::write(store.dir().join("planted.profile"), &big).expect("write");
+        assert!(matches!(store.get("planted"), Err(StoreError::TooLarge)));
+    }
+
+    #[test]
+    fn list_skips_temporary_and_foreign_files() {
+        let (_dir, store) = temp_store();
+        store.put("real", b"x").expect("put");
+        std::fs::write(store.dir().join(".real.0000.tmp"), b"x").expect("write");
+        std::fs::write(store.dir().join("notes.txt"), b"x").expect("write");
+        std::fs::create_dir(store.dir().join("dir.profile")).expect("mkdir");
+        assert_eq!(store.list().expect("list"), ["real"]);
+        // No temporary file is left after a put.
+        let leftovers = std::fs::read_dir(store.dir())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 1, "only the planted temporary file");
+    }
+
+    #[test]
+    fn errors_do_not_show_content() {
+        let err = StoreError::Io(io::Error::other("secret-key-material"));
+        assert!(!err.to_string().contains("secret"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_and_directory_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, store) = temp_store();
+        store.put("p", b"x").expect("put");
+        let mode = |p: &Path| std::fs::metadata(p).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode(store.dir()), 0o700);
+        assert_eq!(mode(&store.dir().join("p.profile")), 0o600);
+    }
+}

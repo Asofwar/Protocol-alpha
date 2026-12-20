@@ -1,0 +1,387 @@
+//! Wire format of the control channel (`ROADMAP.md` T-20.4).
+//!
+//! One JSON object per line, UTF-8, ending with `\n`.
+//!
+//! - Client to service: `{"id": 7, "method": "up", "params": {...}}`. `id`
+//!   is any number the client picks; the answer carries it back.
+//! - Service to client: `{"id": 7, "result": {...}}` or
+//!   `{"id": 7, "error": "text"}`. After `subscribe` the service also sends
+//!   `{"event": "state", "state": {...}}` on every change of the tunnel
+//!   state.
+//!
+//! Methods (`params` in brackets):
+//!
+//! | method | params | result |
+//! |---|---|---|
+//! | `hello` | | `{"protocol": 1, "version": "0.1.0"}` |
+//! | `status` | | `{"state": State, "stats": Stats}` |
+//! | `subscribe` | | `{"state": State}`, then events |
+//! | `up` | `{"name", "profile_b64"}` | `{}` |
+//! | `down` | | `{}` |
+//! | `store_list` | | `{"ids": [...]}` |
+//! | `store_get` | `{"id"}` | `{"data_b64"}` |
+//! | `store_put` | `{"id", "data_b64"}` | `{}` |
+//! | `store_delete` | `{"id"}` | `{}` |
+//!
+//! `profile_b64` and `data_b64` hold a tunnel profile with its keys
+//! (the format of `docs/android.md`) in standard base64. Base64 has no
+//! characters JSON escapes, so the parser borrows these fields straight from
+//! the line and the decoded bytes land in a zeroized buffer: no stray copy
+//! of a key is left behind.
+
+use std::borrow::Cow;
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use zeroize::Zeroizing;
+
+use crate::client::{Transport, TunnelStats};
+
+/// Version of this protocol; `hello` reports it. A change that an older GUI
+/// cannot read raises it.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Longest profile or stored blob, in bytes after base64 decoding. The same
+/// limit as the app profile on Android (`docs/android.md`).
+pub const MAX_PROFILE_LEN: usize = 64 * 1024;
+
+/// Longest line either side accepts, newline included: a base64 profile of
+/// [`MAX_PROFILE_LEN`] bytes plus room for the rest of the object.
+pub const MAX_LINE: usize = 96 * 1024;
+
+/// Longest tunnel name the service accepts.
+pub const MAX_NAME_LEN: usize = 64;
+
+/// A parsed request. Holds key material in zeroized buffers only and does
+/// not implement `Debug` (`CLAUDE.md` §6.4).
+pub enum Request {
+    /// Protocol and service version.
+    Hello,
+    /// Current tunnel state and counters.
+    Status,
+    /// Send state events on this connection from now on.
+    Subscribe,
+    /// Start the tunnel described by `profile`, replacing a running one.
+    Up {
+        /// Tunnel name, shown back in the state.
+        name: String,
+        /// The profile with its keys.
+        profile: Zeroizing<Vec<u8>>,
+    },
+    /// Stop the running tunnel, if any.
+    Down,
+    /// Ids of the stored profiles.
+    StoreList,
+    /// Read a stored profile.
+    StoreGet {
+        /// Profile id.
+        id: String,
+    },
+    /// Store a profile under `id`, replacing an older one.
+    StorePut {
+        /// Profile id.
+        id: String,
+        /// The profile with its keys.
+        data: Zeroizing<Vec<u8>>,
+    },
+    /// Delete a stored profile.
+    StoreDelete {
+        /// Profile id.
+        id: String,
+    },
+}
+
+/// A request that could not be parsed. `id` is set when the envelope was
+/// readable, so the client can match the error to its call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadRequest {
+    /// The client's id, if it could be read.
+    pub id: Option<u64>,
+    /// What is wrong, without echoing the input.
+    pub message: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope<'a> {
+    id: u64,
+    #[serde(borrow)]
+    method: Cow<'a, str>,
+    #[serde(borrow, default)]
+    params: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpParams<'a> {
+    #[serde(borrow)]
+    name: Cow<'a, str>,
+    // Borrowed &str: a base64 field with a JSON escape in it is rejected
+    // instead of being copied into an unzeroized scratch buffer.
+    profile_b64: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdParams<'a> {
+    #[serde(borrow)]
+    id: Cow<'a, str>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PutParams<'a> {
+    #[serde(borrow)]
+    id: Cow<'a, str>,
+    data_b64: &'a str,
+}
+
+/// Parses one line (without its newline). Never panics; errors never echo
+/// the input, which may hold keys.
+pub fn parse_request(line: &[u8]) -> Result<(u64, Request), BadRequest> {
+    let envelope: Envelope<'_> = serde_json::from_slice(line).map_err(|_| BadRequest {
+        id: None,
+        message: "malformed request".into(),
+    })?;
+    let id = envelope.id;
+    let bad = |message: &str| BadRequest {
+        id: Some(id),
+        message: message.into(),
+    };
+    let no_params = |params: Option<&RawValue>| match params {
+        None => Ok(()),
+        Some(raw) if raw.get() == "null" || raw.get() == "{}" => Ok(()),
+        Some(_) => Err(bad("this method takes no params")),
+    };
+    let request = match envelope.method.as_ref() {
+        "hello" => no_params(envelope.params).map(|()| Request::Hello)?,
+        "status" => no_params(envelope.params).map(|()| Request::Status)?,
+        "subscribe" => no_params(envelope.params).map(|()| Request::Subscribe)?,
+        "down" => no_params(envelope.params).map(|()| Request::Down)?,
+        "store_list" => no_params(envelope.params).map(|()| Request::StoreList)?,
+        "up" => {
+            let p: UpParams<'_> = params(envelope.params).map_err(&bad)?;
+            let name = check_name(&p.name).map_err(&bad)?;
+            let profile = decode_b64(p.profile_b64).map_err(&bad)?;
+            Request::Up { name, profile }
+        }
+        "store_get" => {
+            let p: IdParams<'_> = params(envelope.params).map_err(&bad)?;
+            Request::StoreGet {
+                id: p.id.into_owned(),
+            }
+        }
+        "store_put" => {
+            let p: PutParams<'_> = params(envelope.params).map_err(&bad)?;
+            let data = decode_b64(p.data_b64).map_err(&bad)?;
+            Request::StorePut {
+                id: p.id.into_owned(),
+                data,
+            }
+        }
+        "store_delete" => {
+            let p: IdParams<'_> = params(envelope.params).map_err(&bad)?;
+            Request::StoreDelete {
+                id: p.id.into_owned(),
+            }
+        }
+        _ => return Err(bad("unknown method")),
+    };
+    Ok((id, request))
+}
+
+fn params<'a, T: Deserialize<'a>>(raw: Option<&'a RawValue>) -> Result<T, &'static str> {
+    let raw = raw.ok_or("missing params")?;
+    // The message of serde_json may quote the input; keep it out.
+    serde_json::from_str(raw.get()).map_err(|_| "malformed params")
+}
+
+fn check_name(name: &str) -> Result<String, &'static str> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > MAX_NAME_LEN {
+        return Err("bad tunnel name");
+    }
+    if name.chars().any(char::is_control) {
+        return Err("bad tunnel name");
+    }
+    Ok(name.to_owned())
+}
+
+/// Decodes standard base64 into a zeroized buffer of at most
+/// [`MAX_PROFILE_LEN`] bytes.
+fn decode_b64(text: &str) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    let estimate = base64::decoded_len_estimate(text.len());
+    if estimate > MAX_PROFILE_LEN + 2 {
+        return Err("profile too large");
+    }
+    let mut out = Zeroizing::new(vec![0u8; estimate]);
+    let len = STANDARD
+        .decode_slice(text, out.as_mut_slice())
+        .map_err(|_| "bad base64")?;
+    if len > MAX_PROFILE_LEN {
+        return Err("profile too large");
+    }
+    out.truncate(len);
+    Ok(out)
+}
+
+/// Tunnel state as the GUI shows it; mirrors `TunnelState` of
+/// `apps/tunnel-api`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum State {
+    /// No tunnel.
+    Down,
+    /// Started, no session with the server yet.
+    Connecting {
+        /// Tunnel name.
+        name: String,
+    },
+    /// A session with the server is up.
+    Up {
+        /// Tunnel name.
+        name: String,
+        /// Transport of the session.
+        transport: TransportName,
+    },
+    /// The tunnel stopped on an error.
+    Error {
+        /// Tunnel name.
+        name: String,
+        /// What went wrong, safe to show.
+        message: String,
+    },
+}
+
+/// Transport of a session on the wire of this protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportName {
+    /// UDP (`SPEC.md` §6).
+    Udp,
+    /// HTTPS (`SPEC.md` §12).
+    Https,
+}
+
+impl From<Transport> for TransportName {
+    fn from(t: Transport) -> Self {
+        match t {
+            Transport::Udp => Self::Udp,
+            Transport::Https => Self::Https,
+        }
+    }
+}
+
+/// Counters of the running tunnel; zeros and nulls without one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stats {
+    /// Bytes received from the tunnel.
+    pub rx_bytes: u64,
+    /// Bytes sent into the tunnel.
+    pub tx_bytes: u64,
+    /// Last completed handshake, milliseconds since the Unix epoch.
+    pub last_handshake_ms: Option<u64>,
+    /// Transport of the current session.
+    pub transport: Option<TransportName>,
+    /// Current server address (`udp://ip:port` or `https://ip:port`).
+    pub endpoint: Option<String>,
+}
+
+impl From<&TunnelStats> for Stats {
+    fn from(s: &TunnelStats) -> Self {
+        let last_handshake_ms = s.last_handshake.and_then(|t| {
+            t.duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| u64::try_from(d.as_millis()).ok())
+        });
+        Self {
+            rx_bytes: s.rx_bytes,
+            tx_bytes: s.tx_bytes,
+            last_handshake_ms,
+            transport: s.transport.map(TransportName::from),
+            endpoint: s.endpoint.clone(),
+        }
+    }
+}
+
+/// Serializes `{"id": id, "result": result}` plus a newline into a zeroized
+/// buffer (a result may carry a profile).
+pub fn ok_line<T: Serialize>(id: u64, result: &T) -> Zeroizing<Vec<u8>> {
+    #[derive(Serialize)]
+    struct Ok<'a, T> {
+        id: u64,
+        result: &'a T,
+    }
+    line(&Ok { id, result })
+}
+
+/// Serializes `{"id": id, "error": message}` plus a newline.
+pub fn error_line(id: Option<u64>, message: &str) -> Zeroizing<Vec<u8>> {
+    #[derive(Serialize)]
+    struct Err<'a> {
+        id: Option<u64>,
+        error: &'a str,
+    }
+    line(&Err { id, error: message })
+}
+
+/// Serializes a state event plus a newline.
+pub fn state_event_line(state: &State) -> Zeroizing<Vec<u8>> {
+    #[derive(Serialize)]
+    struct Event<'a> {
+        event: &'static str,
+        state: &'a State,
+    }
+    line(&Event {
+        event: "state",
+        state,
+    })
+}
+
+fn line<T: Serialize>(value: &T) -> Zeroizing<Vec<u8>> {
+    // Measure first, so the buffer is allocated once at its final size and
+    // never reallocated: a reallocation would leave an unzeroized copy of a
+    // profile in freed memory.
+    let mut counter = Counter(0);
+    if serde_json::to_writer(&mut counter, value).is_ok() {
+        let mut out = Zeroizing::new(Vec::with_capacity(counter.0.saturating_add(1)));
+        if serde_json::to_writer(&mut *out, value).is_ok() {
+            out.push(b'\n');
+            return out;
+        }
+        // `out` is zeroized when dropped here.
+    }
+    // Every value here serializes (no maps with non-string keys); this is a
+    // safety net only.
+    let mut out = Zeroizing::new(INTERNAL_ERROR.to_vec());
+    out.push(b'\n');
+    out
+}
+
+const INTERNAL_ERROR: &[u8] = br#"{"id":null,"error":"internal error"}"#;
+
+/// Counts the bytes written to it.
+struct Counter(usize);
+
+impl std::io::Write for Counter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Encodes `data` as standard base64 into a zeroized string.
+pub fn encode_b64(data: &[u8]) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(data.len().div_ceil(3) * 4));
+    STANDARD.encode_string(data, &mut out);
+    out
+}
+
+#[cfg(test)]
+mod tests;
