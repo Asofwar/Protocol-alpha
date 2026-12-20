@@ -28,7 +28,8 @@ SID в `--allow-sid` проверяется строго: только вид `S
 
 ### Требования к клиенту на Windows
 
-- Открывать канал с правами `GENERIC_READ | FILE_WRITE_DATA`. `GENERIC_WRITE` включает право создания экземпляра канала, его у пользователя нет, и Windows откажет в открытии целиком. Поэтому `RandomAccessFile(..., "rw")` в Java не подходит: нужен `CreateFileW` через JNA или Foreign Function API.
+- Открывать канал с правами `GENERIC_READ | FILE_WRITE_DATA`. `GENERIC_WRITE` тоже сработает: Windows убирает из открытия клиентом бит `FILE_APPEND_DATA` (у канала это `FILE_CREATE_PIPE_INSTANCE`) и проверяет его только при создании экземпляра сервера. Но просить лишнего не нужно.
+- Открывать через `CreateFileW` (JNA или Foreign Function API), а не через `RandomAccessFile` в Java: только так можно задать флаги ниже и проверить владельца канала.
 - Открывать с `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`: тогда сервер канала не сможет действовать от имени пользователя.
 - До первой отправки профиля проверить владельца канала: `GetSecurityInfo(handle, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, ...)`. Владелец должен быть SYSTEM (`S-1-5-18`) или Administrators (`S-1-5-32-544`). Иной владелец значит, что канал создала чужая программа, пока служба не работала. Такому каналу ничего не отправлять.
 
