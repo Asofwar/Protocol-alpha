@@ -1,9 +1,15 @@
-//! Platform-specific TUN, UDP, and routing runners (`ROADMAP.md` T-07, T-08).
+//! Platform-specific TUN, UDP, and routing runners (`ROADMAP.md` T-07, T-08,
+//! T-15).
 
 #[cfg(target_os = "linux")]
 mod dataplane;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+// Pure helpers of the macOS client, built everywhere so that their tests
+// run on Linux CI too.
+mod macos_net;
 #[cfg(target_os = "windows")]
 mod windows;
 
@@ -22,10 +28,36 @@ pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>
     {
         windows::up(config, ifname)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::up(config, ifname)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         let _ = (config, ifname);
-        Err("`alpha up` is currently supported on Linux and Windows only".into())
+        Err("`alpha up` is currently supported on Linux, Windows and macOS only".into())
+    }
+}
+
+/// Runs the tunnel of `config` on `ifname` until `control` is stopped, for a
+/// caller that stops it and reads its counters itself instead of waiting for
+/// a signal: the desktop service (`ROADMAP.md` T-20). Windows and macOS,
+/// where the client runs the portable loop (`alpha_cli::client`).
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+// Called by the desktop service (T-20); `alpha up` uses `up`.
+#[allow(dead_code)]
+pub fn run(
+    config: Config,
+    ifname: &str,
+    control: std::sync::Arc<alpha_cli::client::Control>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::run(config, ifname, control)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::run(config, ifname, control)
     }
 }
 
@@ -39,10 +71,14 @@ pub fn down(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     {
         windows::down(ifname)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::down(ifname)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         let _ = ifname;
-        Err("`alpha down` is currently supported on Linux and Windows only".into())
+        Err("`alpha down` is currently supported on Linux, Windows and macOS only".into())
     }
 }
 
@@ -50,6 +86,13 @@ pub fn down(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(target_os = "linux")]
 pub(crate) fn pid_file_path(ifname: &str) -> std::path::PathBuf {
     std::path::Path::new("/run").join(format!("alpha-{ifname}.pid"))
+}
+
+/// Path to the PID file used by `alpha up` / `alpha down` on macOS, which
+/// has no `/run`. `ifname` is the `--interface` name, not the utun one.
+#[cfg(target_os = "macos")]
+pub(crate) fn pid_file_path(ifname: &str) -> std::path::PathBuf {
+    std::path::Path::new("/var/run").join(format!("alpha-{ifname}.pid"))
 }
 
 // Shared with the portable client loop (`ROADMAP.md` T-15), which owns it.

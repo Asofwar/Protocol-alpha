@@ -58,22 +58,51 @@ impl Drop for InstalledRoutes {
     }
 }
 
+/// Brings the tunnel up and runs it until Ctrl+C.
 pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
-    validate_ifname(ifname)?;
-    if config.https.is_some() {
-        return Err("the HTTPS transport server ([https]) runs on Linux only".into());
-    }
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let control = Control::new();
+    let stopper = Arc::clone(&control);
+    runtime()?.block_on(async move {
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                info!("received Ctrl+C, shutting down");
+                stopper.stop();
+            }
+        });
+        run_async(config, ifname, &control).await
+    })
+}
+
+/// Brings the tunnel up and runs it until `control` is stopped; the caller
+/// reads its counters and events through `control` (the desktop service,
+/// `ROADMAP.md` T-20). Signals are left to the caller.
+pub fn run(
+    config: Config,
+    ifname: &str,
+    control: Arc<Control>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    runtime()?.block_on(run_async(config, ifname, &control))
+}
+
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?;
-    rt.block_on(run_async(config, ifname))
+        .build()
 }
 
 pub fn down(_ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     Err("on Windows, stop the running `alpha up` process with Ctrl+C".into())
 }
 
-async fn run_async(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_async(
+    config: Config,
+    ifname: &str,
+    control: &Arc<Control>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    validate_ifname(ifname)?;
+    if config.https.is_some() {
+        return Err("the HTTPS transport server ([https]) runs on Linux only".into());
+    }
     // Keys, peers and the HTTPS server name (resolved once, before the
     // routes exist) for the portable loop (`ROADMAP.md` T-15).
     let setup = TunnelSetup::load(&config).map_err(|e| e as Box<dyn std::error::Error>)?;
@@ -127,15 +156,7 @@ async fn run_async(config: Config, ifname: &str) -> Result<(), Box<dyn std::erro
 
     info!(ifname, mtu, "Windows wintun interface is up");
 
-    let control = Control::new();
-    let stopper = Arc::clone(&control);
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            info!("received Ctrl+C, shutting down");
-            stopper.stop();
-        }
-    });
-    let result = client::run(setup, &dev, &control).await;
+    let result = client::run(setup, &dev, control).await;
     // `installed` removes the routes on drop, after the loop has ended.
     result.map_err(|e| e as Box<dyn std::error::Error>)
 }
