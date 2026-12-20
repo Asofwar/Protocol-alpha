@@ -22,12 +22,28 @@
 //! | `store_get` | `{"id"}` | `{"data_b64"}` |
 //! | `store_put` | `{"id", "data_b64"}` | `{}` |
 //! | `store_delete` | `{"id"}` | `{}` |
+//! | `key_generate` | | `{"private_key_b64", "public_key"}` |
+//! | `key_public` | `{"private_key_b64"}` | `{"public_key"}` |
+//! | `pq_key_generate` | | `{"pq_private_key_b64", "pq_public_key"}` |
+//! | `pq_key_public` | `{"pq_private_key_b64"}` | `{"pq_public_key"}` |
+//! | `profile_parse` | `{"profile_b64"}` | `{"view", "private_key_b64", "psk_b64", "pq_private_key_b64"}` |
+//! | `profile_build` | `{"view", "private_key_b64", "psk_b64"?, "pq_private_key_b64"?}` | `{"profile_b64"}` |
 //!
 //! `profile_b64` and `data_b64` hold a tunnel profile with its keys
 //! (the format of `docs/android.md`) in standard base64. Base64 has no
 //! characters JSON escapes, so the parser borrows these fields straight from
 //! the line and the decoded bytes land in a zeroized buffer: no stray copy
-//! of a key is left behind.
+//! of a key is left behind. The same holds for every other `*_b64` field:
+//! the raw keys, an X25519 private key or PSK (32 bytes) or an ML-KEM-768
+//! seed (64 bytes).
+//!
+//! The `key_*`, `pq_key_*` and `profile_*` methods are the key and profile
+//! calls of the Android bridge (`alpha-android`, `jni_api.rs`) for the
+//! desktop GUI, which has no Rust core of its own (`ROADMAP.md` T-20.5,
+//! [`super::codec`]): a profile follows the rules of `alpha check-config`
+//! in every app. `view` is the profile without its keys, the JSON of
+//! [`crate::profile::ProfileView`]; `psk_b64` and `pq_private_key_b64` are
+//! `null` when the profile has no such key.
 
 use std::borrow::Cow;
 
@@ -53,6 +69,10 @@ pub const MAX_LINE: usize = 96 * 1024;
 
 /// Longest tunnel name the service accepts.
 pub const MAX_NAME_LEN: usize = 64;
+
+/// Longest raw key in a request, in bytes after base64 decoding: an
+/// ML-KEM-768 seed. The exact length of each key is checked where it is used.
+pub const MAX_KEY_LEN: usize = alpha_core::constants::ML_KEM_SEED_LEN;
 
 /// A parsed request. Holds key material in zeroized buffers only and does
 /// not implement `Debug` (`CLAUDE.md` §6.4).
@@ -90,6 +110,44 @@ pub enum Request {
     StoreDelete {
         /// Profile id.
         id: String,
+    },
+    /// A key or profile call of the desktop GUI ([`super::codec`]).
+    Codec(CodecRequest),
+}
+
+/// Key and profile calls (`key_*`, `pq_key_*`, `profile_*`): what the
+/// Android app gets from its bridge (`alpha-android`, `jni_api.rs`), for the
+/// desktop GUI. Keys are in zeroized buffers; no `Debug` (`CLAUDE.md` §6.4).
+pub enum CodecRequest {
+    /// A fresh X25519 key pair from the system CSPRNG.
+    KeyGenerate,
+    /// The public key of an X25519 private key.
+    KeyPublic {
+        /// The private key; must be 32 bytes.
+        private_key: Zeroizing<Vec<u8>>,
+    },
+    /// A fresh ML-KEM-768 seed and its public key.
+    PqKeyGenerate,
+    /// The ML-KEM-768 public key of a seed.
+    PqKeyPublic {
+        /// The seed; must be 64 bytes.
+        pq_private_key: Zeroizing<Vec<u8>>,
+    },
+    /// Parse and check a profile in TOML.
+    ProfileParse {
+        /// The profile text with its keys.
+        profile: Zeroizing<Vec<u8>>,
+    },
+    /// Check a profile given as its view and keys and write it as TOML.
+    ProfileBuild {
+        /// JSON of [`crate::profile::ProfileView`]; holds no keys.
+        view: String,
+        /// X25519 private key.
+        private_key: Zeroizing<Vec<u8>>,
+        /// Pre-shared key, if any.
+        psk: Option<Zeroizing<Vec<u8>>>,
+        /// ML-KEM-768 seed, if any.
+        pq_private_key: Option<Zeroizing<Vec<u8>>>,
     },
 }
 
@@ -136,6 +194,38 @@ struct PutParams<'a> {
     #[serde(borrow)]
     id: Cow<'a, str>,
     data_b64: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyParams<'a> {
+    private_key_b64: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PqKeyParams<'a> {
+    pq_private_key_b64: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileParams<'a> {
+    profile_b64: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BuildParams<'a> {
+    // Kept raw: `ProfileView::from_json` names the field that is wrong,
+    // which a typo in an address in the GUI's editor needs.
+    #[serde(borrow)]
+    view: &'a RawValue,
+    private_key_b64: &'a str,
+    #[serde(borrow, default)]
+    psk_b64: Option<&'a str>,
+    #[serde(borrow, default)]
+    pq_private_key_b64: Option<&'a str>,
 }
 
 /// Parses one line (without its newline). Never panics; errors never echo
@@ -187,6 +277,43 @@ pub fn parse_request(line: &[u8]) -> Result<(u64, Request), BadRequest> {
                 id: p.id.into_owned(),
             }
         }
+        "key_generate" => {
+            no_params(envelope.params).map(|()| Request::Codec(CodecRequest::KeyGenerate))?
+        }
+        "pq_key_generate" => {
+            no_params(envelope.params).map(|()| Request::Codec(CodecRequest::PqKeyGenerate))?
+        }
+        "key_public" => {
+            let p: KeyParams<'_> = params(envelope.params).map_err(&bad)?;
+            let private_key = decode_key_b64(p.private_key_b64).map_err(&bad)?;
+            Request::Codec(CodecRequest::KeyPublic { private_key })
+        }
+        "pq_key_public" => {
+            let p: PqKeyParams<'_> = params(envelope.params).map_err(&bad)?;
+            let pq_private_key = decode_key_b64(p.pq_private_key_b64).map_err(&bad)?;
+            Request::Codec(CodecRequest::PqKeyPublic { pq_private_key })
+        }
+        "profile_parse" => {
+            let p: ProfileParams<'_> = params(envelope.params).map_err(&bad)?;
+            let profile = decode_b64(p.profile_b64).map_err(&bad)?;
+            Request::Codec(CodecRequest::ProfileParse { profile })
+        }
+        "profile_build" => {
+            let p: BuildParams<'_> = params(envelope.params).map_err(&bad)?;
+            let private_key = decode_key_b64(p.private_key_b64).map_err(&bad)?;
+            let psk = p.psk_b64.map(decode_key_b64).transpose().map_err(&bad)?;
+            let pq_private_key = p
+                .pq_private_key_b64
+                .map(decode_key_b64)
+                .transpose()
+                .map_err(&bad)?;
+            Request::Codec(CodecRequest::ProfileBuild {
+                view: p.view.get().to_owned(),
+                private_key,
+                psk,
+                pq_private_key,
+            })
+        }
         _ => return Err(bad("unknown method")),
     };
     Ok((id, request))
@@ -212,16 +339,30 @@ fn check_name(name: &str) -> Result<String, &'static str> {
 /// Decodes standard base64 into a zeroized buffer of at most
 /// [`MAX_PROFILE_LEN`] bytes.
 fn decode_b64(text: &str) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    decode_b64_limited(text, MAX_PROFILE_LEN, "profile too large")
+}
+
+/// Decodes a raw key of at most [`MAX_KEY_LEN`] bytes into a zeroized buffer.
+fn decode_key_b64(text: &str) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    decode_b64_limited(text, MAX_KEY_LEN, "key too long")
+}
+
+/// Decodes standard base64 into a zeroized buffer of at most `max` bytes.
+fn decode_b64_limited(
+    text: &str,
+    max: usize,
+    too_large: &'static str,
+) -> Result<Zeroizing<Vec<u8>>, &'static str> {
     let estimate = base64::decoded_len_estimate(text.len());
-    if estimate > MAX_PROFILE_LEN + 2 {
-        return Err("profile too large");
+    if estimate > max.saturating_add(2) {
+        return Err(too_large);
     }
     let mut out = Zeroizing::new(vec![0u8; estimate]);
     let len = STANDARD
         .decode_slice(text, out.as_mut_slice())
         .map_err(|_| "bad base64")?;
-    if len > MAX_PROFILE_LEN {
-        return Err("profile too large");
+    if len > max {
+        return Err(too_large);
     }
     out.truncate(len);
     Ok(out)

@@ -219,3 +219,149 @@ fn base64_round_trip() {
     assert_eq!(b64.capacity(), b64.len());
     assert_eq!(decode_b64(&b64).expect("decode").as_slice(), data);
 }
+
+#[test]
+fn codec_requests() {
+    let key = STANDARD.encode([1u8; 32]);
+    let seed = STANDARD.encode([2u8; 64]);
+    for method in ["key_generate", "pq_key_generate"] {
+        let line = format!(r#"{{"id":1,"method":"{method}"}}"#);
+        assert!(
+            matches!(
+                parse(&line),
+                Ok((
+                    1,
+                    Request::Codec(CodecRequest::KeyGenerate | CodecRequest::PqKeyGenerate)
+                ))
+            ),
+            "{line}"
+        );
+    }
+    let line =
+        format!(r#"{{"id":2,"method":"key_public","params":{{"private_key_b64":"{key}"}}}}"#);
+    let Ok((2, Request::Codec(CodecRequest::KeyPublic { private_key }))) = parse(&line) else {
+        panic!("key_public");
+    };
+    assert_eq!(private_key.as_slice(), [1u8; 32]);
+    let line = format!(
+        r#"{{"id":3,"method":"pq_key_public","params":{{"pq_private_key_b64":"{seed}"}}}}"#
+    );
+    let Ok((3, Request::Codec(CodecRequest::PqKeyPublic { pq_private_key }))) = parse(&line) else {
+        panic!("pq_key_public");
+    };
+    assert_eq!(pq_private_key.as_slice(), [2u8; 64]);
+    let line = format!(
+        r#"{{"id":4,"method":"profile_parse","params":{{"profile_b64":"{}"}}}}"#,
+        STANDARD.encode("[interface]\n")
+    );
+    let Ok((4, Request::Codec(CodecRequest::ProfileParse { profile }))) = parse(&line) else {
+        panic!("profile_parse");
+    };
+    assert_eq!(profile.as_slice(), b"[interface]\n");
+}
+
+#[test]
+fn profile_build_request_keeps_the_view_raw() {
+    let key = STANDARD.encode([1u8; 32]);
+    let seed = STANDARD.encode([2u8; 64]);
+    let line = format!(
+        r#"{{"id":5,"method":"profile_build","params":{{"view":{{"addresses":["x"]}},"private_key_b64":"{key}","psk_b64":"{key}","pq_private_key_b64":"{seed}"}}}}"#
+    );
+    let Ok((
+        5,
+        Request::Codec(CodecRequest::ProfileBuild {
+            view,
+            private_key,
+            psk,
+            pq_private_key,
+        }),
+    )) = parse(&line)
+    else {
+        panic!("profile_build");
+    };
+    assert_eq!(view, r#"{"addresses":["x"]}"#);
+    assert_eq!(private_key.as_slice(), [1u8; 32]);
+    assert_eq!(psk.as_deref().map(Vec::as_slice), Some(&[1u8; 32][..]));
+    assert_eq!(
+        pq_private_key.as_deref().map(Vec::as_slice),
+        Some(&[2u8; 64][..])
+    );
+    // Optional keys may be missing or null.
+    let line = format!(
+        r#"{{"id":6,"method":"profile_build","params":{{"view":{{}},"private_key_b64":"{key}","psk_b64":null}}}}"#
+    );
+    let Ok((
+        6,
+        Request::Codec(CodecRequest::ProfileBuild {
+            psk: None,
+            pq_private_key: None,
+            ..
+        }),
+    )) = parse(&line)
+    else {
+        panic!("profile_build without optional keys");
+    };
+}
+
+#[test]
+fn negative_bad_codec_requests_keep_the_id() {
+    let key = STANDARD.encode([1u8; 32]);
+    let too_long = STANDARD.encode([1u8; MAX_KEY_LEN + 1]);
+    for line in [
+        r#"{"id":5,"method":"key_generate","params":{"x":1}}"#.to_owned(),
+        r#"{"id":5,"method":"pq_key_generate","params":[]}"#.to_owned(),
+        r#"{"id":5,"method":"key_public"}"#.to_owned(),
+        r#"{"id":5,"method":"key_public","params":{}}"#.to_owned(),
+        r#"{"id":5,"method":"key_public","params":{"private_key_b64":"!!"}}"#.to_owned(),
+        r#"{"id":5,"method":"key_public","params":{"private_key_b64":7}}"#.to_owned(),
+        format!(r#"{{"id":5,"method":"key_public","params":{{"private_key_b64":"{too_long}"}}}}"#),
+        format!(
+            r#"{{"id":5,"method":"key_public","params":{{"private_key_b64":"{key}","psk_b64":"{key}"}}}}"#
+        ),
+        format!(r#"{{"id":5,"method":"pq_key_public","params":{{"private_key_b64":"{key}"}}}}"#),
+        r#"{"id":5,"method":"profile_parse","params":{"profile_b64":"*"}}"#.to_owned(),
+        r#"{"id":5,"method":"profile_parse","params":{"profile":"x"}}"#.to_owned(),
+        format!(r#"{{"id":5,"method":"profile_build","params":{{"private_key_b64":"{key}"}}}}"#),
+        r#"{"id":5,"method":"profile_build","params":{"view":{}}}"#.to_owned(),
+        format!(
+            r#"{{"id":5,"method":"profile_build","params":{{"view":{{}},"private_key_b64":"{key}","psk_b64":"{too_long}"}}}}"#
+        ),
+        format!(
+            r#"{{"id":5,"method":"profile_build","params":{{"view":{{}},"private_key_b64":"{key}","pq_private_key_b64":"??"}}}}"#
+        ),
+        format!(
+            r#"{{"id":5,"method":"profile_build","params":{{"view":{{}},"private_key_b64":"{key}","name":"a"}}}}"#
+        ),
+    ] {
+        assert_eq!(bad(&line).id, Some(5), "{line}");
+    }
+    let line =
+        format!(r#"{{"id":5,"method":"key_public","params":{{"private_key_b64":"{too_long}"}}}}"#);
+    assert_eq!(bad(&line).message, "key too long");
+}
+
+#[test]
+fn negative_escaped_key_is_refused_not_copied() {
+    // `\u0041` is "A": valid JSON, but the borrowed field cannot hold it.
+    for line in [
+        r#"{"id":1,"method":"key_public","params":{"private_key_b64":"\u0041AAA"}}"#,
+        r#"{"id":1,"method":"profile_build","params":{"view":{},"private_key_b64":"AAAA","psk_b64":"\u0041AAA"}}"#,
+    ] {
+        assert_eq!(bad(line).id, Some(1), "{line}");
+    }
+}
+
+#[test]
+fn codec_errors_never_echo_the_input() {
+    let secret = "c2VjcmV0LWtleQ";
+    for line in [
+        format!(r#"{{"id":1,"method":"key_public","params":{{"private_key_b64":"{secret}!"}}}}"#),
+        format!(
+            r#"{{"id":1,"method":"profile_build","params":{{"view":"{secret}","private_key_b64":"{secret}?"}}}}"#
+        ),
+        format!(r#"{{"id":1,"method":"profile_parse","params":{{"profile_b64":{secret}}}}}"#),
+    ] {
+        let err = bad(&line);
+        assert!(!err.message.contains(secret), "{}", err.message);
+    }
+}

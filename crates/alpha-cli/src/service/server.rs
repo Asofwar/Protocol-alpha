@@ -10,6 +10,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
+use super::codec;
 use super::protocol::{
     encode_b64, error_line, ok_line, parse_request, state_event_line, Request, State, Stats,
     TransportName, MAX_LINE, PROTOCOL_VERSION,
@@ -440,6 +441,9 @@ async fn answer<R: TunnelRunner>(
             Ok(()) => ok_line(id, &Empty {}),
             Err(err) => error_line(Some(id), &err.to_string()),
         },
+        // Pure and quick (no I/O; ML-KEM key generation takes well under a
+        // millisecond), so it runs on this task.
+        Request::Codec(request) => codec::answer(id, request),
     }
 }
 
