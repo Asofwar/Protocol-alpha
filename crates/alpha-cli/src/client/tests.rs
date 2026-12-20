@@ -10,13 +10,13 @@ use tokio::time::timeout;
 use crate::config::parse_and_validate_config;
 
 /// Test-only static keys (`CLAUDE.md` §6.11).
-const CLIENT_KEY: [u8; 32] = [0x51; 32];
-const SERVER_KEY: [u8; 32] = [0x52; 32];
+pub(super) const CLIENT_KEY: [u8; 32] = [0x51; 32];
+pub(super) const SERVER_KEY: [u8; 32] = [0x52; 32];
 const TEST_PSK: [u8; 32] = [0x53; 32];
 
 const WAIT: Duration = Duration::from_secs(15);
 
-fn public_b64(secret: [u8; 32]) -> String {
+pub(super) fn public_b64(secret: [u8; 32]) -> String {
     STANDARD.encode(StaticKeyPair::from_secret_bytes(secret).public_bytes())
 }
 
@@ -66,7 +66,7 @@ impl TunIo for ChannelTun {
 }
 
 /// A minimal IPv4/UDP packet with a correct total length.
-fn ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
+pub(super) fn ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
     let total = 20 + 8 + payload.len();
     let mut p = vec![0u8; total];
     p[0] = 0x45;
@@ -82,7 +82,7 @@ fn ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
     p
 }
 
-fn free_udp_port() -> u16 {
+pub(super) fn free_udp_port() -> u16 {
     StdUdpSocket::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -90,7 +90,7 @@ fn free_udp_port() -> u16 {
         .port()
 }
 
-fn server_setup(port: u16, psk: bool) -> TunnelSetup {
+pub(super) fn server_setup(port: u16, psk: bool) -> TunnelSetup {
     let psk_line = if psk { "psk_file = \"/unused\"\n" } else { "" };
     let config = parse_and_validate_config(&format!(
         "[interface]\nprivate_key_file = \"/unused\"\nlisten_port = {port}\naddress = [\"10.77.0.1/24\"]\n\n\
@@ -104,7 +104,7 @@ fn server_setup(port: u16, psk: bool) -> TunnelSetup {
         .with_bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
 }
 
-fn client_setup(port: u16, psk: bool) -> TunnelSetup {
+pub(super) fn client_setup(port: u16, psk: bool) -> TunnelSetup {
     let psk_line = if psk { "psk_file = \"/unused\"\n" } else { "" };
     let config = parse_and_validate_config(&format!(
         "[interface]\nprivate_key_file = \"/unused\"\naddress = [\"10.77.0.2/32\"]\n\n\
@@ -692,15 +692,15 @@ impl Drop for TempDir {
 
 /// A responder reached only over the HTTPS transport: the real HTTPS server
 /// of `transport::https` and an `Endpoint`, pumped by a test task.
-struct HttpsServer {
-    port: u16,
-    ca_file: std::path::PathBuf,
-    delivered: mpsc::Receiver<Vec<u8>>,
+pub(super) struct HttpsServer {
+    pub(super) port: u16,
+    pub(super) ca_file: std::path::PathBuf,
+    pub(super) delivered: mpsc::Receiver<Vec<u8>>,
     _dir: TempDir,
     _pump: tokio::task::JoinHandle<()>,
 }
 
-async fn start_https_server() -> HttpsServer {
+pub(super) async fn start_https_server() -> HttpsServer {
     use crate::transport::https::{server_tls_config, start_server, HttpsServerSettings};
 
     let dir = TempDir::new("https");

@@ -32,7 +32,7 @@
 | T-11 | Укрепление, документация, релизы | T-07 | `.github/workflows/*`, `README.md`, `docs/*` | done (PR #19, #20) |
 | T-12 | Скорость выше `wireguard-go` | T-10 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*` | done |
 | T-13 | Второй транспорт: настоящий HTTPS | T-12 | `SPEC.md`, `crates/alpha-cli/src/transport/*`, `scripts/*` | done |
-| T-14 | Максимальная скорость | T-12 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*`, `docs/benchmarks.md`, `scripts/bench-pair.sh` | done (PR #43, #46, #55, #56, #59, #63) |
+| T-14 | Максимальная скорость | T-12 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*`, `crates/alpha-cli/src/client*`, `docs/benchmarks.md`, `scripts/bench-pair.sh` | done (PR #43, #46, #55, #56, #59, #63, #67, #70) |
 | T-15 | Клиент для macOS и общий клиентский цикл | T-13 | `crates/alpha-cli/src/{lib,config,keys,routing,client}*`, `crates/alpha-cli/src/platform/{mod,windows,macos,macos_net}.rs`, `docs/macos.md` | done (PR #64) |
 | T-16 | Клиент для Android: ядро и VpnService | T-13 | `crates/alpha-android/*`, `apps/{settings,build}.gradle.kts`, `apps/gradle/*`, `apps/tunnel-api/*`, `apps/tunnel/*`, `fuzz/*`, `docs/android.md` | done (PR #66) |
 | T-17 | HTTPS-транспорт и автопереход на Windows | T-13 | `crates/alpha-cli/src/platform/{mod,windows}.rs`, `crates/alpha-cli/src/transport/select.rs` | done |
@@ -220,6 +220,7 @@ keepalive = 25
 - `[T-14.4]` Приём без копии: датаграммы, которые ядро склеило при приёме (UDP GRO), остаются в своём буфере чтения, расшифровываются на месте и пишутся в TUN оттуда, без копии каждой датаграммы в отдельный буфер. Поток приёма UDP на сервере занят 72–83% времени вместо 80–90% при той же скорости. Скорость одного TCP-потока на стенде теперь задаёт поток чтения TUN у отправителя: половину его времени занимает шифрование. Выполнено (PR 56); если пачка отбрасывается без возврата буферов (остановка потока), открытый текст стирается при её удалении.
 - `[T-14.5]` Скрипт парного замера `scripts/bench-pair.sh`: сборки и `wireguard-go` по очереди, скорость, процессорное время и переключения контекста на гигабайт, сверка данных по SHA-256, один или несколько клиентов. Итоговые замеры в `docs/benchmarks.md`: один TCP-поток 5.4–6.2 Гбит/с против 3.8–4.4 у `wireguard-go`, 4 клиента с сервера 7.9–8.4 против 4.5–5.4. Выполнено.
 - `[T-14.6]` Сервер с многими клиентами на нескольких ядрах: по конвейеру на ядро (до 8), у каждого своя очередь TUN (`IFF_MULTI_QUEUE`) и свой UDP-сокет на общем порту (`SO_REUSEPORT`). Ядро ОС держит каждый TCP-поток на одной очереди, а каждый адрес клиента на одном сокете, поэтому порядок пакетов сохраняется. Клиент по-прежнему работает на одном конвейере. Формат на проводе не меняется. Четыре клиента одновременно на 4-ядерном стенде: загрузка с сервера 8.6 Гбит/с вместо 6.4–6.8 (раньше единственный поток отправки сервера был занят на 98%), загрузка на сервер 7.0–7.4 вместо 6.3–6.8. Скорость одного TCP-потока не меняется. Выполнено (PR 63).
+- `[T-14.7]` Клиенты Windows, macOS и Android: вариант переносимого цикла на потоках ОС (`client::run_threaded`, трейт `client::BlockingTun`), устроенный как Linux-конвейер с одним пакетом на системный вызов. Чтение TUN шифрует на месте и отправляет само, чтение UDP и HTTPS расшифровывает на месте и пишет в TUN, блокировка `Endpoint` не держится во время шифрования. Windows-клиент переведён на него (блокирующий Wintun, кольцо 8 МиБ), macOS и Android пока на прежнем цикле. Замер того же цикла на Linux (`examples/portable_loop.rs`): 2.7–3.3 Гбит/с к серверу и 2.0–2.3 с сервера вместо 0.6–1.0. Формат на проводе не меняется. Выполнено (PR 70).
 
 ### T-13. Второй транспорт: настоящий HTTPS
 
@@ -266,7 +267,7 @@ keepalive = 25
 Решение владельца от 19.12.2026 (тред проекта): клиенты для macOS и Android. Протокол не меняется, SPEC.md не правится.
 
 Принципы:
-- Linux-конвейер (`platform/dataplane.rs`: потоки ОС, `sendmmsg`, GSO) остаётся отдельным. Остальные клиенты (Windows, macOS, Android) работают на одном переносимом цикле на `tokio` в библиотеке `alpha-cli` (`alpha_cli::client`): UDP, HTTPS-транспорт и автопереход UDP → HTTPS (SPEC §12.8). Код платформы только создаёт TUN и настраивает адреса и маршруты.
+- Linux-конвейер (`platform/dataplane.rs`: потоки ОС, `sendmmsg`, GSO) остаётся отдельным. Остальные клиенты (Windows, macOS, Android) работают на одном переносимом цикле в библиотеке `alpha-cli` (`alpha_cli::client`; Windows с T-14.7 на его варианте с потоками ОС): UDP, HTTPS-транспорт и автопереход UDP → HTTPS (SPEC §12.8). Код платформы только создаёт TUN и настраивает адреса и маршруты.
 - macOS: `alpha up` на `utun` через `tun-rs`, адреса и маршруты через `ifconfig` и `route`. Полный туннель как у `wg-quick`: маршруты `0.0.0.0/1` и `128.0.0.0/1` (`::/1`, `8000::/1`) в туннель и маршрут до сервера через прежний шлюз. Нужны права root (`sudo alpha up`).
 - Приложение macOS с Network Extension (`NEPacketTunnelProvider`) в эту задачу не входит: для него нужны аккаунт Apple Developer и подпись владельца.
 - DNS на macOS, как на Linux и Windows, программа не меняет.

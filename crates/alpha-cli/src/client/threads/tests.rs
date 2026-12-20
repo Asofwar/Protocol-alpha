@@ -1,0 +1,458 @@
+use super::*;
+
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::sync::mpsc as std_mpsc;
+
+use tokio::sync::broadcast;
+
+use alpha_core::StaticKeyPair;
+
+use crate::client::tests::{
+    client_setup, free_udp_port, ipv4_packet, public_b64, server_setup, start_https_server,
+    CLIENT_KEY, SERVER_KEY,
+};
+use crate::client::{Transport, TunnelStats};
+use crate::config::parse_and_validate_config;
+
+const WAIT: Duration = Duration::from_secs(15);
+
+/// A TUN device made of two std channels: the test writes what the
+/// "system" sends into the tunnel and reads what the tunnel delivers.
+struct ChannelTun {
+    from_system: Mutex<std_mpsc::Receiver<Vec<u8>>>,
+    to_system: Mutex<std_mpsc::Sender<Vec<u8>>>,
+    closed: AtomicBool,
+    /// `recv` fails with this once the test sets it: a device that broke.
+    broken: AtomicBool,
+}
+
+struct TunEnds {
+    send: std_mpsc::Sender<Vec<u8>>,
+    recv: std_mpsc::Receiver<Vec<u8>>,
+}
+
+fn channel_tun() -> (Arc<ChannelTun>, TunEnds) {
+    let (send, from_system) = std_mpsc::channel();
+    let (to_system, recv) = std_mpsc::channel();
+    let tun = ChannelTun {
+        from_system: Mutex::new(from_system),
+        to_system: Mutex::new(to_system),
+        closed: AtomicBool::new(false),
+        broken: AtomicBool::new(false),
+    };
+    (Arc::new(tun), TunEnds { send, recv })
+}
+
+impl ChannelTun {
+    fn take(&self, packet: Vec<u8>, buf: &mut [u8]) -> usize {
+        let len = packet.len().min(buf.len());
+        buf[..len].copy_from_slice(&packet[..len]);
+        len
+    }
+}
+
+impl BlockingTun for ChannelTun {
+    fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(ErrorKind::BrokenPipe.into());
+            }
+            if self.broken.load(Ordering::SeqCst) {
+                return Err(io::Error::other("adapter removed"));
+            }
+            let next = self
+                .from_system
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_millis(20));
+            match next {
+                Ok(packet) => return Ok(self.take(packet, buf)),
+                Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(ErrorKind::BrokenPipe.into())
+                }
+            }
+        }
+    }
+
+    fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.from_system.lock().unwrap().try_recv() {
+            Ok(packet) => Ok(self.take(packet, buf)),
+            Err(_) => Err(ErrorKind::WouldBlock.into()),
+        }
+    }
+
+    fn send(&self, packet: &[u8]) -> io::Result<usize> {
+        self.to_system
+            .lock()
+            .unwrap()
+            .send(packet.to_vec())
+            .map_err(|_| io::Error::from(ErrorKind::BrokenPipe))?;
+        Ok(packet.len())
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+}
+
+type Running = tokio::task::JoinHandle<Result<(), String>>;
+
+fn spawn(setup: TunnelSetup, tun: Arc<ChannelTun>, control: Arc<Control>) -> Running {
+    tokio::spawn(async move {
+        run_threaded(setup, tun, &control)
+            .await
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Next packet the tunnel delivered to the "system", waiting off the
+/// runtime's threads.
+async fn next_packet(ends: &mut TunEnds) -> Vec<u8> {
+    tokio::task::block_in_place(|| ends.recv.recv_timeout(WAIT))
+        .expect("no packet through the tunnel")
+}
+
+/// No packet delivered within `wait`.
+async fn no_packet(ends: &mut TunEnds, wait: Duration) {
+    let got = tokio::task::block_in_place(|| ends.recv.recv_timeout(wait));
+    assert!(got.is_err(), "unexpected packet delivered: {got:?}");
+}
+
+async fn next_event(events: &mut broadcast::Receiver<TunnelEvent>) -> TunnelEvent {
+    timeout(WAIT, events.recv())
+        .await
+        .expect("no event")
+        .expect("events closed")
+}
+
+fn up_packet(payload: &[u8]) -> Vec<u8> {
+    ipv4_packet(
+        Ipv4Addr::new(10, 77, 0, 2),
+        Ipv4Addr::new(10, 77, 0, 1),
+        payload,
+    )
+}
+
+fn down_packet(payload: &[u8]) -> Vec<u8> {
+    ipv4_packet(
+        Ipv4Addr::new(10, 77, 0, 1),
+        Ipv4Addr::new(10, 77, 0, 2),
+        payload,
+    )
+}
+
+/// A UDP relay between the client and the server that keeps the last
+/// datagram the client sent, so a test can replay or tamper with it.
+struct Relay {
+    addr: SocketAddr,
+    last_from_client: Arc<Mutex<Option<Vec<u8>>>>,
+}
+
+fn relay(server_port: u16) -> Relay {
+    let sock = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    let server = SocketAddr::from((Ipv4Addr::LOCALHOST, server_port));
+    let last_from_client = Arc::new(Mutex::new(None));
+    let last = Arc::clone(&last_from_client);
+    thread::spawn(move || {
+        let mut client = None;
+        let mut buf = vec![0u8; 65_535];
+        while let Ok((len, src)) = sock.recv_from(&mut buf) {
+            let datagram = &buf[..len];
+            if src == server {
+                if let Some(client) = client {
+                    let _ = sock.send_to(datagram, client);
+                }
+            } else {
+                client = Some(src);
+                *last.lock().unwrap() = Some(datagram.to_vec());
+                let _ = sock.send_to(datagram, server);
+            }
+        }
+    });
+    Relay {
+        addr,
+        last_from_client,
+    }
+}
+
+/// Client setup whose server endpoint is `endpoint`.
+fn client_setup_via(endpoint: SocketAddr) -> TunnelSetup {
+    let mut setup = client_setup(endpoint.port(), false);
+    if let Some(server) = setup.server {
+        setup
+            .endpoint
+            .set_peer_addr(server, PeerAddr::Udp(endpoint));
+    }
+    setup
+}
+
+fn assert_counters(stats: &TunnelStats, tx: usize, rx: usize) {
+    assert_eq!(stats.tx_bytes, tx as u64);
+    assert_eq!(stats.rx_bytes, rx as u64);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn packets_cross_a_threaded_loopback_tunnel_both_ways() {
+    for psk in [false, true] {
+        let port = free_udp_port();
+        let (server_tun, mut server_ends) = channel_tun();
+        let (client_tun, mut client_ends) = channel_tun();
+        let server_ctl = Control::new();
+        let client_ctl = Control::new();
+        let mut events = client_ctl.subscribe();
+        let server = spawn(server_setup(port, psk), server_tun, Arc::clone(&server_ctl));
+        let client = spawn(client_setup(port, psk), client_tun, Arc::clone(&client_ctl));
+
+        assert_eq!(next_event(&mut events).await, TunnelEvent::Connecting);
+
+        let up = up_packet(b"ping");
+        client_ends.send.send(up.clone()).unwrap();
+        assert_eq!(next_packet(&mut server_ends).await, up);
+
+        let down = down_packet(b"pong!");
+        server_ends.send.send(down.clone()).unwrap();
+        assert_eq!(next_packet(&mut client_ends).await, down);
+
+        assert_eq!(
+            next_event(&mut events).await,
+            TunnelEvent::Up {
+                transport: Transport::Udp
+            }
+        );
+        let stats = client_ctl.stats();
+        assert_counters(&stats, up.len(), down.len());
+        assert_eq!(stats.transport, Some(Transport::Udp));
+        assert_eq!(stats.endpoint, Some(format!("udp://127.0.0.1:{port}")));
+        assert!(stats.last_handshake.is_some());
+        assert_eq!(server_ctl.stats().rx_bytes, up.len() as u64);
+
+        client_ctl.stop();
+        server_ctl.stop();
+        assert_eq!(
+            next_event(&mut events).await,
+            TunnelEvent::Stopped { error: None }
+        );
+        assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
+        assert_eq!(timeout(WAIT, server).await.unwrap().unwrap(), Ok(()));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_burst_arrives_whole_and_in_order() {
+    let port = free_udp_port();
+    let (server_tun, mut server_ends) = channel_tun();
+    let (client_tun, client_ends) = channel_tun();
+    let server_ctl = Control::new();
+    let client_ctl = Control::new();
+    let server = spawn(
+        server_setup(port, false),
+        server_tun,
+        Arc::clone(&server_ctl),
+    );
+    let client = spawn(
+        client_setup(port, false),
+        client_tun,
+        Arc::clone(&client_ctl),
+    );
+
+    // The first packet waits for the handshake.
+    let first = up_packet(b"first");
+    client_ends.send.send(first.clone()).unwrap();
+    assert_eq!(next_packet(&mut server_ends).await, first);
+
+    // More than one TUN batch, queued before the reader wakes up: drained
+    // with `try_recv`, planned together and sealed in their buffers.
+    let burst: Vec<Vec<u8>> = (0..3 * TUN_BATCH)
+        .map(|i| up_packet(format!("packet {i:04} {}", "x".repeat(i % 700)).as_bytes()))
+        .collect();
+    for packet in &burst {
+        client_ends.send.send(packet.clone()).unwrap();
+    }
+    for packet in &burst {
+        assert_eq!(&next_packet(&mut server_ends).await, packet);
+    }
+    let sent: usize = burst.iter().map(Vec::len).sum::<usize>() + first.len();
+    assert_eq!(client_ctl.stats().tx_bytes, sent as u64);
+    assert_eq!(server_ctl.stats().rx_bytes, sent as u64);
+
+    client_ctl.stop();
+    server_ctl.stop();
+    assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
+    assert_eq!(timeout(WAIT, server).await.unwrap().unwrap(), Ok(()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn negative_replayed_tampered_and_foreign_datagrams_are_not_delivered() {
+    let port = free_udp_port();
+    let relay = relay(port);
+    let (server_tun, mut server_ends) = channel_tun();
+    let (client_tun, client_ends) = channel_tun();
+    let server_ctl = Control::new();
+    let client_ctl = Control::new();
+    let server = spawn(
+        server_setup(port, false),
+        server_tun,
+        Arc::clone(&server_ctl),
+    );
+    let client = spawn(
+        client_setup_via(relay.addr),
+        client_tun,
+        Arc::clone(&client_ctl),
+    );
+
+    let up = up_packet(b"only once");
+    client_ends.send.send(up.clone()).unwrap();
+    assert_eq!(next_packet(&mut server_ends).await, up);
+    let data = relay
+        .last_from_client
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("relay saw the data packet");
+    let delivered = server_ctl.stats().rx_bytes;
+
+    let attacker = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+    attacker
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let server_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    // A replay from another address, a replay from the relay's address, a
+    // copy with one flipped ciphertext bit, a truncated copy and noise.
+    let mut tampered = data.clone();
+    let mid = tampered.len() / 2;
+    tampered[mid] ^= 0x01;
+    let truncated = data[..data.len() - 1].to_vec();
+    for datagram in [&data, &tampered, &truncated, &vec![0x42; 300]] {
+        attacker.send_to(datagram, server_addr).unwrap();
+    }
+    let relay_side = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+    relay_side.send_to(&data, relay.addr).unwrap();
+
+    no_packet(&mut server_ends, Duration::from_millis(500)).await;
+    assert_eq!(server_ctl.stats().rx_bytes, delivered);
+    // Silence on invalid input (`SPEC.md` §6.6).
+    let mut buf = [0u8; 2048];
+    assert!(
+        attacker.recv_from(&mut buf).is_err(),
+        "server answered junk"
+    );
+
+    // The session still works after the junk.
+    let again = up_packet(b"still fine");
+    client_ends.send.send(again.clone()).unwrap();
+    assert_eq!(next_packet(&mut server_ends).await, again);
+
+    client_ctl.stop();
+    server_ctl.stop();
+    assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
+    assert_eq!(timeout(WAIT, server).await.unwrap().unwrap(), Ok(()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn negative_a_broken_tun_device_ends_the_tunnel_with_an_error() {
+    let port = free_udp_port();
+    let (client_tun, _client_ends) = channel_tun();
+    let client_ctl = Control::new();
+    let mut events = client_ctl.subscribe();
+    let client = spawn(
+        client_setup(port, false),
+        Arc::clone(&client_tun),
+        Arc::clone(&client_ctl),
+    );
+    assert_eq!(next_event(&mut events).await, TunnelEvent::Connecting);
+
+    client_tun.broken.store(true, Ordering::SeqCst);
+    let result = timeout(WAIT, client).await.unwrap().unwrap();
+    let err = result.expect_err("a broken device must end the tunnel");
+    assert!(err.contains("TUN device failed"), "{err}");
+    assert_eq!(
+        next_event(&mut events).await,
+        TunnelEvent::Stopped { error: Some(err) }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_tunnel_stops_promptly() {
+    let (tun, _ends) = channel_tun();
+    let ctl = Control::new();
+    let running = spawn(server_setup(free_udp_port(), false), tun, Arc::clone(&ctl));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let asked = std::time::Instant::now();
+    ctl.stop();
+    assert_eq!(timeout(WAIT, running).await.unwrap().unwrap(), Ok(()));
+    // The UDP reader notices within one STOP_POLL.
+    assert!(
+        asked.elapsed() < JOIN_WAIT,
+        "stop took {:?}",
+        asked.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_runs_over_the_https_transport_on_threads() {
+    let mut server = start_https_server().await;
+    // A literal TOML string: Windows temp paths contain backslashes.
+    let config = parse_and_validate_config(&format!(
+        "[interface]\nprivate_key_file = \"/unused\"\naddress = [\"10.77.0.2/32\"]\n\n\
+         [[peer]]\npublic_key = \"{server}\"\nhttps_endpoint = \"localhost:{port}\"\n\
+         https_ca_file = '{ca}'\ntransport = \"https\"\nallowed_ips = [\"10.77.0.0/24\"]\n",
+        server = public_b64(SERVER_KEY),
+        port = server.port,
+        ca = server.ca_file.display(),
+    ))
+    .unwrap();
+    let setup = TunnelSetup::from_config(
+        &config,
+        StaticKeyPair::from_secret_bytes(CLIENT_KEY),
+        vec![None],
+    )
+    .unwrap()
+    .with_bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+
+    let (tun, ends) = channel_tun();
+    let control = Control::new();
+    let mut events = control.subscribe();
+    let client = spawn(setup, tun, Arc::clone(&control));
+    assert_eq!(next_event(&mut events).await, TunnelEvent::Connecting);
+    // The handshake answer comes back through the HTTPS reader thread.
+    assert_eq!(
+        next_event(&mut events).await,
+        TunnelEvent::Up {
+            transport: Transport::Https
+        }
+    );
+    let packet = up_packet(b"over https");
+    ends.send.send(packet.clone()).unwrap();
+    let got = timeout(WAIT, server.delivered.recv())
+        .await
+        .expect("no packet over HTTPS")
+        .unwrap();
+    assert_eq!(got, packet);
+    assert_eq!(control.stats().transport, Some(Transport::Https));
+
+    control.stop();
+    assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
+}
+
+#[test]
+fn timer_keeps_the_earliest_tick_until_reset() {
+    let timer = Timer::new();
+    timer.reset(Duration::from_secs(5));
+    timer.schedule(Duration::from_secs(7));
+    assert_eq!(timer.deadline(), Duration::from_secs(5));
+    timer.schedule(Duration::from_secs(2));
+    assert_eq!(timer.deadline(), Duration::from_secs(2));
+    timer.reset(Duration::from_secs(9));
+    assert_eq!(timer.deadline(), Duration::from_secs(9));
+}
+
+#[test]
+fn negative_packet_at_rejects_lengths_past_the_buffer() {
+    let bufs = vec![vec![0u8; SEAL_HEADROOM + 10]];
+    assert_eq!(packet_at(&bufs, 0, 10).map(<[u8]>::len), Some(10));
+    assert!(packet_at(&bufs, 0, 11).is_none());
+    assert!(packet_at(&bufs, 1, 1).is_none());
+    assert!(packet_at(&bufs, 0, usize::MAX).is_none());
+}
