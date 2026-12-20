@@ -15,7 +15,7 @@
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -42,6 +42,7 @@ use crate::transport::https_client::{
 };
 use crate::transport::select::{Supervisor, TransportMode};
 use crate::udp_family;
+use crate::AtomicU64;
 
 /// How often the transport supervisor and the status check run
 /// (`SPEC.md` §12.8), as on Linux.

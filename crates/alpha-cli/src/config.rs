@@ -289,7 +289,7 @@ impl TryFrom<String> for HttpsEndpoint {
 }
 
 /// Checks a secret WebSocket path from the config (`SPEC.md` §12.3).
-fn valid_ws_path(path: &str) -> bool {
+pub fn valid_ws_path(path: &str) -> bool {
     path.len() > 1
         && path.starts_with('/')
         && path
@@ -561,7 +561,12 @@ fn validate_peer_transport(
 pub fn load_and_check_config(path: &Path) -> Result<Config, ConfigError> {
     let text = fs::read_to_string(path)?;
     let config = parse_and_validate_config(&text)?;
+    check_config_files(&config)?;
+    Ok(config)
+}
 
+/// Checks key files, certificates and CA roots for an already validated config.
+pub fn check_config_files(config: &Config) -> Result<(), ConfigError> {
     // Validate key files without keeping secrets longer than needed.
     let _ = read_private_key_file(&config.interface.private_key_file)?;
     if let Some(path) = &config.interface.pq_private_key_file {
@@ -581,7 +586,7 @@ pub fn load_and_check_config(path: &Path) -> Result<Config, ConfigError> {
             .map_err(|e| ConfigError::Validation(format!("https: {e}")))?;
     }
 
-    Ok(config)
+    Ok(())
 }
 
 #[cfg(test)]

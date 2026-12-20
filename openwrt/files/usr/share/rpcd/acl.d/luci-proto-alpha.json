@@ -1,0 +1,11 @@
+{
+	"luci-proto-alpha": {
+		"description": "View Protocol Alpha sessions and manage tunnel keys",
+		"read": {
+			"ubus": { "luci.alpha": [ "status", "public" ] }
+		},
+		"write": {
+			"ubus": { "luci.alpha": [ "store", "import", "psk" ] }
+		}
+	}
+}

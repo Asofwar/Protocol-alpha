@@ -116,7 +116,7 @@ impl Drop for InstalledRoutes {
 
 pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     validate_ifname(ifname)?;
-    run_up(config, ifname)
+    run_up(config, ifname, Network::Standalone)
 }
 
 /// Brings the client tunnel of `setup` up and runs it until `control` is
@@ -248,7 +248,18 @@ pub fn down(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn run_up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
+/// The owner of the interface addresses, routes and process lifetime.
+pub(super) enum Network {
+    Standalone,
+    #[cfg(feature = "openwrt")]
+    Netifd(super::openwrt::Link),
+}
+
+pub(super) fn run_up(
+    config: Config,
+    ifname: &str,
+    network: Network,
+) -> Result<(), Box<dyn std::error::Error>> {
     let local_static = read_private_key_file(&config.interface.private_key_file)?;
     let local_public = local_static.public_bytes();
     let local_pq = config
@@ -283,6 +294,15 @@ fn run_up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>
             }
         }
         if let Some(settings) = https_client_settings(peer, &public_key)? {
+            #[cfg(feature = "openwrt")]
+            let settings = match &network {
+                Network::Standalone => settings,
+                Network::Netifd(link) => {
+                    let mut settings = settings;
+                    settings.addrs = link.https_addresses(settings.addrs);
+                    settings
+                }
+            };
             server_endpoints.extend(settings.addrs.iter().map(SocketAddr::ip));
             https_peer = Some((PeerId(idx), mode, peer.endpoint, settings));
         }
@@ -348,31 +368,32 @@ fn run_up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>
 
     let devs = build_tun_queues(ifname, mtu, udps.len())?;
 
-    for addr in &config.interface.address {
-        let prefix = addr.to_string();
-        run_ip_cmd(
-            &["addr".to_owned(), "add".to_owned()],
-            &[prefix, "dev".to_owned(), ifname.to_owned()],
-        )?;
-    }
-    run_ip_cmd(
-        &["link".to_owned(), "set".to_owned()],
-        &["dev".to_owned(), ifname.to_owned(), "up".to_owned()],
-    )?;
-
-    let _pid_guard = PidFile::acquire(pid_file_path(ifname))?;
+    let _pid_guard;
     let mut installed = InstalledRoutes::new();
-    if role == EndpointRole::Initiator {
-        install_client_routes(ifname, &allowed_lists, &server_endpoints, &mut installed)?;
+    match &network {
+        Network::Standalone => {
+            for addr in &config.interface.address {
+                run_ip_cmd(
+                    &["addr".to_owned(), "add".to_owned()],
+                    &[addr.to_string(), "dev".to_owned(), ifname.to_owned()],
+                )?;
+            }
+            run_ip_cmd(
+                &["link".to_owned(), "set".to_owned()],
+                &["dev".to_owned(), ifname.to_owned(), "up".to_owned()],
+            )?;
+            _pid_guard = PidFile::acquire(pid_file_path(ifname))?;
+            if role == EndpointRole::Initiator {
+                install_client_routes(ifname, &allowed_lists, &server_endpoints, &mut installed)?;
+            }
+        }
+        // netifd owns the process and configures the link after startup.
+        #[cfg(feature = "openwrt")]
+        Network::Netifd(_) => (),
     }
 
-    info!(
-        ifname,
-        mtu,
-        offload = devs.first().is_some_and(|dev| dev.tcp_gso()),
-        pipelines = devs.len(),
-        "tunnel interface is up"
-    );
+    let offload = devs.first().is_some_and(|dev| dev.tcp_gso());
+    let pipelines = devs.len();
     // A socket without a TUN queue of its own (the device refused more
     // queues) is closed here and leaves the `SO_REUSEPORT` group.
     let queues = devs
@@ -383,7 +404,13 @@ fn run_up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>
     let shared = Arc::new(dataplane::Shared::new(
         endpoint, queues, https_side, routing, mtu,
     )?);
-    let stopped = dataplane::spawn(shared, https_inbound, supervisor)?;
+    let stopped = dataplane::spawn(Arc::clone(&shared), https_inbound, supervisor)?;
+    #[cfg(feature = "openwrt")]
+    let _status = match network {
+        Network::Standalone => None,
+        Network::Netifd(link) => Some(link.ready(ifname, &config, &server_endpoints, shared)?),
+    };
+    info!(ifname, mtu, offload, pipelines, "tunnel interface is up");
     wait_for_shutdown(stopped)?;
 
     // `installed` and `_pid_guard` clean up automatically on return / drop.
@@ -757,7 +784,7 @@ fn build_tun(
     }
 }
 
-fn validate_ifname(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub(super) fn validate_ifname(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     if ifname.is_empty()
         || ifname.len() > 15
         || !ifname

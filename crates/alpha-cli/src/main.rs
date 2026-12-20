@@ -76,6 +76,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// OpenWrt integration for netifd and rpcd.
+    #[cfg(all(target_os = "linux", feature = "openwrt"))]
+    Openwrt {
+        #[command(subcommand)]
+        action: platform::openwrt::Action,
+    },
     /// Generate a new X25519 private key in base64.
     Genkey {
         /// Write the key to a file (mode 0600 on Unix) instead of stdout.
@@ -185,6 +191,8 @@ fn init_logging() {
 
 fn run(cmd: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
     match cmd {
+        #[cfg(all(target_os = "linux", feature = "openwrt"))]
+        Command::Openwrt { action } => platform::openwrt::run(action)?,
         Command::Genkey { output } => {
             let key = generate_private_key_b64();
             if let Some(path) = output {

@@ -17,12 +17,13 @@
 // on other targets the module is compiled for `check-config` and tests.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use crate::AtomicU64;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

@@ -1,0 +1,8 @@
+{
+	"admin/status/alpha": {
+		"title": "Protocol Alpha",
+		"order": 65,
+		"action": { "type": "view", "path": "status/alpha" },
+		"depends": { "acl": [ "luci-proto-alpha", "luci-mod-network-config" ] }
+	}
+}

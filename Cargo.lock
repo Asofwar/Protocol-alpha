@@ -78,6 +78,7 @@ dependencies = [
  "ipnet",
  "libc",
  "nix 0.30.1",
+ "portable-atomic",
  "rand_core 0.6.4",
  "rcgen",
  "rustls",
@@ -109,6 +110,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "ml-kem",
+ "portable-atomic",
  "rand_core 0.6.4",
  "ring",
  "subtle",
@@ -1180,9 +1182,9 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libloading"
@@ -1489,6 +1491,12 @@ dependencies = [
  "opaque-debug",
  "universal-hash",
 ]
+
+[[package]]
+name = "portable-atomic"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
 
 [[package]]
 name = "powerfmt"
