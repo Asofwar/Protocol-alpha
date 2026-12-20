@@ -68,7 +68,7 @@ fn stdout_error(err: io::Error) -> Box<dyn std::error::Error> {
 
 /// Protocol Alpha CLI.
 #[derive(Debug, Parser)]
-#[command(name = "alpha", version, about = "Protocol Alpha VPN CLI")]
+#[command(name = "alpha", version, about = "Protocol Alpha CLI")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -134,7 +134,7 @@ enum Command {
     Diagnose {
         /// Path to the client TOML configuration file (first [[peer]] is the server).
         file: PathBuf,
-        /// HTTPS transport server, for example vpn.example.com:443 (defaults
+        /// HTTPS transport server, for example alpha.example.com:443 (defaults
         /// to https_endpoint of the peer).
         #[arg(long, value_name = "HOST:PORT")]
         https: Option<String>,

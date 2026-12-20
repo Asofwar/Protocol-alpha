@@ -6,11 +6,11 @@
     <string name="import_not_text">The file is not a text profile</string>
     <string name="import_unreadable">Could not read the file</string>
     <string name="export_failed">Could not save the file</string>
-    <string name="vpn_settings_missing">This device has no VPN settings screen</string>
+    <string name="vpn_settings_missing">This device has no system settings for network tunnels</string>
     <string name="auto_tunnel_channel">Auto-tunneling</string>
     <string name="auto_tunnel_notification_title">Auto-tunneling is on</string>
-    <string name="auto_tunnel_notification_text">Starts and stops the VPN by your network rules</string>
-    <string name="auto_tunnel_needs_vpn">Auto-tunneling needs the VPN permission</string>
+    <string name="auto_tunnel_notification_text">Starts and stops the tunnel according to your network rules</string>
+    <string name="auto_tunnel_needs_vpn">Allow this app to create a network tunnel before enabling auto-tunneling</string>
     <string name="tile_up">Connected</string>
     <string name="tile_connecting">Connecting…</string>
     <string name="tile_down">Disconnected</string>

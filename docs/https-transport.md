@@ -36,9 +36,9 @@ TLS здесь только маскировка: безопасность ту�
 
 ### 1. Домен и DNS
 
-Нужен домен, например `vpn.example.com`, с записью DNS типа A на публичный IPv4 сервера (`203.0.113.10`). Запись AAAA добавляйте, только если сервер слушает и IPv6 (`listen = "[::]:443"`, см. ниже), иначе часть попыток соединения уйдёт на адрес, где никто не слушает.
+Нужен домен, например `alpha.example.com`, с записью DNS типа A на публичный IPv4 сервера (`203.0.113.10`). Запись AAAA добавляйте, только если сервер слушает и IPv6 (`listen = "[::]:443"`, см. ниже), иначе часть попыток соединения уйдёт на адрес, где никто не слушает.
 
-Домен лучше выбрать нейтральный, без слов «vpn» и «proxy»: имя сервера видно в SNI каждого соединения.
+Имя сервера видно в SNI каждого соединения. Выбирайте нейтральное доменное имя без названия службы или протокола.
 
 Откройте порты в межсетевом экране: TCP 443 для туннеля, TCP 80 на время выпуска сертификата (если выбран способ standalone или webroot), UDP `listen_port` для обычного транспорта.
 
@@ -49,20 +49,20 @@ TLS здесь только маскировка: безопасность ту�
 **Способ standalone.** `certbot` сам ненадолго поднимает веб-сервер на порту 80 и проходит проверку HTTP-01. `alpha` порт 80 не занимает, поэтому останавливать туннель не нужно; нужно лишь, чтобы порт 80 был свободен и открыт снаружи.
 
 ```bash
-sudo certbot certonly --standalone -d vpn.example.com
+sudo certbot certonly --standalone -d alpha.example.com
 ```
 
 **Способ webroot.** Если на порту 80 уже работает веб-сервер (например nginx, который перенаправляет HTTP на HTTPS), `certbot` кладёт файл проверки в его каталог:
 
 ```bash
-sudo certbot certonly --webroot -w /var/www/acme -d vpn.example.com
+sudo certbot certonly --webroot -w /var/www/acme -d alpha.example.com
 ```
 
 Сайт-заглушка самого `alpha` для webroot не годится: `alpha` не слушает порт 80, а пути со скрытыми сегментами вроде `/.well-known/...` отдаёт как `404`.
 
 Если порт 80 открыть нельзя, остаётся проверка через DNS (`--preferred-challenges dns` с плагином вашего DNS-провайдера); она описана в документации `certbot`.
 
-После выпуска файлы лежат в `/etc/letsencrypt/live/vpn.example.com/`. В конфиг идут `fullchain.pem` (сертификат вместе с промежуточным) и `privkey.pem`. Не используйте `cert.pem`: без промежуточного сертификата клиенты не смогут проверить цепочку.
+После выпуска файлы лежат в `/etc/letsencrypt/live/alpha.example.com/`. В конфиг идут `fullchain.pem` (сертификат вместе с промежуточным) и `privkey.pem`. Не используйте `cert.pem`: без промежуточного сертификата клиенты не смогут проверить цепочку.
 
 ### 3. Обновление сертификата
 
@@ -91,8 +91,8 @@ listen_port = 51820
 address = ["10.77.0.1/24"]
 
 [https]
-cert_file = "/etc/letsencrypt/live/vpn.example.com/fullchain.pem"
-key_file = "/etc/letsencrypt/live/vpn.example.com/privkey.pem"
+cert_file = "/etc/letsencrypt/live/alpha.example.com/fullchain.pem"
+key_file = "/etc/letsencrypt/live/alpha.example.com/privkey.pem"
 # listen = "0.0.0.0:443"     # по умолчанию, только IPv4; "[::]:443" для IPv4 и IPv6
 # site_dir = "/var/www/decoy"
 # path = "/static-a8f3"
@@ -128,7 +128,7 @@ journalctl -u alpha@server | grep 'HTTPS transport listening'
 
 1. **Отдельный IP-адрес.** Дайте серверу второй адрес, пусть `alpha` слушает его (`listen = "203.0.113.11:443"`), а веб-сервер только свой (`listen 203.0.113.12:443;` в nginx вместо `listen 443;`). Записи DNS доменов указывают каждая на свой адрес. Лучший вариант.
 2. **Перенести статический сайт в `site_dir`.** Если на порту 443 жил простой статический сайт, `alpha` может отдавать его сам (ограничения ниже), а веб-сервер останется только на порту 80 для перенаправления на HTTPS и проверок Let's Encrypt.
-3. **Другой порт**, например `listen = "0.0.0.0:8443"` и у клиентов `https_endpoint = "vpn.example.com:8443"`. Работает, но в сетях, где разрешён только 443, не поможет, и нестандартный порт заметнее.
+3. **Другой порт**, например `listen = "0.0.0.0:8443"` и у клиентов `https_endpoint = "alpha.example.com:8443"`. Работает, но в сетях, где разрешён только 443, не поможет, и нестандартный порт заметнее.
 
 ### 6. Сайт-заглушка
 
@@ -198,7 +198,7 @@ https_path = "/3f9c0a…"
 
 | Ключ | Зачем |
 |---|---|
-| `https_endpoint` | домен сервера и порт, например `"vpn.example.com"` (порт 443 по умолчанию) |
+| `https_endpoint` | домен сервера и порт, например `"alpha.example.com"` (порт 443 по умолчанию) |
 | `transport` | `udp`, `https` или `auto`; по умолчанию `auto`, если есть и `endpoint`, и `https_endpoint` |
 | `https_framing` | `auto`, `h2` или `websocket` |
 | `https_path` | только если на сервере задан `path` |
@@ -209,7 +209,7 @@ https_path = "/3f9c0a…"
 public_key = "<открытый ключ сервера>"
 psk_file = "/etc/alpha/client1.psk"
 endpoint = "203.0.113.10:51820"
-https_endpoint = "vpn.example.com"
+https_endpoint = "alpha.example.com"
 allowed_ips = ["0.0.0.0/0"]
 ```
 
@@ -247,7 +247,7 @@ stateDiagram-v2
 ```bash
 alpha diagnose /etc/alpha/client.toml                                  # всё из конфига клиента
 alpha diagnose /etc/alpha/client.toml --https-framing websocket        # проверить WebSocket
-alpha diagnose /etc/alpha/client.toml --https vpn2.example.com         # другой сервер
+alpha diagnose /etc/alpha/client.toml --https alpha2.example.com         # другой сервер
 ```
 
 Сервер HTTPS, свой путь, кадрирование и сертификат своего УЦ команда берёт из конфига клиента (`https_endpoint`, `https_path`, `https_framing`, `https_ca_file`), как туннель. Флаги `--https`, `--path` и `--https-framing` их заменяют; `--path` передают целиком, если у другого сервера свой путь.
@@ -257,7 +257,7 @@ alpha diagnose /etc/alpha/client.toml --https vpn2.example.com         # дру�
 ```text
 UDP endpoint: 203.0.113.10:51820
 Handshake: v0.1
-HTTPS server: vpn.example.com:443 (path derived, framing auto)
+HTTPS server: alpha.example.com:443 (path derived, framing auto)
 
 STEP              RESULT      TIME  DETAILS
 dns               ok         12 ms  203.0.113.10

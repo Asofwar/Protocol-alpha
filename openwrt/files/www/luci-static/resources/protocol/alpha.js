@@ -314,7 +314,7 @@ return network.registerProtocol('alpha', {
 		o.depends({ role: 'client', transport: 'udp' });
 		o.depends({ role: 'client', transport: 'auto' });
 		o = general(form.Value, 'https_endpoint', _('HTTPS endpoint'));
-		o.placeholder = 'vpn.example.org:443';
+		o.placeholder = 'alpha.example.org:443';
 		o.datatype = 'or(host,hostport,ipaddrport(1))';
 		o.rmempty = false;
 		useTls(o);

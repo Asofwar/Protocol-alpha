@@ -103,7 +103,7 @@ endpoint = "203.0.113.10:51820"
 - Пути в одинарных кавычках это «буквальные» строки TOML: обратная косая черта в них не требует удвоения. В двойных кавычках путь пишется так: `"C:\\alpha\\client.key"`.
 - `endpoint` это IP-адрес и порт сервера, IPv6 в квадратных скобках (`[2001:db8::10]:51820`). Доменное имя не принимается.
 - `listen_port` у клиента не пишется: по нему программа отличает сервер от клиента.
-- Только сеть VPN вместо полного туннеля: `allowed_ips = ["10.77.0.0/24"]`. Подробнее о выборе `allowed_ips` и keepalive: [Клиент на Linux](linux-client.md), разделы «Полный и раздельный туннель» и «Keepalive», там всё так же.
+- Только сеть туннеля вместо маршрута по умолчанию: `allowed_ips = ["10.77.0.0/24"]`. Подробнее о выборе `allowed_ips` и keepalive: [Клиент на Linux](linux-client.md), разделы «Полный и раздельный туннель» и «Keepalive», там всё так же.
 
 Проверка конфига и ключей:
 
@@ -121,7 +121,7 @@ endpoint = "203.0.113.10:51820"
 [[peer]]
 # ...
 endpoint = "203.0.113.10:51820"
-https_endpoint = "vpn.example.com"     # порт по умолчанию 443
+https_endpoint = "alpha.example.com"     # порт по умолчанию 443
 # transport = "auto"                   # udp | https | auto
 # https_framing = "auto"               # auto | h2 | websocket
 # https_path = "/my-secret-path"       # только если на сервере задан https.path
@@ -188,7 +188,7 @@ netsh interface ipv4 add route 128.0.0.0/1 alpha0
 
 `alpha` **не меняет настройки DNS**. При полном туннеле Windows продолжает спрашивать прежние DNS-серверы; если это роутер в локальной сети, запросы идут к нему напрямую, мимо туннеля.
 
-Проще всего указать на физическом адаптере публичные DNS-серверы. При полном туннеле запросы к ним пойдут через сервер VPN:
+Проще всего указать на физическом адаптере публичные DNS-серверы. При полном туннеле запросы к ним пойдут через сервер Protocol Alpha:
 
 ```powershell
 Get-NetAdapter                                                # имя адаптера, например "Wi-Fi"
@@ -216,7 +216,7 @@ $env:RUST_LOG = "info,alpha_cli=debug"
 
 ```powershell
 .\alpha.exe diagnose C:\alpha\client.toml
-.\alpha.exe diagnose C:\alpha\client.toml --https vpn.example.com:443
+.\alpha.exe diagnose C:\alpha\client.toml --https alpha.example.com:443
 ```
 
 Команда пробует рукопожатие с сервером по UDP и, если есть сервер HTTPS, по HTTPS, печатает таблицу шагов и вывод: блокируют ли протокол, сам сервер или не совпадают ключи. Ключи (в том числе ML-KEM) и настройки HTTPS (`https_endpoint`, `https_path`, `https_framing`, `https_ca_file`) она берёт из конфига; флаг `--https` нужен, только если `https_endpoint` в конфиге нет или нужно проверить другой сервер. Строка `Handshake:` показывает версию рукопожатия, `v0.1` или `v0.2 (post-quantum, SPEC.md §4.7)`. Код выхода 0, если хотя бы одно рукопожатие удалось. Права администратора ей нужны только потому, что ключи лежат в закрытой папке. Флаги `--https-framing`, `--path`, `--url`, `--timeout-secs`: [Команды `alpha`](cli.md); разбор выводов: [Решение проблем](troubleshooting.md).

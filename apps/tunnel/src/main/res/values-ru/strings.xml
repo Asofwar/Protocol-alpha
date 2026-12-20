@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="alpha_notification_channel">Состояние VPN</string>
-    <string name="alpha_notification_starting">Запуск VPN…</string>
+    <string name="alpha_notification_channel">Состояние протокола</string>
+    <string name="alpha_notification_starting">Запуск Protocol Alpha…</string>
     <string name="alpha_notification_connecting">Подключение: %1$s</string>
     <string name="alpha_notification_connected">Подключено: %1$s</string>
     <string name="alpha_action_disconnect">Отключить</string>
-    <string name="alpha_error_no_consent">Нет разрешения на VPN для этого приложения</string>
-    <string name="alpha_error_no_profile">Нет туннеля для постоянного подключения VPN</string>
-    <string name="alpha_error_interface">Android не смог создать интерфейс VPN</string>
-    <string name="alpha_error_service">Не удалось запустить службу VPN</string>
+    <string name="alpha_error_no_consent">У приложения нет разрешения на создание сетевого туннеля</string>
+    <string name="alpha_error_no_profile">Нет туннеля для постоянного подключения</string>
+    <string name="alpha_error_interface">Android не смог создать интерфейс туннеля</string>
+    <string name="alpha_error_service">Не удалось запустить службу Protocol Alpha</string>
     <string name="alpha_error_native">В приложении нет библиотеки туннеля</string>
     <string name="alpha_error_internal">Внутренняя ошибка туннеля</string>
 </resources>

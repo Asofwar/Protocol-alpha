@@ -6,7 +6,7 @@
 
 ```text
 $ alpha --help
-Protocol Alpha VPN CLI
+Protocol Alpha CLI
 
 Usage: alpha <COMMAND>
 
@@ -270,7 +270,7 @@ Arguments:
 
 Options:
       --https <HOST:PORT>
-          HTTPS transport server, for example vpn.example.com:443 (defaults to https_endpoint of the peer)
+          HTTPS transport server, for example alpha.example.com:443 (defaults to https_endpoint of the peer)
       --path <PATH>
           Custom secret path of the WebSocket and the HTTP/2 stream (defaults to https_path of the peer, else the one derived from the server key)
       --https-framing <FRAMING>
@@ -286,13 +286,13 @@ Options:
 
 ```bash
 alpha diagnose /etc/alpha/client.toml                              # HTTPS-сервер из https_endpoint
-alpha diagnose /etc/alpha/client.toml --https vpn.example.com      # или другой сервер
+alpha diagnose /etc/alpha/client.toml --https alpha.example.com      # или другой сервер
 ```
 
 | Аргумент | Значение |
 |---|---|
 | `FILE` | конфиг **клиента** (без `listen_port`); сервером считается первая секция `[[peer]]` |
-| `--https HOST[:PORT]` | сервер HTTPS; по умолчанию `https_endpoint` из конфига, а если нет и его, шаги HTTPS пропускаются. Формы: `vpn.example.com`, `vpn.example.com:8443`, `[2001:db8::1]:443`; порт по умолчанию 443 |
+| `--https HOST[:PORT]` | сервер HTTPS; по умолчанию `https_endpoint` из конфига, а если нет и его, шаги HTTPS пропускаются. Формы: `alpha.example.com`, `alpha.example.com:8443`, `[2001:db8::1]:443`; порт по умолчанию 443 |
 | `--path PATH` | свой секретный путь, если на сервере задан `https.path`; по умолчанию `https_path` из конфига, иначе путь, выведенный из ключа сервера; нужен сервер HTTPS (`--https` или `https_endpoint`) |
 | `--https-framing auto\|h2\|websocket` | кадрирование для рукопожатия по HTTPS; по умолчанию `https_framing` из конфига, иначе `auto`; нужен сервер HTTPS (`--https` или `https_endpoint`) |
 | `--url URL` | дополнительно скачать этот адрес `https://` напрямую и измерить скорость |

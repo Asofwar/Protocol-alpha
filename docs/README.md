@@ -7,7 +7,7 @@
 | Я хочу… | Читайте |
 |---|---|
 | понять, что это и чем отличается от WireGuard | [Что такое Protocol Alpha](overview.md) |
-| поднять свой VPN за 10 минут | [Быстрый старт](quickstart.md) |
+| настроить туннель примерно за 10 минут | [Быстрый старт](quickstart.md) |
 | поставить программу | [Установка](install.md) |
 | настроить сервер для нескольких клиентов | [Настройка сервера](server-setup.md) |
 | подключиться с Linux, Windows или macOS | [Linux](linux-client.md), [Windows](windows.md), [macOS](macos.md) |

@@ -76,7 +76,7 @@ EOF
 	fi
 }
 
-package alpha-openwrt "$runtime" "$arch" 'kmod-tun netifd rpcd ubus uci' 'Protocol Alpha VPN runtime for netifd and rpcd'
+package alpha-openwrt "$runtime" "$arch" 'kmod-tun netifd rpcd ubus uci' 'Protocol Alpha runtime for netifd and rpcd'
 package luci-proto-alpha "$frontend" all 'alpha-openwrt luci-mod-network' 'LuCI protocol and session status for Protocol Alpha'
 
 archive=alpha-openwrt-$version.$arch.$format.tar.gz

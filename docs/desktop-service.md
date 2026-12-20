@@ -110,7 +110,7 @@ sudo ./alpha service uninstall                    # профили остают�
 sudo install -m 0755 -o root -g root target/release/alpha /usr/local/bin/alpha
 
 sudo alpha service install                        # группа alpha, в неё добавляется пользователь, вызвавший sudo
-sudo alpha service install --group vpn            # своя группа, она должна уже существовать
+sudo alpha service install --group alpha-users    # своя группа, она должна уже существовать
 sudo alpha service uninstall                      # профили и группа остаются
 ```
 
