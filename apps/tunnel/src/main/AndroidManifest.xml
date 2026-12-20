@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- The Rust core opens the UDP and HTTPS sockets to the server. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- AlphaVpnService runs in the foreground while a tunnel is up. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- Android 14+: the foreground service type a VPN app may use once the
+         user has accepted the VPN dialog (VpnService.prepare). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED" />
+    <!-- Android 13+: the status notification; the app asks for it at run time. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <application>
+        <!-- BIND_VPN_SERVICE is held by the system only: nothing but the
+             system and this app can start or bind the service. The intent
+             filter lets the system find it for always-on VPN.
+             Lint's ForegroundServicePermission check only knows the exact-alarm
+             route to systemExempted; Android also grants the type to an app the
+             user has accepted as a VPN (VpnService.prepare), which is the only
+             way this service runs. -->
+        <service
+            tools:ignore="ForegroundServicePermission"
+            android:name=".AlphaVpnService"
+            android:exported="false"
+            android:foregroundServiceType="systemExempted"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON"
+                android:value="true" />
+        </service>
+    </application>
+</manifest>

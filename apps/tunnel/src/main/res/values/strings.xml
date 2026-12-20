@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Texts of the :tunnel library; alpha_ keeps them apart from the app's own. -->
+<resources>
+    <string name="alpha_notification_channel">VPN status</string>
+    <string name="alpha_notification_starting">Starting the VPN…</string>
+    <string name="alpha_notification_connecting">Connecting: %1$s</string>
+    <string name="alpha_notification_connected">Connected: %1$s</string>
+    <string name="alpha_action_disconnect">Disconnect</string>
+    <string name="alpha_error_no_consent">The VPN is not allowed for this app</string>
+    <string name="alpha_error_no_profile">No tunnel to start for the always-on VPN</string>
+    <string name="alpha_error_interface">Android could not create the VPN interface</string>
+    <string name="alpha_error_service">Could not start the VPN service</string>
+    <string name="alpha_error_native">The tunnel library is missing from the app</string>
+    <string name="alpha_error_internal">Internal error of the tunnel</string>
+</resources>
