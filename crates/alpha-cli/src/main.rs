@@ -2,10 +2,13 @@
 
 #![forbid(unsafe_code)]
 
-mod config;
-mod keys;
 mod platform;
-mod routing;
+
+// Shared with the library (and through it with other clients, such as the
+// Android bridge); `crate::config` and friends keep working in `platform`.
+#[cfg(target_os = "linux")]
+use alpha_cli::routing;
+use alpha_cli::{config, keys};
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
