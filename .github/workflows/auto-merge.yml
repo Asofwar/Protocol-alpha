@@ -9,8 +9,11 @@ name: Auto merge
 # Anything else leaves the PR for the owner. The job fails closed: on doubt it does nothing.
 
 on:
+  # Every workflow that reports a check on a PR. The merge waits until all of
+  # them are done, so the last one to finish must wake it, whichever it is:
+  # E2E and Desktop packages often end after CI and the review.
   workflow_run:
-    workflows: [CI, Claude review]
+    workflows: [CI, Claude review, E2E, Supply chain, Desktop packages, Release]
     types: [completed]
   pull_request:
     types: [labeled]
