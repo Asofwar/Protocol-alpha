@@ -10,7 +10,8 @@ mod platform;
 use alpha_cli::routing;
 use alpha_cli::{config, keys};
 
-use std::io::{self, Read};
+use std::fmt;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -29,6 +30,40 @@ use keys::{
     read_private_key_file, read_psk_file, write_secret_file,
 };
 use platform::DEFAULT_INTERFACE_NAME;
+
+/// Exit code when stdout is closed early (`alpha diagnose | head`): the
+/// code a shell shows for a process killed by SIGPIPE (128 + 13).
+const EXIT_STDOUT_CLOSED: u8 = 141;
+
+/// `println!` that returns an error instead of panicking when stdout is
+/// closed; use it with `?`.
+macro_rules! outln {
+    ($($arg:tt)*) => {
+        writeln!(io::stdout(), $($arg)*).map_err(stdout_error)
+    };
+}
+
+/// The reader of stdout has gone away: nothing more can be printed. Ends
+/// the program quietly with [`EXIT_STDOUT_CLOSED`].
+#[derive(Debug)]
+struct StdoutClosed;
+
+impl fmt::Display for StdoutClosed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("stdout is closed")
+    }
+}
+
+impl std::error::Error for StdoutClosed {}
+
+/// An error writing to stdout, with a closed pipe told apart.
+fn stdout_error(err: io::Error) -> Box<dyn std::error::Error> {
+    if err.kind() == io::ErrorKind::BrokenPipe {
+        Box::new(StdoutClosed)
+    } else {
+        err.into()
+    }
+}
 
 /// Protocol Alpha CLI.
 #[derive(Debug, Parser)]
@@ -119,6 +154,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli.command) {
         Ok(code) => code,
+        Err(err) if err.is::<StdoutClosed>() => ExitCode::from(EXIT_STDOUT_CLOSED),
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::FAILURE
@@ -147,21 +183,21 @@ fn run(cmd: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
             if let Some(path) = output {
                 write_secret_file(&path, &key)?;
             } else {
-                println!("{}", key.as_str());
+                outln!("{}", key.as_str())?;
             }
         }
         Command::Pubkey => {
             let mut input = Zeroizing::new(String::new());
             io::stdin().read_to_string(&mut input)?;
             let pub_b64 = derive_public_key_b64(&input)?;
-            println!("{pub_b64}");
+            outln!("{pub_b64}")?;
         }
         Command::Genpsk { output } => {
             let psk = generate_psk_b64();
             if let Some(path) = output {
                 write_secret_file(&path, &psk)?;
             } else {
-                println!("{}", psk.as_str());
+                outln!("{}", psk.as_str())?;
             }
         }
         Command::Genpqkey { output } => {
@@ -169,14 +205,14 @@ fn run(cmd: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
             if let Some(path) = output {
                 write_secret_file(&path, &key)?;
             } else {
-                println!("{}", key.as_str());
+                outln!("{}", key.as_str())?;
             }
         }
         Command::Pqpubkey => {
             let mut input = Zeroizing::new(String::new());
             io::stdin().read_to_string(&mut input)?;
             let pub_b64 = derive_pq_public_key_b64(&input)?;
-            println!("{pub_b64}");
+            outln!("{pub_b64}")?;
         }
         Command::CheckConfig { file } => {
             let cfg = load_and_check_config(&file)?;
@@ -185,12 +221,12 @@ fn run(cmd: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 .iter()
                 .filter(|p| p.pq_public_key.is_some())
                 .count();
-            println!(
+            outln!(
                 "config OK ({} peer(s), {pq_peers} post-quantum, mtu={}, padding={:?})",
                 cfg.peers.len(),
                 cfg.interface.effective_mtu(),
                 cfg.interface.effective_padding()
-            );
+            )?;
         }
         Command::Up { file, interface } => {
             init_logging();
@@ -310,13 +346,13 @@ fn run_diagnose(file: &Path, flags: DiagnoseFlags) -> Result<ExitCode, Box<dyn s
     opts.step_timeout = Duration::from_secs(timeout_secs);
 
     match &peer.endpoint {
-        Some(ep) => println!("UDP endpoint: {ep}"),
-        None => println!("UDP endpoint: none"),
+        Some(ep) => outln!("UDP endpoint: {ep}")?,
+        None => outln!("UDP endpoint: none")?,
     }
     if peer.pq_public_key.is_some() {
-        println!("Handshake: v0.2 (post-quantum, SPEC.md §4.7)");
+        outln!("Handshake: v0.2 (post-quantum, SPEC.md §4.7)")?;
     } else {
-        println!("Handshake: v0.1");
+        outln!("Handshake: v0.1")?;
     }
     match &opts.https {
         Some(h) => {
@@ -325,26 +361,33 @@ fn run_diagnose(file: &Path, flags: DiagnoseFlags) -> Result<ExitCode, Box<dyn s
             } else {
                 "derived"
             };
-            println!(
+            outln!(
                 "HTTPS server: {}:{} (path {label}, framing {})",
                 h.host,
                 h.port,
                 diagnose::framing_name(h.framing)
-            );
+            )?;
         }
-        None => println!("HTTPS server: none (no https_endpoint in the config, no --https)"),
+        None => outln!("HTTPS server: none (no https_endpoint in the config, no --https)")?,
     }
-    println!();
-    println!("{}", diagnose::table_header());
+    outln!()?;
+    outln!("{}", diagnose::table_header())?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    // The steps run to the end; a closed stdout is reported after them.
+    let mut row_error = None;
     let report = runtime.block_on(diagnose::run(target, &opts, &mut |row| {
-        println!("{}", diagnose::format_row(row));
+        if row_error.is_none() {
+            row_error = outln!("{}", diagnose::format_row(row)).err();
+        }
     }));
-    println!();
-    println!("Verdict: {}", report.verdict().message());
+    if let Some(err) = row_error {
+        return Err(err);
+    }
+    outln!()?;
+    outln!("Verdict: {}", report.verdict().message())?;
     Ok(if report.success() {
         ExitCode::SUCCESS
     } else {
