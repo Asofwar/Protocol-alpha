@@ -15,7 +15,12 @@ plugins {
 kotlin {
     android {
         namespace = "io.github.asofwar.protocolalpha.ui"
-        compileSdk = 37
+        // Compose 1.13 needs the Android 37.1 APIs at compile time.
+        compileSdk {
+            version = release(37) {
+                minorApiLevel = 1
+            }
+        }
         minSdk = 26
         compilerOptions {
             jvmTarget.set(JvmTarget.JVM_17)
@@ -44,8 +49,9 @@ kotlin {
             implementation(libs.kotlin.test)
             implementation(libs.kotlinx.coroutines.test)
         }
+        // Compose's desktop artifacts carry Skia for every OS, so the tests run
+        // the same on Linux CI and on a developer's Windows or macOS machine.
         jvmTest.dependencies {
-            implementation(compose.desktop.currentOs)
             implementation(libs.compose.ui.test)
         }
     }
