@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+    width="1024" height="1024" viewBox="0 0 1000 1000">
+  <title>Protocol Alpha</title>
+  <defs>
+    <!-- Android masks the two layers itself. Its outer 18 dp need full bleed. -->
+    <linearGradient id="blue" x1="0" y1="0" x2="0.25" y2="1">
+      <stop offset=".16" stop-color="#45cbff"/>
+      <stop offset=".44" stop-color="#0484ff"/>
+      <stop offset=".70" stop-color="#0058e3"/>
+      <stop offset=".88" stop-color="#0039b8"/>
+    </linearGradient>
+    <radialGradient id="sky" cx=".28" cy=".18" r=".5">
+      <stop stop-color="#a3f7ff" stop-opacity=".76"/>
+      <stop offset="1" stop-color="#32cfff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="wave" x1=".27" y1=".82" x2=".93" y2=".35">
+      <stop stop-color="#96f7ff" stop-opacity=".08"/>
+      <stop offset=".52" stop-color="#54deff" stop-opacity=".65"/>
+      <stop offset="1" stop-color="#63faff" stop-opacity=".05"/>
+    </linearGradient>
+    <linearGradient id="depth" x1=".9" y1=".16" x2=".4" y2=".8">
+      <stop stop-color="#148bff" stop-opacity=".45"/>
+      <stop offset=".66" stop-color="#0028ae" stop-opacity=".92"/>
+      <stop offset="1" stop-color="#005aef"/>
+    </linearGradient>
+    <linearGradient id="ice" x1=".32" y1=".24" x2=".73" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset=".47" stop-color="#f1faff"/>
+      <stop offset=".81" stop-color="#c3e6ff"/>
+      <stop offset="1" stop-color="#f0ffff"/>
+    </linearGradient>
+    <linearGradient id="rim" x1=".1" y1="0" x2=".85" y2="1">
+      <stop stop-color="#fff" stop-opacity=".94"/>
+      <stop offset=".37" stop-color="#c8f7ff" stop-opacity=".16"/>
+      <stop offset=".68" stop-color="#fff" stop-opacity=".04"/>
+      <stop offset="1" stop-color="#81eaff" stop-opacity=".68"/>
+    </linearGradient>
+    <path id="tile" d="M500 0 H347 C226 0 163 0 105 39 C77 58 58 77 39 105
+        C0 163 0 226 0 347 V653 C0 774 0 837 39 895 C58 923 77 942 105 961
+        C163 1000 226 1000 347 1000 H653 C774 1000 837 1000 895 961
+        C923 942 942 923 961 895 C1000 837 1000 774 1000 653 V347
+        C1000 226 1000 163 961 105 C942 77 923 58 895 39 C837 0 774 0 653 0 Z"/>
+    <clipPath id="mask"><use xlink:href="#tile"/></clipPath>
+    <g id="backdrop">
+      <rect x="-250" y="-250" width="1500" height="1500" fill="url(#blue)"/>
+      <rect x="-250" y="-250" width="1500" height="1500" fill="url(#sky)"/>
+      <path d="M-250 488 C270 1000 844 774 1250 155 V1250 H-250 Z" fill="url(#wave)"/>
+      <path d="M-250 741 C215 1214 1040 680 1250 309 V1250 H-250 Z" fill="url(#depth)"/>
+    </g>
+    <!-- The shield, alpha cutout and counter form one silhouette. -->
+    <path id="mark" fill-rule="evenodd" d="
+        M468 119 Q500 107 532 119 L776 210 Q821 227 821 278 V469
+        C821 662 693 801 532 880 Q500 896 468 880 C307 801 179 662 179 469
+        V278 Q179 227 224 210 Z
+        M584 390 C553 323 505 292 439 292 C334 292 263 384 263 499
+        C263 592 323 656 410 656 C476 656 526 619 568 561
+        C587 622 623 650 671 650 C711 650 741 625 741 596
+        C741 567 714 549 687 561 C662 573 646 548 624 475
+        L661 401 C670 383 681 375 703 370 C727 364 739 345 735 323
+        C731 300 713 288 690 288 C635 288 613 330 584 390 Z
+        M440 374 C483 374 507 407 535 474 C496 539 459 574 416 574
+        C378 574 349 542 349 495 C349 427 388 374 440 374 Z"/>
+    <g id="foreground">
+      <use xlink:href="#mark" fill="url(#ice)"/>
+      <use xlink:href="#mark" fill="none" stroke="url(#rim)" stroke-width="7" stroke-linejoin="round"/>
+    </g>
+    <filter id="shadow" x="-.25" y="-.25" width="1.5" height="1.5">
+      <feDropShadow dx="0" dy="19" stdDeviation="19" flood-color="#002588" flood-opacity=".42"/>
+    </filter>
+    <g id="desktop" clip-path="url(#mask)">
+      <use xlink:href="#backdrop"/>
+      <use xlink:href="#tile" fill="none" stroke="url(#rim)" stroke-width="12"/>
+      <use xlink:href="#foreground" filter="url(#shadow)"/>
+    </g>
+  </defs>
+  <use xlink:href="#desktop"/>
+</svg>

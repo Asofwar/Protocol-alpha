@@ -1,11 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- A shield: the small icon of the status notification (white on transparent). -->
+<!-- Exported from protocol-alpha.svg by apps/desktop/icons/make_icons.py. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
-    android:viewportWidth="24"
-    android:viewportHeight="24">
+    android:viewportWidth="1000"
+    android:viewportHeight="1000">
     <path
         android:fillColor="#FFFFFFFF"
-        android:pathData="M12,2L4,5v6c0,5.25 3.4,10.15 8,11.5c4.6,-1.35 8,-6.25 8,-11.5V5L12,2z" />
+        android:fillType="evenOdd"
+        android:pathData="
+            M468 119 Q500 107 532 119 L776 210 Q821 227 821 278 V469 C821 662 693 801
+            532 880 Q500 896 468 880 C307 801 179 662 179 469 V278 Q179 227 224 210 Z
+            M584 390 C553 323 505 292 439 292 C334 292 263 384 263 499 C263 592 323 656
+            410 656 C476 656 526 619 568 561 C587 622 623 650 671 650 C711 650 741 625
+            741 596 C741 567 714 549 687 561 C662 573 646 548 624 475 L661 401 C670 383
+            681 375 703 370 C727 364 739 345 735 323 C731 300 713 288 690 288 C635 288
+            613 330 584 390 Z M440 374 C483 374 507 407 535 474 C496 539 459 574 416 574
+            C378 574 349 542 349 495 C349 427 388 374 440 374 Z" />
 </vector>

@@ -109,6 +109,11 @@ compose.desktop {
     }
 }
 
+// Use the Linux launcher artwork for the window and service screen too.
+tasks.processResources {
+    from("icons/protocol-alpha.png")
+}
+
 tasks.test {
     useJUnitPlatform()
 }

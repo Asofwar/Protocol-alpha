@@ -1,88 +1,87 @@
 #!/usr/bin/env python3
-"""Draws the desktop installer icons (ROADMAP.md T-20.5c).
+# /// script
+# dependencies = ["pillow==13.0.0", "resvg-py==0.5.0"]
+# ///
+"""Package the shared artwork with `uv run apps/desktop/icons/make_icons.py`.
 
-The picture is the Android launcher icon: the white shield of the tunnel
-notification on the teal of the app theme (apps/app/src/main/res). It writes
-protocol-alpha.png (Linux), protocol-alpha.ico (Windows) and
-protocol-alpha.icns (macOS) next to this script.
-
-    python3 make_icons.py    # needs Pillow
-
-The results are committed, so the build does not need Python.
+The results are committed. Neither app needs the export tools at build time.
 """
 
+from io import BytesIO
 from pathlib import Path
+from textwrap import fill
+from xml.etree import ElementTree as ET
 
-from PIL import Image, ImageDraw
+import resvg_py
+from PIL import Image
 
-BACKGROUND = (0x00, 0x6A, 0x6A, 0xFF)
-FOREGROUND = (0xFF, 0xFF, 0xFF, 0xFF)
-SIZE = 1024
-# The rounded square follows the macOS icon grid: 824 of 1024 px, corner 185.
-INSET = 100
-CORNER = 185
-# Shield of the 24-unit Material icon, drawn 30 px per unit around the centre.
-SHIELD_SCALE = 30.0
-OVERSAMPLE = 4
-
-# M12,2 L4,5 v6 c0,5.25 3.4,10.15 8,11.5 c4.6,-1.35 8,-6.25 8,-11.5 V5 L12,2 z
-# (ic_launcher_foreground.xml) as absolute points and cubic curves.
-SHIELD = [
-    ("line", (12.0, 2.0)),
-    ("line", (4.0, 5.0)),
-    ("line", (4.0, 11.0)),
-    ("cubic", (4.0, 16.25), (7.4, 21.15), (12.0, 22.5)),
-    ("cubic", (16.6, 21.15), (20.0, 16.25), (20.0, 11.0)),
-    ("line", (20.0, 5.0)),
-    ("line", (12.0, 2.0)),
-]
+HERE = Path(__file__).resolve().parent
+APPS = HERE.parents[1]
+ANDROID = APPS / "app/src/main/res/drawable-xxxhdpi"
+STATUS = APPS / "tunnel/src/main/res/drawable/alpha_ic_tunnel.xml"
+SOURCE = HERE / "protocol-alpha.svg"
+HREF = "{http://www.w3.org/1999/xlink}href"
 
 
-def shield_points(scale: float, offset_x: float, offset_y: float) -> list[tuple[float, float]]:
-    """The shield outline as a polygon, curves cut into short lines."""
-    points: list[tuple[float, float]] = []
-    current = (0.0, 0.0)
-    for segment in SHIELD:
-        if segment[0] == "line":
-            current = segment[1]
-            points.append(current)
-            continue
-        _, c1, c2, end = segment
-        steps = 64
-        for i in range(1, steps + 1):
-            t = i / steps
-            u = 1 - t
-            x = u**3 * current[0] + 3 * u * u * t * c1[0] + 3 * u * t * t * c2[0] + t**3 * end[0]
-            y = u**3 * current[1] + 3 * u * u * t * c1[1] + 3 * u * t * t * c2[1] + t**3 * end[1]
-            points.append((x, y))
-        current = end
-    return [(offset_x + x * scale, offset_y + y * scale) for x, y in points]
-
-
-def draw() -> Image.Image:
-    big = SIZE * OVERSAMPLE
-    image = Image.new("RGBA", (big, big), (0, 0, 0, 0))
-    canvas = ImageDraw.Draw(image)
-    inset = INSET * OVERSAMPLE
-    canvas.rounded_rectangle(
-        (inset, inset, big - inset - 1, big - inset - 1),
-        radius=CORNER * OVERSAMPLE,
-        fill=BACKGROUND,
-    )
-    scale = SHIELD_SCALE * OVERSAMPLE
-    # The shield spans x 4..20 and y 2..22.5: centre it on the square.
-    offset_x = big / 2 - 12.0 * scale
-    offset_y = big / 2 - 12.25 * scale
-    canvas.polygon(shield_points(scale, offset_x, offset_y), fill=FOREGROUND)
-    return image.resize((SIZE, SIZE), Image.Resampling.LANCZOS)
+def render(layer: str, size: int, view_box: str) -> bytes:
+    """Select a layer from the trusted local SVG and rasterize it at native size."""
+    svg = ET.parse(SOURCE).getroot()
+    svg.set("viewBox", view_box)
+    svg.set("width", str(size))
+    svg.set("height", str(size))
+    svg.find("{http://www.w3.org/2000/svg}use").set(HREF, "#" + layer)
+    return resvg_py.svg_to_bytes(svg_string=ET.tostring(svg, encoding="unicode"))
 
 
 def main() -> None:
-    here = Path(__file__).resolve().parent
-    icon = draw()
-    icon.resize((512, 512), Image.Resampling.LANCZOS).save(here / "protocol-alpha.png", optimize=True)
-    icon.save(here / "protocol-alpha.ico", sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
-    icon.save(here / "protocol-alpha.icns")
+    # Quick Settings and the status bar need a white vector with no backplate.
+    path = ET.parse(SOURCE).find(".//*[@id='mark']").attrib["d"]
+    data = fill(
+        " ".join(path.split()),
+        width=88,
+        initial_indent=" " * 12,
+        subsequent_indent=" " * 12,
+    )
+    STATUS.write_text(
+        f"""<?xml version="1.0" encoding="utf-8"?>
+<!-- Exported from protocol-alpha.svg by apps/desktop/icons/make_icons.py. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="1000"
+    android:viewportHeight="1000">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="
+{data}" />
+</vector>
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    # Android exposes 72 of the 108 dp canvas. Leave the outer 18 dp on each
+    # side unmasked for launcher motion and let the system tint the alpha mask.
+    ANDROID.mkdir(exist_ok=True)
+    for layer, resource in [("backdrop", "background"), ("foreground", "foreground")]:
+        data = render(layer, 432, "-250 -250 1500 1500")
+        icon = Image.open(BytesIO(data)).convert("RGBA")
+        alpha = icon.getchannel("A")
+        if layer == "backdrop":
+            assert alpha.getextrema() == (255, 255)
+        else:
+            left, top, right, bottom = alpha.getbbox()
+            assert 84 <= min(left, top) and max(right, bottom) <= 348  # 66 dp safe zone
+        (ANDROID / f"ic_launcher_{resource}.png").write_bytes(data)
+
+    desktop = render("desktop", 512, "-16 -16 1032 1032")
+    (HERE / "protocol-alpha.png").write_bytes(desktop)
+    sizes = [(s, s) for s in (16, 24, 32, 48, 64, 128, 256)]
+    Image.open(BytesIO(desktop)).save(HERE / "protocol-alpha.ico", sizes=sizes)
+    # macOS uses an 824 px tile on the 1024 px canvas.
+    mac = render("desktop", 1024, "-121.36 -121.36 1242.72 1242.72")
+    Image.open(BytesIO(mac)).save(HERE / "protocol-alpha.icns")
 
 
 if __name__ == "__main__":
