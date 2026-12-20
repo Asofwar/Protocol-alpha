@@ -1,0 +1,497 @@
+package io.github.asofwar.protocolalpha.ui
+
+import io.github.asofwar.protocolalpha.tunnel.api.Padding
+import io.github.asofwar.protocolalpha.tunnel.api.PeerProfile
+import io.github.asofwar.protocolalpha.tunnel.api.ProfileCodec
+import io.github.asofwar.protocolalpha.tunnel.api.ProfileError
+import io.github.asofwar.protocolalpha.tunnel.api.TransportMode
+import io.github.asofwar.protocolalpha.tunnel.api.TunnelBackend
+import io.github.asofwar.protocolalpha.tunnel.api.TunnelProfile
+import io.github.asofwar.protocolalpha.tunnel.api.TunnelState
+import io.github.asofwar.protocolalpha.tunnel.api.TunnelStats
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+/** Non-secret view of a stored profile for the detail screen. */
+data class ProfileView(
+    val name: String,
+    val publicKey: String,
+    val addresses: List<String>,
+    val dns: List<String>,
+    val mtu: Int?,
+    val padding: Padding?,
+    val serverKey: String,
+    val endpoint: String?,
+    val httpsEndpoint: String?,
+    val transport: TransportMode?,
+    val allowedIps: List<String>,
+    val keepalive: Int?,
+    val hasPsk: Boolean,
+    val includedApps: List<String>,
+    val excludedApps: List<String>,
+)
+
+/** Text fields of the tunnel editor; lists are comma-separated as typed. */
+data class TunnelDraft(
+    val name: String = "",
+    val addresses: String = "",
+    val dns: String = "",
+    val mtu: String = "",
+    val padding: Padding? = null,
+    val serverKey: String = "",
+    val endpoint: String = "",
+    val httpsEndpoint: String = "",
+    val transport: TransportMode? = null,
+    val allowedIps: String = "0.0.0.0/0, ::/0",
+    val keepalive: String = "",
+)
+
+/**
+ * Keys of the tunnel being edited. They never enter [TunnelDraft] (plain strings
+ * cannot be wiped); [close] wipes them when the editor goes away.
+ */
+class EditorSession internal constructor(
+    /** Tunnel being edited, or null for a new one. */
+    val id: String?,
+    /** Fields as loaded. */
+    val initial: TunnelDraft,
+    private var privateKey: ByteArray,
+    publicKey: String,
+    private var psk: ByteArray?,
+    private val httpsPath: String?,
+    private val includedApps: List<String>,
+    private val excludedApps: List<String>,
+    private val codec: ProfileCodec,
+    // Post-quantum keys (SPEC.md §4.7) are kept as loaded: the editor has no
+    // fields for them yet, and dropping them would fall back to handshake v0.1,
+    // which a server that knows this client's ML-KEM key refuses.
+    private val pqPrivateKey: ByteArray? = null,
+    private val serverPqPublicKey: String? = null,
+) {
+    private val publicKeyState = MutableStateFlow(publicKey)
+    private val hasPskState = MutableStateFlow(psk != null)
+
+    /** Public key of the current private key. */
+    val publicKey: StateFlow<String> = publicKeyState.asStateFlow()
+
+    /** True while a pre-shared key is set. */
+    val hasPsk: StateFlow<Boolean> = hasPskState.asStateFlow()
+
+    /** Replaces the key pair with a fresh one from the system CSPRNG. */
+    fun regenerateKeys() {
+        val pair = codec.generateKeyPair()
+        privateKey.fill(0)
+        privateKey = pair.privateKey
+        publicKeyState.value = pair.publicKey
+    }
+
+    /** Drops the pre-shared key. */
+    fun removePsk() {
+        psk?.fill(0)
+        psk = null
+        hasPskState.value = false
+    }
+
+    /**
+     * Builds and checks the profile through the Rust rules (a round trip through
+     * [ProfileCodec]). The caller wipes the result. Throws [ProfileError].
+     */
+    internal fun buildProfile(draft: TunnelDraft): TunnelProfile {
+        // Everything that can throw runs before the keys are copied, so no copy
+        // is left behind unwiped.
+        val name = draft.name.trim()
+        if (name.isEmpty()) throw ProfileError(Strings.NAME)
+        val mtu = parseOptionalInt(draft.mtu, Strings.MTU)
+        val keepalive = parseOptionalInt(draft.keepalive, Strings.KEEPALIVE)
+        val raw = TunnelProfile(
+            name = name,
+            privateKey = privateKey.copyOf(),
+            addresses = splitList(draft.addresses),
+            dns = splitList(draft.dns),
+            mtu = mtu,
+            padding = draft.padding,
+            peer = PeerProfile(
+                publicKey = draft.serverKey.trim(),
+                psk = psk?.copyOf(),
+                endpoint = draft.endpoint.trim().ifEmpty { null },
+                httpsEndpoint = draft.httpsEndpoint.trim().ifEmpty { null },
+                httpsPath = httpsPath,
+                transport = draft.transport,
+                allowedIps = splitList(draft.allowedIps),
+                keepalive = keepalive,
+                pqPublicKey = serverPqPublicKey,
+            ),
+            includedApps = includedApps,
+            excludedApps = excludedApps,
+            pqPrivateKey = pqPrivateKey?.copyOf(),
+        )
+        try {
+            return codec.parseProfile(raw.name, codec.toToml(raw))
+        } finally {
+            raw.wipe()
+        }
+    }
+
+    /** Wipes the keys held by the editor. */
+    fun close() {
+        privateKey.fill(0)
+        psk?.fill(0)
+        pqPrivateKey?.fill(0)
+    }
+
+    private fun parseOptionalInt(text: String, field: String): Int? {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return null
+        return trimmed.toIntOrNull() ?: throw ProfileError(field)
+    }
+}
+
+/** Splits a comma or whitespace separated list, dropping empty items. */
+internal fun splitList(text: String): List<String> =
+    text.split(',', ' ', '\n', '\t').map { it.trim() }.filter { it.isNotEmpty() }
+
+/**
+ * State and actions behind the shared screens. Platform apps create one per
+ * process and hand it to [AlphaApp]. Long work runs in [scope]; results and errors
+ * reach the user through [messages].
+ */
+class AppController(
+    private val scope: CoroutineScope,
+    /** Stored tunnels. */
+    val store: TunnelStore,
+    /** Runs the tunnel. */
+    val backend: TunnelBackend,
+    /** Keys and profile text, backed by the Rust core. */
+    val codec: ProfileCodec,
+    private val settingsStore: SettingsStore,
+    /** Platform services. */
+    val platform: PlatformServices,
+) {
+    private val stack = MutableStateFlow<List<Screen>>(listOf(Screen.Tunnels))
+    private val messageFlow = MutableSharedFlow<String>(extraBufferCapacity = 16)
+
+    /** Stored tunnels in list order. */
+    val tunnels: StateFlow<List<TunnelEntry>> get() = store.tunnels
+
+    /** State of the tunnel backend. */
+    val tunnelState: StateFlow<TunnelState> get() = backend.state
+
+    /** App settings. */
+    val settings: StateFlow<AppSettings> get() = settingsStore.settings
+
+    /** Navigation stack; the last screen is shown. */
+    val backStack: StateFlow<List<Screen>> = stack.asStateFlow()
+
+    /** Short messages for a snackbar. */
+    val messages: SharedFlow<String> = messageFlow.asSharedFlow()
+
+    // Navigation
+
+    /** Shows a tab of the bottom bar and forgets deeper screens. */
+    fun selectTab(tab: Screen) {
+        stack.value = listOf(tab)
+    }
+
+    /** Opens [screen] on top of the current one. */
+    fun open(screen: Screen) {
+        stack.value = stack.value + screen
+    }
+
+    /** Goes back one screen; false when already at the start (let the OS close the app). */
+    fun back(): Boolean {
+        val current = stack.value
+        return when {
+            current.size > 1 -> {
+                stack.value = current.dropLast(1)
+                true
+            }
+            current.last() != Screen.Tunnels -> {
+                stack.value = listOf(Screen.Tunnels)
+                true
+            }
+            else -> false
+        }
+    }
+
+    // Tunnels
+
+    /** Starts or stops tunnel [id] by hand. */
+    fun setTunnelEnabled(id: String, enabled: Boolean) {
+        scope.launch {
+            if (!enabled) {
+                backend.stop()
+                platform.onManualToggle(null)
+                return@launch
+            }
+            if (!platform.prepareVpn()) {
+                say(Strings.MSG_VPN_DENIED)
+                return@launch
+            }
+            val profile = runOrSay { store.load(id) } ?: return@launch
+            try {
+                backend.start(profile)
+            } finally {
+                profile.wipe()
+            }
+            settingsStore.update { it.copy(lastTunnelId = id) }
+            platform.onManualToggle(id)
+        }
+    }
+
+    /** Current counters of the backend. */
+    fun stats(): TunnelStats = backend.stats()
+
+    /** Parses [text] as a profile and stores it under a free name based on [suggestedName]. */
+    suspend fun importProfile(text: String, suggestedName: String): TunnelEntry? {
+        val name = freeName(suggestedName)
+        val profile = runOrSay { codec.parseProfile(name, text) } ?: return null
+        return try {
+            runOrSay { store.create(profile) }?.also { say(Strings.MSG_IMPORTED) }
+        } finally {
+            profile.wipe()
+        }
+    }
+
+    /** Imports a profile file the user picks. */
+    fun importFromFile() {
+        scope.launch {
+            val file = platform.pickProfileFile() ?: return@launch
+            importProfile(file.text, nameFromFile(file.name))
+        }
+    }
+
+    /** Imports a profile from the clipboard. */
+    fun importFromClipboard() {
+        scope.launch {
+            val text = platform.readClipboardText()
+            if (text.isNullOrBlank()) say(Strings.MSG_CLIPBOARD_EMPTY) else importProfile(text, DEFAULT_NAME)
+        }
+    }
+
+    /** Imports a profile from a QR code. */
+    fun importFromQr() {
+        scope.launch {
+            val text = platform.scanQrCode() ?: return@launch
+            importProfile(text, DEFAULT_NAME)
+        }
+    }
+
+    /** Non-secret view of tunnel [id], or null when it cannot be read. */
+    suspend fun describe(id: String): ProfileView? {
+        val profile = runOrSay { store.load(id) } ?: return null
+        try {
+            return ProfileView(
+                name = profile.name,
+                publicKey = codec.publicKeyOf(profile.privateKey),
+                addresses = profile.addresses,
+                dns = profile.dns,
+                mtu = profile.mtu,
+                padding = profile.padding,
+                serverKey = profile.peer.publicKey,
+                endpoint = profile.peer.endpoint,
+                httpsEndpoint = profile.peer.httpsEndpoint,
+                transport = profile.peer.transport,
+                allowedIps = profile.peer.allowedIps,
+                keepalive = profile.peer.keepalive,
+                hasPsk = profile.peer.psk != null,
+                includedApps = profile.includedApps,
+                excludedApps = profile.excludedApps,
+            )
+        } finally {
+            profile.wipe()
+        }
+    }
+
+    /** Starts editing tunnel [id], or a new tunnel with fresh keys when null. */
+    suspend fun openEditor(id: String?): EditorSession? {
+        if (id == null) {
+            val pair = codec.generateKeyPair()
+            return EditorSession(
+                id = null,
+                initial = TunnelDraft(name = freeName(DEFAULT_NAME)),
+                privateKey = pair.privateKey,
+                publicKey = pair.publicKey,
+                psk = null,
+                httpsPath = null,
+                includedApps = emptyList(),
+                excludedApps = emptyList(),
+                codec = codec,
+            )
+        }
+        val profile = runOrSay { store.load(id) } ?: return null
+        try {
+            return EditorSession(
+                id = id,
+                initial = TunnelDraft(
+                    name = profile.name,
+                    addresses = profile.addresses.joinToString(", "),
+                    dns = profile.dns.joinToString(", "),
+                    mtu = profile.mtu?.toString() ?: "",
+                    padding = profile.padding,
+                    serverKey = profile.peer.publicKey,
+                    endpoint = profile.peer.endpoint ?: "",
+                    httpsEndpoint = profile.peer.httpsEndpoint ?: "",
+                    transport = profile.peer.transport,
+                    allowedIps = profile.peer.allowedIps.joinToString(", "),
+                    keepalive = profile.peer.keepalive?.toString() ?: "",
+                ),
+                privateKey = profile.privateKey.copyOf(),
+                publicKey = codec.publicKeyOf(profile.privateKey),
+                psk = profile.peer.psk?.copyOf(),
+                httpsPath = profile.peer.httpsPath,
+                includedApps = profile.includedApps,
+                excludedApps = profile.excludedApps,
+                codec = codec,
+                pqPrivateKey = profile.pqPrivateKey?.copyOf(),
+                serverPqPublicKey = profile.peer.pqPublicKey,
+            )
+        } finally {
+            profile.wipe()
+        }
+    }
+
+    /**
+     * Checks and stores the editor's tunnel. A running tunnel restarts with the new
+     * settings. Returns true on success; errors go to [messages].
+     */
+    suspend fun saveEditor(session: EditorSession, draft: TunnelDraft): Boolean {
+        val oldName = session.id?.let { id -> tunnels.value.firstOrNull { it.id == id }?.name }
+        val profile = runOrSay { session.buildProfile(draft) } ?: return false
+        try {
+            val entry = runOrSay {
+                if (session.id == null) store.create(profile) else store.update(session.id, profile)
+            } ?: return false
+            val state = backend.state.value
+            if (oldName != null && state.isActive && state.tunnelName == oldName) backend.start(profile)
+            say(Strings.MSG_SAVED)
+            if (session.id == null) {
+                stack.value = stack.value.dropLast(1) + Screen.TunnelDetail(entry.id)
+            } else {
+                back()
+            }
+            return true
+        } finally {
+            profile.wipe()
+        }
+    }
+
+    /** Deletes tunnel [id], stopping it first if it runs. */
+    fun deleteTunnel(id: String) {
+        scope.launch {
+            val entry = tunnels.value.firstOrNull { it.id == id } ?: return@launch
+            val state = backend.state.value
+            if (state.isActive && state.tunnelName == entry.name) backend.stop()
+            runOrSay { store.delete(id) } ?: return@launch
+            settingsStore.update { s ->
+                s.copy(autoTunnel = s.autoTunnel.forget(id), lastTunnelId = s.lastTunnelId.takeUnless { it == id })
+            }
+            platform.onSettingsChanged(settings.value)
+            stack.value = listOf(Screen.Tunnels)
+            say(Strings.MSG_DELETED)
+        }
+    }
+
+    /** Saves tunnel [id] to a file the user picks (the file holds the private key). */
+    fun exportTunnel(id: String) {
+        scope.launch {
+            val profile = runOrSay { store.load(id) } ?: return@launch
+            val text = try {
+                codec.toToml(profile)
+            } finally {
+                profile.wipe()
+            }
+            if (platform.saveProfileFile("${profile.name}.toml", text)) say(Strings.MSG_EXPORTED)
+        }
+    }
+
+    /** Sets the Wi-Fi entries that pick tunnel [id] in auto-tunneling. */
+    fun setWifiEntries(id: String, entries: List<String>) {
+        scope.launch {
+            runOrSay { store.setWifiEntries(id, entries) } ?: return@launch
+            platform.onSettingsChanged(settings.value)
+        }
+    }
+
+    /** Sets which apps use tunnel [id] (Android). Only one of the lists may be non-empty. */
+    suspend fun setApps(id: String, included: List<String>, excluded: List<String>): Boolean {
+        val profile = runOrSay { store.load(id) } ?: return false
+        val updated = profile.copy(includedApps = included, excludedApps = excluded)
+        profile.wipe()
+        try {
+            runOrSay { store.update(id, updated) } ?: return false
+            val state = backend.state.value
+            if (state.isActive && state.tunnelName == updated.name) backend.start(updated)
+            say(Strings.MSG_SAVED)
+            return true
+        } finally {
+            updated.wipe()
+        }
+    }
+
+    // Settings
+
+    /** Changes auto-tunneling preferences. */
+    fun updateAutoTunnel(transform: (AutoTunnelPrefs) -> AutoTunnelPrefs) {
+        updateSettings { it.copy(autoTunnel = transform(it.autoTunnel)) }
+    }
+
+    /** Changes app settings. */
+    fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        scope.launch {
+            settingsStore.update(transform)
+            platform.onSettingsChanged(settings.value)
+        }
+    }
+
+    // Helpers
+
+    private fun say(message: String) {
+        messageFlow.tryEmit(message)
+    }
+
+    /** Runs [block]; on a known failure tells the user and returns null. */
+    private suspend fun <T> runOrSay(block: suspend () -> T): T? = try {
+        block()
+    } catch (e: ProfileError) {
+        say("${Strings.MSG_BAD_PROFILE}: ${e.message}")
+        null
+    } catch (e: StoreError.DuplicateName) {
+        say(Strings.MSG_DUPLICATE)
+        null
+    } catch (e: StoreError.NotFound) {
+        say(Strings.MSG_FAILED)
+        null
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        // Unknown failures (I/O, a damaged file): say so without details, which
+        // could carry secrets (CLAUDE.md §6.6).
+        say(Strings.MSG_FAILED)
+        null
+    }
+
+    /** [base], or [base] with the smallest number that makes it unique. */
+    internal fun freeName(base: String): String {
+        val clean = base.trim().ifEmpty { DEFAULT_NAME }.take(MAX_NAME)
+        val taken = tunnels.value.map { it.name }.toSet()
+        if (clean !in taken) return clean
+        var n = 2
+        while ("$clean $n" in taken) n++
+        return "$clean $n"
+    }
+
+    private fun nameFromFile(file: String): String =
+        file.substringAfterLast('/').substringAfterLast('\\').substringBeforeLast('.').ifEmpty { DEFAULT_NAME }
+
+    private companion object {
+        const val DEFAULT_NAME = "Туннель"
+        const val MAX_NAME = 64
+    }
+}

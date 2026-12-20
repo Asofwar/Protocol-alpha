@@ -1,6 +1,6 @@
 # Клиент Protocol Alpha на macOS
 
-`alpha up` на macOS работает на интерфейсе `utun` (через `tun-rs`), адреса и маршруты настраивает командами `ifconfig` и `route`. Пакетный цикл общий с Windows и Android (`alpha_cli::client`): UDP, HTTPS-транспорт и автопереход UDP → HTTPS (SPEC.md, раздел 12.8). Приложения с Network Extension пока нет.
+`alpha up` на macOS работает на интерфейсе `utun` (через `tun-rs`), адреса и маршруты настраивает командами `ifconfig` и `route`. Пакетный цикл общий с Windows (`alpha_cli::client::run_threaded`, на потоках ОС): UDP, HTTPS-транспорт и автопереход UDP → HTTPS (SPEC.md, раздел 12.8). Приложения с Network Extension пока нет.
 
 ## Сборка
 

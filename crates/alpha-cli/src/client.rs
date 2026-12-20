@@ -846,6 +846,8 @@ fn current_tai64n() -> Option<Tai64n> {
 }
 
 mod threads;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use threads::InterruptibleTun;
 pub use threads::{run_threaded, BlockingTun};
 
 #[cfg(test)]

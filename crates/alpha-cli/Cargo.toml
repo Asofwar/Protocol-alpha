@@ -42,14 +42,15 @@ zeroize = { version = "1.8", features = ["serde"] }
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-# `examples/portable_loop.rs` stops its blocking TUN reads with an event.
-tun-rs = { version = "2", features = ["async", "interruptible"] }
-
 # Not on Android: the app's TUN is the VpnService descriptor (alpha-android's
 # FdTun), and tun-rs would add its own cdylib to the APK.
 [target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
 tun-rs = { version = "2", features = ["async"] }
+
+# `client::InterruptibleTun` (macOS client, `examples/portable_loop.rs`)
+# stops its blocking TUN reads with an event.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+tun-rs = { version = "2", features = ["async", "interruptible"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 crossbeam-channel = "0.5"
