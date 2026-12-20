@@ -51,6 +51,22 @@ const REFUSED: [(&str, &str); 5] = [
     ("S-1-5-32-546", "Guests"),
 ];
 
+/// Groups that every user of the computer, or every user who logs on in
+/// some way, belongs to. Allowed, since an administrator may mean it, but
+/// warned about: each member gets every profile of the service.
+const BROAD: [(&str, &str); 10] = [
+    ("S-1-2-0", "LOCAL"),
+    ("S-1-2-1", "CONSOLE LOGON"),
+    ("S-1-5-4", "INTERACTIVE"),
+    ("S-1-5-11", "Authenticated Users"),
+    ("S-1-5-13", "Terminal Server Users"),
+    ("S-1-5-14", "Remote Interactive Logon"),
+    ("S-1-5-32-545", "Users"),
+    ("S-1-5-32-547", "Power Users"),
+    ("S-1-5-32-555", "Remote Desktop Users"),
+    ("S-1-5-6", "SERVICE"),
+];
+
 /// A user or group SID that passed [`AllowedSid::parse`]: `S-1-`, a
 /// decimal authority and 1 to 15 decimal sub-authorities, nothing else.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +126,16 @@ impl AllowedSid {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// The name of a group most users of the computer belong to, such as
+    /// Users or Authenticated Users, `None` for anything narrower.
+    #[must_use]
+    pub fn broad_group(&self) -> Option<&'static str> {
+        BROAD
+            .iter()
+            .find(|(sid, _)| *sid == self.0)
+            .map(|(_, name)| *name)
     }
 }
 
@@ -205,6 +231,19 @@ mod tests {
             "S-1-5-1-2-3-4-5-6-7-8-9-10-11-12-13-14-15",
         ] {
             assert_eq!(sid(text).as_str(), text);
+        }
+    }
+
+    #[test]
+    fn broad_groups_are_named() {
+        assert_eq!(sid("S-1-5-11").broad_group(), Some("Authenticated Users"));
+        assert_eq!(sid("S-1-5-32-545").broad_group(), Some("Users"));
+        assert_eq!(sid("S-1-5-4").broad_group(), Some("INTERACTIVE"));
+        assert_eq!(sid(USER).broad_group(), None);
+        assert_eq!(sid("S-1-5-18").broad_group(), None);
+        // Every entry is a valid SID and none is refused outright.
+        for (text, _) in BROAD {
+            assert!(sid(text).broad_group().is_some(), "{text}");
         }
     }
 

@@ -38,6 +38,13 @@ pub struct InstallArgs {
     #[cfg(target_os = "macos")]
     #[arg(long, value_name = "NAME")]
     pub(crate) group: Option<String>,
+    /// Install even though a user could replace the alpha binary (outside
+    /// Program Files on Windows; not owned by root or in a folder others
+    /// can change on macOS). The service runs it as SYSTEM or root, so such
+    /// a user would get those rights. Refused without this flag.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[arg(long)]
+    pub(crate) allow_unsafe_binary: bool,
 }
 
 /// Options of `alpha service run`.
@@ -227,13 +234,28 @@ fn install(args: InstallArgs) -> Result<(), Box<dyn Error>> {
     } else {
         args.allow_sid
     };
+    for sid in &allowed {
+        if let Some(group) = sid.broad_group() {
+            warn!(
+                %sid,
+                group,
+                "every member of this group may start tunnels and read and change \
+                 every profile of the service, keys included"
+            );
+        }
+    }
     let exe = std::env::current_exe()?;
     if !windows::exe_in_protected_dir(&exe) {
-        warn!(
-            exe = %exe.display(),
-            "alpha.exe is not under Program Files: a user who can change its folder \
-             could replace it, and the service runs it as SYSTEM"
-        );
+        let why = "alpha.exe is not under Program Files: a user who can change its folder \
+                   could replace it, and the service runs it as SYSTEM";
+        if !args.allow_unsafe_binary {
+            return Err(format!(
+                "{why}. Copy it to C:\\Program Files\\Protocol Alpha (docs/desktop-service.md), \
+                 or pass --allow-unsafe-binary"
+            )
+            .into());
+        }
+        warn!(exe = %exe.display(), "{why}");
     }
     scm::install(&exe, &allowed)?;
     let who: Vec<&str> = allowed.iter().map(|s| s.as_str()).collect();
@@ -279,11 +301,16 @@ fn install(args: InstallArgs) -> Result<(), Box<dyn Error>> {
         unix::group_id(name)?.ok_or_else(|| format!("there is no group {name:?}"))?;
     }
     if unix::writable_by_others(&exe)? {
-        warn!(
-            exe = %exe.display(),
-            "someone other than root could replace alpha or a folder above it, \
-             and launchd runs it as root; see docs/desktop-service.md"
-        );
+        let why = "someone other than root could replace alpha or a folder above it, \
+                   and launchd runs it as root";
+        if !args.allow_unsafe_binary {
+            return Err(format!(
+                "{why}. Install it as root first (docs/desktop-service.md), \
+                 or pass --allow-unsafe-binary"
+            )
+            .into());
+        }
+        warn!(exe = %exe.display(), "{why}");
     }
     let plist = Path::new(launchd::PLIST_PATH);
     launchd::write_plist(plist, &launchd::plist(exe_text, args.group.as_deref()))?;
