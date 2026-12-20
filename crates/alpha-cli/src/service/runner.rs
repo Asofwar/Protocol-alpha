@@ -38,9 +38,14 @@ pub fn load_profile(profile: &Zeroizing<Vec<u8>>) -> Result<LoadedProfile, Clien
     let text = std::str::from_utf8(profile).map_err(|_| "the profile is not UTF-8 text")?;
     let profile = Profile::from_toml(text)?;
     let config = profile.to_config()?;
-    // Profiles carry no ML-KEM key yet: handshake v0.1 (`SPEC.md` §4.7.4).
-    let setup =
-        TunnelSetup::from_config_with_pq(&config, profile.static_key(), None, vec![profile.psk()])?;
+    // With ML-KEM keys in the profile the handshake is v0.2, without them
+    // v0.1 (`SPEC.md` §4.7).
+    let setup = TunnelSetup::from_config_with_pq(
+        &config,
+        profile.static_key(),
+        profile.pq_static_key(),
+        vec![profile.psk()],
+    )?;
     Ok(LoadedProfile {
         config,
         setup,
@@ -91,6 +96,25 @@ mod tests {
                 "2606:4700:4700::1111".parse().expect("ip"),
             ]
         );
+    }
+
+    #[test]
+    fn profile_with_ml_kem_keys_sets_up_the_post_quantum_handshake() {
+        // Test-only ML-KEM seeds (`CLAUDE.md` §6.11).
+        let device_pq = [0x44u8; 64];
+        let server_pq = [0x45u8; 64];
+        let text = format!(
+            "[interface]\nprivate_key = \"{}\"\npq_private_key = \"{}\"\n\
+             address = [\"10.77.0.2/32\"]\n\
+             [[peer]]\npublic_key = \"{}\"\npq_public_key = \"{}\"\n\
+             endpoint = \"203.0.113.10:51820\"\nallowed_ips = [\"0.0.0.0/0\"]\n",
+            STANDARD.encode(DEVICE_KEY),
+            STANDARD.encode(device_pq),
+            public_key_of(&SERVER_KEY).expect("key"),
+            crate::profile::pq_public_key_of(&server_pq).expect("pq key"),
+        );
+        let loaded = load_profile(&Zeroizing::new(text.into_bytes())).expect("valid PQ profile");
+        assert_eq!(loaded.setup.role(), EndpointRole::Initiator);
     }
 
     #[test]
