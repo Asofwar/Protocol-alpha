@@ -38,7 +38,7 @@ use crate::routing::RoutingTable;
 use crate::transport::https::ws_path;
 use crate::transport::https_client::{
     client_tls_config, client_tls_config_with_ca_file, start_client, HttpsClient,
-    HttpsClientSettings, HttpsFraming,
+    HttpsClientSettings,
 };
 use crate::transport::select::{Supervisor, TransportMode};
 
@@ -465,9 +465,8 @@ pub fn https_client_settings(
             Some(ca) => client_tls_config_with_ca_file(ca)?,
             None => client_tls_config(),
         },
-        // Same as the platform runners until `https_framing` reaches the
-        // config (T-13.6).
-        framing: HttpsFraming::WebSocket,
+        // SPEC §12.8: the client offers ALPN by this setting.
+        framing: peer.effective_https_framing(),
     }))
 }
 

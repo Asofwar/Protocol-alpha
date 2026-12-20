@@ -536,22 +536,36 @@ impl RxBatch {
     /// Wipes the plaintext of every opened message (`CLAUDE.md` §6.4) and
     /// hands the buffers back: read buffers to `read_bufs`, at full length,
     /// the rest to `spare`.
-    fn recycle(self, read_bufs: &ReadBufs, spare: &mut LocalBufs) {
-        let Self { mut bufs, items } = self;
-        for item in &items {
-            if let Some((_, ip)) = &item.opened {
-                if let Some(plain) = bufs.get_mut(item.buf).and_then(|b| b.get_mut(ip.clone())) {
-                    plain.zeroize();
-                }
-            }
-        }
-        for buf in bufs {
+    fn recycle(mut self, read_bufs: &ReadBufs, spare: &mut LocalBufs) {
+        self.wipe_plaintext();
+        for buf in std::mem::take(&mut self.bufs) {
             if buf.len() == UDP_READ_BUF {
                 read_bufs.give(buf);
             } else {
                 spare.give(buf);
             }
         }
+    }
+
+    /// Wipes the IP packet of every opened message and forgets that it was
+    /// opened, so wiping twice costs nothing.
+    fn wipe_plaintext(&mut self) {
+        for item in &mut self.items {
+            if let Some((_, ip)) = item.opened.take() {
+                if let Some(plain) = self.bufs.get_mut(item.buf).and_then(|b| b.get_mut(ip)) {
+                    plain.zeroize();
+                }
+            }
+        }
+    }
+}
+
+/// A batch dropped without [`RxBatch::recycle`] (the TUN writer stopped,
+/// or the pipeline is shutting down) still wipes its plaintext
+/// (`CLAUDE.md` §6.4).
+impl Drop for RxBatch {
+    fn drop(&mut self) {
+        self.wipe_plaintext();
     }
 }
 
@@ -1851,5 +1865,30 @@ mod tests {
             read_bufs.give(vec![0u8; UDP_READ_BUF]);
         }
         assert_eq!(read_bufs.get.len(), READ_BUF_POOL, "the pool stays bounded");
+    }
+
+    #[test]
+    fn rx_batch_wipe_plaintext_clears_opened_packets_only() {
+        // `Drop for RxBatch` calls `wipe_plaintext`, so a batch that is
+        // dropped without `recycle` leaves no plaintext behind either.
+        let now = Duration::from_secs(5);
+        let (mut client, server) = established_pair(now);
+        let packets = packets_of_len(&[400]);
+        let datagrams = sealed(&mut client, now, &packets);
+        let mut batch = RxBatch::default();
+        batch.push_owned(udp(CLIENT), datagrams[0].clone());
+        batch.push_owned(udp(CLIENT), vec![0x5A; 64]);
+        find_targets(&server, now, &mut batch);
+        open_targets(&mut batch);
+        assert_eq!(batch.packet(&batch.items[0]), &packets[0][..]);
+
+        batch.wipe_plaintext();
+
+        assert!(batch.items[0].opened.is_none());
+        let left = &batch.bufs[0];
+        assert!(!left.windows(packets[0].len()).any(|w| w == &packets[0][..]));
+        // Bytes that were never plaintext stay as they were.
+        assert_eq!(batch.bufs[1], vec![0x5A; 64]);
+        batch.wipe_plaintext();
     }
 }

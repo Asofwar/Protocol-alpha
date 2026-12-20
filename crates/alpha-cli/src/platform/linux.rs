@@ -193,8 +193,9 @@ fn run(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
             (Some(rt), Some(HttpsSide::Server(hub)), Some(inbound))
         }
         (None, Some((peer_id, mode, udp_endpoint, settings))) => {
+            let framing = settings.framing;
             let (rt, client, inbound) = start_https_client(settings)?;
-            info!(?mode, "HTTPS transport client ready");
+            info!(?mode, ?framing, "HTTPS transport client ready");
             supervisor = Some((peer_id, Supervisor::new(mode, udp_endpoint)));
             (Some(rt), Some(HttpsSide::Client(client)), Some(inbound))
         }
@@ -257,7 +258,8 @@ fn start_https(
         tls,
         ws_path: https.path.clone().unwrap_or_else(|| ws_path(server_public)),
         site_dir: https.site_dir.clone(),
-        http2: false,
+        // SPEC §12.2: ALPN `h2, http/1.1` when on, `http/1.1` when off.
+        http2: https.effective_http2(),
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -266,7 +268,11 @@ fn start_https(
         .build()?;
     let (tx, rx) = std::sync::mpsc::sync_channel(HTTPS_INBOUND_DEPTH);
     let hub = rt.block_on(start_server(settings, tx))?;
-    info!(listen = %hub.local_addr(), "HTTPS transport listening");
+    info!(
+        listen = %hub.local_addr(),
+        http2 = https.effective_http2(),
+        "HTTPS transport listening"
+    );
     Ok((rt, hub, rx))
 }
 

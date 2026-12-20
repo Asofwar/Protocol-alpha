@@ -7,6 +7,11 @@
 //! then an optional direct download of a user-chosen URL. A pure function
 //! ([`verdict`]) turns the step results into a verdict.
 //!
+//! The TLS step offers ALPN `h2, http/1.1` like a browser and reports what
+//! the server picked, so the output shows whether it speaks HTTP/2. The
+//! decoy and URL steps write HTTP/1.1 by hand and offer only `http/1.1`.
+//! The HTTPS handshake uses the configured framing (`SPEC.md` §12.8).
+//!
 //! Nothing printed contains keys, the PSK, the secret WebSocket path or
 //! packet bytes (`CLAUDE.md` §6.6). Everything read from the network is
 //! treated as hostile: it is only counted, or parsed for an HTTP status code.
@@ -49,6 +54,12 @@ pub const MAX_HTTP_HEAD: usize = 8192;
 /// The only peer of the diagnostic endpoint: the server.
 const SERVER: PeerId = PeerId(0);
 
+/// ALPN name of HTTP/2 (RFC 7301, RFC 9113).
+const ALPN_H2: &[u8] = b"h2";
+
+/// ALPN name of HTTP/1.1 (RFC 7301).
+const ALPN_HTTP11: &[u8] = b"http/1.1";
+
 /// What the client config says about the server.
 ///
 /// Holds secrets, so it implements neither `Debug` nor `Clone`
@@ -76,9 +87,79 @@ pub struct HttpsTarget {
     pub host: String,
     /// Server TCP port.
     pub port: u16,
-    /// Custom secret WebSocket path; `None` derives it from the server key
-    /// (`SPEC.md` §12.3).
+    /// Custom secret path of the WebSocket and the HTTP/2 tunnel stream;
+    /// `None` derives it from the server key (`SPEC.md` §12.3).
     pub path: Option<String>,
+    /// Framing of the HTTPS handshake step: the `https_framing` setting of
+    /// the peer or `--https-framing` (`SPEC.md` §12.8).
+    pub framing: HttpsFraming,
+}
+
+/// Parses an `https_framing` value (`auto`, `h2` or `websocket`) with the
+/// same names as the config file.
+///
+/// # Errors
+///
+/// Returns an error for any other text.
+pub fn parse_framing(text: &str) -> Result<HttpsFraming, String> {
+    use serde::de::IntoDeserializer as _;
+    use serde::Deserialize as _;
+    HttpsFraming::deserialize(text.into_deserializer())
+        .map_err(|_: serde::de::value::Error| "expected auto, h2 or websocket".to_owned())
+}
+
+/// The config-file name of a framing (`auto`, `h2` or `websocket`).
+#[must_use]
+pub fn framing_name(framing: HttpsFraming) -> &'static str {
+    match framing {
+        HttpsFraming::Auto => "auto",
+        HttpsFraming::H2 => "h2",
+        HttpsFraming::WebSocket => "websocket",
+    }
+}
+
+/// What carries the tunnel inside TLS (`SPEC.md` §12.2, §12.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Carrier {
+    /// One HTTP/2 stream (`POST` on the secret path).
+    Http2,
+    /// A WebSocket after an HTTP/1.1 Upgrade.
+    WebSocket,
+}
+
+impl Carrier {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Http2 => "HTTP/2 stream",
+            Self::WebSocket => "WebSocket",
+        }
+    }
+}
+
+/// Which carrier a client with `framing` ends up on when the server picks
+/// `server_alpn` out of `h2, http/1.1` (`SPEC.md` §12.8): HTTP/2 iff the
+/// framing is not `websocket` and the server picked `h2`.
+///
+/// # Errors
+///
+/// Framing `h2` with a server that did not pick `h2`: that client never
+/// connects.
+fn carrier(framing: HttpsFraming, server_alpn: Option<&[u8]>) -> Result<Carrier, String> {
+    let server_h2 = server_alpn == Some(ALPN_H2);
+    match (framing, server_h2) {
+        (HttpsFraming::WebSocket, _) | (HttpsFraming::Auto, false) => Ok(Carrier::WebSocket),
+        (HttpsFraming::Auto | HttpsFraming::H2, true) => Ok(Carrier::Http2),
+        (HttpsFraming::H2, false) => {
+            Err("the server did not pick ALPN h2 (http2 off in its [https]?)".to_owned())
+        }
+    }
+}
+
+/// A copy of `tls` that offers exactly `protocols` in ALPN.
+fn with_alpn(tls: &Arc<rustls::ClientConfig>, protocols: &[&[u8]]) -> Arc<rustls::ClientConfig> {
+    let mut config = rustls::ClientConfig::clone(tls);
+    config.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
+    Arc::new(config)
 }
 
 /// Settings of one diagnostic run.
@@ -96,7 +177,10 @@ pub struct DiagnoseOptions {
     /// How long the `--url` download is measured after the first byte.
     pub download_window: Duration,
     /// Client TLS configuration (normally
-    /// [`crate::transport::https_client::client_tls_config`]).
+    /// [`crate::transport::https_client::client_tls_config`]). Each step
+    /// replaces its ALPN list: `h2, http/1.1` for the TLS step, `http/1.1`
+    /// for the decoy and URL steps, and the HTTPS client sets its own by
+    /// the framing.
     pub tls: Arc<rustls::ClientConfig>,
 }
 
@@ -225,7 +309,7 @@ impl Verdict {
                 "The UDP transport works (HTTPS was not tested: pass --https HOST:PORT)."
             }
             Self::UdpOnly => {
-                "UDP works but the HTTPS transport does not; keep transport = udp or auto, and check the server's [https] section and port."
+                "UDP works but the HTTPS transport does not; keep transport = udp or auto, and check https_framing, the server's [https] section and port."
             }
             Self::HttpsWorks => {
                 "The HTTPS transport works (UDP was not tested: the peer has no endpoint)."
@@ -238,7 +322,7 @@ impl Verdict {
                 "The server name does not resolve: check the name and DNS (DNS may be filtered)."
             }
             Self::HandshakeFailed => {
-                "Server reachable, but the tunnel handshake failed: check the keys, the path and the server's [https] section."
+                "Server reachable, but the tunnel handshake failed: check the keys, the path, https_framing and the server's [https] section."
             }
             Self::UdpFailedUntested => {
                 "The UDP handshake failed and HTTPS was not tested; run again with --https HOST:PORT to tell a blocked protocol from a blocked address."
@@ -468,6 +552,13 @@ pub async fn run(
         https: Status::Skipped,
     };
     let mut reached: Option<SocketAddr> = None;
+    // ALPN the server picked in the TLS step: tells which framing an `auto`
+    // client gets (`SPEC.md` §12.8).
+    let mut server_alpn: Option<Vec<u8>> = None;
+    // The TLS step offers what a browser does; the decoy and URL steps
+    // speak HTTP/1.1 by hand, so they offer only that.
+    let tls_browser = with_alpn(&opts.tls, &[ALPN_H2, ALPN_HTTP11]);
+    let tls_http11 = with_alpn(&opts.tls, &[ALPN_HTTP11]);
     match &opts.https {
         None => {
             for step in ["dns", "tcp connect", "tls handshake", "decoy GET /"] {
@@ -509,7 +600,11 @@ pub async fn run(
             if let Some(addr) = reached {
                 let started = Instant::now();
                 let deadline = started + opts.step_timeout;
-                let tls = tls_probe(opts, &h.host, addr, deadline).await;
+                let tls = tls_probe(&tls_browser, &h.host, addr, deadline).await;
+                let tls = tls.map(|(detail, alpn)| {
+                    server_alpn = alpn;
+                    detail
+                });
                 summary.tls = push(Row::timed("tls handshake", started, tls), &mut rows);
             } else {
                 push(Row::skipped("tls handshake", "needs tcp"), &mut rows);
@@ -519,7 +614,7 @@ pub async fn run(
                 Some(addr) if summary.tls == Status::Ok => {
                     let started = Instant::now();
                     let deadline = started + opts.step_timeout;
-                    let get = decoy_get(opts, &h.host, h.port, addr, deadline).await;
+                    let get = decoy_get(&tls_http11, &h.host, h.port, addr, deadline).await;
                     summary.decoy = push(Row::timed("decoy GET /", started, get), &mut rows);
                 }
                 _ => {
@@ -556,16 +651,18 @@ pub async fn run(
                 &clock,
                 h,
                 addr,
+                server_alpn.as_deref(),
                 &server_public,
                 opts,
                 deadline,
             )
             .await;
-            let label = if h.path.is_some() {
-                "path (custom)"
+            let path = if h.path.is_some() {
+                "custom"
             } else {
-                "path (derived)"
+                "derived"
             };
+            let label = format!("framing {}, path ({path})", framing_name(h.framing));
             let result = result
                 .map(|d| format!("{d}, {label}"))
                 .map_err(|e| format!("{e}, {label}"));
@@ -586,7 +683,7 @@ pub async fn run(
     if let Some(url) = &opts.url {
         let started = Instant::now();
         let deadline = started + opts.step_timeout;
-        let result = url_download(opts, url, deadline).await;
+        let result = url_download(opts, &tls_http11, url, deadline).await;
         push(Row::timed("url download", started, result), &mut rows);
     }
 
@@ -675,13 +772,15 @@ async fn tls_connect(
     }
 }
 
+/// The TLS step: connects with `tls` (ALPN `h2, http/1.1`) and returns the
+/// row detail and the ALPN protocol the server picked.
 async fn tls_probe(
-    opts: &DiagnoseOptions,
+    tls: &Arc<rustls::ClientConfig>,
     host: &str,
     addr: SocketAddr,
     deadline: Instant,
-) -> Result<String, String> {
-    let stream = tls_connect(&opts.tls, host, addr, deadline).await?;
+) -> Result<(String, Option<Vec<u8>>), String> {
+    let stream = tls_connect(tls, host, addr, deadline).await?;
     let (_, conn) = stream.get_ref();
     let version = match conn.protocol_version() {
         Some(rustls::ProtocolVersion::TLSv1_3) => "TLS 1.3".to_owned(),
@@ -694,7 +793,8 @@ async fn tls_probe(
         Some(p) if p.iter().all(u8::is_ascii_graphic) => String::from_utf8_lossy(p).into_owned(),
         Some(_) => "(not printable)".to_owned(),
     };
-    Ok(format!("{version}, ALPN {alpn}"))
+    let picked = conn.alpn_protocol().map(<[u8]>::to_vec);
+    Ok((format!("{version}, ALPN {alpn}"), picked))
 }
 
 /// What a `GET` returned.
@@ -818,14 +918,16 @@ async fn http_get(
     })
 }
 
+/// The decoy step: a hand-written HTTP/1.1 `GET /` over `tls`, which must
+/// offer only ALPN `http/1.1`.
 async fn decoy_get(
-    opts: &DiagnoseOptions,
+    tls: &Arc<rustls::ClientConfig>,
     host: &str,
     port: u16,
     addr: SocketAddr,
     deadline: Instant,
 ) -> Result<String, String> {
-    let mut stream = tls_connect(&opts.tls, host, addr, deadline).await?;
+    let mut stream = tls_connect(tls, host, addr, deadline).await?;
     let resp = http_get(&mut stream, &host_header(host, port), "/", deadline, None).await?;
     let cut = if resp.cut {
         " (cut at the time limit)"
@@ -835,15 +937,18 @@ async fn decoy_get(
     Ok(format!("HTTP {}, {} bytes{cut}", resp.status, resp.bytes))
 }
 
+/// The URL step: a hand-written HTTP/1.1 `GET` over `tls`, which must offer
+/// only ALPN `http/1.1`.
 async fn url_download(
     opts: &DiagnoseOptions,
+    tls: &Arc<rustls::ClientConfig>,
     url: &str,
     deadline: Instant,
 ) -> Result<String, String> {
     let url = parse_https_url(url)?;
     let addrs = resolve(&url.host, url.port, deadline).await?;
     let (_, addr) = tcp_connect_any(&addrs, deadline).await?;
-    let mut stream = tls_connect(&opts.tls, &url.host, addr, deadline).await?;
+    let mut stream = tls_connect(tls, &url.host, addr, deadline).await?;
     // The download window is measured on its own, after the first byte.
     let read_deadline = Instant::now() + opts.step_timeout + opts.download_window;
     let resp = http_get(
@@ -1046,16 +1151,23 @@ async fn udp_handshake(
     handshake(ep, clock, PeerAddr::Udp(server), &mut link, opts, deadline).await
 }
 
+/// The HTTPS handshake step with `target.framing`. `server_alpn` is what
+/// the server picked in the TLS step; it tells which carrier the client
+/// ends up on (`SPEC.md` §12.8).
 #[allow(clippy::too_many_arguments)]
 async fn https_handshake(
     ep: &mut Endpoint,
     clock: &Clock,
     target: &HttpsTarget,
     addr: SocketAddr,
+    server_alpn: Option<&[u8]>,
     server_public: &[u8; X25519_KEY_LEN],
     opts: &DiagnoseOptions,
     deadline: Instant,
 ) -> Result<String, String> {
+    // Framing h2 against a server without HTTP/2 would only retry until
+    // the time limit: say why at once.
+    let carrier = carrier(target.framing, server_alpn)?;
     let settings = HttpsClientSettings {
         host: target.host.clone(),
         port: target.port,
@@ -1063,8 +1175,9 @@ async fn https_handshake(
             .path
             .clone()
             .unwrap_or_else(|| ws_path(server_public)),
+        // The client sets the ALPN list by the framing.
         tls: Arc::clone(&opts.tls),
-        framing: HttpsFraming::WebSocket,
+        framing: target.framing,
         // The address the TCP and TLS steps reached: test the same server.
         addrs: vec![addr],
     };
@@ -1078,9 +1191,10 @@ async fn https_handshake(
         }
         if Instant::now() >= deadline {
             client.set_enabled(false);
-            return Err(
-                "websocket not connected (wrong path or no [https] on the server?)".to_owned(),
-            );
+            return Err(format!(
+                "{} not connected (wrong path or no [https] on the server?)",
+                carrier.label()
+            ));
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
@@ -1101,7 +1215,13 @@ async fn https_handshake(
     client.set_enabled(false);
     // Give the manager a moment to send the close frame.
     tokio::time::sleep(Duration::from_millis(20)).await;
-    result.map(|d| format!("websocket up in {}, {d}", fmt_duration(connected_in)))
+    result.map(|d| {
+        format!(
+            "{} up in {}, {d}",
+            carrier.label(),
+            fmt_duration(connected_in)
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1291,6 +1411,58 @@ mod tests {
         for bad in ["", "/", "x", "/a?b", "/a b"] {
             assert!(validate_ws_path(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn framing_names_parse_and_print() {
+        for f in [
+            HttpsFraming::Auto,
+            HttpsFraming::H2,
+            HttpsFraming::WebSocket,
+        ] {
+            assert_eq!(parse_framing(framing_name(f)), Ok(f));
+        }
+        for bad in ["", "H2", "Auto", "http2", "ws", "web-socket", "h2 "] {
+            assert!(parse_framing(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn carrier_follows_framing_and_server_alpn() {
+        let (h2, h1) = (Some(ALPN_H2), Some(ALPN_HTTP11));
+        assert_eq!(carrier(HttpsFraming::Auto, h2), Ok(Carrier::Http2));
+        assert_eq!(carrier(HttpsFraming::Auto, h1), Ok(Carrier::WebSocket));
+        assert_eq!(carrier(HttpsFraming::Auto, None), Ok(Carrier::WebSocket));
+        assert_eq!(carrier(HttpsFraming::H2, h2), Ok(Carrier::Http2));
+        assert_eq!(carrier(HttpsFraming::WebSocket, h2), Ok(Carrier::WebSocket));
+        assert_eq!(carrier(HttpsFraming::WebSocket, h1), Ok(Carrier::WebSocket));
+        assert_eq!(
+            carrier(HttpsFraming::WebSocket, None),
+            Ok(Carrier::WebSocket)
+        );
+    }
+
+    #[test]
+    fn negative_carrier_h2_needs_server_h2() {
+        for alpn in [Some(ALPN_HTTP11), None, Some(&b"h3"[..])] {
+            let err = carrier(HttpsFraming::H2, alpn).unwrap_err();
+            assert!(err.contains("ALPN h2"), "{err}");
+        }
+    }
+
+    #[test]
+    fn with_alpn_replaces_only_the_alpn_list() {
+        let base = client_tls_config_with_roots(rustls::RootCertStore::empty());
+        let before = base.alpn_protocols.clone();
+        let both = with_alpn(&base, &[ALPN_H2, ALPN_HTTP11]);
+        assert_eq!(
+            both.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+        let h1 = with_alpn(&base, &[ALPN_HTTP11]);
+        assert_eq!(h1.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        assert_eq!(base.alpn_protocols, before);
+        assert_eq!(both.enable_sni, base.enable_sni);
     }
 
     #[test]
@@ -1506,11 +1678,16 @@ mod tests {
         }
     }
 
-    async fn spawn_https_server(ep: Endpoint, server_pub: [u8; 32]) -> HttpsServer {
-        spawn_shared_https_server(&SharedServer::new(ep), server_pub).await
+    /// A self-signed `localhost` certificate in a temporary directory.
+    struct TestCert {
+        dir: CertDir,
+        cert_path: std::path::PathBuf,
+        key_path: std::path::PathBuf,
+        /// A client configuration that trusts only this certificate.
+        client_tls: Arc<rustls::ClientConfig>,
     }
 
-    async fn spawn_shared_https_server(server: &SharedServer, server_pub: [u8; 32]) -> HttpsServer {
+    fn test_cert() -> TestCert {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -1518,18 +1695,43 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("alpha-diagnose-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let certs = CertDir(dir.clone());
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let cert_path = dir.join("cert.pem");
         let key_path = dir.join("key.pem");
         std::fs::write(&cert_path, ck.cert.pem()).unwrap();
         std::fs::write(&key_path, ck.signing_key.serialize_pem()).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ck.cert.der().clone()).unwrap();
+        TestCert {
+            dir: CertDir(dir),
+            cert_path,
+            key_path,
+            client_tls: client_tls_config_with_roots(roots),
+        }
+    }
+
+    /// The transport server with HTTP/1.1 only (`http2 = false`).
+    async fn spawn_https_server(ep: Endpoint, server_pub: [u8; 32]) -> HttpsServer {
+        spawn_shared_https_server(&SharedServer::new(ep), server_pub, false).await
+    }
+
+    /// The transport server with HTTP/2 on or off.
+    async fn spawn_https_server_h2(ep: Endpoint, server_pub: [u8; 32], http2: bool) -> HttpsServer {
+        spawn_shared_https_server(&SharedServer::new(ep), server_pub, http2).await
+    }
+
+    async fn spawn_shared_https_server(
+        server: &SharedServer,
+        server_pub: [u8; 32],
+        http2: bool,
+    ) -> HttpsServer {
+        let cert = test_cert();
         let settings = HttpsServerSettings {
             listen: "127.0.0.1:0".parse().unwrap(),
-            tls: server_tls_config(&cert_path, &key_path).unwrap(),
+            tls: server_tls_config(&cert.cert_path, &cert.key_path).unwrap(),
             ws_path: ws_path(&server_pub),
             site_dir: None,
-            http2: false,
+            http2,
         };
         let (tx, rx) = sync_channel::<(SocketAddr, Vec<u8>)>(64);
         let hub = start_server(settings, tx).await.unwrap();
@@ -1552,13 +1754,11 @@ mod tests {
             }
         });
 
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(ck.cert.der().clone()).unwrap();
         HttpsServer {
             port,
-            tls: client_tls_config_with_roots(roots),
+            tls: cert.client_tls,
             _responder: StopOnDrop(stop, Some(handle)),
-            _certs: certs,
+            _certs: cert.dir,
         }
     }
 
@@ -1674,8 +1874,19 @@ mod tests {
         }
     }
 
+    /// v0.2 handshakes over UDP and over HTTPS, on the HTTP/2 stream and on
+    /// the WebSocket (`SPEC.md` §4.7.4, §12.8).
     #[tokio::test]
     async fn pq_handshakes_over_udp_and_https() {
+        for (framing, carried) in [
+            (HttpsFraming::H2, "HTTP/2 stream"),
+            (HttpsFraming::WebSocket, "WebSocket"),
+        ] {
+            pq_handshakes_with(framing, carried).await;
+        }
+    }
+
+    async fn pq_handshakes_with(framing: HttpsFraming, carried: &str) {
         let k = keys();
         let pq = pq_keys();
         let client_pub = k.client.public_bytes();
@@ -1694,7 +1905,7 @@ mod tests {
             client_pub,
             Some(client_pq_pub.clone()),
         ));
-        let srv = spawn_https_server(
+        let srv = spawn_https_server_h2(
             pq_responder(
                 StaticKeyPair::from_secret_bytes(secret),
                 server_pq(),
@@ -1702,14 +1913,11 @@ mod tests {
                 Some(client_pq_pub),
             ),
             server_pub,
+            true,
         )
         .await;
         let mut opts = fast_opts(Arc::clone(&srv.tls));
-        opts.https = Some(HttpsTarget {
-            host: "localhost".to_owned(),
-            port: srv.port,
-            path: None,
-        });
+        opts.https = https_target(srv.port, framing);
         let t = pq_target(
             k.client,
             pq.client,
@@ -1726,6 +1934,11 @@ mod tests {
                 .iter()
                 .any(|r| r.step == step && r.detail.contains("v0.2")));
         }
+        let detail = &row(&report, "https handshake").detail;
+        assert!(
+            detail.starts_with(&format!("{carried} up in ")),
+            "{framing:?}: {detail}"
+        );
     }
 
     #[tokio::test]
@@ -1791,6 +2004,7 @@ mod tests {
             host: "localhost".to_owned(),
             port: srv.port,
             path: None,
+            framing: HttpsFraming::Auto,
         });
         opts.url = Some(format!("https://localhost:{}/", srv.port));
         let report = run_collect(target(client, server_pub_fixed, Some(udp_addr)), &opts).await;
@@ -1828,10 +2042,205 @@ mod tests {
         for row in &report.rows {
             assert!(!row.detail.contains(secret.trim_start_matches('/')));
         }
-        assert!(report
-            .rows
-            .iter()
-            .any(|r| r.step == "https handshake" && r.detail.contains("(derived)")));
+        // `auto` against a server without HTTP/2 runs on the WebSocket.
+        let https_row = row(&report, "https handshake");
+        assert!(
+            https_row.detail.starts_with("WebSocket up in ")
+                && https_row.detail.ends_with("framing auto, path (derived)"),
+            "{}",
+            https_row.detail
+        );
+    }
+
+    fn row<'a>(report: &'a Report, step: &str) -> &'a Row {
+        report.rows.iter().find(|r| r.step == step).unwrap()
+    }
+
+    fn https_target(port: u16, framing: HttpsFraming) -> Option<HttpsTarget> {
+        Some(HttpsTarget {
+            host: "localhost".to_owned(),
+            port,
+            path: None,
+            framing,
+        })
+    }
+
+    /// Framing `websocket` and `auto` against a server without HTTP/2: the
+    /// TLS step sees ALPN `http/1.1` and both handshakes use the WebSocket.
+    #[tokio::test]
+    async fn websocket_carries_auto_and_websocket_framing_without_http2() {
+        let mut secret = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut secret);
+        let client_pub = StaticKeyPair::from_secret_bytes(secret).public_bytes();
+        let server = StaticKeyPair::generate(&mut OsRng);
+        let server_pub = server.public_bytes();
+        let srv = spawn_https_server(responder(server, client_pub), server_pub).await;
+        for framing in [HttpsFraming::WebSocket, HttpsFraming::Auto] {
+            let mut opts = fast_opts(Arc::clone(&srv.tls));
+            opts.https = https_target(srv.port, framing);
+            let client = StaticKeyPair::from_secret_bytes(secret);
+            let report = run_collect(target(client, server_pub, None), &opts).await;
+            assert_eq!(
+                row(&report, "tls handshake").detail,
+                "TLS 1.3, ALPN http/1.1"
+            );
+            assert_eq!(report.summary.https, Status::Ok, "{:?}", report.rows);
+            let detail = &row(&report, "https handshake").detail;
+            let name = framing_name(framing);
+            assert!(
+                detail.starts_with("WebSocket up in ")
+                    && detail.ends_with(&format!("framing {name}, path (derived)")),
+                "{detail}"
+            );
+            assert_eq!(report.verdict(), Verdict::HttpsWorks);
+        }
+    }
+
+    /// Framing `h2` against a server without HTTP/2 fails at once with the
+    /// reason, instead of retrying until the time limit.
+    #[tokio::test]
+    async fn negative_h2_framing_without_server_http2_fails_fast() {
+        let k = keys();
+        let server_pub = k.server.public_bytes();
+        let srv =
+            spawn_https_server(responder(k.server, k.client.public_bytes()), server_pub).await;
+        let mut opts = fast_opts(Arc::clone(&srv.tls));
+        opts.step_timeout = Duration::from_secs(5);
+        opts.https = https_target(srv.port, HttpsFraming::H2);
+        let report = run_collect(target(k.client, server_pub, None), &opts).await;
+        assert_eq!(
+            row(&report, "tls handshake").detail,
+            "TLS 1.3, ALPN http/1.1"
+        );
+        assert_eq!(report.summary.decoy, Status::Ok);
+        let https = row(&report, "https handshake");
+        assert_eq!(https.status, Status::Failed);
+        assert!(
+            https.detail.contains("did not pick ALPN h2") && https.detail.contains("framing h2"),
+            "{}",
+            https.detail
+        );
+        assert!(https.elapsed.unwrap() < Duration::from_secs(1));
+        assert_eq!(report.verdict(), Verdict::HandshakeFailed);
+    }
+
+    /// A TLS server preferring ALPN `h2` over `http/1.1` that answers every
+    /// HTTP/1.1 request with `200` and closes `h2` connections at once.
+    struct AlpnServer {
+        port: u16,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for AlpnServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn spawn_alpn_server(cert: &TestCert) -> AlpnServer {
+        let base = server_tls_config(&cert.cert_path, &cert.key_path).unwrap();
+        let mut config = rustls::ServerConfig::clone(&base);
+        // rustls picks by the server's order: `h2` whenever offered.
+        config.alpn_protocols = vec![ALPN_H2.to_vec(), ALPN_HTTP11.to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    if tls.get_ref().1.alpn_protocol() == Some(ALPN_H2) {
+                        return;
+                    }
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match tls.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let _ = tls
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        AlpnServer { port, task }
+    }
+
+    /// The TLS step offers `h2, http/1.1` and reports `h2`; the decoy and
+    /// URL steps write HTTP/1.1 and so offer only `http/1.1`: against a
+    /// server that prefers `h2` they would otherwise get no answer.
+    #[tokio::test]
+    async fn tls_step_offers_h2_and_http11_steps_offer_only_http11() {
+        let cert = test_cert();
+        let srv = spawn_alpn_server(&cert).await;
+        let k = keys();
+        let mut opts = fast_opts(Arc::clone(&cert.client_tls));
+        opts.step_timeout = Duration::from_millis(800);
+        opts.https = https_target(srv.port, HttpsFraming::Auto);
+        opts.url = Some(format!("https://localhost:{}/file", srv.port));
+        let report = run_collect(target(k.client, k.server.public_bytes(), None), &opts).await;
+        assert_eq!(row(&report, "tls handshake").detail, "TLS 1.3, ALPN h2");
+        let decoy = row(&report, "decoy GET /");
+        assert_eq!(decoy.status, Status::Ok, "{}", decoy.detail);
+        assert!(decoy.detail.starts_with("HTTP 200"), "{}", decoy.detail);
+        let url = row(&report, "url download");
+        assert_eq!(url.status, Status::Ok, "{}", url.detail);
+        // `auto` against a server that picked `h2` expects the HTTP/2
+        // stream; this server has no tunnel, so the step fails.
+        let https = row(&report, "https handshake");
+        assert_eq!(https.status, Status::Failed);
+        assert!(
+            https.detail.starts_with("HTTP/2 stream not connected"),
+            "{}",
+            https.detail
+        );
+        assert_eq!(report.verdict(), Verdict::HandshakeFailed);
+    }
+
+    /// A server with HTTP/2 on: the TLS step reports `h2`, the decoy page
+    /// still answers HTTP/1.1, `auto` and `h2` run on the HTTP/2 stream and
+    /// `websocket` on the WebSocket (`SPEC.md` §12.8).
+    #[tokio::test]
+    async fn http2_server_carries_each_framing() {
+        let mut secret = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut secret);
+        let client_pub = StaticKeyPair::from_secret_bytes(secret).public_bytes();
+        let server = StaticKeyPair::generate(&mut OsRng);
+        let server_pub = server.public_bytes();
+        let srv = spawn_https_server_h2(responder(server, client_pub), server_pub, true).await;
+        for (framing, carried) in [
+            (HttpsFraming::Auto, "HTTP/2 stream"),
+            (HttpsFraming::H2, "HTTP/2 stream"),
+            (HttpsFraming::WebSocket, "WebSocket"),
+        ] {
+            let mut opts = fast_opts(Arc::clone(&srv.tls));
+            opts.https = https_target(srv.port, framing);
+            let client = StaticKeyPair::from_secret_bytes(secret);
+            let report = run_collect(target(client, server_pub, None), &opts).await;
+            assert_eq!(row(&report, "tls handshake").detail, "TLS 1.3, ALPN h2");
+            assert_eq!(report.summary.decoy, Status::Ok, "{:?}", report.rows);
+            assert_eq!(report.summary.https, Status::Ok, "{:?}", report.rows);
+            let detail = &row(&report, "https handshake").detail;
+            assert!(
+                detail.starts_with(&format!("{carried} up in ")),
+                "{framing:?}: {detail}"
+            );
+            assert_eq!(report.verdict(), Verdict::HttpsWorks);
+            // The secret path never shows up in the output.
+            let secret_path = ws_path(&server_pub);
+            for r in &report.rows {
+                assert!(!r.detail.contains(secret_path.trim_start_matches('/')));
+            }
+        }
     }
 
     #[tokio::test]
@@ -1848,6 +2257,7 @@ mod tests {
             host: "localhost".to_owned(),
             port: srv.port,
             path: None,
+            framing: HttpsFraming::Auto,
         });
         let udp = silent.local_addr().unwrap();
         let report = run_collect(target(k.client, server_pub, Some(udp)), &opts).await;
@@ -1869,6 +2279,7 @@ mod tests {
             host: "localhost".to_owned(),
             port: srv.port,
             path: Some("/not-the-secret".to_owned()),
+            framing: HttpsFraming::Auto,
         });
         let report = run_collect(target(k.client, server_pub, None), &opts).await;
         assert_eq!(report.summary.tls, Status::Ok);
@@ -1901,6 +2312,7 @@ mod tests {
             host: "127.0.0.1".to_owned(),
             port: closed.port(),
             path: None,
+            framing: HttpsFraming::Auto,
         });
         let udp = silent.local_addr().unwrap();
         let report = run_collect(target(k.client, k.server.public_bytes(), Some(udp)), &opts).await;
@@ -2034,7 +2446,7 @@ mod tests {
 
         let server = SharedServer::new(responder(server_key, tunnel_key.public_bytes()));
         let (udp_addr, server_sock, delivered, _udp) = spawn_shared_udp_responder(&server);
-        let srv = spawn_shared_https_server(&server, server_pub).await;
+        let srv = spawn_shared_https_server(&server, server_pub, false).await;
 
         // A working tunnel: handshake, then data both ways.
         let mut tunnel = TunnelClient::new(tunnel_key, server_pub, udp_addr);
@@ -2057,6 +2469,7 @@ mod tests {
             host: "localhost".to_owned(),
             port: srv.port,
             path: None,
+            framing: HttpsFraming::Auto,
         });
         let report = run_collect(target(diagnose_key, server_pub, Some(udp_addr)), &opts).await;
         assert_eq!(
