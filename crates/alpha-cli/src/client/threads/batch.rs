@@ -66,7 +66,10 @@ pub(super) fn send_segments(
 }
 
 /// Errors after which batched sends will not start working, so the caller
-/// switches them off and sends one datagram at a time.
+/// switches them off and sends one datagram at a time until the tunnel
+/// stops. Some of them can also come once (Linux refuses a segment larger
+/// than the route's MTU with `EINVAL`): batches then stay off, which costs
+/// speed but never correctness.
 pub(super) fn unsupported(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::Unsupported || imp::unsupported(err)
 }
@@ -318,8 +321,10 @@ mod imp {
         Err(io::ErrorKind::Unsupported.into())
     }
 
+    /// Only the `Unsupported` of `send_segments`, which [`super::unsupported`]
+    /// already catches.
     pub(super) fn unsupported(_err: &io::Error) -> bool {
-        true
+        false
     }
 }
 

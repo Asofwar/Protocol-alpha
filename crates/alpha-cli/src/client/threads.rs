@@ -377,6 +377,9 @@ impl<T: BlockingTun> Shared<T> {
                         info!(%err, "batched UDP sends unavailable, sending one by one");
                         self.batch_sends.store(false, Ordering::Relaxed);
                     }
+                    // A passing error (a full socket buffer) loses the
+                    // whole batch, like datagrams lost on the way; TCP
+                    // inside the tunnel sends them again.
                     Err(err) => {
                         debug!(%dst, %err, "failed to send UDP datagrams");
                         continue;
