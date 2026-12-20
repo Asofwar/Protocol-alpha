@@ -36,7 +36,14 @@ data class ProfileView(
     val hasPsk: Boolean,
     val includedApps: List<String>,
     val excludedApps: List<String>,
-)
+    /** This device's ML-KEM-768 public key, or null when the tunnel has none. */
+    val pqPublicKey: String? = null,
+    /** The server's ML-KEM-768 public key, or null. */
+    val serverPqKey: String? = null,
+) {
+    /** True when both ML-KEM keys are set, so the handshake is v0.2 (SPEC.md §4.7). */
+    val postQuantum: Boolean get() = pqPublicKey != null && serverPqKey != null
+}
 
 /** Text fields of the tunnel editor; lists are comma-separated as typed. */
 data class TunnelDraft(
@@ -51,6 +58,8 @@ data class TunnelDraft(
     val transport: TransportMode? = null,
     val allowedIps: String = "0.0.0.0/0, ::/0",
     val keepalive: String = "",
+    /** The server's ML-KEM-768 public key (base64), empty for none. */
+    val serverPqKey: String = "",
 )
 
 /**
@@ -69,17 +78,19 @@ class EditorSession internal constructor(
     private val includedApps: List<String>,
     private val excludedApps: List<String>,
     private val codec: ProfileCodec,
-    // Post-quantum keys (SPEC.md §4.7) are kept as loaded: the editor has no
-    // fields for them yet, and dropping them would fall back to handshake v0.1,
-    // which a server that knows this client's ML-KEM key refuses.
-    private val pqPrivateKey: ByteArray? = null,
-    private val serverPqPublicKey: String? = null,
+    /** This device's ML-KEM-768 seed (SPEC.md §3, §4.7), or null for none. */
+    private var pqPrivateKey: ByteArray? = null,
+    pqPublicKey: String? = null,
 ) {
     private val publicKeyState = MutableStateFlow(publicKey)
     private val hasPskState = MutableStateFlow(psk != null)
+    private val pqPublicKeyState = MutableStateFlow(pqPublicKey)
 
     /** Public key of the current private key. */
     val publicKey: StateFlow<String> = publicKeyState.asStateFlow()
+
+    /** ML-KEM-768 public key of the current seed, or null when there is none. */
+    val pqPublicKey: StateFlow<String?> = pqPublicKeyState.asStateFlow()
 
     /** True while a pre-shared key is set. */
     val hasPsk: StateFlow<Boolean> = hasPskState.asStateFlow()
@@ -101,6 +112,32 @@ class EditorSession internal constructor(
         return true
     }
 
+    /**
+     * Replaces (or adds) the ML-KEM-768 key pair with a fresh one from the
+     * system CSPRNG. False, with the old keys kept, when the codec fails.
+     */
+    fun generatePqKeys(): Boolean {
+        val pair = try {
+            codec.generatePqKeyPair()
+        } catch (e: Exception) {
+            return false
+        }
+        pqPrivateKey?.fill(0)
+        pqPrivateKey = pair.privateKey
+        pqPublicKeyState.value = pair.publicKey
+        return true
+    }
+
+    /**
+     * Drops the ML-KEM-768 key pair: the tunnel falls back to handshake v0.1,
+     * which a server that knows this device's ML-KEM key refuses (SPEC.md §4.7).
+     */
+    fun removePqKeys() {
+        pqPrivateKey?.fill(0)
+        pqPrivateKey = null
+        pqPublicKeyState.value = null
+    }
+
     /** Drops the pre-shared key. */
     fun removePsk() {
         psk?.fill(0)
@@ -119,6 +156,9 @@ class EditorSession internal constructor(
         if (name.isEmpty()) throw ProfileError(Strings.NAME)
         val mtu = parseOptionalInt(draft.mtu, Strings.MTU)
         val keepalive = parseOptionalInt(draft.keepalive, Strings.KEEPALIVE)
+        // A long key is often pasted with line breaks; base64 has no whitespace.
+        val serverPqKey = draft.serverPqKey.filterNot { it.isWhitespace() }.ifEmpty { null }
+        if (serverPqKey != null && pqPrivateKey == null) throw ProfileError(Strings.PQ_NEEDS_OWN_KEY)
         val raw = TunnelProfile(
             name = name,
             privateKey = privateKey.copyOf(),
@@ -135,7 +175,7 @@ class EditorSession internal constructor(
                 transport = draft.transport,
                 allowedIps = splitList(draft.allowedIps),
                 keepalive = keepalive,
-                pqPublicKey = serverPqPublicKey,
+                pqPublicKey = serverPqKey,
             ),
             includedApps = includedApps,
             excludedApps = excludedApps,
@@ -299,6 +339,7 @@ class AppController(
             // On desktop the codec is the service, which may be gone: every
             // codec call goes through runOrSay like the store's.
             val publicKey = runOrSay { codec.publicKeyOf(profile.privateKey) } ?: return null
+            val pqPublicKey = profile.pqPrivateKey?.let { seed -> runOrSay { codec.pqPublicKeyOf(seed) } ?: return null }
             return ProfileView(
                 name = profile.name,
                 publicKey = publicKey,
@@ -315,17 +356,23 @@ class AppController(
                 hasPsk = profile.peer.psk != null,
                 includedApps = profile.includedApps,
                 excludedApps = profile.excludedApps,
+                pqPublicKey = pqPublicKey,
+                serverPqKey = profile.peer.pqPublicKey,
             )
         } finally {
             profile.wipe()
         }
     }
 
-    /** Starts editing tunnel [id], or a new tunnel with fresh keys when null. */
+    /**
+     * Starts editing tunnel [id], or a new tunnel with fresh keys when null. A new
+     * tunnel gets an ML-KEM-768 key pair too, so that it is post-quantum as soon
+     * as the server's ML-KEM key is filled in (SPEC.md §4.7).
+     */
     suspend fun openEditor(id: String?): EditorSession? {
         if (id == null) {
             val pair = runOrSay { codec.generateKeyPair() } ?: return null
-            return EditorSession(
+            val session = EditorSession(
                 id = null,
                 initial = TunnelDraft(name = freeName(DEFAULT_NAME)),
                 privateKey = pair.privateKey,
@@ -336,10 +383,14 @@ class AppController(
                 excludedApps = emptyList(),
                 codec = codec,
             )
+            // Without it the tunnel stays classic and the editor offers to add one.
+            session.generatePqKeys()
+            return session
         }
         val profile = runOrSay { store.load(id) } ?: return null
         try {
             val publicKey = runOrSay { codec.publicKeyOf(profile.privateKey) } ?: return null
+            val pqPublicKey = profile.pqPrivateKey?.let { seed -> runOrSay { codec.pqPublicKeyOf(seed) } ?: return null }
             return EditorSession(
                 id = id,
                 initial = TunnelDraft(
@@ -354,6 +405,7 @@ class AppController(
                     transport = profile.peer.transport,
                     allowedIps = profile.peer.allowedIps.joinToString(", "),
                     keepalive = profile.peer.keepalive?.toString() ?: "",
+                    serverPqKey = profile.peer.pqPublicKey ?: "",
                 ),
                 privateKey = profile.privateKey.copyOf(),
                 publicKey = publicKey,
@@ -363,7 +415,7 @@ class AppController(
                 excludedApps = profile.excludedApps,
                 codec = codec,
                 pqPrivateKey = profile.pqPrivateKey?.copyOf(),
-                serverPqPublicKey = profile.peer.pqPublicKey,
+                pqPublicKey = pqPublicKey,
             )
         } finally {
             profile.wipe()

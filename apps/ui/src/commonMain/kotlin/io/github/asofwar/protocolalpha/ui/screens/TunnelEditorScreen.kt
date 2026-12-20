@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
@@ -45,11 +46,13 @@ import io.github.asofwar.protocolalpha.ui.ScreenFrame
 import io.github.asofwar.protocolalpha.ui.SectionHeader
 import io.github.asofwar.protocolalpha.ui.Strings
 import io.github.asofwar.protocolalpha.ui.TunnelDraft
+import io.github.asofwar.protocolalpha.ui.shortKey
 import kotlinx.coroutines.launch
 
 /**
- * Form for a new or an existing tunnel. Keys never appear as editable text: a new
- * tunnel gets a fresh key pair, and the public key is shown to pass to the server.
+ * Form for a new or an existing tunnel. The device's keys never appear as editable
+ * text: a new tunnel gets fresh X25519 and ML-KEM-768 key pairs, and their public
+ * keys are shown to pass to the server.
  */
 @Composable
 fun TunnelEditorScreen(controller: AppController, id: String?) {
@@ -89,6 +92,7 @@ fun TunnelEditorScreen(controller: AppController, id: String?) {
 @Composable
 private fun EditorForm(session: EditorSession, draft: TunnelDraft, onChange: (TunnelDraft) -> Unit, onCopy: (String) -> Unit) {
     val publicKey by session.publicKey.collectAsState()
+    val pqPublicKey by session.pqPublicKey.collectAsState()
     val hasPsk by session.hasPsk.collectAsState()
     Column(
         Modifier.fillMaxWidth()
@@ -104,6 +108,34 @@ private fun EditorForm(session: EditorSession, draft: TunnelDraft, onChange: (Tu
         if (session.id == null) HintText(Strings.NEW_KEYS_HINT)
         TextButton(onClick = { session.regenerateKeys() }, modifier = Modifier.padding(horizontal = 8.dp)) {
             Text(Strings.NEW_KEYS)
+        }
+        val pqKey = pqPublicKey
+        if (pqKey != null) {
+            InfoRow(Strings.PQ_PUBLIC_KEY, shortKey(pqKey), monospace = true) { onCopy(pqKey) }
+            HintText(Strings.PQ_KEY_HINT)
+            Row(Modifier.padding(horizontal = 8.dp)) {
+                TextButton(onClick = { session.generatePqKeys() }, modifier = Modifier.testTag("new-pq-keys")) {
+                    Text(Strings.NEW_PQ_KEYS)
+                }
+                TextButton(
+                    onClick = {
+                        session.removePqKeys()
+                        // The server's key alone is refused (SPEC.md §4.7).
+                        onChange(draft.copy(serverPqKey = ""))
+                    },
+                    modifier = Modifier.testTag("remove-pq-keys"),
+                ) {
+                    Text(Strings.REMOVE_PQ_KEYS)
+                }
+            }
+        } else {
+            HintText(Strings.PQ_OFF_HINT)
+            TextButton(
+                onClick = { session.generatePqKeys() },
+                modifier = Modifier.padding(horizontal = 8.dp).testTag("add-pq-keys"),
+            ) {
+                Text(Strings.ADD_PQ_KEYS)
+            }
         }
         Field(Strings.ADDRESSES, draft.addresses, "addresses", Strings.COMMA_HINT) { onChange(draft.copy(addresses = it)) }
         Field(Strings.DNS, draft.dns, "dns", Strings.COMMA_HINT) { onChange(draft.copy(dns = it)) }
@@ -122,6 +154,12 @@ private fun EditorForm(session: EditorSession, draft: TunnelDraft, onChange: (Tu
 
         SectionHeader(Strings.SECTION_SERVER)
         Field(Strings.SERVER_KEY, draft.serverKey, "server-key") { onChange(draft.copy(serverKey = it)) }
+        if (pqPublicKey != null) {
+            Field(Strings.SERVER_PQ_KEY, draft.serverPqKey, "server-pq-key", maxLines = 4) {
+                onChange(draft.copy(serverPqKey = it))
+            }
+            HintText(Strings.SERVER_PQ_KEY_HINT)
+        }
         Field(Strings.UDP_ENDPOINT, draft.endpoint, "endpoint", "203.0.113.10:51820") { onChange(draft.copy(endpoint = it)) }
         Field(Strings.HTTPS_ENDPOINT, draft.httpsEndpoint, "https-endpoint", "vpn.example.com") {
             onChange(draft.copy(httpsEndpoint = it))
@@ -158,6 +196,8 @@ private fun Field(
     tag: String,
     placeholder: String? = null,
     numeric: Boolean = false,
+    // More than one line for a long pasted value, such as an ML-KEM key.
+    maxLines: Int = 1,
     onChange: (String) -> Unit,
 ) {
     OutlinedTextField(
@@ -165,7 +205,8 @@ private fun Field(
         onValueChange = onChange,
         label = { Text(label) },
         placeholder = placeholder?.let { { Text(it) } },
-        singleLine = true,
+        singleLine = maxLines == 1,
+        maxLines = maxLines,
         keyboardOptions = if (numeric) KeyboardOptions(keyboardType = KeyboardType.Number) else KeyboardOptions.Default,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).testTag("field-$tag"),
     )

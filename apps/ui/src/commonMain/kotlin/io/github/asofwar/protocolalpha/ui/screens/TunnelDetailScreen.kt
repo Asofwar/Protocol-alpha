@@ -52,6 +52,7 @@ import io.github.asofwar.protocolalpha.ui.StatusDot
 import io.github.asofwar.protocolalpha.ui.Strings
 import io.github.asofwar.protocolalpha.ui.formatAgo
 import io.github.asofwar.protocolalpha.ui.formatBytes
+import io.github.asofwar.protocolalpha.ui.shortKey
 import io.github.asofwar.protocolalpha.ui.statusOf
 import io.github.asofwar.protocolalpha.ui.transportLabel
 import kotlinx.coroutines.delay
@@ -171,6 +172,11 @@ private fun ProfileSections(controller: AppController, id: String, profile: Prof
     InfoRow(Strings.PUBLIC_KEY, profile.publicKey, monospace = true) {
         controller.platform.copyToClipboard(profile.publicKey, sensitive = false)
     }
+    profile.pqPublicKey?.let { key ->
+        InfoRow(Strings.PQ_PUBLIC_KEY, shortKey(key), monospace = true) {
+            controller.platform.copyToClipboard(key, sensitive = false)
+        }
+    }
     InfoRow(Strings.ADDRESSES, profile.addresses.joinToString(", "))
     InfoRow(Strings.DNS, profile.dns.joinToString(", ").ifEmpty { Strings.DEFAULT })
     InfoRow(Strings.MTU, profile.mtu?.toString() ?: Strings.DEFAULT)
@@ -179,6 +185,8 @@ private fun ProfileSections(controller: AppController, id: String, profile: Prof
 
     SectionHeader(Strings.SECTION_SERVER)
     InfoRow(Strings.SERVER_KEY, profile.serverKey, monospace = true)
+    profile.serverPqKey?.let { InfoRow(Strings.SERVER_PQ_KEY, shortKey(it), monospace = true) }
+    InfoRow(Strings.PQ_PROTECTION, pqLabel(profile))
     profile.endpoint?.let { InfoRow(Strings.UDP_ENDPOINT, it) }
     profile.httpsEndpoint?.let { InfoRow(Strings.HTTPS_ENDPOINT, it) }
     InfoRow(Strings.TRANSPORT, transportModeLabel(profile.transport))
@@ -209,6 +217,13 @@ private fun ProfileSections(controller: AppController, id: String, profile: Prof
             TextButton(onClick = { controller.open(Screen.SplitTunnel(id)) }) { Text(Strings.EDIT) }
         }
     }
+}
+
+/** Whether the tunnel's handshake is post-quantum (SPEC.md §4.7). */
+internal fun pqLabel(profile: ProfileView): String = when {
+    profile.postQuantum -> Strings.PQ_ON
+    profile.pqPublicKey != null -> Strings.PQ_NO_SERVER_KEY
+    else -> Strings.PQ_OFF
 }
 
 /** Label of a padding mode. */

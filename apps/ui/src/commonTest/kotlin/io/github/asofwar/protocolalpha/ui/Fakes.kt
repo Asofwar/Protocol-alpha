@@ -45,11 +45,13 @@ class FakeCodec(private val random: Random = Random(7)) : ProfileCodec {
     }
 
     override fun generatePqKeyPair(): KeyPair {
+        checkAlive()
         val seed = random.nextBytes(PQ_SEED_LEN)
         return KeyPair(seed, pqPublicKeyOf(seed))
     }
 
     override fun pqPublicKeyOf(pqPrivateKey: ByteArray): String {
+        checkAlive()
         if (pqPrivateKey.size != PQ_SEED_LEN) throw ProfileError("pq_private_key")
         // As long as base64 of a 1184-byte ML-KEM-768 key; not real ML-KEM.
         val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -71,6 +73,8 @@ class FakeCodec(private val random: Random = Random(7)) : ProfileCodec {
         val httpsEndpoint = opt("https_endpoint")
         if (endpoint == null && httpsEndpoint == null) throw ProfileError("endpoint")
         val allowed = list("allowed_ips").ifEmpty { throw ProfileError("allowed_ips") }
+        // Same rule as alpha_cli::profile: the server's ML-KEM key needs the device's own.
+        if (opt("pq_public_key") != null && opt("pq_private_key") == null) throw ProfileError("peer.pq_public_key")
         return TunnelProfile(
             name = name,
             privateKey = privateKey,
@@ -116,9 +120,11 @@ class FakeCodec(private val random: Random = Random(7)) : ProfileCodec {
         appendLine("pq_public_key = ${profile.peer.pqPublicKey ?: ""}")
     }
 
-    /** A valid profile text for imports. */
-    fun sampleText(endpoint: String = "203.0.113.10:51820", https: String? = null): String {
+    /** A valid profile text for imports; with [pq], with ML-KEM keys on both sides. */
+    fun sampleText(endpoint: String = "203.0.113.10:51820", https: String? = null, pq: Boolean = false): String {
         val pair = generateKeyPair()
+        val own = if (pq) generatePqKeyPair() else null
+        val server = if (pq) generatePqKeyPair() else null
         val text = toToml(
             TunnelProfile(
                 name = "",
@@ -130,10 +136,14 @@ class FakeCodec(private val random: Random = Random(7)) : ProfileCodec {
                     endpoint = endpoint,
                     httpsEndpoint = https,
                     allowedIps = listOf("0.0.0.0/0", "::/0"),
+                    pqPublicKey = server?.publicKey,
                 ),
+                pqPrivateKey = own?.privateKey,
             ),
         )
         pair.privateKey.fill(0)
+        own?.privateKey?.fill(0)
+        server?.privateKey?.fill(0)
         return text
     }
 

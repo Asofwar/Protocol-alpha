@@ -5,6 +5,7 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.Density
 import io.github.asofwar.protocolalpha.tunnel.api.Transport
@@ -33,12 +34,12 @@ class ScreenshotTest {
         val settings = JsonSettingsStore(null)
         val controller = AppController(CoroutineScope(Dispatchers.Unconfined), store, backend, codec, settings, platform)
 
-        fun add(name: String, endpoint: String, https: String? = null): TunnelEntry = runBlocking {
-            requireNotNull(controller.importProfile(codec.sampleText(endpoint, https), name))
+        fun add(name: String, endpoint: String, https: String? = null, pq: Boolean = false): TunnelEntry = runBlocking {
+            requireNotNull(controller.importProfile(codec.sampleText(endpoint, https, pq), name))
         }
 
         fun withThreeTunnels(): List<TunnelEntry> {
-            val home = add("Дом", "203.0.113.10:51820", "vpn.example.com")
+            val home = add("Дом", "203.0.113.10:51820", "vpn.example.com", pq = true)
             val work = add("Работа", "198.51.100.7:51820")
             val dacha = add("Дача", "192.0.2.44:443")
             runBlocking {
@@ -193,6 +194,23 @@ class ScreenshotTest {
         onNodeWithTag("export-qr").performClick()
         waitForIdle()
         assertEquals("Дом", rig.platform.shownQr?.first)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun editorRemovesAndAddsPostQuantumKeys() = runComposeUiTest {
+        val rig = Rig()
+        rig.controller.open(Screen.TunnelEditor(null))
+        setContent { AlphaApp(rig.controller) }
+        waitForIdle()
+        onNodeWithTag("field-server-pq-key").assertExists()
+        onNodeWithTag("remove-pq-keys").performScrollTo().performClick()
+        waitForIdle()
+        onNodeWithTag("field-server-pq-key").assertDoesNotExist()
+        onNodeWithText(Strings.PQ_OFF_HINT).assertExists()
+        onNodeWithTag("add-pq-keys").performScrollTo().performClick()
+        waitForIdle()
+        onNodeWithTag("field-server-pq-key").assertExists()
     }
 
     @OptIn(ExperimentalTestApi::class)
