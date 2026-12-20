@@ -544,9 +544,9 @@ async fn run_inner<T: TunIo>(
         ..
     } = setup;
     let udp = udp_family::bind_udp(bind)?;
+    let udp_v6 = udp_family::is_ipv6_socket(&udp);
     udp.set_nonblocking(true)?;
     let udp = UdpSocket::from_std(udp)?;
-    let udp_v6 = udp.local_addr()?.is_ipv6();
     info!(bind = %udp.local_addr()?, "UDP socket bound");
     let mut https = match https {
         Some(peer) => {
