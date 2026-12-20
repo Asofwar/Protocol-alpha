@@ -16,7 +16,7 @@ use tun_rs::DeviceBuilder;
 
 use crate::config::{Config, HttpsFileConfig};
 use crate::keys::{parse_public_key_b64, read_private_key_file, read_psk_file};
-use crate::platform::dataplane::{self, HttpsSide};
+use crate::platform::dataplane::{self, HttpsSide, Queue};
 use crate::platform::{https_client_settings, pid_file_path, HTTPS_INBOUND_DEPTH};
 use crate::routing::RoutingTable;
 use alpha_cli::transport::https::{
@@ -163,9 +163,13 @@ fn run(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
         Some(port) => SocketAddr::from(([0, 0, 0, 0], port)),
         None => SocketAddr::from(([0, 0, 0, 0], 0)),
     };
-    let udp = UdpSocket::bind(bind_addr)?;
-    tune_udp_buffers(&udp);
-    info!(ifname, bind = %udp.local_addr()?, "UDP socket bound");
+    let udps = bind_udp_group(bind_addr, pipeline_count(role))?;
+    for udp in &udps {
+        tune_udp_buffers(udp);
+    }
+    if let Some(udp) = udps.first() {
+        info!(ifname, bind = %udp.local_addr()?, sockets = udps.len(), "UDP socket bound");
+    }
 
     // Keep the runtime alive for the whole tunnel: dropping it stops the
     // HTTPS listener or client and their connections. Config validation
@@ -186,7 +190,7 @@ fn run(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
         (None, None) => (None, None, None),
     };
 
-    let dev = build_tun(ifname, mtu)?;
+    let devs = build_tun_queues(ifname, mtu, udps.len())?;
 
     for addr in &config.interface.address {
         let prefix = addr.to_string();
@@ -209,11 +213,19 @@ fn run(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     info!(
         ifname,
         mtu,
-        offload = dev.tcp_gso(),
+        offload = devs.first().is_some_and(|dev| dev.tcp_gso()),
+        pipelines = devs.len(),
         "tunnel interface is up"
     );
+    // A socket without a TUN queue of its own (the device refused more
+    // queues) is closed here and leaves the `SO_REUSEPORT` group.
+    let queues = devs
+        .into_iter()
+        .zip(udps)
+        .map(|(dev, udp)| Queue::new(dev, udp))
+        .collect();
     let shared = Arc::new(dataplane::Shared::new(
-        endpoint, udp, https_side, dev, routing, mtu,
+        endpoint, queues, https_side, routing, mtu,
     )?);
     let stopped = dataplane::spawn(shared, https_inbound, supervisor)?;
     wait_for_shutdown(stopped)?;
@@ -420,19 +432,112 @@ fn tune_udp_buffers(udp: &UdpSocket) {
     }
 }
 
+/// Most packet pipelines a server runs (`ROADMAP.md` T-14.6).
+const MAX_PIPELINES: usize = 8;
+
+/// Packet pipelines for this tunnel: a server gets one per core (up to
+/// [`MAX_PIPELINES`]), so its clients spread over the cores; a client
+/// talks to one server over one socket and runs one.
+fn pipeline_count(role: EndpointRole) -> usize {
+    match role {
+        EndpointRole::Responder => std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(MAX_PIPELINES),
+        EndpointRole::Initiator => 1,
+    }
+}
+
+/// Binds `count` UDP sockets to `addr` in one `SO_REUSEPORT` group: the
+/// kernel hands each source address's datagrams to one of them. Falls back
+/// to fewer sockets, down to one plain socket, where the option or a bind
+/// fails.
+fn bind_udp_group(addr: SocketAddr, count: usize) -> std::io::Result<Vec<UdpSocket>> {
+    if count <= 1 {
+        return Ok(vec![UdpSocket::bind(addr)?]);
+    }
+    let mut group = Vec::with_capacity(count);
+    while group.len() < count {
+        match bind_reuseport(addr) {
+            Ok(udp) => group.push(udp),
+            Err(err) => {
+                warn!(%err, sockets = group.len(), "could not add a SO_REUSEPORT socket");
+                break;
+            }
+        }
+    }
+    if group.is_empty() {
+        group.push(UdpSocket::bind(addr)?);
+    }
+    Ok(group)
+}
+
+/// One UDP socket bound to `addr` with `SO_REUSEPORT` set.
+fn bind_reuseport(addr: SocketAddr) -> std::io::Result<UdpSocket> {
+    use nix::sys::socket::{
+        bind, setsockopt, socket, sockopt, AddressFamily, SockFlag, SockType, SockaddrStorage,
+    };
+    use std::os::fd::AsRawFd;
+
+    let family = if addr.is_ipv4() {
+        AddressFamily::Inet
+    } else {
+        AddressFamily::Inet6
+    };
+    let fd = socket(family, SockType::Datagram, SockFlag::SOCK_CLOEXEC, None)?;
+    setsockopt(&fd, sockopt::ReusePort, &true)?;
+    bind(fd.as_raw_fd(), &SockaddrStorage::from(addr))?;
+    Ok(UdpSocket::from(fd))
+}
+
+/// Opens the TUN device with `count` queues (`IFF_MULTI_QUEUE`), or fewer
+/// where the kernel refuses more; at least one.
+fn build_tun_queues(
+    ifname: &str,
+    mtu: u16,
+    count: usize,
+) -> Result<Vec<tun_rs::SyncDevice>, Box<dyn std::error::Error>> {
+    let first = build_tun(ifname, mtu, count > 1)?;
+    let mut devs = Vec::with_capacity(count);
+    while devs.len() + 1 < count {
+        match first.try_clone() {
+            Ok(dev) => devs.push(dev),
+            Err(err) => {
+                warn!(%err, queues = devs.len() + 1, "could not open another TUN queue");
+                break;
+            }
+        }
+    }
+    devs.insert(0, first);
+    Ok(devs)
+}
+
 /// Creates the TUN device with TSO/GSO offload, falling back to a plain
-/// device on kernels that refuse `IFF_VNET_HDR`.
-fn build_tun(ifname: &str, mtu: u16) -> Result<tun_rs::SyncDevice, Box<dyn std::error::Error>> {
-    match DeviceBuilder::new()
-        .name(ifname)
-        .mtu(mtu)
-        .offload(true)
-        .build_sync()
-    {
+/// device on kernels that refuse `IFF_VNET_HDR`, and to a single queue
+/// where `IFF_MULTI_QUEUE` is refused.
+fn build_tun(
+    ifname: &str,
+    mtu: u16,
+    multi_queue: bool,
+) -> Result<tun_rs::SyncDevice, Box<dyn std::error::Error>> {
+    let build = |offload: bool, multi_queue: bool| {
+        DeviceBuilder::new()
+            .name(ifname)
+            .mtu(mtu)
+            .offload(offload)
+            .multi_queue(multi_queue)
+            .build_sync()
+    };
+    if multi_queue {
+        match build(true, true) {
+            Ok(dev) => return Ok(dev),
+            Err(err) => warn!(%err, "multi-queue TUN unavailable, using one queue"),
+        }
+    }
+    match build(true, false) {
         Ok(dev) => Ok(dev),
         Err(err) => {
             warn!(%err, "TUN offload unavailable, using plain device");
-            Ok(DeviceBuilder::new().name(ifname).mtu(mtu).build_sync()?)
+            Ok(build(false, false)?)
         }
     }
 }
@@ -479,4 +584,65 @@ fn detect_default_gateway(family_flag: &str) -> Option<(String, String)> {
         }
     }
     Some((gw?, dev?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A loopback address with a port that was free a moment ago.
+    fn free_loopback_addr() -> SocketAddr {
+        UdpSocket::bind("127.0.0.1:0")
+            .and_then(|s| s.local_addr())
+            .unwrap()
+    }
+
+    #[test]
+    fn udp_group_shares_one_port_and_receives_every_source() {
+        let addr = free_loopback_addr();
+        let group = bind_udp_group(addr, 3).unwrap();
+        assert_eq!(group.len(), 3);
+        for udp in &group {
+            assert_eq!(udp.local_addr().unwrap(), addr);
+            udp.set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+        }
+        // Each source address lands on one socket of the group; together
+        // they get every datagram.
+        let senders: Vec<UdpSocket> = (0..12)
+            .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+            .collect();
+        for (i, tx) in senders.iter().enumerate() {
+            tx.send_to(&[u8::try_from(i).unwrap()], addr).unwrap();
+        }
+        let mut got = Vec::new();
+        let mut buf = [0u8; 16];
+        for udp in &group {
+            while let Ok((n, _)) = udp.recv_from(&mut buf) {
+                got.extend_from_slice(&buf[..n]);
+            }
+        }
+        got.sort_unstable();
+        assert_eq!(got, (0..12).collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn negative_single_socket_is_not_shared() {
+        let addr = free_loopback_addr();
+        let group = bind_udp_group(addr, 1).unwrap();
+        assert_eq!(group.len(), 1);
+        // Without SO_REUSEPORT on the first socket nobody can join its port.
+        assert!(bind_reuseport(addr).is_err());
+    }
+
+    #[test]
+    fn server_runs_a_pipeline_per_core_and_client_one() {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        assert_eq!(
+            pipeline_count(EndpointRole::Responder),
+            cores.min(MAX_PIPELINES)
+        );
+        assert_eq!(pipeline_count(EndpointRole::Initiator), 1);
+    }
 }
