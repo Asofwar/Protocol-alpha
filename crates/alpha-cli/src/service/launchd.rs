@@ -119,8 +119,6 @@ pub fn write_plist(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
 
     #[test]
@@ -169,7 +167,8 @@ mod tests {
             ["bootout", "system/io.github.asofwar.protocolalpha"]
         );
         assert!(PLIST_PATH.ends_with(&format!("{LABEL}.plist")));
-        assert!(Path::new(LAUNCHCTL).is_absolute());
+        // A macOS path: check it as text, since Windows does not treat "/bin" as absolute.
+        assert!(LAUNCHCTL.starts_with('/'));
     }
 
     #[cfg(unix)]
