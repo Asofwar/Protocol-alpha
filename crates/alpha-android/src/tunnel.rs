@@ -217,6 +217,8 @@ impl BlockingTun for FdTun {
         }
     }
 
+    /// Wakes every waiting call for good: the wake-up socket is never
+    /// drained, so every later wait fails at once too.
     fn close(&self) {
         // The socket buffer always has room for one byte here: only this
         // call writes to it, once.

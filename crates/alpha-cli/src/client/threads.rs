@@ -21,7 +21,7 @@
 //! [`Control`]'s counters and events mean the same as in [`super::run`].
 
 use std::io::{self, ErrorKind};
-use std::net::UdpSocket;
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -43,6 +43,8 @@ use super::{
 };
 use crate::routing::RoutingTable;
 use crate::transport::https_client::HttpsClient;
+
+mod batch;
 
 /// A TUN device that the packet threads read and write with blocking calls.
 ///
@@ -199,7 +201,8 @@ async fn run_inner<T: BlockingTun>(
     } = setup;
     let udp = UdpSocket::bind(bind)?;
     tune_udp(&udp)?;
-    info!(bind = %udp.local_addr()?, "UDP socket bound");
+    let batch_sends = batch::probe(&udp);
+    info!(bind = %udp.local_addr()?, batch_sends, "UDP socket bound");
     let (mut https, https_inbound) = match https {
         Some(peer) => {
             let mode = peer.mode;
@@ -220,6 +223,7 @@ async fn run_inner<T: BlockingTun>(
         mtu,
         timer: Timer::new(),
         stopping: AtomicBool::new(false),
+        batch_sends: AtomicBool::new(batch_sends),
     });
     let (failed_tx, mut failed) = mpsc::unbounded_channel();
     let threads = match spawn_threads(&shared, https_inbound, &failed_tx) {
@@ -294,6 +298,9 @@ struct Shared<T> {
     mtu: u16,
     timer: Timer,
     stopping: AtomicBool,
+    /// Batched UDP sends are on: the platform has them and has not refused
+    /// one (`batch.rs`).
+    batch_sends: AtomicBool,
 }
 
 impl<T: BlockingTun> Shared<T> {
@@ -346,6 +353,41 @@ impl<T: BlockingTun> Shared<T> {
                 if !sent {
                     debug!(%addr, "HTTPS connection gone or queue full, dropping message");
                 }
+            }
+        }
+    }
+
+    /// Sends sealed datagrams for `dst` in as few system calls as the
+    /// platform allows (`batch.rs`); falls back to one call per datagram
+    /// for good once the platform refuses.
+    fn send_batched(&self, dst: SocketAddr, datagrams: &[&[u8]]) {
+        let mut rest = datagrams;
+        while !rest.is_empty() {
+            let lens: Vec<usize> = rest
+                .iter()
+                .take(batch::MAX_SEGMENTS)
+                .map(|d| d.len())
+                .collect();
+            let (run, later) = rest.split_at(batch::run_len(&lens).min(rest.len()));
+            rest = later;
+            if run.len() > 1 && self.batch_sends.load(Ordering::Relaxed) {
+                match batch::send_segments(&self.udp, dst, run) {
+                    Ok(()) => continue,
+                    Err(err) if batch::unsupported(&err) => {
+                        info!(%err, "batched UDP sends unavailable, sending one by one");
+                        self.batch_sends.store(false, Ordering::Relaxed);
+                    }
+                    // A passing error (a full socket buffer) loses the
+                    // whole batch, like datagrams lost on the way; TCP
+                    // inside the tunnel sends them again.
+                    Err(err) => {
+                        debug!(%dst, %err, "failed to send UDP datagrams");
+                        continue;
+                    }
+                }
+            }
+            for message in run {
+                self.send_message(PeerAddr::Udp(dst), message);
             }
         }
     }
@@ -688,13 +730,28 @@ fn seal_and_send<T: BlockingTun>(
     if slots.len() != run.len() {
         return;
     }
+    let mut sealed_at = Vec::with_capacity(run.len());
     for ((counter, pad), &(_, i)) in slots.into_iter().zip(run) {
         let (Some(buf), Some(&len)) = (bufs.get_mut(i), sizes.get(i)) else {
             continue;
         };
         buf.truncate(SEAL_HEADROOM.saturating_add(len));
         if cipher.seal_in_place(counter, buf, pad).is_ok() {
-            s.send_message(addr, buf);
+            sealed_at.push(i);
+        }
+    }
+    let sealed: Vec<&[u8]> = sealed_at
+        .iter()
+        .filter_map(|&i| bufs.get(i).map(Vec::as_slice))
+        .collect();
+    match addr {
+        PeerAddr::Udp(dst) if sealed.len() > 1 && s.batch_sends.load(Ordering::Relaxed) => {
+            s.send_batched(dst, &sealed);
+        }
+        _ => {
+            for message in sealed {
+                s.send_message(addr, message);
+            }
         }
     }
 }
