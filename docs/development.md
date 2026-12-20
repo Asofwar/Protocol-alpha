@@ -348,7 +348,7 @@ git push origin v0.1.0
 
 ### Установщики настольного приложения
 
-Их собирает плагин Compose (`jpackage` из JDK 21 runner'а) задачей `./gradlew :desktop:packageDistributionForCurrentOS`, каждый на своей ОС: настройки лежат в `compose.desktop.application.nativeDistributions` в `apps/desktop/build.gradle.kts`. Для MSI нужен WiX 3: workflow скачивает выпуск `wix3112rtm` и сверяет его SHA-256, а скачивание WiX плагином без проверки суммы выключено флагом `-Pcompose.desktop.application.downloadWix=false`. Значки лежат в `apps/desktop/icons/`; их рисует скрипт `make_icons.py` (нужен Pillow), результат закоммичен. У MSI постоянный `upgradeUuid`: новая версия заменяет установленную, менять его нельзя. На 20.12.2026 ни одного релиза и ни одного тега ещё не выпущено, версия workspace `0.1.0`.
+Их собирает плагин Compose (`jpackage` из JDK 21 runner'а) задачей `./gradlew :desktop:packageDistributionForCurrentOS`, каждый на своей ОС: настройки лежат в `compose.desktop.application.nativeDistributions` в `apps/desktop/build.gradle.kts`. Для MSI нужен WiX 3: workflow скачивает выпуск `wix3112rtm`, сверяет его SHA-256 и передаёт плагину через переменную `WIX_PATH`, а скачивание WiX самим плагином (без проверки суммы) выключено флагом `-Pcompose.desktop.application.downloadWix=false`. Значки лежат в `apps/desktop/icons/`; их рисует скрипт `make_icons.py` (нужен Pillow), результат закоммичен. У MSI постоянный `upgradeUuid`: новая версия заменяет установленную, менять его нельзя. На 20.12.2026 ни одного релиза и ни одного тега ещё не выпущено, версия workspace `0.1.0`.
 
 ## См. также
 

@@ -53,8 +53,9 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q fakeroot rpm xvfb
       # jpackage needs WiX 3 for MSI. The Compose plugin would download it
-      # without a checksum, so the workflow fetches the same release and checks
-      # its SHA-256 instead.
+      # without a checksum, so the workflow fetches the same release, checks
+      # its SHA-256 and hands it to the plugin through WIX_PATH; the build flag
+      # below turns the plugin's own download off.
       - name: Install WiX 3.11.2 (Windows)
         if: runner.os == 'Windows'
         run: |
@@ -63,7 +64,7 @@ jobs:
             https://github.com/wixtoolset/wix3/releases/download/wix3112rtm/wix311-binaries.zip
           echo "2c1888d5d1dba377fc7fa14444cf556963747ff9a0a289a3599cf09da03b9e2e  $zip" | sha256sum -c -
           7z x -y -o"$RUNNER_TEMP/wix" "$zip" > /dev/null
-          cygpath -w "$RUNNER_TEMP/wix" >> "$GITHUB_PATH"
+          echo "WIX_PATH=$(cygpath -w "$RUNNER_TEMP/wix")" >> "$GITHUB_ENV"
       - name: Build the installer
         run: |
           ./gradlew :desktop:packageDistributionForCurrentOS --no-daemon --stacktrace \
