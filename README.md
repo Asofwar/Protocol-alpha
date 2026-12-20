@@ -22,11 +22,10 @@ VPN-протокол на Rust с постквантовой криптогра�
 
 | Платформа | Что есть |
 |---|---|
-| Linux | клиент и сервер, UDP и HTTPS |
-| Windows | клиент через Wintun, UDP и HTTPS |
-| macOS | клиент через `utun`, UDP и HTTPS |
-| Android | ядро и служба VPN; приложение с экранами в работе |
-| Графический клиент для Android и компьютеров | в работе (ROADMAP, T-20) |
+| Linux | клиент и сервер, UDP и HTTPS; настольное приложение |
+| Windows | клиент через Wintun, UDP и HTTPS; настольное приложение |
+| macOS | клиент через `utun`, UDP и HTTPS; настольное приложение (Apple silicon) |
+| Android | приложение в духе WG Tunnel; релизного APK с подписью пока нет |
 
 Подробности и требования: [Установка](docs/install.md).
 
@@ -93,7 +92,7 @@ sudo alpha up /etc/alpha/server.toml     # интерфейс alpha0, Ctrl+C и�
 Вся документация на русском лежит в [docs/](docs/README.md):
 
 - **Начало:** [Что такое Protocol Alpha](docs/overview.md), [Быстрый старт](docs/quickstart.md), [Установка](docs/install.md).
-- **Руководства:** [сервер](docs/server-setup.md), клиенты на [Linux](docs/linux-client.md), [Windows](docs/windows.md) и [macOS](docs/macos.md), [транспорт HTTPS](docs/https-transport.md), [диагностика](docs/troubleshooting.md).
+- **Руководства:** [сервер](docs/server-setup.md), клиенты на [Linux](docs/linux-client.md), [Windows](docs/windows.md) и [macOS](docs/macos.md), [настольное приложение](docs/desktop-app.md), [приложение для Android](docs/android.md#7-приложение-app), [транспорт HTTPS](docs/https-transport.md), [диагностика](docs/troubleshooting.md).
 - **Справочник:** [конфигурация](docs/configuration.md), [команды `alpha`](docs/cli.md), [частые вопросы](docs/faq.md), [словарь терминов](docs/glossary.md).
 - **Как это работает:** [протокол](docs/how-it-works.md), [безопасность](docs/security.md), [производительность](docs/benchmarks.md), [спецификация](SPEC.md).
 - **Разработка:** [устройство кода](docs/architecture.md), [разработка и участие](docs/development.md), [ядро для Android](docs/android.md), [план работ](ROADMAP.md).
@@ -119,4 +118,4 @@ Protocol Alpha распространяется на условиях лицен
 
 ## In English
 
-Protocol Alpha is an experimental VPN protocol written in Rust: ChaCha20-Poly1305 data packets, a hybrid X25519 + ML-KEM-768 handshake (optionally with post-quantum authentication via static ML-KEM keys), traffic that looks like random bytes with a silent server, and a fallback transport inside real HTTPS (TLS 1.3 with WebSocket or HTTP/2) for networks that block UDP. It runs as a server on Linux and as a client on Linux, Windows and macOS; Android and GUI clients are in progress. It has not been audited yet. The specification ([SPEC.md](SPEC.md)) and documentation ([docs/](docs/README.md)) are in Russian. Licensed under MIT or Apache-2.0, at your option.
+Protocol Alpha is an experimental VPN protocol written in Rust: ChaCha20-Poly1305 data packets, a hybrid X25519 + ML-KEM-768 handshake (optionally with post-quantum authentication via static ML-KEM keys), traffic that looks like random bytes with a silent server, and a fallback transport inside real HTTPS (TLS 1.3 with WebSocket or HTTP/2) for networks that block UDP. It runs as a server on Linux and as a client on Linux, Windows and macOS, from the command line or in a desktop app, and as an Android app. It has not been audited yet. The specification ([SPEC.md](SPEC.md)) and documentation ([docs/](docs/README.md)) are in Russian. Licensed under MIT or Apache-2.0, at your option.

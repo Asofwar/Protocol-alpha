@@ -12,8 +12,8 @@
 | Linux на других архитектурах | да | да | да | только сборка из исходников, в CI не проверяется |
 | Windows 10 и 11, x86_64 | да, через Wintun; транспорт `udp`, `https`, `auto` | нет | нет | готово, входит в релизный workflow |
 | macOS | да, через `utun`, запуск `sudo alpha up`; транспорт `udp`, `https`, `auto` | нет | нет | готово ([ROADMAP](../ROADMAP.md), T-15.2), только сборка из исходников: [macOS](macos.md) |
-| Android | | | | ядро на Rust ([Android](android.md)) и модуль `apps/tunnel` с `VpnService` есть, приложения с экранами пока нет ([ROADMAP](../ROADMAP.md), T-20) |
-| Графический клиент для Android, Windows, macOS, Linux и служба `alpha service` | | | | в работе ([ROADMAP](../ROADMAP.md), T-20) |
+| Android 8.0 и новее | да, приложение ([Android](android.md#7-приложение-app)) | нет | нет | готово; релизного APK пока нет (нужна подпись), отладочный APK собирает CI (артефакт `android-debug-apk` job `apps`) или вы сами |
+| Настольное приложение для Windows, macOS и Linux | да, через службу `alpha service` | нет | нет | готово ([Настольное приложение](desktop-app.md)); установщики MSI, DMG, DEB и RPM входят в релизный workflow, без подписи |
 
 Сервер HTTPS это секция `[https]` в конфиге сервера ([Транспорт HTTPS](https-transport.md)). На Windows и macOS `alpha up` с такой секцией завершается ошибкой `the HTTPS transport server ([https]) runs on Linux only`.
 
