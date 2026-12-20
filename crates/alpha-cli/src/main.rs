@@ -16,7 +16,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use alpha_cli::diagnose;
-use alpha_cli::transport::https_client::{client_tls_config, HttpsFraming};
+use alpha_cli::transport::https_client::{
+    client_tls_config, client_tls_config_with_ca_file, HttpsFraming,
+};
 use clap::{Parser, Subcommand};
 use zeroize::Zeroizing;
 
@@ -90,11 +92,13 @@ enum Command {
     Diagnose {
         /// Path to the client TOML configuration file (first [[peer]] is the server).
         file: PathBuf,
-        /// HTTPS transport server, for example vpn.example.com:443.
+        /// HTTPS transport server, for example vpn.example.com:443 (defaults
+        /// to https_endpoint of the peer).
         #[arg(long, value_name = "HOST:PORT")]
         https: Option<String>,
         /// Custom secret path of the WebSocket and the HTTP/2 stream (defaults
-        /// to the one derived from the server key).
+        /// to https_path of the peer, else the one derived from the server
+        /// key).
         #[arg(long, value_name = "PATH")]
         path: Option<String>,
         /// Framing of the HTTPS handshake: auto, h2 or websocket (defaults to
@@ -231,6 +235,39 @@ struct DiagnoseFlags {
     timeout_secs: u64,
 }
 
+/// The HTTPS server that `alpha diagnose` checks (`SPEC.md` §12.9): the
+/// one given by `--https`, else `https_endpoint` of the peer, the server
+/// the tunnel itself would fall back to. `--path` and `--https-framing`
+/// override `https_path` and `https_framing` of the peer.
+fn diagnose_https_target(
+    peer: &config::PeerFileConfig,
+    https: Option<String>,
+    path: Option<String>,
+    framing: Option<HttpsFraming>,
+) -> Result<Option<diagnose::HttpsTarget>, Box<dyn std::error::Error>> {
+    if let Some(p) = &path {
+        diagnose::validate_ws_path(p)?;
+    }
+    let (host, port) = match (https, &peer.https_endpoint) {
+        (Some(s), _) => diagnose::parse_host_port(&s, 443).map_err(|e| format!("--https: {e}"))?,
+        (None, Some(endpoint)) => (endpoint.host.clone(), endpoint.port),
+        (None, None) if path.is_some() => {
+            return Err("--path needs --https or https_endpoint in the config".into());
+        }
+        (None, None) if framing.is_some() => {
+            return Err("--https-framing needs --https or https_endpoint in the config".into());
+        }
+        (None, None) => return Ok(None),
+    };
+    Ok(Some(diagnose::HttpsTarget {
+        host,
+        port,
+        path: path.or_else(|| peer.https_path.clone()),
+        // SPEC §12.8: test the framing the tunnel would use.
+        framing: framing.unwrap_or_else(|| peer.effective_https_framing()),
+    }))
+}
+
 /// `alpha diagnose` (`SPEC.md` §12.9): reads the client config, runs the
 /// steps and prints the table and the verdict. Prints no keys, PSK or path.
 fn run_diagnose(file: &Path, flags: DiagnoseFlags) -> Result<ExitCode, Box<dyn std::error::Error>> {
@@ -248,26 +285,7 @@ fn run_diagnose(file: &Path, flags: DiagnoseFlags) -> Result<ExitCode, Box<dyn s
         );
     }
     let peer = cfg.peers.first().ok_or("the config has no [[peer]]")?;
-    if let Some(p) = &path {
-        diagnose::validate_ws_path(p)?;
-    }
-    let https = match https {
-        Some(s) => {
-            let (host, port) =
-                diagnose::parse_host_port(&s, 443).map_err(|e| format!("--https: {e}"))?;
-            // SPEC §12.8: test the framing the tunnel would use.
-            let framing = https_framing.unwrap_or_else(|| peer.effective_https_framing());
-            Some(diagnose::HttpsTarget {
-                host,
-                port,
-                path,
-                framing,
-            })
-        }
-        None if path.is_some() => return Err("--path needs --https".into()),
-        None if https_framing.is_some() => return Err("--https-framing needs --https".into()),
-        None => None,
-    };
+    let https = diagnose_https_target(peer, https, path, https_framing)?;
     let target = diagnose::DiagnoseTarget {
         local_static: read_private_key_file(&cfg.interface.private_key_file)?,
         server_public: parse_public_key_b64(&peer.public_key)?,
@@ -281,7 +299,12 @@ fn run_diagnose(file: &Path, flags: DiagnoseFlags) -> Result<ExitCode, Box<dyn s
             .transpose()?,
         server_pq: peer_pq_public_keys(&cfg)?.into_iter().next().flatten(),
     };
-    let mut opts = diagnose::DiagnoseOptions::new(client_tls_config());
+    // The CA the tunnel trusts, on top of the public ones (SPEC §12.2).
+    let tls = match &peer.https_ca_file {
+        Some(ca) => client_tls_config_with_ca_file(ca)?,
+        None => client_tls_config(),
+    };
+    let mut opts = diagnose::DiagnoseOptions::new(tls);
     opts.https = https;
     opts.url = url;
     opts.step_timeout = Duration::from_secs(timeout_secs);
@@ -309,7 +332,7 @@ fn run_diagnose(file: &Path, flags: DiagnoseFlags) -> Result<ExitCode, Box<dyn s
                 diagnose::framing_name(h.framing)
             );
         }
-        None => println!("HTTPS server: not given (--https HOST:PORT)"),
+        None => println!("HTTPS server: none (no https_endpoint in the config, no --https)"),
     }
     println!();
     println!("{}", diagnose::table_header());
@@ -340,6 +363,99 @@ mod tests {
         init_logging();
         init_logging();
         tracing::info!("logging initialised");
+    }
+
+    /// The first `[[peer]]` of a client config with `peer_extra` lines.
+    fn client_peer(peer_extra: &str) -> config::PeerFileConfig {
+        use base64::Engine as _;
+        let pk = base64::engine::general_purpose::STANDARD.encode([0x22; 32]);
+        let toml = format!(
+            r#"
+[interface]
+private_key_file = "/etc/alpha/client.key"
+address = ["10.77.0.2/32"]
+
+[[peer]]
+public_key = "{pk}"
+allowed_ips = ["0.0.0.0/0"]
+endpoint = "203.0.113.10:51820"
+{peer_extra}
+"#
+        );
+        let mut cfg = config::parse_and_validate_config(&toml).unwrap();
+        cfg.peers.remove(0)
+    }
+
+    #[test]
+    fn diagnose_takes_the_https_server_from_the_config() {
+        // The server the tunnel itself falls back to (SPEC §12.9).
+        let peer = client_peer(
+            r#"https_endpoint = "vpn.example.com:8443"
+https_path = "/custom/path"
+https_framing = "websocket""#,
+        );
+        let target = diagnose_https_target(&peer, None, None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(target.host, "vpn.example.com");
+        assert_eq!(target.port, 8443);
+        assert_eq!(target.path.as_deref(), Some("/custom/path"));
+        assert_eq!(target.framing, HttpsFraming::WebSocket);
+    }
+
+    #[test]
+    fn diagnose_flags_override_the_config() {
+        let peer = client_peer(
+            r#"https_endpoint = "vpn.example.com"
+https_path = "/custom/path""#,
+        );
+        let target = diagnose_https_target(
+            &peer,
+            Some("other.example.net:443".to_owned()),
+            Some("/other".to_owned()),
+            Some(HttpsFraming::H2),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(target.host, "other.example.net");
+        assert_eq!(target.port, 443);
+        assert_eq!(target.path.as_deref(), Some("/other"));
+        assert_eq!(target.framing, HttpsFraming::H2);
+    }
+
+    #[test]
+    fn diagnose_without_any_https_server() {
+        let peer = client_peer("");
+        assert!(diagnose_https_target(&peer, None, None, None)
+            .unwrap()
+            .is_none());
+        let target = diagnose_https_target(&peer, Some("[2001:db8::1]:443".to_owned()), None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(target.host, "2001:db8::1");
+        // Derived from the server key.
+        assert_eq!(target.path, None);
+    }
+
+    #[test]
+    fn negative_diagnose_https_flags_need_a_server() {
+        let peer = client_peer("");
+        for (path, framing) in [
+            (Some("/p".to_owned()), None),
+            (None, Some(HttpsFraming::H2)),
+        ] {
+            let err = diagnose_https_target(&peer, None, path, framing)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains("needs --https or https_endpoint"), "{err}");
+        }
+    }
+
+    #[test]
+    fn negative_diagnose_rejects_a_bad_path_flag() {
+        let peer = client_peer(r#"https_endpoint = "vpn.example.com""#);
+        assert!(diagnose_https_target(&peer, None, Some("no-slash".to_owned()), None).is_err());
     }
 
     fn diagnose_framing(args: &[&str]) -> Result<Option<HttpsFraming>, clap::Error> {

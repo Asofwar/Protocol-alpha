@@ -306,7 +306,7 @@ impl Verdict {
         match self {
             Self::BothWork => "Both transports work.",
             Self::UdpWorks => {
-                "The UDP transport works (HTTPS was not tested: pass --https HOST:PORT)."
+                "The UDP transport works (HTTPS was not tested: the peer has no https_endpoint; pass --https HOST:PORT)."
             }
             Self::UdpOnly => {
                 "UDP works but the HTTPS transport does not; keep transport = udp or auto, and check https_framing, the server's [https] section and port."
@@ -325,10 +325,10 @@ impl Verdict {
                 "Server reachable, but the tunnel handshake failed: check the keys, the path, https_framing and the server's [https] section."
             }
             Self::UdpFailedUntested => {
-                "The UDP handshake failed and HTTPS was not tested; run again with --https HOST:PORT to tell a blocked protocol from a blocked address."
+                "The UDP handshake failed and HTTPS was not tested; set https_endpoint or run again with --https HOST:PORT to tell a blocked protocol from a blocked address."
             }
             Self::NothingTested => {
-                "Nothing was tested: the peer has no endpoint and --https was not given."
+                "Nothing was tested: the peer has neither endpoint nor https_endpoint, and --https was not given."
             }
         }
     }
@@ -562,7 +562,7 @@ pub async fn run(
     match &opts.https {
         None => {
             for step in ["dns", "tcp connect", "tls handshake", "decoy GET /"] {
-                push(Row::skipped(step, "no --https given"), &mut rows);
+                push(Row::skipped(step, "no https server"), &mut rows);
             }
         }
         Some(h) => {
@@ -673,7 +673,7 @@ pub async fn run(
         }
         (None, _) => {
             push(
-                Row::skipped("https handshake", "no --https given"),
+                Row::skipped("https handshake", "no https server"),
                 &mut rows,
             );
         }
