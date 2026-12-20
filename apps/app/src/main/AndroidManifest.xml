@@ -12,6 +12,12 @@
          asks at run time, from the auto-tunneling screen. -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <!-- Android 10+: Wi-Fi names for the auto-tunnel service while the app is
+         in the background ("Allow all the time"); asked for on its own, after
+         precise location, from the same screen. -->
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+    <!-- BootReceiver: auto-tunneling or the last tunnel after a reboot. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Split tunneling must list every app that can use the network, also
          those without a launcher icon (sync services, system components), and
          VpnService.Builder resolves the apps of a profile through the same
@@ -52,5 +58,41 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Auto-tunneling in the background. systemExempted as for the VPN
+             service (from :tunnel, with its permission): Android allows the
+             type to an app the user has accepted as a VPN, and the service
+             starts only then. Lint knows only the exact-alarm route to it. -->
+        <service
+            android:name=".app.AutoTunnelService"
+            android:exported="false"
+            android:foregroundServiceType="systemExempted"
+            tools:ignore="ForegroundServicePermission" />
+
+        <!-- Both broadcasts come from the system, which also reaches receivers
+             that are not exported. -->
+        <receiver
+            android:name=".app.BootReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Quick-settings tile; only the system UI can bind it. -->
+        <service
+            android:name=".app.TunnelTileService"
+            android:exported="true"
+            android:icon="@drawable/alpha_ic_tunnel"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
+        </service>
     </application>
 </manifest>

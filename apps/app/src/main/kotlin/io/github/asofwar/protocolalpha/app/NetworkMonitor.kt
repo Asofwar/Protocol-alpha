@@ -10,20 +10,24 @@ import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import io.github.asofwar.protocolalpha.autotunnel.Network as AutoNetwork
+import io.github.asofwar.protocolalpha.autotunnel.NetworkKind
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Name of the Wi-Fi network the device uses, for the auto-tunneling screen.
- * Follows Wi-Fi networks with a `ConnectivityManager` callback; the default
- * request leaves VPNs out, so a running tunnel does not hide the Wi-Fi under
- * it. Names stay null without precise location (see [WifiAccessPolicy]);
- * call [restart] once access changes, so Android reports them again.
+ * The networks the device is connected to, for auto-tunneling and for the
+ * Wi-Fi name on its screen. One `ConnectivityManager` callback per process
+ * follows Wi-Fi, mobile and Ethernet networks that carry internet traffic;
+ * the request leaves VPNs out (`NET_CAPABILITY_NOT_VPN` is in every default
+ * request), so a running tunnel does not hide the network under it.
  *
- * The auto-tunnel service of a later PR extends this to every network type.
+ * Wi-Fi names stay null without location access (see [WifiAccessPolicy]);
+ * call [restart] once access changes, so Android reports them again.
+ * Callbacks arrive on a binder thread; [networks] and [wifiName] are safe to
+ * read from any thread.
  */
-internal class WifiMonitor(context: Context) {
+internal class NetworkMonitor(context: Context) {
     private val connectivity: ConnectivityManager? =
         context.applicationContext.getSystemService(ConnectivityManager::class.java)
 
@@ -33,13 +37,17 @@ internal class WifiMonitor(context: Context) {
 
     private val lock = Any()
     private var callback: ConnectivityManager.NetworkCallback? = null
-    private val names = LinkedHashMap<Network, String?>()
-    private val current = MutableStateFlow<String?>(null)
+    private val links = LinkedHashMap<Network, LinkFacts>()
+    private val currentNetworks = MutableStateFlow<List<AutoNetwork>>(emptyList())
+    private val currentName = MutableStateFlow<String?>(null)
+
+    /** Connected networks in the order of [NetworkFacts.networks]; empty when there is none. */
+    val networks: StateFlow<List<AutoNetwork>> = currentNetworks.asStateFlow()
 
     /** Name of the current Wi-Fi network, or null when unknown or not on Wi-Fi. */
-    val name: StateFlow<String?> = current.asStateFlow()
+    val wifiName: StateFlow<String?> = currentName.asStateFlow()
 
-    /** Starts following Wi-Fi networks; does nothing when already started. */
+    /** Starts following networks; does nothing when already started. */
     fun start() {
         val manager = connectivity ?: return
         synchronized(lock) {
@@ -47,18 +55,22 @@ internal class WifiMonitor(context: Context) {
             val next = newCallback()
             val request = NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                // Not in the defaults: leaves out MMS-only and local-only networks.
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .build()
             try {
                 manager.registerNetworkCallback(request, next)
                 callback = next
             } catch (e: RuntimeException) {
                 // Too many callbacks in the process, or a vendor's SecurityException:
-                // the name just stays unknown.
+                // the networks just stay unknown.
             }
         }
     }
 
-    /** Stops following and forgets the name. */
+    /** Stops following and forgets the networks. */
     fun stop() {
         synchronized(lock) {
             val old = callback ?: return
@@ -68,8 +80,8 @@ internal class WifiMonitor(context: Context) {
             } catch (e: IllegalArgumentException) {
                 // Already unregistered.
             }
-            names.clear()
-            current.value = null
+            links.clear()
+            publish()
         }
     }
 
@@ -81,22 +93,34 @@ internal class WifiMonitor(context: Context) {
         }
     }
 
-    private fun update(network: Network, rawName: String?) {
+    private fun update(network: Network, capabilities: NetworkCapabilities, ssid: String?, bssid: String?) {
+        val facts = LinkFacts(
+            wifi = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+            cellular = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
+            ethernet = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
+            vpn = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+            ssid = ssid,
+            bssid = bssid,
+            validated = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+            captivePortal = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL),
+        )
         synchronized(lock) {
-            names[network] = AutoNetwork.normalizeSsid(rawName)
+            links[network] = facts
             publish()
         }
     }
 
     private fun remove(network: Network) {
         synchronized(lock) {
-            names.remove(network)
+            links.remove(network)
             publish()
         }
     }
 
     private fun publish() {
-        current.value = names.values.firstOrNull { it != null }
+        val list = NetworkFacts.networks(links.values)
+        currentNetworks.value = list
+        currentName.value = list.firstOrNull { it.kind == NetworkKind.WIFI && it.ssid != null }?.ssid
     }
 
     private fun newCallback(): ConnectivityManager.NetworkCallback =
@@ -112,7 +136,8 @@ internal class WifiMonitor(context: Context) {
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
             val info = networkCapabilities.transportInfo as? WifiInfo
             val ssid: String? = info?.ssid
-            update(network, ssid)
+            val bssid: String? = info?.bssid
+            update(network, networkCapabilities, ssid, bssid)
         }
 
         override fun onLost(network: Network) {
@@ -123,7 +148,12 @@ internal class WifiMonitor(context: Context) {
     /** Android 8 to 11: the name comes from [WifiManager], which knows one Wi-Fi network. */
     private inner class LegacyCallback : ConnectivityManager.NetworkCallback() {
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-            update(network, legacySsid())
+            if (networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                val info = legacyWifiInfo()
+                update(network, networkCapabilities, info?.ssid, info?.bssid)
+            } else {
+                update(network, networkCapabilities, null, null)
+            }
         }
 
         override fun onLost(network: Network) {
@@ -133,8 +163,5 @@ internal class WifiMonitor(context: Context) {
 
     // Deprecated on Android 12 in favour of the callback above, which needs 12.
     @Suppress("DEPRECATION")
-    private fun legacySsid(): String? {
-        val info: WifiInfo? = wifiManager?.connectionInfo
-        return info?.ssid
-    }
+    private fun legacyWifiInfo(): WifiInfo? = wifiManager?.connectionInfo
 }

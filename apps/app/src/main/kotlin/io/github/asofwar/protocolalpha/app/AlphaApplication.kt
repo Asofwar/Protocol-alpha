@@ -3,22 +3,30 @@ package io.github.asofwar.protocolalpha.app
 import android.app.Application
 import android.app.PendingIntent
 import android.content.Intent
+import android.os.SystemClock
 import io.github.asofwar.protocolalpha.tunnel.AlphaTunnel
 import io.github.asofwar.protocolalpha.tunnel.AndroidTunnelBackend
 import io.github.asofwar.protocolalpha.tunnel.NativeProfileCodec
 import io.github.asofwar.protocolalpha.tunnel.NotificationConfig
+import io.github.asofwar.protocolalpha.tunnel.api.TunnelState
 import io.github.asofwar.protocolalpha.ui.AppController
 import io.github.asofwar.protocolalpha.ui.FileTunnelStore
 import io.github.asofwar.protocolalpha.ui.JsonSettingsStore
+import io.github.asofwar.protocolalpha.ui.toRules
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
 
 /**
  * Process-wide objects. They are built here rather than in the activity
  * because Android may start the VPN service with no activity at all
  * (always-on VPN, after a reboot): [AlphaTunnel.configure] must run first.
+ * The auto-tunnel service, the boot receiver and the quick-settings tile use
+ * them too.
  *
  * Files live under `noBackupFilesDir`, which no backup or device transfer
  * copies; the profile key stays in the Android Keystore.
@@ -32,9 +40,11 @@ class AlphaApplication : Application() {
     internal lateinit var platform: AndroidPlatformServices
         private set
 
+    private lateinit var backend: AndroidTunnelBackend
+
     // The controller's work: the main thread, as the screens that share its
     // state; a failure of one job does not cancel the others.
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    internal val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     override fun onCreate() {
         super.onCreate()
@@ -45,22 +55,84 @@ class AlphaApplication : Application() {
             codec = codec,
         )
         val settings = JsonSettingsStore(FileBlobStorage(File(noBackupFilesDir, SETTINGS_DIR)))
-        val backend = AndroidTunnelBackend(this)
-        platform = AndroidPlatformServices(this, backend)
+        backend = AndroidTunnelBackend(this)
+        platform = AndroidPlatformServices(this, backend, scope)
         controller = AppController(scope, store, backend, codec, settings, platform)
         AlphaTunnel.configure(
             provider = LastTunnelProvider(store, settings),
             notification = NotificationConfig(contentIntent = openAppIntent()),
         )
+        // Whatever started the process (the launcher, a restart by the system,
+        // the tile), auto-tunneling runs while it is on. Without the VPN
+        // consent this starts nothing and asks nothing.
+        AutoTunnelService.sync(this, settings.settings.value.autoTunnel.enabled)
     }
 
-    /** Brings the app to the front, as its launcher icon does; for the notification. */
-    private fun openAppIntent(): PendingIntent {
+    /** Brings the app to the front, as its launcher icon does; for notifications and the tile. */
+    internal fun openAppIntent(): PendingIntent {
         val intent = Intent(this, MainActivity::class.java)
             .setAction(Intent.ACTION_MAIN)
             .addCategory(Intent.CATEGORY_LAUNCHER)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+    }
+
+    /**
+     * Runs auto-tunneling until cancelled; the auto-tunnel service calls it.
+     * Inputs are the process-wide network monitor, the stored settings and
+     * tunnels, the backend's state and the user's manual toggles.
+     */
+    internal suspend fun runAutoTunnel() {
+        val runner = AutoTunnelRunner(
+            clock = SystemClock::elapsedRealtime,
+            actions = object : AutoTunnelRunner.Actions {
+                override suspend fun start(tunnelId: String): Boolean = startStoredTunnel(tunnelId)
+
+                override suspend fun stop() = backend.stop()
+            },
+        )
+        runner.run(
+            networks = platform.networks,
+            config = combine(controller.settings, controller.tunnels) { settings, tunnels ->
+                AutoTunnelRunner.Config(settings.autoTunnel.toSettings(), tunnels.toRules())
+            },
+            running = combine(controller.tunnelState, controller.tunnels, ::runningTunnelId),
+            manualToggles = platform.manualToggles,
+        )
+    }
+
+    /**
+     * Starts stored tunnel [id] without asking the user anything, for
+     * auto-tunneling and the boot receiver. False when the profile cannot be
+     * read or the backend refused at once (no VPN consent).
+     */
+    internal suspend fun startStoredTunnel(id: String): Boolean {
+        val profile = try {
+            controller.store.load(id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // A deleted tunnel or a damaged file; the next event tries again.
+            return false
+        }
+        try {
+            backend.start(profile)
+        } finally {
+            profile.wipe()
+        }
+        // start() reports a refusal through the state before it returns.
+        return backend.state.value !is TunnelState.Error
+    }
+
+    /**
+     * Stops the tunnel as the app's switch does: by hand, so auto-tunneling
+     * holds off until the next network. For the tile.
+     */
+    internal fun stopTunnelByHand() {
+        scope.launch {
+            backend.stop()
+            platform.onManualToggle(null)
+        }
     }
 
     private companion object {
