@@ -204,14 +204,16 @@ fn negative_unknown_handles_are_ignored() {
 /// A device whose first read panics, standing in for a bug in the loop.
 struct PanicTun;
 
-impl TunIo for PanicTun {
-    async fn recv(&self, _buf: &mut [u8]) -> io::Result<usize> {
+impl BlockingTun for PanicTun {
+    fn recv(&self, _buf: &mut [u8]) -> io::Result<usize> {
         panic!("test device fails");
     }
 
-    async fn send(&self, packet: &[u8]) -> io::Result<usize> {
+    fn send(&self, packet: &[u8]) -> io::Result<usize> {
         Ok(packet.len())
     }
+
+    fn close(&self) {}
 }
 
 #[test]
@@ -222,10 +224,13 @@ fn negative_panic_in_the_tunnel_thread_ends_with_internal_error() {
     while let Some(event) = next_event(handle, WAIT) {
         last = Some(parse(&event));
     }
-    assert_eq!(
-        last,
-        Some(json!({ "type": "stopped", "error": "internal error" }))
-    );
+    // A panic on a packet thread is reported as an internal error, without
+    // the panic's own message.
+    let last = last.expect("events");
+    assert_eq!(last["type"], "stopped");
+    let error = last["error"].as_str().expect("an error");
+    assert!(error.starts_with(INTERNAL_ERROR), "{error}");
+    assert!(!error.contains("test device fails"), "{error}");
     assert!(tunnel_stats(handle).is_some());
     stop_tunnel(handle);
     assert_eq!(tunnel_stats(handle), None);
@@ -474,38 +479,94 @@ mod fd {
 
     #[test]
     fn fd_tun_moves_one_packet_per_call() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
         let (fd, system) = tun_pair();
-        let tun = {
-            let _entered = rt.enter();
-            FdTun::new(fd).unwrap()
-        };
-        let flags =
-            OFlag::from_bits_retain(fcntl(tun.fd.get_ref().as_fd(), FcntlArg::F_GETFL).unwrap());
+        let tun = FdTun::new(fd).unwrap();
+        let flags = OFlag::from_bits_retain(fcntl(tun.file.as_fd(), FcntlArg::F_GETFL).unwrap());
         assert!(flags.contains(OFlag::O_NONBLOCK));
+
+        let mut buf = [0u8; 64];
+        // Nothing queued: `try_recv` does not wait.
+        let err = tun.try_recv(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
 
         system.send(b"first packet").unwrap();
         system.send(b"second").unwrap();
-        let mut buf = [0u8; 64];
-        rt.block_on(async {
-            let len = tun.recv(&mut buf).await.unwrap();
-            assert_eq!(&buf[..len], b"first packet");
-            let len = tun.recv(&mut buf).await.unwrap();
-            assert_eq!(&buf[..len], b"second");
-            assert_eq!(tun.send(b"down").await.unwrap(), 4);
-        });
+        let len = tun.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..len], b"first packet");
+        let len = tun.try_recv(&mut buf).unwrap();
+        assert_eq!(&buf[..len], b"second");
+        assert_eq!(tun.send(b"down").unwrap(), 4);
         assert_eq!(recv_packet(&system), b"down");
+
+        // A packet that arrives while `recv` waits wakes it.
+        let sender = std::thread::spawn({
+            let system = system.try_clone().unwrap();
+            move || {
+                std::thread::sleep(Duration::from_millis(50));
+                system.send(b"late").unwrap();
+            }
+        });
+        let len = tun.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..len], b"late");
+        sender.join().unwrap();
 
         // An empty read is the end of the device, not a packet.
         system.send(b"").unwrap();
-        let err = rt.block_on(tun.recv(&mut buf)).unwrap_err();
+        let err = tun.recv(&mut buf).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
 
         drop(tun);
         assert_closed(&system);
+    }
+
+    #[test]
+    fn negative_close_wakes_a_waiting_read_and_a_waiting_write() {
+        let (fd, system) = tun_pair();
+        let tun = Arc::new(FdTun::new(fd).unwrap());
+
+        // A read with nothing queued waits until `close`.
+        let reader = std::thread::spawn({
+            let tun = Arc::clone(&tun);
+            move || {
+                let mut buf = [0u8; 64];
+                tun.recv(&mut buf)
+            }
+        });
+        // A write to a full device waits until `close` as well.
+        let packet = [0x45u8; 1024];
+        while tun
+            .file
+            .try_clone()
+            .map(|f| {
+                use std::io::Write;
+                (&f).write(&packet)
+            })
+            .unwrap()
+            .is_ok()
+        {}
+        let writer = std::thread::spawn({
+            let tun = Arc::clone(&tun);
+            move || tun.send(&packet)
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!reader.is_finished() && !writer.is_finished());
+
+        let asked = Instant::now();
+        tun.close();
+        let read = reader.join().unwrap();
+        let written = writer.join().unwrap();
+        assert!(asked.elapsed() < Duration::from_secs(1));
+        assert_eq!(read.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(written.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        // Every later wait fails at once too.
+        let mut buf = [0u8; 64];
+        assert_eq!(
+            tun.recv(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+
+        drop(tun);
+        drop(system);
     }
 
     #[test]
@@ -733,7 +794,7 @@ mod fd {
 
     #[test]
     fn negative_descriptor_that_cannot_be_polled_is_refused() {
-        // A regular file has no readiness to wait for (epoll refuses it).
+        // A regular file is no TUN device: it would read as its end at once.
         let dir = std::env::temp_dir().join(format!("alpha-android-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("not-a-tun");

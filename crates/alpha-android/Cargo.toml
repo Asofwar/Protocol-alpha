@@ -20,16 +20,16 @@ jni = "0.22"
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# The runtime each tunnel runs `alpha_cli::client::run` on; already in the
-# tree through alpha-cli (same features), `net` gives `AsyncFd` for the TUN.
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+# The runtime of each tunnel's timers and HTTPS client
+# (`alpha_cli::client::run_threaded`); already in the tree through alpha-cli.
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
 toml = "0.8"
 zeroize = { version = "1.8", features = ["serde"] }
 
 [target.'cfg(unix)'.dependencies]
-# fcntl(O_NONBLOCK) on the VpnService descriptor; already in the tree
-# through alpha-cli (Linux).
-nix = { version = "0.30", default-features = false, features = ["fs"] }
+# fcntl(O_NONBLOCK) and poll on the VpnService descriptor; already in the
+# tree through alpha-cli (Linux).
+nix = { version = "0.30", default-features = false, features = ["fs", "poll"] }
 
 [lints]
 workspace = true

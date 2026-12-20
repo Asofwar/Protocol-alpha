@@ -6,8 +6,9 @@
 //! owns it and closes it on every path: a start that fails, a stop, and a
 //! tunnel that ends on its own.
 //!
-//! Each tunnel runs [`alpha_cli::client::run`] on its own thread and tokio
-//! runtime. Java never sees a pointer: a tunnel is named by an `i64` handle,
+//! Each tunnel runs [`alpha_cli::client::run_threaded`] from its own thread
+//! and tokio runtime: packets move on the loop's own threads, the runtime
+//! keeps the timers and the HTTPS client. Java never sees a pointer: a tunnel is named by an `i64` handle,
 //! counted from 1 and never reused, in a process-wide registry. The
 //! [`TunnelEvent`]s of a tunnel go into a bounded queue that the app drains
 //! with [`next_event`]; the last event is always `stopped`.
@@ -25,7 +26,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use alpha_cli::client::{
-    self, ClientError, Control, Transport, TunIo, TunnelEvent, TunnelSetup, TunnelStats,
+    self, BlockingTun, ClientError, Control, Transport, TunnelEvent, TunnelSetup, TunnelStats,
 };
 use serde_json::json;
 use tokio::runtime::Runtime;
@@ -40,8 +41,8 @@ use crate::profile::{Profile, ProfileView};
 /// is dropped; the final `stopped` always gets in.
 pub const EVENT_QUEUE_CAP: usize = 64;
 
-/// Worker threads of a tunnel's runtime. The packet loop runs on the tunnel
-/// thread itself; the workers only carry the HTTPS transport client.
+/// Worker threads of a tunnel's runtime. Packets move on the loop's own
+/// threads; the workers carry the timers and the HTTPS transport client.
 const RUNTIME_WORKERS: usize = 2;
 
 /// How long an ending tunnel waits for the tasks left on its runtime (the
@@ -91,69 +92,135 @@ fn setup_error(what: &str, err: impl fmt::Display) -> StartError {
 
 /// A TUN device given as a file descriptor: the one from
 /// `VpnService.Builder.establish()`, one raw IP packet per read or write.
+///
+/// The packet threads of [`alpha_cli::client::run_threaded`] read and write
+/// it with blocking calls: the descriptor is non-blocking, and a call that
+/// would block waits in `poll` on the descriptor and on a wake-up socket
+/// that [`BlockingTun::close`] writes to when the tunnel stops.
 #[cfg(unix)]
 pub struct FdTun {
-    fd: tokio::io::unix::AsyncFd<std::fs::File>,
+    file: std::fs::File,
+    wake_rx: std::os::unix::net::UnixDatagram,
+    wake_tx: std::os::unix::net::UnixDatagram,
 }
 
 #[cfg(unix)]
 impl FdTun {
-    /// Takes `fd`, makes it non-blocking and registers it with the current
-    /// tokio runtime, so it must be called inside one (see [`launch`]). The
-    /// descriptor is closed on error and when the device is dropped.
+    /// Takes `fd` and makes it non-blocking. The descriptor is closed on
+    /// error and when the device is dropped.
     pub fn new(fd: std::os::fd::OwnedFd) -> io::Result<Self> {
         use nix::fcntl::{fcntl, FcntlArg, OFlag};
+        use std::os::unix::fs::FileTypeExt;
 
+        let file = std::fs::File::from(fd);
+        // The VpnService descriptor is a character device; tests use a
+        // socket pair. A regular file or a directory would read as the end
+        // of the device at once: refuse it before the tunnel starts.
+        let kind = file.metadata()?.file_type();
+        if !(kind.is_char_device() || kind.is_socket()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a TUN device",
+            ));
+        }
+        let fd = std::os::fd::OwnedFd::from(file);
         let flags = OFlag::from_bits_retain(fcntl(&fd, FcntlArg::F_GETFL)?);
         fcntl(&fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
-        let file = std::fs::File::from(fd);
-        // SAFETY: `file` owns its descriptor, which stays open and the same
-        // until the `AsyncFd` that holds `file` is dropped; nothing else
-        // reaches `file` to replace or close it.
-        let fd = unsafe { tokio::io::unix::AsyncFd::register(file) }?;
-        Ok(Self { fd })
+        let (wake_rx, wake_tx) = std::os::unix::net::UnixDatagram::pair()?;
+        wake_rx.set_nonblocking(true)?;
+        wake_tx.set_nonblocking(true)?;
+        Ok(Self {
+            file: std::fs::File::from(fd),
+            wake_rx,
+            wake_tx,
+        })
+    }
+
+    /// Waits until the descriptor is ready for `events`. Fails once the
+    /// tunnel is stopping, so that no thread stays blocked in here.
+    fn wait(&self, events: nix::poll::PollFlags) -> io::Result<()> {
+        use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+        use std::os::fd::AsFd;
+
+        loop {
+            let mut fds = [
+                PollFd::new(self.file.as_fd(), events),
+                PollFd::new(self.wake_rx.as_fd(), PollFlags::POLLIN),
+            ];
+            match poll(&mut fds, PollTimeout::NONE) {
+                Ok(_) => {}
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(err) => return Err(err.into()),
+            }
+            let [device, wake] = fds;
+            if wake.any().unwrap_or(false) {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "TUN device closed",
+                ));
+            }
+            // Ready, or an error or hang-up that the next call reports.
+            if device.any().unwrap_or(true) {
+                return Ok(());
+            }
+        }
+    }
+
+    /// One non-blocking read. No IP packet is empty: a read of nothing is
+    /// the end of the device, and an error keeps the reader from spinning.
+    fn read_once(&self, buf: &mut [u8]) -> io::Result<usize> {
+        use std::io::Read;
+
+        match (&self.file).read(buf) {
+            Ok(0) => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "TUN descriptor closed",
+            )),
+            other => other,
+        }
     }
 }
 
 #[cfg(unix)]
-impl TunIo for FdTun {
-    async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-        use std::io::Read;
-
+impl BlockingTun for FdTun {
+    fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
-            let mut ready = self.fd.readable().await?;
-            match ready.try_io(|fd| {
-                let mut file = fd.get_ref();
-                file.read(buf)
-            }) {
-                // No IP packet is empty: a read of nothing is the end of the
-                // device, and returning an error keeps the loop from
-                // spinning on it.
-                Ok(Ok(0)) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "TUN descriptor closed",
-                    ))
+            match self.read_once(buf) {
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    self.wait(nix::poll::PollFlags::POLLIN)?;
                 }
-                Ok(result) => return result,
-                Err(_would_block) => {}
+                other => return other,
             }
         }
     }
 
-    async fn send(&self, packet: &[u8]) -> io::Result<usize> {
+    fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_once(buf)
+    }
+
+    fn send(&self, packet: &[u8]) -> io::Result<usize> {
         use std::io::Write;
 
         loop {
-            let mut ready = self.fd.writable().await?;
-            match ready.try_io(|fd| {
-                let mut file = fd.get_ref();
-                file.write(packet)
-            }) {
-                Ok(result) => return result,
-                Err(_would_block) => {}
+            match (&self.file).write(packet) {
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    self.wait(nix::poll::PollFlags::POLLOUT)?;
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                other => return other,
             }
         }
+    }
+
+    fn close(&self) {
+        // The socket buffer always has room for one byte here: only this
+        // call writes to it, once.
+        let _ = self.wake_tx.send(&[1]);
     }
 }
 
@@ -216,15 +283,15 @@ fn tunnels() -> MutexGuard<'static, BTreeMap<i64, Tunnel>> {
     TUNNELS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Starts [`alpha_cli::client::run`] for `setup` on a new thread and
-/// returns the tunnel's handle (1 and up).
+/// Starts [`alpha_cli::client::run_threaded`] for `setup` on a new thread
+/// and returns the tunnel's handle (1 and up).
 ///
-/// `open_tun` runs inside the tunnel's tokio runtime, so a device can
-/// register with its reactor; everything it owns is dropped if the start
-/// fails. Every step that can fail runs before the thread starts.
+/// `open_tun` runs inside the tunnel's tokio runtime; everything it owns is
+/// dropped if the start fails. Every step that can fail runs before the
+/// thread starts.
 pub fn launch<T, F>(setup: TunnelSetup, open_tun: F) -> Result<i64, StartError>
 where
-    T: TunIo + 'static,
+    T: BlockingTun,
     F: FnOnce() -> io::Result<T>,
 {
     let handle = NEXT_HANDLE
@@ -301,7 +368,7 @@ pub fn next_event(handle: i64, timeout: Duration) -> Option<String> {
 
 /// Body of a tunnel thread: runs the client loop, forwards its events and
 /// ends with `stopped`, whatever happened.
-fn run_tunnel<T: TunIo>(
+fn run_tunnel<T: BlockingTun>(
     runtime: Runtime,
     tun: T,
     setup: TunnelSetup,
@@ -309,11 +376,13 @@ fn run_tunnel<T: TunIo>(
     events: &EventQueue,
     rx: Receiver<TunnelEvent>,
 ) {
+    let tun = Arc::new(tun);
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        runtime.block_on(drive(setup, &tun, control, events, rx))
+        runtime.block_on(drive(setup, Arc::clone(&tun), control, events, rx))
     }));
-    // Close the TUN descriptor before the app hears `stopped`, then give
-    // the HTTPS client a moment to close its connection.
+    // The loop has joined its packet threads, so this is the last reference:
+    // close the TUN descriptor before the app hears `stopped`, then give the
+    // HTTPS client a moment to close its connection.
     drop(tun);
     runtime.shutdown_timeout(RUNTIME_SHUTDOWN);
     events.finish(match outcome {
@@ -324,14 +393,14 @@ fn run_tunnel<T: TunIo>(
 }
 
 /// Runs the client loop and moves its events into the queue meanwhile.
-async fn drive<T: TunIo>(
+async fn drive<T: BlockingTun>(
     setup: TunnelSetup,
-    tun: &T,
+    tun: Arc<T>,
     control: &Arc<Control>,
     events: &EventQueue,
     mut rx: Receiver<TunnelEvent>,
 ) -> Result<(), ClientError> {
-    let mut run = std::pin::pin!(client::run(setup, tun, control));
+    let mut run = std::pin::pin!(client::run_threaded(setup, tun, control));
     let result = loop {
         tokio::select! {
             result = &mut run => break result,

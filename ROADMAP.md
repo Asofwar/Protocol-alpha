@@ -32,7 +32,7 @@
 | T-11 | Укрепление, документация, релизы | T-07 | `.github/workflows/*`, `README.md`, `docs/*` | done (PR #19, #20) |
 | T-12 | Скорость выше `wireguard-go` | T-10 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*` | done |
 | T-13 | Второй транспорт: настоящий HTTPS | T-12 | `SPEC.md`, `crates/alpha-cli/src/transport/*`, `scripts/*` | done |
-| T-14 | Максимальная скорость | T-12 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*`, `crates/alpha-cli/src/client*`, `docs/benchmarks.md`, `scripts/bench-pair.sh` | in progress (PR #43, #46, #55, #56, #59, #63, #67, #70, #74; next T-14.9, T-14.10) |
+| T-14 | Максимальная скорость | T-12 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*`, `crates/alpha-cli/src/client*`, `docs/benchmarks.md`, `scripts/bench-pair.sh` | in progress (PR #43, #46, #55, #56, #59, #63, #67, #70, #74, #76; next T-14.9) |
 | T-15 | Клиент для macOS и общий клиентский цикл | T-13 | `crates/alpha-cli/src/{lib,config,keys,routing,client}*`, `crates/alpha-cli/src/platform/{mod,windows,macos,macos_net}.rs`, `docs/macos.md` | done (PR #64) |
 | T-16 | Клиент для Android: ядро и VpnService | T-13 | `crates/alpha-android/*`, `apps/{settings,build}.gradle.kts`, `apps/gradle/*`, `apps/tunnel-api/*`, `apps/tunnel/*`, `fuzz/*`, `docs/android.md` | done (PR #66) |
 | T-17 | HTTPS-транспорт и автопереход на Windows | T-13 | `crates/alpha-cli/src/platform/{mod,windows}.rs`, `crates/alpha-cli/src/transport/select.rs` | done |
@@ -224,7 +224,7 @@ keepalive = 25
 - `[T-14.7]` Клиенты Windows, macOS и Android: вариант переносимого цикла на потоках ОС (`client::run_threaded`, трейт `client::BlockingTun`), устроенный как Linux-конвейер с одним пакетом на системный вызов. Чтение TUN шифрует на месте и отправляет само, чтение UDP и HTTPS расшифровывает на месте и пишет в TUN, блокировка `Endpoint` не держится во время шифрования. Windows-клиент переведён на него (блокирующий Wintun, кольцо 8 МиБ), macOS и Android пока на прежнем цикле. Замер того же цикла на Linux (`examples/portable_loop.rs`): 2.7–3.3 Гбит/с к серверу и 2.0–2.3 с сервера вместо 0.6–1.0. Формат на проводе не меняется. Выполнено (PR 70).
 - `[T-14.8]` Клиент macOS на цикле с потоками ОС (`client::run_threaded`): `utun` читается блокирующими вызовами, а остановка будит чтение событием (`client::InterruptibleTun`, `tun-rs` с `interruptible`). Тот же тип теперь использует `examples/portable_loop.rs`. Формат на проводе не меняется. Выполнено (PR 74).
 - `[T-14.9]` Пакетная отправка и приём UDP в цикле на потоках: на Windows разбиение и склейка датаграмм в системе (USO и URO), на Linux GSO и GRO, как в Linux-конвейере.
-- `[T-14.10]` Android на цикле с потоками ОС: `FdTun` из `alpha-android` с блокирующим чтением дескриптора и пробуждением при остановке. После слияния PR 71, который меняет тот же файл.
+- `[T-14.10]` Android на цикле с потоками ОС (`client::run_threaded`): `FdTun` из `alpha-android` читает и пишет дескриптор `VpnService` блокирующими вызовами (`poll` на дескрипторе и на сокете пробуждения, который будит остановка) и отказывается от дескриптора, который не устройство и не сокет. Паника в потоке пакетов кончает туннель ошибкой «internal error: …» без текста паники. Формат на проводе и JSON событий не меняются. Выполнено (PR 76).
 
 ### T-13. Второй транспорт: настоящий HTTPS
 
