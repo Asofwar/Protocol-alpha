@@ -18,9 +18,10 @@ pub const SID_ADMINISTRATORS: &str = "S-1-5-32-544";
 /// Rights of an allowed user on the pipe: `FILE_GENERIC_READ` and
 /// `FILE_GENERIC_WRITE` without `FILE_APPEND_DATA`. On a pipe that bit is
 /// `FILE_CREATE_PIPE_INSTANCE`; with it a user could create instances of
-/// the service's pipe and answer other clients in its place. A client opens
-/// the pipe with `GENERIC_READ | FILE_WRITE_DATA` (not `GENERIC_WRITE`,
-/// which includes the missing bit and is refused).
+/// the service's pipe and answer other clients in its place. Windows
+/// checks that bit only when a server instance is created and drops it
+/// from a client's open, so a client that asks for `GENERIC_WRITE` still
+/// gets in; the app asks for `GENERIC_READ | FILE_WRITE_DATA` all the same.
 pub const CLIENT_RIGHTS: u32 = 0x0012_019b;
 
 /// DACL of a profile directory: full access for SYSTEM and administrators

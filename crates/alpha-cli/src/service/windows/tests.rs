@@ -218,16 +218,9 @@ async fn allowed_user_may_talk_but_never_serve() {
         .expect_err("a user must not serve the pipe");
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
 
-    // GENERIC_WRITE includes that right and is refused as a whole.
-    let n = name.clone();
-    let err = tokio::task::spawn_blocking(move || open_client(&n, GENERIC_READ | GENERIC_WRITE))
-        .await
-        .expect("no panic")
-        .expect_err("GENERIC_WRITE refused");
-    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
-
     // What the app asks for works, and the owner is one the app trusts.
-    let client = tokio::task::spawn_blocking(move || open_client(&name, CLIENT_ACCESS))
+    let n = name.clone();
+    let client = tokio::task::spawn_blocking(move || open_client(&n, CLIENT_ACCESS))
         .await
         .expect("no panic")
         .expect("open as the app does");
@@ -236,6 +229,34 @@ async fn allowed_user_may_talk_but_never_serve() {
         access::is_privileged_owner(&owner) || owner == me.as_str(),
         "owner {owner}"
     );
+    let err = ServerOptions::new()
+        .create(&name)
+        .expect_err("a connected user must not serve the pipe either");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+}
+
+#[tokio::test]
+async fn generic_write_client_gets_in_but_cannot_serve() {
+    let me = me();
+    let sddl = format!("D:P(A;;GA;;;SY)(A;;0x{:x};;;{me})", access::CLIENT_RIGHTS);
+    let name = pipe_name();
+    let (_listener, _server) = PipeListener::with_sddl(&name, sddl).expect("bind");
+
+    // GENERIC_WRITE includes FILE_APPEND_DATA, the bit that is
+    // FILE_CREATE_PIPE_INSTANCE on a pipe and that the user lacks. Windows
+    // drops it from a client's open and checks it only when a server
+    // instance is created, so this client gets in (as `RandomAccessFile`
+    // would) and the user still cannot serve the pipe.
+    let n = name.clone();
+    let _client =
+        tokio::task::spawn_blocking(move || open_client(&n, GENERIC_READ | GENERIC_WRITE))
+            .await
+            .expect("no panic")
+            .expect("a client open never needs FILE_CREATE_PIPE_INSTANCE");
+    let err = ServerOptions::new()
+        .create(&name)
+        .expect_err("a user must not serve the pipe");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
 }
 
 #[tokio::test]
