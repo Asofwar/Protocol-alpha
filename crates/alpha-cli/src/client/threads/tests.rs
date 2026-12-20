@@ -390,6 +390,69 @@ async fn an_idle_tunnel_stops_promptly() {
     );
 }
 
+/// A device whose `recv` ignores `close`: it returns only when the test
+/// drops `release`.
+struct DeafTun {
+    release: Mutex<std_mpsc::Receiver<()>>,
+}
+
+impl BlockingTun for DeafTun {
+    fn recv(&self, _buf: &mut [u8]) -> io::Result<usize> {
+        let _ = self.release.lock().unwrap().recv();
+        Err(ErrorKind::BrokenPipe.into())
+    }
+
+    fn send(&self, packet: &[u8]) -> io::Result<usize> {
+        Ok(packet.len())
+    }
+
+    fn close(&self) {}
+}
+
+#[test]
+fn negative_a_tun_read_that_stop_does_not_wake_keeps_no_one_waiting() {
+    let (release, released) = std_mpsc::channel::<()>();
+    let tun = Arc::new(DeafTun {
+        release: Mutex::new(released),
+    });
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let control = Control::new();
+    let started = std::time::Instant::now();
+    let result = runtime.block_on(async {
+        let stopper = Arc::clone(&control);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stopper.stop();
+        });
+        run_threaded(server_setup(free_udp_port(), false), tun, &control).await
+    });
+    assert!(result.is_ok(), "{:?}", result.err().map(|e| e.to_string()));
+    assert!(
+        started.elapsed() < WAIT,
+        "stop took {:?}",
+        started.elapsed()
+    );
+
+    // Dropping the runtime must not wait for the stuck TUN reader, or a
+    // client whose device ignores the stop would never exit.
+    let (dropped, dropped_rx) = std_mpsc::channel();
+    let dropper = thread::spawn(move || {
+        drop(runtime);
+        let _ = dropped.send(());
+    });
+    let in_time = dropped_rx.recv_timeout(Duration::from_secs(5));
+    drop(release);
+    dropper.join().unwrap();
+    assert!(
+        in_time.is_ok(),
+        "the runtime waited for the stuck TUN reader"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn client_runs_over_the_https_transport_on_threads() {
     let mut server = start_https_server().await;
