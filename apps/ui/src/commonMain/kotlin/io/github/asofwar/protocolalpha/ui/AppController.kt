@@ -432,10 +432,10 @@ class AppController(
         scope.launch {
             val profile = runOrSay { store.load(id) } ?: return@launch
             val text = try {
-                codec.toToml(profile)
+                runOrSay { codec.toToml(profile) }
             } finally {
                 profile.wipe()
-            }
+            } ?: return@launch
             if (!platform.showQrCode(profile.name, text)) say(Strings.MSG_QR_TOO_LARGE)
         }
     }

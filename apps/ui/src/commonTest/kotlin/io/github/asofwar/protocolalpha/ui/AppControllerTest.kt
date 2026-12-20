@@ -260,6 +260,17 @@ class AppControllerTest {
     }
 
     @Test
+    fun qrCodeWithoutTheCodecSaysFailed() = runTest {
+        val rig = Rig(this)
+        val entry = assertNotNull(rig.controller.importProfile(rig.codec.sampleText(), "Дом"))
+        rig.codec.gone = true
+        rig.controller.showTunnelQr(entry.id)
+        advanceUntilIdle()
+        assertNull(rig.platform.shownQr)
+        assertEquals(listOf(Strings.MSG_IMPORTED, Strings.MSG_FAILED), rig.messages)
+    }
+
+    @Test
     fun qrCodeOfAMissingTunnelShowsNothing() = runTest {
         val rig = Rig(this)
         rig.controller.showTunnelQr("missing")
