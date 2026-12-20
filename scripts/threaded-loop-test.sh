@@ -8,8 +8,9 @@
 # Checks: ping, 16 MiB of random data each way arrive unchanged (SHA-256),
 # and SIGTERM ends the client within STOP_LIMIT_MS with its interface
 # removed. The limit is below the loop's 2 s wait for its threads, so a
-# TUN read that the stop does not wake fails the test. Requires root, iproute2, ping and python3. Not part of
-# `cargo test`.
+# TUN read that the stop does not wake fails the test. Requires root,
+# iproute2, ping and python3. Not part of `cargo test`; CI runs it in
+# `.github/workflows/e2e.yml`.
 #
 #   cargo build --bin alpha --example portable_loop
 #   sudo scripts/threaded-loop-test.sh
