@@ -19,6 +19,7 @@ import android.provider.Settings
 import android.widget.Toast
 import io.github.asofwar.protocolalpha.BuildConfig
 import io.github.asofwar.protocolalpha.R
+import io.github.asofwar.protocolalpha.autotunnel.Network
 import io.github.asofwar.protocolalpha.tunnel.AndroidTunnelBackend
 import io.github.asofwar.protocolalpha.ui.AppInfo
 import io.github.asofwar.protocolalpha.ui.AppSettings
@@ -29,10 +30,15 @@ import io.github.asofwar.protocolalpha.ui.WifiAccess
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
@@ -57,8 +63,11 @@ interface ActivityHost {
     /** Asks for precise and approximate location, for Wi-Fi names. */
     fun launchLocationPermission(): Boolean
 
-    /** Whether Android wants a rationale before asking for location again. */
-    fun shouldShowLocationRationale(): Boolean
+    /** Asks for location in the background (Android 10+), for Wi-Fi names in auto-tunneling. */
+    fun launchBackgroundLocationPermission(): Boolean
+
+    /** Whether Android wants a rationale before asking for location ([background] or precise) again. */
+    fun shouldShowLocationRationale(background: Boolean): Boolean
 
     /** Starts [intent] from the activity. */
     fun startActivitySafely(intent: Intent): Boolean
@@ -77,6 +86,8 @@ interface ActivityHost {
 internal class AndroidPlatformServices(
     context: Context,
     private val backend: AndroidTunnelBackend,
+    // The app's main-thread scope, for work that outlives a call (asking for the VPN consent).
+    private val scope: CoroutineScope,
 ) : PlatformServices {
     private val context: Context = context.applicationContext
 
@@ -88,13 +99,18 @@ internal class AndroidPlatformServices(
     private val openedDocument = ResultRelay<Uri?>(null)
     private val createdDocument = ResultRelay<Uri?>(null)
 
-    // shouldShowRequestPermissionRationale just before the last location request.
+    // shouldShowRequestPermissionRationale just before the last location
+    // request, and whether that request was for background location.
     @Volatile
     private var locationRationaleBefore = false
 
+    @Volatile
+    private var backgroundRequested = false
+
     private val hasWifi = this.context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI)
-    private val wifi = WifiMonitor(this.context)
+    private val monitor = NetworkMonitor(this.context)
     private val access = MutableStateFlow(currentWifiAccess())
+    private val toggles = MutableSharedFlow<String?>(extraBufferCapacity = TOGGLE_BUFFER)
 
     override val traits: PlatformTraits = PlatformTraits(
         isAndroid = true,
@@ -104,8 +120,8 @@ internal class AndroidPlatformServices(
         supportsSplitTunneling = true,
         // NET_CAPABILITY_CAPTIVE_PORTAL and NET_CAPABILITY_VALIDATED.
         reportsCaptivePortal = true,
-        // The boot receiver comes in a later PR; always-on VPN covers boots meanwhile.
-        supportsStartOnBoot = false,
+        // BootReceiver.
+        supportsStartOnBoot = true,
         hasSystemVpnSettings = true,
     )
 
@@ -113,10 +129,19 @@ internal class AndroidPlatformServices(
 
     override val wifiAccess: StateFlow<WifiAccess> = access.asStateFlow()
 
-    override val currentWifiName: StateFlow<String?> = wifi.name
+    override val currentWifiName: StateFlow<String?> = monitor.wifiName
+
+    /** Connected networks, for auto-tunneling. */
+    val networks: StateFlow<List<Network>> = monitor.networks
+
+    /**
+     * Manual toggles ([onManualToggle]) for the auto-tunnel service while it
+     * runs: the id of the tunnel started by hand, or null after a stop.
+     */
+    val manualToggles: SharedFlow<String?> = toggles.asSharedFlow()
 
     init {
-        wifi.start()
+        monitor.start()
     }
 
     // Activity
@@ -162,12 +187,17 @@ internal class AndroidPlatformServices(
         notificationPermission.deliver(granted)
     }
 
-    /** Result of [ActivityHost.launchLocationPermission]. */
+    /**
+     * Result of [ActivityHost.launchLocationPermission] and
+     * [ActivityHost.launchBackgroundLocationPermission].
+     */
     fun onLocationPermissionResult() {
         refreshAccess()
         val current = host ?: return
-        if (!preciseLocation() &&
-            WifiAccessPolicy.openAppSettingsAfterRefusal(locationRationaleBefore, current.shouldShowLocationRationale())
+        val background = backgroundRequested
+        val granted = if (background) backgroundLocation() else preciseLocation()
+        if (!granted &&
+            WifiAccessPolicy.openAppSettingsAfterRefusal(locationRationaleBefore, current.shouldShowLocationRationale(background))
         ) {
             current.startActivitySafely(appDetailsIntent())
         }
@@ -182,7 +212,7 @@ internal class AndroidPlatformServices(
         if (access.value == next) return
         access.value = next
         // Android reports names it hid before only to a new registration.
-        wifi.restart()
+        monitor.restart()
     }
 
     // PlatformServices
@@ -323,11 +353,18 @@ internal class AndroidPlatformServices(
     }
 
     override fun requestWifiAccess() {
-        when (WifiAccessPolicy.step(hasWifi, preciseLocation(), locationOn())) {
+        when (WifiAccessPolicy.step(hasWifi, preciseLocation(), backgroundLocation(), locationOn())) {
             WifiAccessPolicy.Step.REQUEST_PERMISSION -> {
                 val current = host ?: return
-                locationRationaleBefore = current.shouldShowLocationRationale()
+                backgroundRequested = false
+                locationRationaleBefore = current.shouldShowLocationRationale(background = false)
                 if (!current.launchLocationPermission()) current.startActivitySafely(appDetailsIntent())
+            }
+            WifiAccessPolicy.Step.REQUEST_BACKGROUND_PERMISSION -> {
+                val current = host ?: return
+                backgroundRequested = true
+                locationRationaleBefore = current.shouldShowLocationRationale(background = true)
+                if (!current.launchBackgroundLocationPermission()) current.startActivitySafely(appDetailsIntent())
             }
             WifiAccessPolicy.Step.OPEN_LOCATION_SETTINGS -> {
                 openActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
@@ -337,19 +374,38 @@ internal class AndroidPlatformServices(
     }
 
     override fun onManualToggle(tunnelId: String?) {
-        // Read by the auto-tunnel service, which comes in a later PR.
+        // Without a running auto-tunnel service nobody listens, and the toggle
+        // has nothing to hold off.
+        toggles.tryEmit(tunnelId)
     }
 
+    /**
+     * Starts or stops the auto-tunnel service. It reads the rules itself;
+     * start on boot needs nothing here ([BootReceiver] reads the setting).
+     * When auto-tunneling is on but the VPN is not allowed yet, asks for it
+     * as a manual start does: the service can start no tunnel without it.
+     */
     override fun onSettingsChanged(settings: AppSettings) {
-        // Read by the auto-tunnel service, which comes in a later PR.
+        val enabled = settings.autoTunnel.enabled
+        if (AutoTunnelService.sync(context, enabled)) return
+        scope.launch {
+            if (prepareVpn() && AutoTunnelService.sync(context, enabled)) return@launch
+            showToast(R.string.auto_tunnel_needs_vpn)
+        }
     }
 
     // Helpers
 
-    private fun currentWifiAccess(): WifiAccess = WifiAccessPolicy.state(hasWifi, preciseLocation(), locationOn())
+    private fun currentWifiAccess(): WifiAccess =
+        WifiAccessPolicy.state(hasWifi, preciseLocation(), backgroundLocation(), locationOn())
 
     private fun preciseLocation(): Boolean =
         context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    // Before Android 10 the foreground permission covers the background as well.
+    private fun backgroundLocation(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+            context.checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED
 
     private fun locationOn(): Boolean {
         val manager: LocationManager? = context.getSystemService(LocationManager::class.java)
@@ -391,5 +447,8 @@ internal class AndroidPlatformServices(
     private companion object {
         // ClipDescription.EXTRA_IS_SENSITIVE before Android 13, which some keyboards read.
         const val LEGACY_EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
+
+        // Toggles come from taps; more than a few between two engine steps is impossible.
+        const val TOGGLE_BUFFER = 16
     }
 }

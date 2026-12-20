@@ -60,6 +60,11 @@ class MainActivity : ComponentActivity(), ActivityHost {
             app.platform.onLocationPermissionResult()
         }
 
+    private val backgroundLocationPermission: ActivityResultLauncher<String> =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+            app.platform.onLocationPermissionResult()
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         val controller = app.controller
         applySystemBars(controller.settings.value.theme)
@@ -128,8 +133,18 @@ class MainActivity : ComponentActivity(), ActivityHost {
         )
     }
 
-    override fun shouldShowLocationRationale(): Boolean =
-        shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION)
+    override fun launchBackgroundLocationPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        // Android 11+ shows its settings page with "Allow all the time" instead of a dialog.
+        return launch { backgroundLocationPermission.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION) }
+    }
+
+    override fun shouldShowLocationRationale(background: Boolean): Boolean = when {
+        !background -> shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION)
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+            shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+        else -> false
+    }
 
     override fun startActivitySafely(intent: Intent): Boolean = launch { startActivity(intent) }
 

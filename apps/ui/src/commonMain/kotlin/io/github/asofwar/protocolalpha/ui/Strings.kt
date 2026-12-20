@@ -112,7 +112,7 @@ object Strings {
     const val AUTO_STOP_PORTAL = "Выключать на Wi-Fi со страницей входа"
     const val AUTO_UNUSABLE_WIFI = "Плохой Wi-Fi считать мобильной сетью"
     const val AUTO_STOP_DELAY = "Задержка выключения на доверенной Wi-Fi"
-    const val AUTO_WIFI_PERMISSION = "Чтобы видеть имя Wi-Fi, Android требует доступ к местоположению. Без него все Wi-Fi считаются чужими."
+    const val AUTO_WIFI_PERMISSION = "Чтобы видеть имя Wi-Fi, в том числе когда приложение закрыто, Android требует доступ к местоположению «Разрешить всегда». Приложение не определяет и не хранит, где вы находитесь: оно читает только имя сети. Без доступа все Wi-Fi считаются чужими."
     const val AUTO_GRANT = "Разрешить"
     const val SECONDS = "с"
 
