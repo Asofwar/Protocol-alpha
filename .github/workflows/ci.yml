@@ -29,6 +29,16 @@ jobs:
       - name: Test
         if: steps.cargo.outputs.present == 'true'
         run: cargo test --workspace
+      - name: Check OpenWrt and LuCI integration
+        if: steps.cargo.outputs.present == 'true'
+        run: |
+          cargo clippy --locked -p alpha-cli --all-targets --features openwrt -- -D warnings
+          cargo test --locked -p alpha-cli --features openwrt --bin alpha openwrt
+          cargo test --locked -p alpha-cli --features openwrt --test openwrt
+          node --test openwrt/tests/luci.test.mjs
+          pwsh -NoProfile -File openwrt/tests/install.ps1
+          sh openwrt/tests/install.sh
+          shellcheck openwrt/*.sh openwrt/tests/*.sh openwrt/files/lib/netifd/proto/alpha.sh openwrt/files/usr/libexec/rpcd/luci.alpha
 
   windows:
     runs-on: windows-latest

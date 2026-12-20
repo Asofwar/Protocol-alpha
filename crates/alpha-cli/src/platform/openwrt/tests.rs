@@ -1,0 +1,213 @@
+use super::*;
+use crate::keys::{derive_public_key_b64, generate_private_key_b64, generate_psk_b64};
+use serde_json::json;
+use std::os::unix::fs::PermissionsExt;
+
+struct Lab(PathBuf);
+
+impl Lab {
+    fn new() -> Self {
+        use rand_core::{OsRng, RngCore};
+        Self(std::env::temp_dir().join(format!("alpha-openwrt-{:016x}", OsRng.next_u64())))
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn keys_stay_out_of_uci_and_the_rpc_reply() {
+    let lab = Lab::new();
+    let vault = Vault(&lab.0);
+    for kind in ["x25519", "pq", "psk", "path"] {
+        let id = vault
+            .store(kind, if kind == "path" { "/secret" } else { "" })
+            .unwrap();
+        let file = vault.file(kind, &id).unwrap();
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let secret = std::fs::read_to_string(&file).unwrap();
+        if matches!(kind, "x25519" | "pq") {
+            let public = vault.public(&id).unwrap();
+            assert!(!public.contains(secret.trim()));
+            assert_eq!(public.len(), if kind == "pq" { 1580 } else { 44 });
+        } else {
+            assert!(vault.public(&id).is_err());
+        }
+        assert!(vault.file("other", &id).is_err());
+    }
+    assert_eq!(
+        std::fs::metadata(&lab.0).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert!(vault.store("path", "/oops\n[interface]").is_err());
+    assert!(vault.store("psk", "bad").is_err());
+    assert!(vault.file("x25519", "x25519-../../etc/shadow").is_err());
+}
+
+#[test]
+fn select_only_routable_https_answers_before_adding_dependencies() {
+    let v4 = "192.0.2.9:443".parse().unwrap();
+    let v6 = "[2001:db8::9]:443".parse().unwrap();
+    let answers = vec![v4, v6];
+    assert_eq!(select_addresses(answers.clone(), |ip| ip.is_ipv4()), [v4]);
+    assert_eq!(select_addresses(answers.clone(), |ip| ip.is_ipv6()), [v6]);
+    // With the uplink still down, netifd must get a real dependency to wait for.
+    assert_eq!(select_addresses(answers.clone(), |_| false), answers);
+    assert_eq!(select_addresses(answers.clone(), |_| true), answers);
+}
+
+#[test]
+fn private_keys_require_regular_private_files() {
+    use std::os::unix::fs::symlink;
+    let lab = Lab::new();
+    let vault = Vault(&lab.0);
+    let id = vault.store("x25519", "").unwrap();
+    let file = vault.file("x25519", &id).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(vault.public(&id).is_err());
+    let target = lab.0.join("original");
+    std::fs::rename(&file, &target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    symlink(target, &file).unwrap();
+    assert!(vault.public(&id).is_err());
+    assert!(vault.file("x25519", &id).is_err());
+}
+
+#[test]
+fn import_round_trips_without_returning_inline_secrets() {
+    let lab = Lab::new();
+    let vault = Vault(&lab.0);
+    let private = generate_private_key_b64();
+    let server = derive_public_key_b64(&generate_private_key_b64()).unwrap();
+    let psk = generate_psk_b64();
+    let text = format!(
+        r#"[interface]
+private_key = "{}"
+address = ["10.7.0.2/32", "fd77::2/128"]
+dns = ["10.7.0.1"]
+padding = "random"
+[[peer]]
+public_key = "{server}"
+psk = "{}"
+allowed_ips = ["0.0.0.0/0", "::/0", "10.7.0.0/24"]
+https_endpoint = "vpn.example.org"
+https_path = "/example-hidden"
+endpoint = "192.0.2.9:51820"
+"#,
+        private.as_str(),
+        psk.as_str()
+    );
+    let mut data = vault.import(&text).unwrap();
+    assert_eq!(data["transport"], "auto");
+    assert!(vault
+        .import(&text.replace(
+            "[interface]",
+            "[interface]\nincluded_apps = [\"example.app\"]"
+        ))
+        .is_err());
+    for secret in [private.as_str(), psk.as_str(), "/example-hidden"] {
+        assert!(!data.to_string().contains(secret));
+    }
+    assert_eq!(data["dns"], json!(["10.7.0.1"]));
+    let (cfg, link) = settings::from_uci(&vault, &data, &[]).unwrap();
+    assert_eq!(cfg.peers[0].https_path.as_deref(), Some("/example-hidden"));
+    assert_eq!(cfg.peers[0].endpoint.unwrap().port(), 51820);
+    let update = link.update("test0", &cfg);
+    assert_eq!(update["ipaddr"][0]["ipaddr"], "10.7.0.2");
+    assert_eq!(update["ip6addr"][0]["mask"], "128");
+    assert_eq!(
+        update["routes"],
+        json!([
+            {"target":"0.0.0.0","netmask":"1"}, {"target":"128.0.0.0","netmask":"1"},
+            {"target":"10.7.0.0","netmask":"24"}
+        ])
+    );
+    assert_eq!(update["routes6"].as_array().unwrap().len(), 2);
+    data["defaultroute"] = json!("0");
+    let (cfg, link) = settings::from_uci(&vault, &data, &[]).unwrap();
+    assert_eq!(
+        link.update("test0", &cfg)["routes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    data["route_allowed_ips"] = json!("0");
+    let (cfg, link) = settings::from_uci(&vault, &data, &[]).unwrap();
+    assert_eq!(link.update("test0", &cfg)["routes"], json!([]));
+}
+
+#[test]
+fn server_uses_enabled_peers_and_rejects_unsafe_files() {
+    let lab = Lab::new();
+    let vault = Vault(&lab.0);
+    let mut iface = json!({"proto":"alpha","role":"server","addresses":["10.7.0.1/24"],
+        "key_id":vault.store("x25519", "").unwrap(), "listen_port":"51821"});
+    let peer = |prefix: &str| {
+        json!({
+            "public_key": derive_public_key_b64(&generate_private_key_b64()).unwrap(),
+            "allowed_ips":[prefix]
+        })
+    };
+    let peers = [
+        peer("10.7.0.2/32"),
+        json!({"disabled":"1"}),
+        peer("10.7.0.3/32"),
+    ];
+    let (cfg, link) = settings::from_uci(&vault, &iface, &peers).unwrap();
+    assert!(
+        settings::from_uci(&vault, &iface, &[peer("10.7.0.1/24"), peer("10.7.0.2/24")]).is_err()
+    );
+    assert_eq!(cfg.interface.listen_port, Some(51821));
+    assert_eq!(cfg.peers.len(), 2);
+    assert_eq!(
+        link.update("alpha0", &cfg)["routes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    iface["tls"] = json!("1");
+    iface["cert_file"] = json!("../escape");
+    iface["key_file"] = json!("server.key");
+    assert!(settings::from_uci(&vault, &iface, &peers).is_err());
+    iface["cert_file"] = json!("server.crt");
+    assert!(settings::from_uci(&vault, &iface, &peers).is_ok());
+    iface["key_id"] = json!("../../other");
+    assert!(settings::from_uci(&vault, &iface, &peers).is_err());
+}
+
+#[test]
+fn invalid_modes_and_incomplete_peers_fail_closed() {
+    let lab = Lab::new();
+    let vault = Vault(&lab.0);
+    let valid = json!({"proto":"alpha","role":"client","addresses":["10.7.0.2/32"],
+        "key_id":vault.store("x25519","").unwrap(), "endpoint":"[2001:db8::1]:1234",
+        "public_key":derive_public_key_b64(&generate_private_key_b64()).unwrap(),
+        "allowed_ips":["10.7.0.0/24"]});
+    assert!(settings::from_uci(&vault, &valid, &[]).is_ok());
+    for (field, value) in [
+        ("role", "unknown"),
+        ("endpoint", ""),
+        ("transport", "https"),
+        ("transport", "auto"),
+        ("mtu", "1"),
+        ("mtu", "abc"),
+        ("public_key", "bad"),
+        ("pq_public_key", "bad"),
+        ("psk_id", "../key"),
+        ("allowed_ips", "10.0.0.1;foo"),
+        ("tunlink", "../bad"),
+        ("tunlink", "not a network"),
+    ] {
+        let mut data = valid.clone();
+        data[field] = json!(value);
+        assert!(settings::from_uci(&vault, &data, &[]).is_err(), "{field}");
+    }
+}

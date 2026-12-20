@@ -10,6 +10,10 @@ description = "CLI, key management, and configuration for Protocol Alpha"
 name = "alpha"
 path = "src/main.rs"
 
+[features]
+# The OpenWrt package runs alpha under netifd and exposes a restricted rpcd API.
+openwrt = []
+
 [dependencies]
 alpha-core = { path = "../alpha-core" }
 base64 = "0.22"
@@ -40,6 +44,10 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["e
 webpki-roots = "1"
 # `serde`: app profiles (`profile`) decode keys straight into zeroizing buffers.
 zeroize = { version = "1.8", features = ["serde"] }
+
+# Mirror alpha-core on targets such as MIPS32 and ARMv5.
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+portable-atomic = "1.14"
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }

@@ -1,0 +1,263 @@
+msgid ""
+msgstr "Content-Type: text/plain; charset=UTF-8\n"
+
+msgid "A device with this name already exists. Choose another interface name."
+msgstr "Устройство с таким именем уже есть. Выберите другое имя интерфейса."
+
+msgid "Accept HTTPS connections"
+msgstr "Принимать подключения по HTTPS"
+
+msgid "Add client"
+msgstr "Добавить клиента"
+
+msgid "Additional trusted CA"
+msgstr "Дополнительный доверенный центр сертификации"
+
+msgid "Allow HTTP/2"
+msgstr "Разрешить HTTP/2"
+
+msgid "Allowed IPs"
+msgstr "Разрешённые IP-адреса"
+
+msgid "Application profile"
+msgstr "Профиль приложения"
+
+msgid "Automatic"
+msgstr "Автоматически"
+
+msgid "Cancel"
+msgstr "Отмена"
+
+msgid "Cannot import. Use a client app profile with inline keys and no app filters."
+msgstr "Не удалось импортировать профиль. Используйте клиентский профиль с ключами внутри и без фильтров приложений."
+
+msgid "Check the Protocol Alpha keys, addresses and peers."
+msgstr "Проверьте ключи, адреса и список узлов Protocol Alpha."
+
+msgid "Check the uplink, server address, port and TUN module."
+msgstr "Проверьте подключение к сети, адрес сервера, порт и модуль TUN."
+
+msgid "Choose a TOML file or paste the profile. This replaces the client fields in this form."
+msgstr "Выберите файл TOML или вставьте профиль. Его параметры заменят настройки клиента в этой форме."
+
+msgid "Choose a free TCP port. LuCI may already use port 443."
+msgstr "Выберите свободный TCP-порт. Порт 443 может быть занят LuCI."
+
+msgid "Client"
+msgstr "Клиент"
+
+msgid "Clients"
+msgstr "Клиенты"
+
+msgid "Configure interfaces"
+msgstr "Настроить интерфейсы"
+
+msgid "Connected"
+msgstr "Подключён"
+
+msgid "Copy the new PSK to the other device before storing it."
+msgstr "Перед сохранением скопируйте новый PSK на второе устройство."
+
+msgid "Could not generate a PSK."
+msgstr "Не удалось создать PSK."
+
+msgid "Could not save. Check the value and free space on the router."
+msgstr "Не удалось сохранить. Проверьте значение и свободное место на роутере."
+
+msgid "Custom HTTPS path"
+msgstr "Свой путь HTTPS"
+
+msgid "Detach"
+msgstr "Отвязать"
+
+msgid "Disable to manage routes separately, for example with policy-based routing."
+msgstr "Отключите для самостоятельной настройки маршрутов, например по правилам PBR."
+
+msgid "Disabled"
+msgstr "Отключён"
+
+msgid "Enter a filename from /etc/alpha/tls without a directory."
+msgstr "Введите имя файла из /etc/alpha/tls без пути."
+
+msgid "Enter manually"
+msgstr "Ввести вручную"
+
+msgid "Expected a base64 ML-KEM-768 public key."
+msgstr "Нужен открытый ключ ML-KEM-768 в формате base64."
+
+msgid "Expected a base64 X25519 public key."
+msgstr "Нужен открытый ключ X25519 в формате base64."
+
+msgid "Generate"
+msgstr "Создать"
+
+msgid "HTTPS endpoint"
+msgstr "Адрес сервера HTTPS"
+
+msgid "HTTPS framing"
+msgstr "Формат передачи по HTTPS"
+
+msgid "HTTPS listen address"
+msgstr "Адрес прослушивания HTTPS"
+
+msgid "HTTPS requires an MTU of 2018 or less."
+msgstr "Для HTTPS укажите MTU не больше 2018."
+
+msgid "Handshake"
+msgstr "Рукопожатие"
+
+msgid "Import a client profile"
+msgstr "Импортировать профиль клиента"
+
+msgid "Interface action failed. Check the system log."
+msgstr "Не удалось изменить состояние интерфейса. Проверьте системный журнал."
+
+msgid "Keepalive interval (seconds)"
+msgstr "Интервал keepalive, с"
+
+msgid "Key unavailable. Check the key file and access rights."
+msgstr "Ключ недоступен. Проверьте файл ключа и права доступа."
+
+msgid "Keys"
+msgstr "Ключи"
+
+msgid "Leave empty to derive the default path from the server key."
+msgstr "Оставьте пустым, чтобы вычислить путь по ключу сервера."
+
+msgid "Load into form"
+msgstr "Заполнить форму"
+
+msgid "Local ML-KEM key"
+msgstr "Ключ ML-KEM роутера"
+
+msgid "Local X25519 key"
+msgstr "Ключ X25519 роутера"
+
+msgid "MTU"
+msgstr "MTU"
+
+msgid "Name"
+msgstr "Имя"
+
+msgid "Negotiating"
+msgstr "Идёт рукопожатие"
+
+msgid "No Protocol Alpha interfaces. Add one under Network → Interfaces."
+msgstr "Интерфейсов Protocol Alpha пока нет. Добавьте интерфейс в разделе «Сеть → Интерфейсы»."
+
+msgid "None"
+msgstr "Нет"
+
+msgid "Not set"
+msgstr "Не задан"
+
+msgid "PEM filename in /etc/alpha/tls."
+msgstr "Имя файла PEM в каталоге /etc/alpha/tls."
+
+msgid "Packet padding"
+msgstr "Дополнение пакетов"
+
+msgid "Paste a base64 key"
+msgstr "Вставьте ключ в формате base64"
+
+msgid "Peer ML-KEM public key"
+msgstr "Открытый ключ ML-KEM узла"
+
+msgid "Peer public key"
+msgstr "Открытый ключ узла"
+
+msgid "Peer"
+msgstr "Узел"
+
+msgid "Preshared key (PSK)"
+msgstr "Общий секрет (PSK)"
+
+msgid "Private keys stay on the router. Share only public keys."
+msgstr "Закрытые ключи остаются на роутере. Передавайте другим участникам только открытые ключи."
+
+msgid "Profile loaded. Review routes and DNS before applying."
+msgstr "Профиль загружен. Перед применением проверьте маршруты и DNS."
+
+msgid "Protocol Alpha client"
+msgstr "Клиент Protocol Alpha"
+
+msgid "Public key"
+msgstr "Открытый ключ"
+
+msgid "Random"
+msgstr "Случайное"
+
+msgid "Role"
+msgstr "Роль"
+
+msgid "Round up to 128 bytes"
+msgstr "До кратного 128 байтам"
+
+msgid "Route allowed IPs"
+msgstr "Добавлять маршруты для разрешённых адресов"
+
+msgid "Server"
+msgstr "Сервер"
+
+msgid "Session data unavailable"
+msgstr "Данные о сеансе недоступны"
+
+msgid "Session"
+msgstr "Сеанс"
+
+msgid "Set the local ML-KEM key first."
+msgstr "Сначала задайте ключ ML-KEM роутера."
+
+msgid "Start"
+msgstr "Запустить"
+
+msgid "Starting…"
+msgstr "Запуск…"
+
+msgid "Stop"
+msgstr "Остановить"
+
+msgid "Stopped"
+msgstr "Остановлен"
+
+msgid "Store"
+msgstr "Сохранить"
+
+msgid "TLS certificate chain"
+msgstr "Цепочка сертификатов TLS"
+
+msgid "TLS private key file"
+msgstr "Файл закрытого ключа TLS"
+
+msgid "The profile exceeds 64 KiB."
+msgstr "Размер профиля превышает 64 КиБ."
+
+msgid "Transport"
+msgstr "Транспорт"
+
+msgid "Tunnel addresses"
+msgstr "Адреса туннеля"
+
+msgid "UDP endpoint"
+msgstr "Адрес сервера UDP"
+
+msgid "UDP listen port"
+msgstr "Порт прослушивания UDP"
+
+msgid "UDP with HTTPS fallback"
+msgstr "UDP с переходом на HTTPS"
+
+msgid "Uplink interface"
+msgstr "Внешний интерфейс"
+
+msgid "Uptime"
+msgstr "Время работы"
+
+msgid "Use 0.0.0.0/0 for all IPv4 traffic and ::/0 for all IPv6 traffic."
+msgstr "Для всего трафика IPv4 укажите 0.0.0.0/0, для IPv6 добавьте ::/0."
+
+msgid "Use both ML-KEM keys to enable handshake v0.2."
+msgstr "Для рукопожатия v0.2 задайте оба ключа ML-KEM."
+
+msgid "Waiting for traffic"
+msgstr "Ожидание трафика"

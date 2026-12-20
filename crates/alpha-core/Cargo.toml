@@ -19,6 +19,10 @@ subtle = "2.6"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = { version = "1.8", features = ["derive"] }
 
+# The session ID counter also runs on 32-bit CPUs without native 64-bit atomics.
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+portable-atomic = "1.14"
+
 [lints]
 workspace = true
 

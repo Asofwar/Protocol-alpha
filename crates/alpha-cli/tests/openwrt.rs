@@ -1,0 +1,64 @@
+//! The rpcd executable contract and the CLI boundary of the OpenWrt package.
+#![cfg(all(target_os = "linux", feature = "openwrt"))]
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+fn alpha(args: &[&str], input: &str) -> std::process::Output {
+    let mut process = Command::new(env!("CARGO_BIN_EXE_alpha"))
+        .arg("openwrt")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    process
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    process.wait_with_output().unwrap()
+}
+
+#[test]
+fn rpcd_can_discover_the_methods_and_parameter_types() {
+    let out = alpha(&["rpc", "list"], "");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let methods: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(methods["store"]["kind"].is_string());
+    assert!(methods["import"]["profile"].is_string());
+    assert!(methods["status"].is_object());
+    assert!(methods["public"]["id"].is_string());
+}
+
+#[test]
+fn rpc_errors_never_echo_a_profile_or_a_secret() {
+    for (method, input) in [
+        ("store", r#"{"kind":"x25519","value":"DO_NOT_PRINT"}"#),
+        ("import", r#"{"profile":"private_key = 'DO_NOT_PRINT'"}"#),
+        ("public", r#"{"id":"../DO_NOT_PRINT"}"#),
+        ("store", r#"{"kind":"../../DO_NOT_PRINT","value":"test"}"#),
+    ] {
+        let out = alpha(&["rpc", "call", method], input);
+        assert!(out.status.success());
+        let reply: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(reply["error"].is_string());
+        assert!(!reply.to_string().contains("DO_NOT_PRINT"));
+        assert!(out.stderr.is_empty());
+    }
+}
+
+#[test]
+fn rejects_bad_names_before_calling_ubus() {
+    for name in ["../lan", "alpha;true", "0123456789abcdef", ""] {
+        let out = alpha(&["run", name], "");
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("invalid interface name"));
+    }
+}

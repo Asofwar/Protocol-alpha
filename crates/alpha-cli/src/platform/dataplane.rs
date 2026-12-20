@@ -337,6 +337,19 @@ impl Shared {
         self.start.elapsed()
     }
 
+    /// Copy a small snapshot for LuCI. No I/O while holding the packet lock.
+    #[cfg(feature = "openwrt")]
+    pub(super) fn sessions(
+        &self,
+    ) -> Vec<(alpha_core::endpoint::HandshakeStatus, Option<PeerAddr>)> {
+        let ep = self.endpoint();
+        let now = self.now();
+        (0..ep.peer_count())
+            .map(PeerId)
+            .filter_map(|id| Some((ep.handshake_status(now, id)?, ep.peer_addr(id))))
+            .collect()
+    }
+
     /// Executes endpoint actions that do not belong to a data batch
     /// (handshakes, keepalives, queued packets) and arms the timer.
     ///

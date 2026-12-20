@@ -877,8 +877,9 @@ mod tests {
         server_tls_config, start_server_with_timeouts, ws_path, HttpsHub, HttpsServerSettings,
         Timeouts,
     };
+    use crate::AtomicU64;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{sync_channel, Receiver};
 
     /// A throwaway directory under the system temp dir, removed on drop.

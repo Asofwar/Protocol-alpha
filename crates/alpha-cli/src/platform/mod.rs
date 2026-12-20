@@ -7,6 +7,8 @@ mod dataplane;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(all(target_os = "linux", feature = "openwrt"))]
+pub(crate) mod openwrt;
 // Pure helpers of the macOS client, built everywhere so that their tests
 // run on Linux CI too.
 mod macos_net;

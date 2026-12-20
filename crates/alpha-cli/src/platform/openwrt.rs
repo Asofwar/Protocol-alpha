@@ -1,0 +1,215 @@
+//! Linux adapter for OpenWrt netifd and rpcd. The protocol itself is unchanged.
+
+mod settings;
+mod status;
+#[cfg(test)]
+mod tests;
+mod vault;
+
+use std::io::{self, Read};
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+use zeroize::Zeroizing;
+
+use super::{dataplane::Shared, linux};
+use crate::config::{check_config_files, Config};
+use vault::Vault;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Debug, clap::Subcommand)]
+pub(crate) enum Action {
+    /// Check the saved UCI settings and referenced files without opening a tunnel.
+    Check { interface: String },
+    /// Run a tunnel as the supervised netifd process.
+    Run { interface: String },
+    /// rpcd executable plug-in entry point.
+    Rpc {
+        operation: String,
+        method: Option<String>,
+    },
+}
+
+pub(super) struct Link {
+    names: Vec<String>,
+    routes: bool,
+    default_route: bool,
+    uplink: Option<String>,
+}
+
+fn ubus(object: &str, method: &str, message: &Value) -> Result<Value> {
+    let out = Command::new("/bin/ubus")
+        .args(["-S", "call", object, method, &message.to_string()])
+        .output()?;
+    if !out.status.success() {
+        return Err(format!("ubus {object} {method} failed ({})", out.status).into());
+    }
+    if out.stdout.is_empty() {
+        return Ok(Value::Null);
+    }
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+fn notify(message: &Value) -> Result<()> {
+    ubus("network.interface", "notify_proto", message).map(|_| ())
+}
+
+fn select_addresses(
+    answers: Vec<SocketAddr>,
+    reachable: impl Fn(IpAddr) -> bool,
+) -> Vec<SocketAddr> {
+    if answers.len() <= 1 {
+        return answers;
+    }
+    let usable: Vec<_> = answers
+        .iter()
+        .copied()
+        .filter(|a| reachable(a.ip()))
+        .collect();
+    // No WAN yet: leave a real host for netifd to watch and retry on link-up.
+    if usable.is_empty() {
+        answers
+    } else {
+        usable
+    }
+}
+
+impl Link {
+    /// netifd requires *all* declared dependencies. Do the same route lookup
+    /// before pinning a multi-address HTTPS host, e.g. A + AAAA on IPv4 WAN.
+    pub(super) fn https_addresses(&self, answers: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        select_addresses(answers, |ip| {
+            if ip.is_loopback() {
+                return true;
+            }
+            let mut route = json!({"target":ip,"v6":ip.is_ipv6()});
+            if let Some(uplink) = &self.uplink {
+                route["interface"] = json!(uplink);
+            }
+            ubus("network", "add_host_route", &route).is_ok()
+        })
+    }
+
+    /// Install the bypass for the exact addresses resolved by the HTTPS
+    /// client, before publishing any routes that could capture the tunnel.
+    pub(super) fn ready(
+        self,
+        name: &str,
+        cfg: &Config,
+        endpoints: &[IpAddr],
+        shared: Arc<Shared>,
+    ) -> Result<status::Socket> {
+        for host in endpoints {
+            if host.is_loopback() {
+                continue;
+            }
+            let mut dep = json!({"action":6, "interface":name, "host":host});
+            if let Some(uplink) = &self.uplink {
+                dep["ifname"] = json!(uplink);
+            }
+            notify(&dep)?;
+        }
+        let update = self.update(name, cfg);
+        let socket = status::listen(name, cfg, self.names, shared)?;
+        notify(&update)?;
+        Ok(socket)
+    }
+}
+
+pub(crate) fn run(action: Action) -> Result<()> {
+    let vault = Vault(Path::new("/etc/alpha/keys"));
+    let name = match &action {
+        Action::Check { interface } | Action::Run { interface } => interface,
+        Action::Rpc { operation, method } => return rpc(&vault, operation, method.as_deref()),
+    };
+    linux::validate_ifname(name)?;
+    let loaded = settings::load(name, &vault).and_then(|(cfg, link)| {
+        check_config_files(&cfg)?;
+        Ok((cfg, link))
+    });
+    if matches!(action, Action::Check { .. }) {
+        let (cfg, _) = loaded?;
+        println!(
+            "config OK ({} peer(s), mtu={})",
+            cfg.peers.len(),
+            cfg.interface.effective_mtu()
+        );
+        return Ok(());
+    }
+    let (cfg, link) = loaded.inspect_err(|_| {
+        let _ = notify(&json!({"action":3,"interface":name,"error":["ALPHA_CONFIG"]}));
+        let _ = notify(&json!({"action":4,"interface":name}));
+    })?;
+    if Path::new("/sys/class/net").join(name).exists() {
+        let _ = notify(&json!({"action":3,"interface":name,"error":["ALPHA_DEVICE"]}));
+        let _ = notify(&json!({"action":4,"interface":name}));
+        return Err("interface already exists".into());
+    }
+    crate::init_logging();
+    linux::run_up(cfg, name, linux::Network::Netifd(link)).inspect_err(|_| {
+        let _ = notify(&json!({"action":3,"interface":name,"error":["ALPHA_START"]}));
+    })
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Request {
+    id: String,
+    kind: String,
+    value: Zeroizing<String>,
+    profile: Zeroizing<String>,
+}
+
+fn rpc(vault: &Vault<'_>, operation: &str, method: Option<&str>) -> Result<()> {
+    if operation == "list" {
+        println!(
+            "{}",
+            json!({
+                "store":{"kind":"","value":""}, "public":{"id":""}, "import":{"profile":""},
+                "psk":{}, "status":{}
+            })
+        );
+        return Ok(());
+    }
+    if operation != "call" {
+        return Err("unknown rpcd operation".into());
+    }
+    // rpcd passes inputs on stdin. Never echo input or a parser error.
+    let mut input = Zeroizing::new(String::new());
+    const LIMIT: u64 = 128 * 1024;
+    io::stdin().take(LIMIT + 1).read_to_string(&mut input)?;
+    let req = if input.len() <= LIMIT as usize {
+        serde_json::from_str::<Request>(&input).ok()
+    } else {
+        None
+    };
+    let reply = match (method, req) {
+        (Some("store"), Some(r)) => vault
+            .store(&r.kind, r.value.trim())
+            .map(|id| json!({"id":id}))
+            .unwrap_or_else(|_| json!({"error":"INVALID_KEY"})),
+        (Some("public"), Some(r)) => vault
+            .public(&r.id)
+            .map(|key| json!({"public_key":key}))
+            .unwrap_or_else(|_| json!({"error":"MISSING_KEY"})),
+        (Some("import"), Some(r)) => vault
+            .import(&r.profile)
+            .map(|settings| json!({"settings":settings}))
+            .unwrap_or_else(|_| json!({"error":"INVALID_PROFILE"})),
+        (Some("psk"), Some(_)) => {
+            // A fresh PSK for copying once. No method reads back a saved PSK.
+            let key = crate::keys::generate_psk_b64();
+            println!("{{\"psk\":\"{}\"}}", key.as_str());
+            return Ok(());
+        }
+        (Some("status"), Some(_)) => json!({"interfaces":status::snapshots()}),
+        _ => json!({"error":"BAD_REQUEST"}),
+    };
+    println!("{reply}");
+    Ok(())
+}
