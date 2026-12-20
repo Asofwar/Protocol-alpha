@@ -291,10 +291,15 @@ async fn packets_cross_a_tunnel_to_an_ipv6_server() {
     let down = down_packet(b"pong over IPv6");
     server_ends.send.send(down.clone()).unwrap();
     assert_eq!(next_packet(&mut client_ends).await, down);
-    assert_eq!(
-        client_ctl.stats().endpoint,
-        Some(format!("udp://[::1]:{port}"))
-    );
+    // The endpoint stat is refreshed by the once-a-second tracker, so poll.
+    let want = Some(format!("udp://[::1]:{port}"));
+    timeout(WAIT, async {
+        while client_ctl.stats().endpoint != want {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the endpoint stat shows the IPv6 server");
 
     client_ctl.stop();
     server_ctl.stop();
