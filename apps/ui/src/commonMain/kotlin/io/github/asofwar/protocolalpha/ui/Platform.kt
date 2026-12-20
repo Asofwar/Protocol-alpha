@@ -18,6 +18,8 @@ data class PlatformTraits(
     val supportsStartOnBoot: Boolean,
     /** The OS has its own VPN settings (always-on VPN, block connections without VPN). */
     val hasSystemVpnSettings: Boolean,
+    /** A profile can be shown as a QR code ([PlatformServices.showQrCode]). */
+    val canShowQr: Boolean = false,
 )
 
 /** Whether Wi-Fi names can be read, which auto-tunneling needs. */
@@ -71,6 +73,14 @@ interface PlatformServices {
 
     /** Scans a QR code with the camera; null when cancelled or unsupported. */
     suspend fun scanQrCode(): String?
+
+    /**
+     * Shows [text], a profile with its private key, as a QR code titled
+     * [title], on a screen closed to screenshots, for another device to scan.
+     * False when the text does not fit in a QR code. Platforms without
+     * [PlatformTraits.canShowQr] keep this default.
+     */
+    suspend fun showQrCode(title: String, text: String): Boolean = false
 
     /** Text on the clipboard, or null. */
     fun readClipboardText(): String?

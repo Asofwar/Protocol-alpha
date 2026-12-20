@@ -76,7 +76,7 @@ fun TunnelDetailScreen(controller: AppController, id: String) {
             IconButton(onClick = { controller.open(Screen.TunnelEditor(id)) }, modifier = Modifier.testTag("edit")) {
                 Icon(Icons.Default.Edit, contentDescription = Strings.EDIT)
             }
-            IconButton(onClick = { confirmExport = true }) {
+            IconButton(onClick = { confirmExport = true }, modifier = Modifier.testTag("export")) {
                 Icon(Icons.Default.Share, contentDescription = Strings.EXPORT)
             }
             IconButton(onClick = { confirmDelete = true }, modifier = Modifier.testTag("delete")) {
@@ -114,8 +114,16 @@ fun TunnelDetailScreen(controller: AppController, id: String) {
             onDismissRequest = { confirmExport = false },
             title = { Text(Strings.EXPORT_TITLE) },
             text = { Text(Strings.EXPORT_TEXT) },
+            // Both ways out carry the private key, so both come after the warning.
             confirmButton = {
-                TextButton(onClick = { confirmExport = false; controller.exportTunnel(id) }) { Text(Strings.SAVE) }
+                if (controller.platform.traits.canShowQr) {
+                    TextButton(onClick = { confirmExport = false; controller.showTunnelQr(id) }, modifier = Modifier.testTag("export-qr")) {
+                        Text(Strings.EXPORT_QR)
+                    }
+                }
+                TextButton(onClick = { confirmExport = false; controller.exportTunnel(id) }, modifier = Modifier.testTag("export-file")) {
+                    Text(Strings.EXPORT_FILE)
+                }
             },
             dismissButton = { TextButton(onClick = { confirmExport = false }) { Text(Strings.CANCEL) } },
         )

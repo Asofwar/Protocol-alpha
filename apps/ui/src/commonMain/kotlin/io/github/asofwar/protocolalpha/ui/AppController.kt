@@ -424,6 +424,22 @@ class AppController(
         }
     }
 
+    /**
+     * Shows tunnel [id] as a QR code for another device to scan (the code holds
+     * the private key, as the exported file does).
+     */
+    fun showTunnelQr(id: String) {
+        scope.launch {
+            val profile = runOrSay { store.load(id) } ?: return@launch
+            val text = try {
+                codec.toToml(profile)
+            } finally {
+                profile.wipe()
+            }
+            if (!platform.showQrCode(profile.name, text)) say(Strings.MSG_QR_TOO_LARGE)
+        }
+    }
+
     /** Sets the Wi-Fi entries that pick tunnel [id] in auto-tunneling. */
     fun setWifiEntries(id: String, entries: List<String>) {
         scope.launch {

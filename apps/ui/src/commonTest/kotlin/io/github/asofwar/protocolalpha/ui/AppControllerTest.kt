@@ -236,6 +236,39 @@ class AppControllerTest {
     }
 
     @Test
+    fun qrCodeShowsProfileText() = runTest {
+        val rig = Rig(this)
+        val entry = assertNotNull(rig.controller.importProfile(rig.codec.sampleText(), "Дом"))
+        rig.controller.showTunnelQr(entry.id)
+        advanceUntilIdle()
+        val (title, text) = assertNotNull(rig.platform.shownQr)
+        assertEquals("Дом", title)
+        // The same text as the file export, so either import reads it.
+        rig.codec.parseProfile("x", text).wipe()
+        assertEquals(listOf(Strings.MSG_IMPORTED), rig.messages)
+    }
+
+    @Test
+    fun qrCodeTooLargeSaysSo() = runTest {
+        val rig = Rig(this)
+        val entry = assertNotNull(rig.controller.importProfile(rig.codec.sampleText(), "Дом"))
+        rig.platform.qrFits = false
+        rig.controller.showTunnelQr(entry.id)
+        advanceUntilIdle()
+        assertNull(rig.platform.shownQr)
+        assertEquals(listOf(Strings.MSG_IMPORTED, Strings.MSG_QR_TOO_LARGE), rig.messages)
+    }
+
+    @Test
+    fun qrCodeOfAMissingTunnelShowsNothing() = runTest {
+        val rig = Rig(this)
+        rig.controller.showTunnelQr("missing")
+        advanceUntilIdle()
+        assertNull(rig.platform.shownQr)
+        assertEquals(listOf(Strings.MSG_FAILED), rig.messages)
+    }
+
+    @Test
     fun navigation() = runTest {
         val rig = Rig(this)
         val c = rig.controller
