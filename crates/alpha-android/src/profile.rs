@@ -374,6 +374,8 @@ impl Profile {
                 https_path: view.peer.https_path.clone(),
                 https_ca_file: None,
                 transport,
+                // The app profile has no framing setting: `auto` (SPEC.md §12.8).
+                https_framing: None,
             }],
             https: None,
         })
