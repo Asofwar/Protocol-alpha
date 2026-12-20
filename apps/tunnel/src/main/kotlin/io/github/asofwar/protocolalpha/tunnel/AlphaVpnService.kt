@@ -229,7 +229,7 @@ public class AlphaVpnService : VpnService() {
             val fd = tun.detachFd()
             val handle = try {
                 // Rust owns the descriptor from here, on success and on error.
-                NativeBridge.startTunnel(fd, json, profile.privateKey, profile.peer.psk)
+                NativeBridge.startTunnel(fd, json, profile.privateKey, profile.peer.psk, profile.pqPrivateKey)
             } catch (e: UnsatisfiedLinkError) {
                 // The native function was never entered (a library without
                 // it), so the descriptor is still ours to close: an open one
@@ -252,7 +252,7 @@ public class AlphaVpnService : VpnService() {
             val events = TunnelRuntime.events.launch { readEvents(handle, name) }
             running = Running(handle, events)
         } finally {
-            // Rust keeps its own copy of the keys.
+            // Rust keeps its own copy of the keys; this wipes the ML-KEM seed too.
             profile.wipe()
         }
     }

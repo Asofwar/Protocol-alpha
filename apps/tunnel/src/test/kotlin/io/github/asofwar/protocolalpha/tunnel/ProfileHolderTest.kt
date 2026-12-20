@@ -1,6 +1,7 @@
 package io.github.asofwar.protocolalpha.tunnel
 
 import io.github.asofwar.protocolalpha.tunnel.api.KEY_LEN
+import io.github.asofwar.protocolalpha.tunnel.api.PQ_SEED_LEN
 import io.github.asofwar.protocolalpha.tunnel.api.PeerProfile
 import io.github.asofwar.protocolalpha.tunnel.api.TunnelProfile
 import kotlin.test.Test
@@ -19,9 +20,12 @@ class ProfileHolderTest {
             endpoint = "192.0.2.1:51820",
             allowedIps = listOf("0.0.0.0/0"),
         ),
+        pqPrivateKey = ByteArray(PQ_SEED_LEN) { 0x43 },
     )
 
-    private fun TunnelProfile.isWiped() = privateKey.all { it == 0.toByte() } && peer.psk!!.all { it == 0.toByte() }
+    private fun TunnelProfile.isWiped() =
+        privateKey.all { it == 0.toByte() } && peer.psk!!.all { it == 0.toByte() } &&
+            pqPrivateKey!!.all { it == 0.toByte() }
 
     @Test
     fun takeHandsTheProfileOverOnce() {

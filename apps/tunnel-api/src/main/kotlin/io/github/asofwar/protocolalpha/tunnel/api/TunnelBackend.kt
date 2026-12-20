@@ -67,9 +67,12 @@ public interface TunnelBackend {
     public fun stats(): TunnelStats
 }
 
-/** A fresh X25519 key pair. Wipe [privateKey] once it is stored. */
+/**
+ * A fresh key pair: X25519 from [ProfileCodec.generateKeyPair] or ML-KEM-768
+ * from [ProfileCodec.generatePqKeyPair]. Wipe [privateKey] once it is stored.
+ */
 public class KeyPair(
-    /** Private key, [KEY_LEN] bytes. */
+    /** Private key: [KEY_LEN] bytes for X25519, the [PQ_SEED_LEN]-byte seed for ML-KEM-768. */
     public val privateKey: ByteArray,
     /** Public key in base64, as the server's config expects it. */
     public val publicKey: String,
@@ -92,9 +95,23 @@ public interface ProfileCodec {
     public fun publicKeyOf(privateKey: ByteArray): String
 
     /**
+     * Generates an ML-KEM-768 key pair (SPEC.md §3, §4.7) from the system
+     * CSPRNG: the private key is its [PQ_SEED_LEN]-byte seed, for
+     * [TunnelProfile.pqPrivateKey]; the public key (1184 bytes in base64)
+     * goes to the server's `pq_public_key` for this client.
+     */
+    public fun generatePqKeyPair(): KeyPair
+
+    /**
+     * ML-KEM-768 public key (base64, 1184 bytes) of the [PQ_SEED_LEN]-byte
+     * seed [pqPrivateKey]; throws [ProfileError] on a wrong length.
+     */
+    public fun pqPublicKeyOf(pqPrivateKey: ByteArray): String
+
+    /**
      * Parses and checks a profile in TOML: the `alpha-cli` config format with
-     * `private_key` and `psk` in base64 inside, plus `dns`, `included_apps`
-     * and `excluded_apps`. Throws [ProfileError].
+     * `private_key`, `pq_private_key` and `psk` in base64 inside, plus `dns`,
+     * `included_apps` and `excluded_apps`. Throws [ProfileError].
      */
     public fun parseProfile(name: String, toml: String): TunnelProfile
 

@@ -1,0 +1,20 @@
+# Test-only keys (CLAUDE.md §6.11): 0x11 and 0x33 repeated, ML-KEM seeds 0x44 (device) and 0x55 (server) repeated, never used in a real profile.
+[interface]
+private_key = "ERERERERERERERERERERERERERERERERERERERERERE="
+pq_private_key = "RERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERA=="
+address = ["10.77.0.2/32", "fd77::2/128"]
+dns = ["1.1.1.1"]
+mtu = 1380
+padding = "random"
+excluded_apps = ["com.example.bank"]
+
+[[peer]]
+public_key = "D6poTtKIZ7l/Smot7l34zpdOdrcBjj8iocTPJnhXDyA="
+pq_public_key = "EuxUJRFdOlZek8tGKXkHmijDO3N31FaHPnQ+PjJ5sdbDrgyYgwXOTnJcyfABkwWUrrmlkoYvfZMHNVZt6Mx3uvOiyLWFugxBTVhvLUePrne0gynCtQp4/tR27oiUVnQDmIWxziUk0QctkiqvePt2EcF2K7Gbvsgdp2mSTGs1CzKn2+tOLLw5HwYdybBa8dpNSTdz4wi5/4CpWzRTq2lTuEp4bianhbnHMBAQkhzBMgKnO6sr9SuDbkmqXjuqOeBYCTinwhJmPth7ydFTiIHKeARTwSOqczVWcYd4QVp02MdaOWNePXiwP1DEUrpk73xASkVfSKJZWpOanbWJ8VVBAJi+7vJ+OAudr8ygpGA3AFhMgSKqQuwsemt9WKw/eXGPF/URPvqraNKVdMewgTkSmCmF4CMzgpOSXrcs2DWt46tMOYQDFsSK9Ugt7vpj6VVgjopfn+NU0CqS8ytMa7Z5uwgde5BNftoDMCk0dBKWg3klKhifxYgHtrrK3rlufpoq1OV+lWS6O5IK0XrCAJCwIcEvQrJlHoFsNrFIHzcLuyIQYpJeFVVUltdIHdl21lV7lMkzMwNY1PGCFYgxO3jCHjWlWFmvfLQGFXt3N4Bi2SwsFjRmx6K8CAEI0/lF48bEywmCwzy8beoWu4Z+oBlT58ZUXnnGJzolX4HMPHCYL+SITpE3x8yGcAaambZRG+MyRNCvAzDFROVU0EfBYWuPc6s28biZmXRzYkF7tXxxuOd5YAy7hFIk8NOJxlBzhHUiLqtJXcmblKKlRqnPIAd/M4M+7TZR1FALhdVXfrHLz0JKEYvMFUlq6TAmSmG6OYKONEwkmDEJL1gMzWY2EgLF/RLERbwafgJwKqYs0DBRj8Z9hnuGTIRJ6saVhIk6GHM4Ili7HSvAP8mKtId6VoTIlai3l7VS6LamVoCHKaOxiiAgjYJTI/FKvPK4vhIms7Vk/dFbgCIgTZNKzhBtdBurV3s8DDKZ9KOpDJtZ6IIQm9kaYBQJtwWQXnilxYewYsiUylN3RMRnhfLPNMjGaFtpreRbkYyh7pqK1yYyO5KMKvZWjuwZqhPN9yUxdyxCVmezJ+Fea6u+l7Z52Yp+UDAL8MSnHfNC/RYfiUCHbOZmg8iYaVtPFJM4s7mSFzjAR1xQh0uFBJwla1EK4YmFs8TERyISanlMkeJkaUwfHJKKotV/aEl/qjRorpe78zs80tKuxzFfzQJlugpONVfMAixqg9JYxkptqnpjUbIEgpEqIJZvElqB7+zCSbysTQJ7zXIvEIFG5iiPtQc2Y+FIRjpGmpY7mOCwhAqLwvvKxHJV0tJGo6paqevJ7jm5ZIGblQe/q8YKToVQ9dUP7oaDwCw5anuV9ZYfOHwjyNhRlJqMLKxGYtJTx1ayNAo4RDpLjjSPp4mLNkMptGutDVW9zbUF0yhlYsevtbhuRFaFedM+Ihs5HFexsUiOdnY9bDu6XIEt+GsRovt05MQ7Ifm5n6Sl3HRj5cthJgGql9ur+epdmHlh5zqndhISKUmkCJTFpfhbkYn97q7ImneMYjh5rb1xrU4M7tO7dunPgtkaibW8oDA="
+psk = "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM="
+endpoint = "203.0.113.10:51820"
+https_endpoint = "vpn.example.com:8443"
+https_path = "/own-secret-path"
+transport = "auto"
+allowed_ips = ["0.0.0.0/0", "::/0"]
+keepalive = 15
