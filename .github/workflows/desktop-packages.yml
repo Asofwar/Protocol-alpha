@@ -90,9 +90,9 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           # The package adds a menu entry with xdg-desktop-menu, which fails
-          # without the system menu directory that every desktop has and this
-          # headless runner lacks.
-          sudo mkdir -p /etc/xdg/menus
+          # without the system menu directories that a desktop has and this
+          # headless runner lacks (docs/desktop-app.md).
+          sudo mkdir -p /etc/xdg/menus /usr/share/applications /usr/share/desktop-directories
           sudo apt-get install -y -q ../dist/*.deb
           launcher="$(dpkg -L protocol-alpha | grep -E '/bin/ProtocolAlpha$')"
           set +e

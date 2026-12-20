@@ -23,6 +23,8 @@
 | Debian, Ubuntu (x86_64) | `protocol-alpha_X.Y.Z-1_amd64.deb` | `sudo apt install ./protocol-alpha_X.Y.Z-1_amd64.deb`. Приложение ставится в `/opt/protocol-alpha`, ярлык появляется в меню в разделе «Сеть». |
 | Fedora, RHEL, openSUSE (x86_64) | `protocol-alpha-X.Y.Z-1.x86_64.rpm` | `sudo dnf install ./protocol-alpha-X.Y.Z-1.x86_64.rpm` (на openSUSE `sudo zypper install`). Путь и ярлык те же. |
 
+На Linux пакет добавляет ярлык в меню командой `xdg-desktop-menu`. В системе без полного рабочего стола она останавливает установку ошибкой `No writable system menu directory found`: не хватает системных каталогов меню. Создайте их и повторите установку: `sudo mkdir -p /etc/xdg/menus /usr/share/applications /usr/share/desktop-directories`.
+
 Удаление: «Установка и удаление программ» на Windows, перенос из «Программ» в корзину на macOS, `sudo apt remove protocol-alpha` или `sudo dnf remove protocol-alpha` на Linux. Профили туннелей при этом остаются в хранилище службы, а настройки приложения в папке пользователя (таблица ниже).
 
 ## Запуск из исходников
