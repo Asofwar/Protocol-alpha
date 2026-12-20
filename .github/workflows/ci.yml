@@ -74,6 +74,7 @@ jobs:
         working-directory: .
         run: |
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME"
           cargo ndk -t arm64-v8a -t x86_64 -o apps/tunnel/build/rustJniLibs build --release -p alpha-android
       - name: Build and test
         run: ./gradlew build --no-daemon --stacktrace
