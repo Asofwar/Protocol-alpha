@@ -154,17 +154,15 @@ async fn run_async(
                 )?;
             }
             IpNet::V6(net) => {
-                run_cmd(
-                    "netsh",
-                    &[
-                        "interface".to_owned(),
-                        "ipv6".to_owned(),
-                        "add".to_owned(),
-                        "address".to_owned(),
-                        format!("interface={ifname}"),
-                        format!("address={}", net.addr()),
-                    ],
-                )?;
+                // With the prefix length of the config: without it netsh
+                // makes the address an on-link /64 (`ROADMAP.md` T-23.7).
+                if let Err(err) = run_cmd("netsh", &ipv6_address_args(ifname, net, true)) {
+                    warn!(
+                        %err,
+                        "netsh refused the IPv6 prefix length; adding the address without it"
+                    );
+                    run_cmd("netsh", &ipv6_address_args(ifname, net, false))?;
+                }
             }
         }
     }
@@ -345,6 +343,24 @@ fn validate_ifname(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// `netsh` arguments that add the IPv6 address `net` to `ifname`, as
+/// `address=fd77::2/128` with `with_prefix`, else as `address=fd77::2`.
+fn ipv6_address_args(ifname: &str, net: &ipnet::Ipv6Net, with_prefix: bool) -> Vec<String> {
+    let address = if with_prefix {
+        net.to_string()
+    } else {
+        net.addr().to_string()
+    };
+    vec![
+        "interface".to_owned(),
+        "ipv6".to_owned(),
+        "add".to_owned(),
+        "address".to_owned(),
+        format!("interface={ifname}"),
+        format!("address={address}"),
+    ]
+}
+
 fn run_cmd(program: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let status = Command::new(program).args(args).status()?;
     if !status.success() {
@@ -437,6 +453,27 @@ No       System    256  ::/0                       21  alpha0\r
 No       Manual    256  ::/0                       12  fe80::1\r
 No       System    256  ::1/128                     1  Loopback Pseudo-Interface 1\r
 ";
+
+    #[test]
+    fn ipv6_address_keeps_the_prefix_length_of_the_config() {
+        let net: ipnet::Ipv6Net = "fd77::2/128".parse().unwrap();
+        assert_eq!(
+            ipv6_address_args("alpha0", &net, true),
+            [
+                "interface",
+                "ipv6",
+                "add",
+                "address",
+                "interface=alpha0",
+                "address=fd77::2/128"
+            ]
+        );
+        // The fallback for a netsh that refuses the prefix length.
+        assert_eq!(
+            ipv6_address_args("alpha0", &net, false).last().unwrap(),
+            "address=fd77::2"
+        );
+    }
 
     #[test]
     fn default_gateway_v6_takes_gateway_and_interface_index() {
