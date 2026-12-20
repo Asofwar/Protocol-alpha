@@ -139,7 +139,7 @@ flowchart LR
 | `transport::https_client` | Клиент транспорта HTTPS: TLS 1.3 с корнями `webpki-roots` (и `https_ca_file`, если задан), HTTP/2 или WebSocket по ALPN и настройке `https_framing`, переподключение с паузой от 1 до 30 секунд. |
 | `transport::records` | Записи потока HTTP/2: 2 байта длины и сообщение (SPEC.md, раздел 12.4.2). Разборщик рассчитан на враждебный ввод. |
 | `transport::select` | `Supervisor`: выбор транспорта на клиенте (см. ниже). |
-| `client` | Переносимый клиентский цикл для Windows, macOS и Android (см. ниже) и `apply_peer_pq_keys`, общая для всех платформ передача ключей ML-KEM в `Endpoint`. |
+| `client` | Переносимый клиентский цикл для Windows, macOS и Android, на потоках ОС (`run_threaded`) и на `tokio` (`run`), см. ниже, и `apply_peer_pq_keys`, общая для всех платформ передача ключей ML-KEM в `Endpoint`. |
 | `diagnose` | `alpha diagnose`: шаги DNS, TCP, TLS, сайт-заглушка, рукопожатие по UDP и HTTPS, вердикт (SPEC.md, раздел 12.9). |
 | `profile` | Профиль приложений: конфиг `alpha-cli` с ключами внутри (base64) и настройками Android `dns`, `included_apps`, `excluded_apps`. Проверяется теми же правилами, что `alpha check-config`, плюс правила приложения (ровно один сервер, без серверных полей). Его читают мост Android и будущая служба `alpha service` (T-20.4). Ключей ML-KEM в профиле пока нет, они придут в T-21.2. |
 
@@ -151,7 +151,7 @@ flowchart LR
 | `platform/mod.rs` | Выбирает реализацию `up` и `down` по ОС, имя интерфейса по умолчанию `alpha0`. |
 | `platform/linux.rs` | Подготовка туннеля на Linux: ключи X25519, ML-KEM и PSK, `Endpoint`, UDP-сокеты с буферами 4 МиБ и TUN с offload (если ядро его не даёт, обычный TUN), у сервера по сокету и очереди TUN на конвейер (см. ниже), адреса и маршруты через `ip`, слушатель или клиент HTTPS на своём небольшом рантайме `tokio`, файл `/run/alpha-<интерфейс>.pid` для `alpha down`. Затем запускает конвейер данных. |
 | `platform/dataplane.rs` | Многопоточный конвейер данных Linux (см. ниже). |
-| `platform/windows.rs` | Клиент Windows: Wintun через `tun-rs`, адреса и маршруты через `netsh` и `route`, затем переносимый цикл. |
+| `platform/windows.rs` | Клиент Windows: Wintun через `tun-rs` (кольцо 8 МиБ), адреса и маршруты через `netsh` и `route`, затем переносимый цикл `run_threaded`. |
 | `platform/macos.rs`, `platform/macos_net.rs` | Клиент macOS на `utun` (T-15.2): создание `utun`, `ifconfig` и `route`, затем переносимый цикл. Чистые функции (разбор вывода `route`, выбор маршрутов) вынесены в `macos_net.rs` и тестируются на всех ОС. См. [macOS](macos.md). |
 
 ### Ключи ML-KEM в `alpha`
@@ -221,25 +221,27 @@ flowchart LR
 
 ## Переносимый клиентский цикл
 
-Клиенты Windows, macOS и Android работают на одном цикле из `alpha_cli::client`. Это одна задача `tokio`, которая в `tokio::select!` ждёт:
+Клиенты вне Linux работают на общем цикле из `alpha_cli::client`. В нём два варианта с одинаковыми событиями, счётчиками и `Control`:
 
-- остановку через `Control::stop`;
-- датаграмму UDP: она уходит в `handle_datagram`;
-- пакет из TUN: поиск собеседника по `allowed_ips` и `send_ip_packet`;
-- сообщение транспорта HTTPS, которое тоже идёт в `handle_datagram` с адресом `PeerAddr::Https`;
-- ежесекундный шаг: выбор транспорта и обновление состояния для событий;
-- таймер `Endpoint`, который вызывает `tick`.
+- **`run_threaded`** (`client/threads.rs`, T-14.7): основной вариант, на нём работает Windows. Пакеты идут по потокам ОС с блокирующим вводом-выводом, как в конвейере Linux, но по пакету на системный вызов, поэтому код работает на любой ОС:
+  - `alpha-tun-rd` читает IP-пакеты из TUN (забирая всё, что уже накопилось), под блокировкой `Endpoint` планирует отправку, шифрует пакет на месте вне блокировки и отправляет;
+  - `alpha-udp-rd` и `alpha-https-rd` под блокировкой находят сеанс сообщения, расшифровывают его на месте вне блокировки, под блокировкой фиксируют состояние (CLAUDE.md, раздел 6.9) и пишут IP-пакет в TUN;
+  - задача `tokio` занимается остальным: таймеры `Endpoint`, выбор транспорта (см. ниже), события и остановка.
 
-Действия ядра выполняет одно место: отправка по UDP или HTTPS, запись в TUN, перенос срока таймера. Пачек, GSO и GRO здесь нет, по пакету на системный вызов: цикл проще и работает на любой ОС, где есть `tun-rs` или дескриптор TUN.
+  На Windows кольцо Wintun увеличено до 8 МиБ.
+- **`run`** (`client.rs`): прежний вариант, одна задача `tokio`, которая в `tokio::select!` ждёт остановку, датаграмму UDP, пакет из TUN, сообщение HTTPS, ежесекундный шаг выбора транспорта и таймер `Endpoint`. Шифрование и расшифровка делят одно ядро. На нём пока работают macOS и Android; их переводят на `run_threaded` следующими задачами.
+
+Пачек, GSO и GRO нет ни в одном варианте: это остаётся преимуществом конвейера Linux.
 
 Код платформы только создаёт TUN и настраивает адреса и маршруты, а затем передаёт устройство циклу. API:
 
 | Элемент | Назначение |
 |---|---|
-| `TunIo` | Устройство TUN глазами цикла: `recv` и `send` по одному IP-пакету. Реализован для `tun_rs::AsyncDevice`; на Android свою реализацию даёт `alpha-android` (дескриптор от `VpnService`). |
+| `BlockingTun` | Устройство TUN для `run_threaded`: блокирующие `recv`, `try_recv`, `send` по одному IP-пакету и `close`. Реализован для `tun_rs::SyncDevice`. |
+| `TunIo` | Устройство TUN для `run`: асинхронные `recv` и `send`. Реализован для `tun_rs::AsyncDevice`; на Android свою реализацию даёт `alpha-android` (дескриптор от `VpnService`). |
 | `TunnelSetup::load(&config)` | Читает файлы ключей из конфига (X25519, ML-KEM, PSK) и готовит `Endpoint`, маршрутизацию и настройки HTTPS (`alpha up`). |
 | `TunnelSetup::from_config(&config, key, psks)`, `from_config_with_pq(&config, key, pq, psks)` | То же для ключей не из файлов (профиль Android). Первый вариант без своего ключа ML-KEM, второй с ним. Имя `https_endpoint` разрешается один раз при подготовке: позже DNS мог бы указать внутрь туннеля, который как раз не работает. |
-| `run(setup, &tun, &control)` | Запускает цикл на текущем рантайме `tokio` до остановки или фатальной ошибки. Последним событием всегда идёт `Stopped`. |
+| `run_threaded(setup, tun, &control)`, `run(setup, &tun, &control)` | Запускают цикл (потоки пакетов и задачу на текущем рантайме `tokio`) до остановки или фатальной ошибки. Последним событием всегда идёт `Stopped`. |
 | `Control` | Общий блок управления (`Arc`): `stop()`, `is_stopping()`, `stats()`, `subscribe()`. |
 | `TunnelStats` | `rx_bytes`, `tx_bytes`, `last_handshake`, `transport`, `endpoint` (строкой вида `udp://ip:port`). |
 | `TunnelEvent` | `Connecting`, `Up { transport }`, `TransportChanged { from, to }`, `HandshakeRetry { attempt }`, `Stopped { error }`. Подписчик, отставший больше чем на 64 события, пропускает старые. |
