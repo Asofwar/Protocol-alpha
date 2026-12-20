@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Texts of the Android app itself; the screens' texts live in :ui (Strings.kt). -->
+<resources>
+    <string name="app_name" translatable="false">Protocol Alpha</string>
+    <string name="import_too_large">The file is larger than 64 KiB and cannot be a profile</string>
+    <string name="import_not_text">The file is not a text profile</string>
+    <string name="import_unreadable">Could not read the file</string>
+    <string name="export_failed">Could not save the file</string>
+    <string name="vpn_settings_missing">This device has no VPN settings screen</string>
+</resources>

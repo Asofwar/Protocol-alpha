@@ -12,10 +12,15 @@ compose-material-icons = "1.7.3"
 serialization = "1.13.0"
 # org.json for JVM unit tests of :tunnel; on a device it is part of Android.
 json = "20261213"
+# AndroidX Activity (Google, Jetpack): ComponentActivity, setContent, edge to
+# edge and the Activity Result API of the Android app (T-20.3).
+androidx-activity = "1.13.1"
 
 [libraries]
 kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
 kotlinx-coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "coroutines" }
+# Dispatchers.Main on Android for the app's scope (JetBrains, same release as -core).
+kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
 kotlin-test = { module = "org.jetbrains.kotlin:kotlin-test", version.ref = "kotlin" }
 kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "serialization" }
 compose-runtime = { module = "org.jetbrains.compose.runtime:runtime", version.ref = "compose-multiplatform" }
@@ -26,6 +31,7 @@ compose-material3 = { module = "org.jetbrains.compose.material3:material3", vers
 compose-material-icons-core = { module = "org.jetbrains.compose.material:material-icons-core", version.ref = "compose-material-icons" }
 kotlin-test-junit5 = { module = "org.jetbrains.kotlin:kotlin-test-junit5", version.ref = "kotlin" }
 org-json = { module = "org.json:json", version.ref = "json" }
+androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "androidx-activity" }
 
 [plugins]
 kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
