@@ -39,6 +39,28 @@ pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>
     }
 }
 
+/// Runs the tunnel of `config` on `ifname` until `control` is stopped, for a
+/// caller that stops it and reads its counters itself instead of waiting for
+/// a signal: the desktop service (`ROADMAP.md` T-20). Windows and macOS,
+/// where the client runs the portable loop (`alpha_cli::client`).
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+// Called by the desktop service (T-20); `alpha up` uses `up`.
+#[allow(dead_code)]
+pub fn run(
+    config: Config,
+    ifname: &str,
+    control: std::sync::Arc<alpha_cli::client::Control>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::run(config, ifname, control)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::run(config, ifname, control)
+    }
+}
+
 /// Signals a running `alpha up` instance to shut down and clean up routes.
 pub fn down(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "linux")]

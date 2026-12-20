@@ -104,14 +104,25 @@ impl Drop for PidFileGuard {
 /// Brings the tunnel up and runs it until SIGINT, SIGTERM (`alpha down`)
 /// or SIGHUP.
 pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
-    macos_net::validate_ifname(ifname)?;
-    if config.https.is_some() {
-        return Err("the HTTPS transport server ([https]) runs on Linux only".into());
-    }
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let control = Control::new();
+    runtime()?.block_on(run_async(config, ifname, &control, true))
+}
+
+/// Brings the tunnel up and runs it until `control` is stopped; the caller
+/// reads its counters and events through `control` (the desktop service,
+/// `ROADMAP.md` T-20). Signals are left to the caller.
+pub fn run(
+    config: Config,
+    ifname: &str,
+    control: Arc<Control>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    runtime()?.block_on(run_async(config, ifname, &control, false))
+}
+
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?;
-    rt.block_on(run_async(config, ifname))
+        .build()
 }
 
 /// Sends SIGTERM to the `alpha up` that runs with this `--interface`.
@@ -134,7 +145,18 @@ pub fn down(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn run_async(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
+/// Sets the tunnel up, runs the client loop until `control` stops it and
+/// undoes the setup. With `on_signals`, SIGINT, SIGTERM and SIGHUP stop it.
+async fn run_async(
+    config: Config,
+    ifname: &str,
+    control: &Arc<Control>,
+    on_signals: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    macos_net::validate_ifname(ifname)?;
+    if config.https.is_some() {
+        return Err("the HTTPS transport server ([https]) runs on Linux only".into());
+    }
     // Keys, peers and the HTTPS server name (resolved once, before the
     // routes exist) for the portable loop. Nothing on the host has changed
     // yet, so a signal may still end the process here.
@@ -143,8 +165,9 @@ async fn run_async(config: Config, ifname: &str) -> Result<(), Box<dyn std::erro
 
     // From here on a signal only asks the loop to stop, and the guards
     // below undo what was done.
-    let control = Control::new();
-    stop_on_signals(&control)?;
+    if on_signals {
+        stop_on_signals(control)?;
+    }
 
     let _pid_guard = PidFileGuard::create(pid_file_path(ifname))?;
 
@@ -175,7 +198,7 @@ async fn run_async(config: Config, ifname: &str) -> Result<(), Box<dyn std::erro
 
     info!(ifname, interface = %utun, mtu, "macOS utun interface is up");
 
-    let result = client::run(setup, &dev, &control).await;
+    let result = client::run(setup, &dev, control).await;
     // `installed` and `_pid_guard` clean up on drop, after the loop.
     result.map_err(|e| e as Box<dyn std::error::Error>)
 }
