@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 
 use crate::transport::https_client::HttpsFraming;
 use crate::transport::select::TransportMode;
-use alpha_core::constants::{DEFAULT_TUN_MTU, KEEPALIVE_SECS, X25519_KEY_LEN};
+use alpha_core::constants::{
+    DATA_PACKET_OVERHEAD, DEFAULT_TUN_MTU, KEEPALIVE_SECS, MAX_WS_MESSAGE, X25519_KEY_LEN,
+};
 use alpha_core::PaddingMode;
 use ipnet::IpNet;
 use serde::Deserialize;
@@ -24,6 +26,28 @@ use alpha_core::PqPublicKey;
 
 /// Minimum accepted tunnel MTU in configuration.
 const MIN_TUN_MTU: u16 = 576;
+
+/// Largest UDP payload over IPv4 (65535 - 20 - 8 bytes).
+const MAX_UDP_PAYLOAD: usize = 65_507;
+
+/// Largest tunnel MTU whose data packets fit one UDP datagram: a packet
+/// carries at most `mtu + 2` bytes of inner frame (`SPEC.md` §6.4) plus the
+/// header and tag (§5).
+pub const MAX_TUN_MTU: u16 = max_mtu_for(MAX_UDP_PAYLOAD);
+
+/// Largest tunnel MTU with the HTTPS transport: each data packet travels as
+/// one WebSocket message or HTTP/2 record of at most `MAX_WS_MESSAGE` bytes
+/// (`SPEC.md` §12.4); a longer one closes the connection.
+pub const MAX_HTTPS_TUN_MTU: u16 = max_mtu_for(MAX_WS_MESSAGE);
+
+/// The largest MTU whose data packets are at most `limit` bytes long.
+const fn max_mtu_for(limit: usize) -> u16 {
+    let mtu = limit - DATA_PACKET_OVERHEAD;
+    assert!(mtu <= u16::MAX as usize);
+    #[allow(clippy::cast_possible_truncation)] // checked just above
+    let mtu = mtu as u16;
+    mtu
+}
 
 /// Errors returned when parsing or validating a TOML configuration file.
 #[derive(Debug)]
@@ -348,6 +372,17 @@ pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
             "interface.mtu must be at least {MIN_TUN_MTU}"
         )));
     }
+    if mtu > MAX_TUN_MTU {
+        return Err(ConfigError::Validation(format!(
+            "interface.mtu must be at most {MAX_TUN_MTU}: a data packet must fit one UDP datagram"
+        )));
+    }
+    if mtu > MAX_HTTPS_TUN_MTU && uses_https_transport(config) {
+        return Err(ConfigError::Validation(format!(
+            "interface.mtu must be at most {MAX_HTTPS_TUN_MTU} with the HTTPS transport: \
+             a data packet must fit one message of {MAX_WS_MESSAGE} bytes"
+        )));
+    }
 
     if let Some(https) = &config.https {
         if config.interface.listen_port.is_none() {
@@ -459,6 +494,15 @@ pub fn peer_pq_public_keys(config: &Config) -> Result<Vec<Option<PqPublicKey>>, 
         .collect()
 }
 
+/// Whether this side carries data over the HTTPS transport: a server with
+/// `[https]`, or a client with a peer that may fall back to or use HTTPS.
+fn uses_https_transport(config: &Config) -> bool {
+    config.https.is_some()
+        || config.peers.iter().any(|peer| {
+            peer.https_endpoint.is_some() && peer.effective_transport() != TransportMode::Udp
+        })
+}
+
 /// Checks the HTTPS transport settings of one `[[peer]]` (`SPEC.md` §12.8).
 fn validate_peer_transport(
     idx: usize,
@@ -548,6 +592,72 @@ mod tests {
         parse_and_validate_config(&format!(
             "[interface]\nprivate_key_file = \"/k\"\naddress = [\"10.0.0.1/24\"]\n{extra_interface}\n[https]\n{https}\n"
         ))
+    }
+
+    /// A client config with `mtu` and these `[[peer]]` transport lines.
+    fn client_with_mtu(mtu: u16, peer_transport: &str) -> Result<Config, ConfigError> {
+        let pk = STANDARD.encode([0x22; 32]);
+        parse_and_validate_config(&format!(
+            "[interface]\nprivate_key_file = \"/k\"\naddress = [\"10.0.0.2/32\"]\nmtu = {mtu}\n\
+             [[peer]]\npublic_key = \"{pk}\"\nallowed_ips = [\"0.0.0.0/0\"]\n\
+             endpoint = \"203.0.113.10:51820\"\n{peer_transport}\n"
+        ))
+    }
+
+    #[test]
+    fn mtu_bounds_follow_the_message_limits() {
+        // mtu + 30 bytes of header, tag and length prefix (SPEC §5, §6.4).
+        assert_eq!(MAX_HTTPS_TUN_MTU, 2018);
+        assert_eq!(MAX_TUN_MTU, 65_477);
+    }
+
+    #[test]
+    fn large_mtu_is_fine_without_https() {
+        assert!(client_with_mtu(9000, "").is_ok());
+        assert!(client_with_mtu(MAX_TUN_MTU, "").is_ok());
+        // HTTPS is configured but never used.
+        assert!(client_with_mtu(
+            9000,
+            "https_endpoint = \"vpn.example.com\"\ntransport = \"udp\""
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn negative_mtu_above_one_udp_datagram() {
+        let err = client_with_mtu(MAX_TUN_MTU + 1, "")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must be at most 65477"), "{err}");
+    }
+
+    #[test]
+    fn negative_mtu_too_large_for_the_https_transport() {
+        for transport in ["auto", "https"] {
+            let lines =
+                format!("https_endpoint = \"vpn.example.com\"\ntransport = \"{transport}\"");
+            assert!(
+                client_with_mtu(MAX_HTTPS_TUN_MTU, &lines).is_ok(),
+                "{transport}"
+            );
+            let err = client_with_mtu(MAX_HTTPS_TUN_MTU + 1, &lines)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("at most 2018 with the HTTPS transport"),
+                "{transport}: {err}"
+            );
+        }
+        // The default transport with https_endpoint uses HTTPS too.
+        let lines = "https_endpoint = \"vpn.example.com\"";
+        assert!(client_with_mtu(MAX_HTTPS_TUN_MTU + 1, lines).is_err());
+        // A server with [https].
+        let https = "cert_file = \"/c\"\nkey_file = \"/k2\"";
+        assert!(https_config("listen_port = 51820\nmtu = 2018", https).is_ok());
+        let err = https_config("listen_port = 51820\nmtu = 2019", https)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("with the HTTPS transport"), "{err}");
     }
 
     #[test]

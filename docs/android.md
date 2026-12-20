@@ -33,7 +33,7 @@ keepalive = 25                              # секунды, по умолча�
 
 Правила проверки:
 
-- Действуют все правила `alpha check-config`: непустые `address` и `allowed_ips`, MTU не меньше 576, порт `endpoint` не 0, правила `https_endpoint`, `https_path` и `transport` (SPEC §12.8) и остальные.
+- Действуют все правила `alpha check-config`: непустые `address` и `allowed_ips`, MTU от 576 до 65477 (с транспортом HTTPS до 2018), порт `endpoint` не 0, правила `https_endpoint`, `https_path` и `transport` (SPEC §12.8) и остальные.
 - Ровно одна секция `[[peer]]`: сервер. У неё должен быть `endpoint` или `https_endpoint`. Её `public_key` не может совпадать с публичным ключом устройства.
 - Ключи `private_key` и `psk` это ровно 32 байта в base64. `pq_private_key` это ровно 64 байта в base64 (зерно `d || z`, SPEC §3), `pq_public_key` ровно 1184 байта в base64 и проходит проверку модуля FIPS 203 (SPEC §3).
 - `pq_public_key` без `pq_private_key` отклоняется: с ключом ML-KEM только на одной стороне рукопожатие никогда не проходит. `pq_private_key` без `pq_public_key` допустим, рукопожатие тогда v0.1. `pq_public_key` не может совпадать с открытым ключом ML-KEM самого устройства.
