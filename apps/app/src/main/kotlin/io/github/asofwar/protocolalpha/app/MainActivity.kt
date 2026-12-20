@@ -1,0 +1,156 @@
+package io.github.asofwar.protocolalpha.app
+
+import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.content.res.Configuration
+import android.content.res.Resources
+import android.graphics.Color
+import android.os.Build
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import io.github.asofwar.protocolalpha.ui.AlphaApp
+import io.github.asofwar.protocolalpha.ui.ThemeMode
+
+/**
+ * The only activity: shows [AlphaApp] edge to edge and serves as the
+ * [ActivityHost] of [AndroidPlatformServices] while it exists.
+ *
+ * The launchers are registered as properties, that is before `onCreate`
+ * returns, as the Activity Result API requires; a result that arrives after a
+ * recreation goes to the new instance's launcher and from there to the
+ * request still waiting in [AndroidPlatformServices].
+ */
+class MainActivity : ComponentActivity(), ActivityHost {
+    private val app: AlphaApplication
+        get() = application as AlphaApplication
+
+    private val vpnConsent: ActivityResultLauncher<Intent> =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            app.platform.onVpnConsentResult()
+        }
+
+    private val openDocument: ActivityResultLauncher<Array<String>> =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            app.platform.onDocumentOpened(uri)
+        }
+
+    private val createDocument: ActivityResultLauncher<String> =
+        registerForActivityResult(ActivityResultContracts.CreateDocument(PROFILE_MIME_TYPE)) { uri ->
+            app.platform.onDocumentCreated(uri)
+        }
+
+    private val notificationPermission: ActivityResultLauncher<String> =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            app.platform.onNotificationPermissionResult(granted)
+        }
+
+    private val locationPermission: ActivityResultLauncher<Array<String>> =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            app.platform.onLocationPermissionResult()
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        val controller = app.controller
+        applySystemBars(controller.settings.value.theme)
+        super.onCreate(savedInstanceState)
+        app.platform.attach(this)
+        setContent {
+            val settings by controller.settings.collectAsState()
+            val stack by controller.backStack.collectAsState()
+            val secure = showsKeys(stack)
+            LaunchedEffect(settings.theme) { applySystemBars(settings.theme) }
+            LaunchedEffect(secure) {
+                if (secure) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+            BackHandler(enabled = canGoBack(stack)) { controller.back() }
+            AlphaApp(controller)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        app.platform.refreshAccess()
+    }
+
+    override fun onDestroy() {
+        app.platform.detach(this, finishing = isFinishing)
+        super.onDestroy()
+    }
+
+    /**
+     * Transparent system bars with icons that match the app's theme, which the
+     * user may set apart from the system's (Settings, theme).
+     */
+    private fun applySystemBars(theme: ThemeMode) {
+        val dark = { resources: Resources ->
+            val night = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+            darkSystemBars(theme, systemDark = night == Configuration.UI_MODE_NIGHT_YES)
+        }
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT, dark),
+            // The scrims of androidx.activity's default, for 3-button navigation before Android 10.
+            navigationBarStyle = SystemBarStyle.auto(LIGHT_SCRIM, DARK_SCRIM, dark),
+        )
+    }
+
+    // ActivityHost
+
+    override fun launchVpnConsent(intent: Intent): Boolean = launch { vpnConsent.launch(intent) }
+
+    override fun launchOpenDocument(): Boolean = launch { openDocument.launch(arrayOf(ANY_MIME_TYPE)) }
+
+    override fun launchCreateDocument(name: String): Boolean = launch { createDocument.launch(name) }
+
+    override fun launchNotificationPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        return launch { notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS) }
+    }
+
+    override fun launchLocationPermission(): Boolean = launch {
+        // Android 12+ shows the precise/approximate choice only when both are asked.
+        locationPermission.launch(
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+        )
+    }
+
+    override fun shouldShowLocationRationale(): Boolean =
+        shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION)
+
+    override fun startActivitySafely(intent: Intent): Boolean = launch { startActivity(intent) }
+
+    /** Runs [block]; false when no app handles the intent (a device without a file picker). */
+    private inline fun launch(block: () -> Unit): Boolean = try {
+        block()
+        true
+    } catch (e: ActivityNotFoundException) {
+        false
+    } catch (e: SecurityException) {
+        false
+    }
+
+    private companion object {
+        /** Profiles are TOML; providers keep the `.toml` name with this type. */
+        const val PROFILE_MIME_TYPE = "application/toml"
+
+        /** Profile files come with any type (`.toml` is unknown to many providers). */
+        const val ANY_MIME_TYPE = "*/*"
+
+        val LIGHT_SCRIM: Int = Color.argb(0xe6, 0xFF, 0xFF, 0xFF)
+        val DARK_SCRIM: Int = Color.argb(0x80, 0x1b, 0x1b, 0x1b)
+    }
+}

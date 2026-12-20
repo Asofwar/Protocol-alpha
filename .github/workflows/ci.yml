@@ -90,6 +90,15 @@ jobs:
           name: ui-screenshots
           path: apps/ui/build/screenshots
           if-no-files-found: ignore
+      # The Android app (ROADMAP T-20.3) to install by hand: signed with the
+      # runner's throwaway debug key, so an update from another run needs the
+      # old app removed first.
+      - name: Upload the Android debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-debug-apk
+          path: apps/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
 
   macos:
     runs-on: macos-latest

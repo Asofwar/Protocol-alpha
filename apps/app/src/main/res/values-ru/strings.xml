@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="import_too_large">Файл больше 64 КиБ и не может быть профилем</string>
+    <string name="import_not_text">Файл не похож на текстовый профиль</string>
+    <string name="import_unreadable">Не удалось прочитать файл</string>
+    <string name="export_failed">Не удалось сохранить файл</string>
+    <string name="vpn_settings_missing">На этом устройстве нет экрана настроек VPN</string>
+</resources>
