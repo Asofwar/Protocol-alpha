@@ -25,3 +25,12 @@ fun formatAgo(thenMillis: Long?, nowMillis: Long): String {
         else -> "${seconds / 86_400} дн назад"
     }
 }
+
+/**
+ * A long key cut to its ends for display, `AbCdEfGh…WxYz0123=`: an ML-KEM-768
+ * public key is 1580 characters. Keys of up to [SHORT_KEY_MAX] stay whole.
+ */
+fun shortKey(key: String): String =
+    if (key.length <= SHORT_KEY_MAX) key else "${key.take(16)}…${key.takeLast(8)}"
+
+private const val SHORT_KEY_MAX = 48

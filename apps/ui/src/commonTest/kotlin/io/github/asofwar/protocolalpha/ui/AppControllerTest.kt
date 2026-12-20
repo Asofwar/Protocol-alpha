@@ -15,6 +15,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -186,6 +187,84 @@ class AppControllerTest {
         assertContentEquals(own.privateKey, saved.pqPrivateKey)
         assertEquals(server.publicKey, saved.peer.pqPublicKey)
         saved.wipe()
+    }
+
+    @Test
+    fun newTunnelGetsPostQuantumKeys() = runTest {
+        val rig = Rig(this)
+        val session = assertNotNull(rig.controller.openEditor(null))
+        val pq = assertNotNull(session.pqPublicKey.value)
+        val server = rig.codec.generatePqKeyPair()
+        // A key pasted with line breaks is taken without them.
+        val pasted = server.publicKey.chunked(76).joinToString("\n")
+        val draft = session.initial.copy(addresses = "10.77.0.5/32", serverKey = "k", endpoint = "1.2.3.4:5", serverPqKey = pasted)
+        assertTrue(rig.controller.saveEditor(session, draft))
+        val entry = rig.controller.tunnels.value.single()
+        val saved = rig.store.load(entry.id)
+        assertEquals(pq, rig.codec.pqPublicKeyOf(assertNotNull(saved.pqPrivateKey)))
+        assertEquals(server.publicKey, saved.peer.pqPublicKey)
+        saved.wipe()
+        val view = assertNotNull(rig.controller.describe(entry.id))
+        assertEquals(pq, view.pqPublicKey)
+        assertEquals(server.publicKey, view.serverPqKey)
+        assertTrue(view.postQuantum)
+    }
+
+    @Test
+    fun postQuantumKeysCanBeRemovedAndAdded() = runTest {
+        val rig = Rig(this)
+        val session = assertNotNull(rig.controller.openEditor(null))
+        val first = assertNotNull(session.pqPublicKey.value)
+        assertTrue(session.generatePqKeys())
+        assertNotEquals(first, session.pqPublicKey.value)
+
+        session.removePqKeys()
+        assertNull(session.pqPublicKey.value)
+        val draft = session.initial.copy(addresses = "10.77.0.5/32", serverKey = "k", endpoint = "1.2.3.4:5")
+        assertTrue(rig.controller.saveEditor(session, draft))
+        val entry = rig.controller.tunnels.value.single()
+        val saved = rig.store.load(entry.id)
+        assertNull(saved.pqPrivateKey)
+        assertNull(saved.peer.pqPublicKey)
+        saved.wipe()
+        val view = assertNotNull(rig.controller.describe(entry.id))
+        assertNull(view.pqPublicKey)
+        assertFalse(view.postQuantum)
+
+        val again = assertNotNull(rig.controller.openEditor(entry.id))
+        assertNull(again.pqPublicKey.value)
+        assertTrue(again.generatePqKeys())
+        assertTrue(rig.controller.saveEditor(again, again.initial))
+        val resaved = rig.store.load(entry.id)
+        assertEquals(again.pqPublicKey.value, rig.codec.pqPublicKeyOf(assertNotNull(resaved.pqPrivateKey)))
+        resaved.wipe()
+    }
+
+    @Test
+    fun negativeServerPostQuantumKeyNeedsTheDevicesOwn() = runTest {
+        val rig = Rig(this)
+        val session = assertNotNull(rig.controller.openEditor(null))
+        session.removePqKeys()
+        val server = rig.codec.generatePqKeyPair()
+        val draft = session.initial.copy(
+            addresses = "10.77.0.5/32",
+            serverKey = "k",
+            endpoint = "1.2.3.4:5",
+            serverPqKey = server.publicKey,
+        )
+        assertFalse(rig.controller.saveEditor(session, draft))
+        assertTrue(rig.controller.tunnels.value.isEmpty())
+        assertEquals("${Strings.MSG_BAD_PROFILE}: ${Strings.PQ_NEEDS_OWN_KEY}", rig.messages.last())
+    }
+
+    @Test
+    fun negativePostQuantumKeyFailureKeepsOldKeys() = runTest {
+        val rig = Rig(this)
+        val session = assertNotNull(rig.controller.openEditor(null))
+        val before = session.pqPublicKey.value
+        rig.codec.gone = true
+        assertFalse(session.generatePqKeys())
+        assertEquals(before, session.pqPublicKey.value)
     }
 
     @Test
@@ -392,5 +471,9 @@ class StorageTest {
         assertEquals("30 с назад", formatAgo(1_000L, 31_000L))
         assertEquals("2 мин назад", formatAgo(0L, 150_000L))
         assertEquals(Strings.NEVER, formatAgo(null, 0L))
+        val x25519 = "S3rv3rPubl1cK3yBase64AAAAAAAAAAAAAAAAAAAAAAA="
+        assertEquals(x25519, shortKey(x25519))
+        val mlKem = "A".repeat(16) + "B".repeat(1556) + "C".repeat(7) + "="
+        assertEquals("AAAAAAAAAAAAAAAA…CCCCCCC=", shortKey(mlKem))
     }
 }
