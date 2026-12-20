@@ -64,3 +64,13 @@ tasks.named<Test>("jvmTest") {
     outputs.dir(dir)
     doFirst { systemProperty("screenshots.dir", dir.get().asFile.absolutePath) }
 }
+
+// TEMPORARY (reverted before review): print screenshots into the CI log.
+tasks.named<Test>("jvmTest") {
+    doLast {
+        layout.buildDirectory.dir("screenshots").get().asFile.listFiles()?.sorted()?.forEach { f ->
+            val b64 = java.util.Base64.getEncoder().encodeToString(f.readBytes())
+            b64.chunked(4000).forEachIndexed { i, part -> println("SHOT ${f.name} $i $part") }
+        }
+    }
+}
