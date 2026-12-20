@@ -259,7 +259,7 @@ cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warn
 
 | Файл | Когда запускается | Что делает |
 |---|---|---|
-| `ci.yml` | Каждый PR и push в `main` | Job `check` (Ubuntu): три обязательные проверки. Job `windows`: clippy и тесты на `windows-latest`. Job `macos`: clippy и тесты `alpha-cli` на `macos-latest`. Job `apps`: сборка `libalpha_android.so` через `cargo-ndk`, сборка и тесты Gradle-проекта `apps/`, проверка `.so` в AAR модуля `:tunnel`. |
+| `ci.yml` | Каждый PR и push в `main` | Job `check` (Ubuntu): три обязательные проверки. Job `windows`: clippy и тесты на `windows-latest`. Job `macos`: clippy `alpha-cli` и тесты всего workspace на `macos-latest`, как перед сборкой релиза для macOS. Job `apps`: сборка `libalpha_android.so` через `cargo-ndk`, сборка и тесты Gradle-проекта `apps/`, проверка `.so` в AAR модуля `:tunnel`. |
 | `e2e.yml` | PR и push в `main`, если изменились `crates/**`, `scripts/**` или сам workflow; вручную | Собирает `alpha` и пример `portable_loop`, запускает четыре сквозных теста в netns через `sudo`. |
 | `supply-chain.yml` | PR, меняющий `Cargo.toml`, `Cargo.lock`, `deny.toml`, `.cargo/audit.toml` или сам workflow; push в `main`; каждый понедельник в 04:17 UTC; вручную | `cargo-deny` (уязвимости RustSec, лицензии, источники, запреты по `deny.toml`) и `cargo audit --deny warnings`. Еженедельный запуск ловит новые уязвимости в старых зависимостях. |
 | `fuzz-nightly.yml` | Каждую ночь в 02:23 UTC; вручную | Каждая fuzz-цель по 10 минут, падения выкладываются артефактами. На PR не запускается. |

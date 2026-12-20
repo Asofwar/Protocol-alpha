@@ -108,5 +108,7 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - name: Clippy
         run: cargo clippy -p alpha-cli --all-targets -- -D warnings
+      # The whole workspace, as release.yml tests it before building `alpha`
+      # for macOS.
       - name: Test
-        run: cargo test -p alpha-cli
+        run: cargo test --workspace
