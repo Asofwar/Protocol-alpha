@@ -15,11 +15,16 @@ on:
 
 jobs:
   claude:
+    # The repository is public: anyone can open issues and comment. The job runs with write access and the
+    # Claude secret, so it starts only when the owner wrote the text that carries the request. For `issues`
+    # events the actor is whoever opened or assigned the issue, so the issue author must be the owner too:
+    # otherwise assigning an issue written by a stranger would hand the stranger's text to Claude.
     if: |
       github.actor == github.repository_owner && (
         (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude')) ||
         (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@claude')) ||
-        (github.event_name == 'issues' && (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude')))
+        (github.event_name == 'issues' && github.event.issue.user.login == github.repository_owner &&
+          (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude')))
       )
     runs-on: ubuntu-latest
     env:
