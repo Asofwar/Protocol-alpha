@@ -1127,6 +1127,10 @@ impl Endpoint {
     /// Collects one `Resp2` part for the pending v0.2 handshake whose
     /// `local_index` is `msg_id`, and completes the handshake when both parts
     /// are present (`SPEC.md` §4.7.3, §6.2.1).
+    ///
+    /// Like a v0.1 `Resp`, a part is accepted from any address: the server
+    /// may answer from another address or transport (roaming, `SPEC.md`
+    /// §12.8), and only the verified `Resp2` moves the peer to `src_addr`.
     #[allow(clippy::too_many_arguments)]
     fn handle_resp2_part(
         &mut self,
