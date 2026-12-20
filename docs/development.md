@@ -264,6 +264,7 @@ cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warn
 | `supply-chain.yml` | PR, меняющий `Cargo.toml`, `Cargo.lock`, `deny.toml`, `.cargo/audit.toml` или сам workflow; push в `main`; каждый понедельник в 04:17 UTC; вручную | `cargo-deny` (уязвимости RustSec, лицензии, источники, запреты по `deny.toml`) и `cargo audit --deny warnings`. Еженедельный запуск ловит новые уязвимости в старых зависимостях. |
 | `fuzz-nightly.yml` | Каждую ночь в 02:23 UTC; вручную | Каждая fuzz-цель по 10 минут, падения выкладываются артефактами. На PR не запускается. |
 | `release.yml` | Push тега `v*` | Сборка и публикация релиза, см. ниже. |
+| `desktop-packages.yml` | PR, меняющий `apps/**`, корневой `Cargo.toml` или сам workflow; вызывается из `release.yml` | Установщики настольного приложения на трёх ОС: MSI (Windows), DMG (macOS на Apple silicon), DEB и RPM (Linux). На Linux ставит DEB и запускает приложение на 20 с под `xvfb`. Пакеты выкладываются артефактами `desktop-*`. |
 | `claude-review.yml` | PR открыт, получил коммит, переведён из черновика или открыт заново (кроме черновиков) | Снимает метку `ready-to-merge`, затем Claude проверяет PR по CLAUDE.md, SPEC.md и ROADMAP.md и ставит метку слияния. Без настроенного ключа Claude пропускается. |
 | `claude.yml` | Комментарий с `@claude` в issue или PR, новое или назначенное issue с `@claude` | Передаёт просьбу Claude, например «возьми следующую задачу из ROADMAP.md». Срабатывает только на текст владельца репозитория. |
 | `ci-autofix.yml` | Workflow CI упал на PR | Пишет в PR комментарий с упавшим шагом и строками ошибки. Если настроен ключ Claude, делает одну попытку исправить сбой коммитом `[autofix]` в ту же ветку. |
@@ -334,15 +335,20 @@ git tag -a v0.1.0 -m "Protocol Alpha v0.1.0"
 git push origin v0.1.0
 ```
 
-3. Workflow для Linux (`x86_64-unknown-linux-gnu`, собирается на Ubuntu 22.04 ради старой glibc) и Windows (`x86_64-pc-windows-msvc`):
+3. Workflow для Linux (`x86_64-unknown-linux-gnu`, собирается на Ubuntu 22.04 ради старой glibc), Windows (`x86_64-pc-windows-msvc`) и macOS (`aarch64-apple-darwin`):
    - проверяет, что тег равен `v` плюс версия из `Cargo.toml`;
    - отказывается работать, если задан `RUSTFLAGS`;
    - запускает `cargo test --workspace --locked --release`;
    - собирает `cargo build --release --locked --bin alpha`;
-   - упаковывает `alpha-<тег>-<цель>.tar.gz` (Linux) или `.zip` (Windows): бинарник, `README.md`, `SPEC.md` и все `docs/*.md`;
+   - упаковывает `alpha-<тег>-<цель>.tar.gz` (Linux, macOS) или `.zip` (Windows): бинарник, `README.md`, `SPEC.md` и все `docs/*.md`;
+   - параллельно `desktop-packages.yml` собирает установщики настольного приложения (версия берётся из того же `Cargo.toml`);
    - считает `SHA256SUMS` и создаёт GitHub Release «Protocol Alpha <тег>» со всеми файлами.
 
-`wintun.dll` в архив Windows не входит, его скачивают отдельно ([Windows](windows.md)). Сборок для macOS, Android и Linux на ARM в релизе нет. На 20.12.2026 ни одного релиза и ни одного тега ещё не выпущено, версия workspace `0.1.0`.
+`wintun.dll` в архив Windows не входит, его скачивают отдельно ([Windows](windows.md)). Сборок для Mac на Intel, Android и Linux на ARM в релизе нет. Установщики и бинарники не подписаны.
+
+### Установщики настольного приложения
+
+Их собирает плагин Compose (`jpackage` из JDK 21 runner'а) задачей `./gradlew :desktop:packageDistributionForCurrentOS`, каждый на своей ОС: настройки лежат в `compose.desktop.application.nativeDistributions` в `apps/desktop/build.gradle.kts`. Для MSI нужен WiX 3: workflow скачивает выпуск `wix3112rtm` и сверяет его SHA-256, а скачивание WiX плагином без проверки суммы выключено флагом `-Pcompose.desktop.application.downloadWix=false`. Значки лежат в `apps/desktop/icons/`; их рисует скрипт `make_icons.py` (нужен Pillow), результат закоммичен. У MSI постоянный `upgradeUuid`: новая версия заменяет установленную, менять его нельзя. На 20.12.2026 ни одного релиза и ни одного тега ещё не выпущено, версия workspace `0.1.0`.
 
 ## См. также
 
