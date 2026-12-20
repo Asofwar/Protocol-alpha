@@ -30,6 +30,18 @@ pub struct RunArgs {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[arg(long, value_name = "NAME")]
     pub(crate) group: Option<String>,
+    /// SID of a user or group that may use the service, such as
+    /// S-1-5-21-...-1001 (repeatable). Administrators always may, but only
+    /// from an elevated process.
+    #[cfg(target_os = "windows")]
+    #[arg(long = "allow-sid", value_name = "SID", value_parser = parse_sid)]
+    pub(crate) allow_sid: Vec<alpha_cli::service::access::AllowedSid>,
+}
+
+/// `--allow-sid`: a strictly checked SID that Windows accepts.
+#[cfg(target_os = "windows")]
+fn parse_sid(text: &str) -> Result<alpha_cli::service::access::AllowedSid, String> {
+    alpha_cli::service::windows::check_sid(text).map_err(|e| e.to_string())
 }
 
 /// Runs `alpha service <command>`.
@@ -40,8 +52,6 @@ pub fn run(command: ServiceCommand) -> Result<(), Box<dyn Error>> {
 }
 
 /// Runs the tunnels of the service with the platform code of `alpha up`.
-// Windows serves it once the named pipe is in place.
-#[cfg_attr(target_os = "windows", allow(dead_code))]
 struct PlatformRunner;
 
 impl TunnelRunner for PlatformRunner {
@@ -62,7 +72,6 @@ const NO_TUNNELS: &str = "tunnels from the service run on Windows and macOS for 
                           on Linux start them with `alpha up`";
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn run_profile(profile: Zeroizing<Vec<u8>>, tunnel: &Arc<Control>) -> Result<(), ClientError> {
     use alpha_cli::service::runner::{load_profile, INTERFACE_NAME};
     let loaded = load_profile(&profile)?;
@@ -137,10 +146,25 @@ fn run_service(args: RunArgs) -> Result<(), Box<dyn Error>> {
     })
 }
 
-/// `alpha service run` on Windows: not yet.
+/// `alpha service run` on Windows, in the foreground until Ctrl+C: the
+/// named pipe and the store of [`alpha_cli::service::windows`].
 #[cfg(target_os = "windows")]
-fn run_service(_args: RunArgs) -> Result<(), Box<dyn Error>> {
-    Err("`alpha service` is not available on Windows yet".into())
+fn run_service(args: RunArgs) -> Result<(), Box<dyn Error>> {
+    use alpha_cli::service::windows;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(windows::serve(
+        PlatformRunner,
+        &args.allow_sid,
+        || {},
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+            tracing::info!("received Ctrl+C, shutting down");
+        },
+    ))?;
+    Ok(())
 }
 
 /// `alpha service run` elsewhere.

@@ -4,16 +4,20 @@
 //! service (`alpha service`) runs as root or SYSTEM, keeps the tunnel
 //! profiles in a directory only it can read ([`store`]) and starts or stops
 //! one tunnel at a time when a GUI asks over a local channel: a Unix socket
-//! on Linux and macOS ([`unix`]), a named pipe on Windows. Only
-//! administrators and members of the service group can open the channel, so
-//! the service trusts every client that reaches it; it still treats each
-//! line as untrusted input and never panics on it.
+//! on Linux and macOS (`unix`), a named pipe on Windows (`windows`). Only
+//! administrators and the users an administrator allowed (the service group
+//! on Unix, `--allow-sid` on Windows) can open the channel, so the service
+//! trusts every client that reaches it; it still treats each line as
+//! untrusted input and never panics on it.
 //!
 //! The protocol is one JSON object per line ([`protocol`]). Key material
 //! travels base64-encoded, so the JSON parser can borrow it from the line
 //! without copies, and every buffer that held it is zeroized
 //! (`CLAUDE.md` §6.4).
 
+// Built on Windows and in tests everywhere: pure rules, no system calls.
+#[cfg(any(windows, test))]
+pub mod access;
 pub mod defaults;
 pub mod protocol;
 pub mod runner;
@@ -22,5 +26,7 @@ pub mod store;
 // Linux and macOS only: the Android app runs its tunnel in-process.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod unix;
+#[cfg(windows)]
+pub mod windows;
 
 pub use server::{serve_connection, Service, Tunnel, TunnelRunner, MAX_CLIENTS, STOP_TIMEOUT};

@@ -86,8 +86,6 @@ pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>
 /// the adapter and runs it until `control` is stopped; the caller reads its
 /// counters and events through `control` (the desktop service,
 /// `ROADMAP.md` T-20.4). Signals are left to the caller.
-// Served by the desktop service once its named pipe is in place.
-#[allow(dead_code)]
 pub fn run(
     config: &Config,
     setup: TunnelSetup,

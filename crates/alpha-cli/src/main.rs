@@ -564,6 +564,41 @@ https_path = "/custom/path""#,
         assert_eq!(args.group.as_deref(), Some("staff"));
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn service_run_takes_sids() {
+        let user = "S-1-5-21-3623811015-3361044348-30300820-1013";
+        let cli = Cli::try_parse_from([
+            "alpha",
+            "service",
+            "run",
+            "--allow-sid",
+            user,
+            "--allow-sid",
+            "S-1-5-32-545",
+        ])
+        .expect("parse");
+        let Command::Service {
+            command: service_cmd::ServiceCommand::Run(args),
+        } = cli.command
+        else {
+            panic!("parsed as {:?}", cli.command);
+        };
+        let sids: Vec<&str> = args.allow_sid.iter().map(|s| s.as_str()).collect();
+        assert_eq!(sids, [user, "S-1-5-32-545"]);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn negative_service_run_refuses_bad_sids() {
+        for bad in ["S-1-5-1)(A;;GA;;;WD", "WD", "S-1-1-0", ""] {
+            assert!(
+                Cli::try_parse_from(["alpha", "service", "run", "--allow-sid", bad]).is_err(),
+                "accepted {bad:?}"
+            );
+        }
+    }
+
     #[test]
     fn negative_diagnose_https_framing_flag_rejects_unknown_names() {
         for bad in ["", "H2", "http2", "ws"] {

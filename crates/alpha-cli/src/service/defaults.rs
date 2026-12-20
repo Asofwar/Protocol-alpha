@@ -42,6 +42,16 @@ pub fn unix_defaults(os: &str) -> Option<UnixDefaults> {
     }
 }
 
+/// Name of the control pipe on Windows.
+pub const PIPE_NAME: &str = r"\\.\pipe\ProtocolAlpha\control";
+
+/// Directories of the profile store below `%ProgramData%` on Windows. Both
+/// get a DACL for SYSTEM and administrators only.
+pub const WINDOWS_STORE_DIRS: [&str; 2] = ["ProtocolAlpha", "profiles"];
+
+/// `%ProgramData%` when the variable is not set.
+pub const WINDOWS_PROGRAM_DATA: &str = r"C:\ProgramData";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -61,6 +71,16 @@ mod tests {
         );
         assert_eq!(unix_defaults("windows"), None);
         assert_eq!(unix_defaults("android"), None);
+    }
+
+    #[test]
+    fn windows_names() {
+        assert_eq!(PIPE_NAME, "\\\\.\\pipe\\ProtocolAlpha\\control");
+        assert!(PIPE_NAME.starts_with(r"\\.\pipe\"), "a local pipe");
+        assert_eq!(WINDOWS_STORE_DIRS, ["ProtocolAlpha", "profiles"]);
+        for dir in WINDOWS_STORE_DIRS {
+            assert!(!dir.contains(['\\', '/', ':']) && dir != "..");
+        }
     }
 
     #[test]

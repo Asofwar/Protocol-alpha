@@ -58,6 +58,18 @@ tun-rs = { version = "2", features = ["async", "interruptible"] }
 crossbeam-channel = "0.5"
 nix = { version = "0.30", default-features = false, features = ["net", "socket", "uio", "user"] }
 
+# The named pipe and the profile store of `alpha service` (ROADMAP T-20.4):
+# security descriptors, SIDs and the owner checks. Already in the tree
+# through tokio and mio; only the features used here.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
+
 # `user`: the group of the control socket of `alpha service` (ROADMAP
 # T-20.4) by name, through `getgrnam_r`. The same nix as on Linux.
 [target.'cfg(target_os = "macos")'.dependencies]
