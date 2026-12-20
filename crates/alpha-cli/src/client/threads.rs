@@ -22,6 +22,7 @@
 
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, UdpSocket};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -156,6 +157,9 @@ impl BlockingTun for InterruptibleTun {
 /// Most IP packets the TUN reader takes per wake-up.
 const TUN_BATCH: usize = 64;
 
+/// UDP reads (each up to 64 KiB) that may wait for the TUN writer.
+const RX_QUEUE: usize = 32;
+
 /// How often a blocked UDP or HTTPS read wakes up to check for a stop.
 const STOP_POLL: Duration = Duration::from_millis(200);
 
@@ -202,7 +206,8 @@ async fn run_inner<T: BlockingTun>(
     let udp = UdpSocket::bind(bind)?;
     tune_udp(&udp)?;
     let batch_sends = batch::probe(&udp);
-    info!(bind = %udp.local_addr()?, batch_sends, "UDP socket bound");
+    let gro = batch::enable_gro(&udp);
+    info!(bind = %udp.local_addr()?, batch_sends, gro, "UDP socket bound");
     let (mut https, https_inbound) = match https {
         Some(peer) => {
             let mode = peer.mode;
@@ -224,6 +229,7 @@ async fn run_inner<T: BlockingTun>(
         timer: Timer::new(),
         stopping: AtomicBool::new(false),
         batch_sends: AtomicBool::new(batch_sends),
+        gro,
     });
     let (failed_tx, mut failed) = mpsc::unbounded_channel();
     let threads = match spawn_threads(&shared, https_inbound, &failed_tx) {
@@ -301,6 +307,9 @@ struct Shared<T> {
     /// Batched UDP sends are on: the platform has them and has not refused
     /// one (`batch.rs`).
     batch_sends: AtomicBool,
+    /// The kernel joins received datagrams (UDP GRO): reads come in
+    /// batches, and a TUN writer thread of its own pays off.
+    gro: bool,
 }
 
 impl<T: BlockingTun> Shared<T> {
@@ -414,24 +423,36 @@ impl<T: BlockingTun> Shared<T> {
     /// through `Endpoint::handle_datagram`. The plaintext is wiped from
     /// `message` once it is written to TUN.
     fn receive(&self, src: PeerAddr, message: &mut [u8]) {
+        if let Some((peer_id, ip)) = self.open(src, message) {
+            if let Some(packet) = message.get_mut(ip) {
+                self.deliver(peer_id, packet);
+                packet.zeroize();
+            }
+        }
+    }
+
+    /// The first half of [`Shared::receive`]: opens and commits a data
+    /// message, or handles anything else. Returns the peer and where the IP
+    /// packet lies in `message` when there is one to deliver; the caller
+    /// writes it to TUN and then wipes it. Every other plaintext is wiped
+    /// here.
+    fn open(&self, src: PeerAddr, message: &mut [u8]) -> Option<(PeerId, Range<usize>)> {
         let now = self.now();
         let target = self.endpoint().data_target(now, src, message);
         let Some(target) = target else {
-            let Some(unix_now) = current_tai64n() else {
-                return;
-            };
+            let unix_now = current_tai64n()?;
             let actions = self
                 .endpoint()
                 .handle_datagram(now, unix_now, src, message, &mut OsRng);
             self.dispatch(actions);
-            return;
+            return None;
         };
         // Failed AEAD: `open_in_place` wiped the message; drop it silently
         // (`SPEC.md` §6.6). A handshake whose masked bytes happen to unmask
         // to a session's index (2^-32 per session) is lost with it, like any
         // lost datagram, and is sent again.
         let Ok((counter, ip)) = target.cipher.open_in_place(&target.header, message) else {
-            return;
+            return None;
         };
         let keepalive = ip.is_empty();
         let committed = {
@@ -446,12 +467,37 @@ impl<T: BlockingTun> Shared<T> {
             }
             committed
         };
+        if committed && !keepalive {
+            return Some((target.peer_id, ip));
+        }
         if let Some(packet) = message.get_mut(ip) {
-            if committed && !keepalive {
-                self.deliver(target.peer_id, packet);
-            }
             packet.zeroize();
         }
+        None
+    }
+}
+
+/// Opened IP packets of one UDP read on their way to the TUN writer: the
+/// read buffer and where each packet lies in it. Every packet is wiped
+/// once written, and on drop if it never was.
+struct RxBatch {
+    buf: Vec<u8>,
+    packets: Vec<(PeerId, Range<usize>)>,
+}
+
+impl RxBatch {
+    fn wipe(&mut self) {
+        for (_, range) in self.packets.drain(..) {
+            if let Some(packet) = self.buf.get_mut(range) {
+                packet.zeroize();
+            }
+        }
+    }
+}
+
+impl Drop for RxBatch {
+    fn drop(&mut self) {
+        self.wipe();
     }
 }
 
@@ -538,14 +584,26 @@ fn spawn_threads<T: BlockingTun>(
     failed: &mpsc::UnboundedSender<ClientError>,
 ) -> io::Result<Vec<JoinHandle<()>>> {
     let tun_failed = failed.clone();
-    let mut threads = vec![
-        spawn_watched("alpha-tun-rd", shared, failed, move |s| {
-            if let Err(err) = tun_reader(s) {
-                let _ = tun_failed.send(err);
-            }
-        })?,
-        spawn_watched("alpha-udp-rd", shared, failed, udp_reader)?,
-    ];
+    let mut threads = vec![spawn_watched("alpha-tun-rd", shared, failed, move |s| {
+        if let Err(err) = tun_reader(s) {
+            let _ = tun_failed.send(err);
+        }
+    })?];
+    if shared.gro {
+        // Reads come in batches: the reader opens them and a writer thread
+        // writes them to TUN, one hand-off per batch. Bounded, so a slow
+        // TUN holds the reader back instead of growing a queue.
+        let (to_writer, batches) = std::sync::mpsc::sync_channel::<RxBatch>(RX_QUEUE);
+        let (recycle, free) = std::sync::mpsc::sync_channel::<Vec<u8>>(RX_QUEUE + 2);
+        threads.push(spawn_watched("alpha-tun-wr", shared, failed, move |s| {
+            tun_writer(s, &batches, &recycle);
+        })?);
+        threads.push(spawn_watched("alpha-udp-rd", shared, failed, move |s| {
+            udp_reader_batched(s, &to_writer, &free);
+        })?);
+    } else {
+        threads.push(spawn_watched("alpha-udp-rd", shared, failed, udp_reader)?);
+    }
     if let Some(inbound) = https_inbound {
         threads.push(spawn_watched("alpha-https-rd", shared, failed, move |s| {
             https_reader(s, &inbound)
@@ -756,16 +814,29 @@ fn seal_and_send<T: BlockingTun>(
     }
 }
 
-/// UDP -> TUN: one datagram per read. Wakes every [`STOP_POLL`] to notice
-/// a stop.
+/// UDP -> TUN: one read at a time, which holds several datagrams of one
+/// sender where the kernel joins them (UDP GRO, `batch.rs`). Wakes every
+/// [`STOP_POLL`] to notice a stop.
 fn udp_reader<T: BlockingTun>(s: &Shared<T>) {
     let mut buf = vec![0u8; MAX_UDP_BUF];
     while !s.is_stopping() {
-        match s.udp.recv_from(&mut buf) {
-            Ok((len, src)) => {
-                if let Some(message) = buf.get_mut(..len) {
-                    s.receive(PeerAddr::Udp(src), message);
+        match batch::recv_coalesced(&s.udp, &mut buf) {
+            Ok((len, src, segment)) => {
+                let Some(read) = buf.get_mut(..len) else {
+                    continue;
+                };
+                // Datagrams the kernel joined (UDP GRO) are opened one by
+                // one, each in its place in the read buffer.
+                for range in batch::segments(len, segment) {
+                    if let Some(message) = read.get_mut(range) {
+                        s.receive(PeerAddr::Udp(src), message);
+                    }
                 }
+            }
+            // A read cut short by its buffer: dropped whole, like any
+            // invalid datagram (`CLAUDE.md` §6.8).
+            Err(err) if err.kind() == ErrorKind::InvalidData => {
+                debug!(%err, "dropping a cut UDP read");
             }
             Err(err)
                 if matches!(
@@ -779,6 +850,85 @@ fn udp_reader<T: BlockingTun>(s: &Shared<T>) {
                 warn!(%err, "UDP receive error");
                 thread::sleep(ERROR_BACKOFF);
             }
+        }
+    }
+}
+
+/// UDP -> TUN with UDP GRO: each read holds several datagrams of one
+/// sender. They are opened in place here and handed to [`tun_writer`] in
+/// one batch with their read buffer; buffers come back for reuse.
+fn udp_reader_batched<T: BlockingTun>(
+    s: &Shared<T>,
+    to_writer: &std::sync::mpsc::SyncSender<RxBatch>,
+    free: &std::sync::mpsc::Receiver<Vec<u8>>,
+) {
+    let mut packets = Vec::new();
+    let mut buf = Vec::new();
+    while !s.is_stopping() {
+        if buf.len() < MAX_UDP_BUF {
+            buf = free.try_recv().unwrap_or_else(|_| vec![0u8; MAX_UDP_BUF]);
+            buf.resize(MAX_UDP_BUF, 0);
+        }
+        match batch::recv_coalesced(&s.udp, &mut buf) {
+            Ok((len, src, segment)) => {
+                for range in batch::segments(len.min(buf.len()), segment) {
+                    let Some(message) = buf.get_mut(range.clone()) else {
+                        continue;
+                    };
+                    if let Some((peer_id, ip)) = s.open(PeerAddr::Udp(src), message) {
+                        let start = range.start.saturating_add(ip.start);
+                        let end = range.start.saturating_add(ip.end);
+                        packets.push((peer_id, start..end));
+                    }
+                }
+                if packets.is_empty() {
+                    continue;
+                }
+                let batch = RxBatch {
+                    buf: std::mem::take(&mut buf),
+                    packets: std::mem::take(&mut packets),
+                };
+                // The writer is gone only when the tunnel stops.
+                if to_writer.send(batch).is_err() {
+                    return;
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::InvalidData => {
+                debug!(%err, "dropping a cut UDP read");
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
+            Err(err) => {
+                warn!(%err, "UDP receive error");
+                thread::sleep(ERROR_BACKOFF);
+            }
+        }
+    }
+}
+
+/// Writes the packets of each [`RxBatch`] to TUN, wipes them and sends the
+/// buffer back to the reader.
+fn tun_writer<T: BlockingTun>(
+    s: &Shared<T>,
+    batches: &std::sync::mpsc::Receiver<RxBatch>,
+    recycle: &std::sync::mpsc::SyncSender<Vec<u8>>,
+) {
+    loop {
+        match batches.recv_timeout(STOP_POLL) {
+            Ok(mut batch) => {
+                for (peer_id, range) in &batch.packets {
+                    if let Some(packet) = batch.buf.get(range.clone()) {
+                        s.deliver(*peer_id, packet);
+                    }
+                }
+                batch.wipe();
+                let _ = recycle.try_send(std::mem::take(&mut batch.buf));
+            }
+            Err(RecvTimeoutError::Timeout) if !s.is_stopping() => {}
+            Err(_) => return,
         }
     }
 }

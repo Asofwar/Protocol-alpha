@@ -1,4 +1,5 @@
-//! Batched UDP sends for the loop on OS threads (`ROADMAP.md` T-14.9).
+//! Batched UDP sends and receives for the loop on OS threads (`ROADMAP.md`
+//! T-14.9, T-14.11).
 //!
 //! The TUN reader seals a run of packets for one peer and hands them to the
 //! operating system in one call: Linux and Android cut the buffer back into
@@ -6,9 +7,15 @@
 //! `UDP_SEND_MSG_SIZE` (USO). The datagrams on the wire are exactly the ones
 //! that one send per datagram would give. Elsewhere, or once the system
 //! refused, every datagram goes out on its own.
+//!
+//! On Linux and Android the UDP reader also lets the kernel join datagrams
+//! of one sender into one read (`UDP_GRO`) and cuts them apart again by the
+//! size the kernel reports. Windows has the same (URO), but it is left off:
+//! `quinn` found it unreliable.
 
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
+use std::ops::Range;
 
 /// Most datagrams in one batched send: Linux accepts 64
 /// (`UDP_MAX_SEGMENTS`), Windows more.
@@ -63,6 +70,37 @@ pub(super) fn send_segments(
     };
     let segment = u16::try_from(first.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
     imp::send_segments(udp, dst, segment, datagrams)
+}
+
+/// Asks the kernel to join received datagrams of one sender (UDP GRO).
+/// True if it will: reads must then go through [`recv_coalesced`] with a
+/// buffer of 64 KiB, or joined datagrams would be cut short.
+pub(super) fn enable_gro(udp: &UdpSocket) -> bool {
+    imp::enable_gro(udp)
+}
+
+/// One read: its length, the sender, and the size of each joined datagram
+/// if the kernel joined several (UDP GRO; the last may be shorter). Fails
+/// with [`io::ErrorKind::InvalidData`] when the read did not fit in `buf`.
+pub(super) fn recv_coalesced(
+    udp: &UdpSocket,
+    buf: &mut [u8],
+) -> io::Result<(usize, SocketAddr, Option<usize>)> {
+    imp::recv_coalesced(udp, buf)
+}
+
+/// The datagrams of a read of `len` bytes: `segment`-sized pieces when the
+/// kernel joined several (the last may be shorter), or the whole read.
+/// Nothing for an empty read; never panics on any length (`CLAUDE.md`
+/// §6.7).
+pub(super) fn segments(len: usize, segment: Option<usize>) -> impl Iterator<Item = Range<usize>> {
+    let step = match segment {
+        Some(size) if size > 0 => size,
+        _ => len.max(1),
+    };
+    (0..len)
+        .step_by(step)
+        .map(move |start| start..start.saturating_add(step).min(len))
 }
 
 /// Errors after which batched sends will not start working, so the caller
@@ -172,6 +210,85 @@ mod imp {
         err.raw_os_error().is_some_and(|code| {
             [libc::EIO, libc::EINVAL, libc::ENOPROTOOPT, libc::EOPNOTSUPP].contains(&code)
         })
+    }
+
+    /// `UDP_GRO` exists since Linux 5.0; older kernels refuse the option.
+    pub(super) fn enable_gro(udp: &UdpSocket) -> bool {
+        let on: libc::c_int = 1;
+        // SAFETY: `optval` points at a live `c_int` of the length given;
+        // the descriptor is owned by `udp`, which outlives the call.
+        let rc = unsafe {
+            libc::setsockopt(
+                udp.as_raw_fd(),
+                libc::SOL_UDP,
+                libc::UDP_GRO,
+                ptr::from_ref(&on).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        rc == 0
+    }
+
+    /// One `recvmsg` that also reads the `UDP_GRO` control message.
+    pub(super) fn recv_coalesced(
+        udp: &UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr, Option<usize>)> {
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        };
+        let mut control = ControlBuf([0; 32]);
+        let mut segment = None;
+        let mut truncated = false;
+        // SAFETY: `try_init` hands over zeroed address storage and its
+        // length; `msg` points at it, at `iov` (which covers `buf`) and at
+        // `control`, all alive for the call and with the lengths given.
+        // The control messages walked afterwards lie inside `control`:
+        // `CMSG_FIRSTHDR` and `CMSG_NXTHDR` stop at `msg_controllen`, which
+        // the kernel set to what it wrote.
+        let (len, addr) = unsafe {
+            socket2::SockAddr::try_init(|storage, addr_len| {
+                let mut msg: libc::msghdr = std::mem::zeroed();
+                msg.msg_name = storage.cast();
+                msg.msg_namelen = *addr_len;
+                msg.msg_iov = &raw mut iov;
+                msg.msg_iovlen = 1;
+                msg.msg_control = control.0.as_mut_ptr().cast();
+                msg.msg_controllen = control.0.len() as _;
+                let read = loop {
+                    let rc = libc::recvmsg(udp.as_raw_fd(), &raw mut msg, 0);
+                    if let Ok(read) = usize::try_from(rc) {
+                        break read;
+                    }
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::Interrupted {
+                        return Err(err);
+                    }
+                };
+                *addr_len = msg.msg_namelen;
+                truncated = msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0;
+                let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+                while !cmsg.is_null() {
+                    if (*cmsg).cmsg_level == libc::SOL_UDP && (*cmsg).cmsg_type == libc::UDP_GRO {
+                        let size = ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::c_int>());
+                        segment = usize::try_from(size).ok().filter(|&s| s > 0);
+                    }
+                    cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
+                }
+                Ok(read)
+            })
+        }?;
+        if truncated {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "UDP read did not fit its buffer",
+            ));
+        }
+        let src = addr
+            .as_socket()
+            .ok_or_else(|| io::Error::other("datagram without IP source"))?;
+        Ok((len, src, segment))
     }
 }
 
@@ -301,6 +418,20 @@ mod imp {
         err.raw_os_error()
             .is_some_and(|code| [WSAEINVAL, WSAEOPNOTSUPP, WSAENOPROTOOPT].contains(&code))
     }
+
+    /// No receive coalescing here (URO on Windows stays off).
+    pub(super) fn enable_gro(_udp: &UdpSocket) -> bool {
+        false
+    }
+
+    /// A plain `recv_from`: one datagram per read.
+    pub(super) fn recv_coalesced(
+        udp: &UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr, Option<usize>)> {
+        let (len, src) = udp.recv_from(buf)?;
+        Ok((len, src, None))
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "windows")))]
@@ -325,6 +456,20 @@ mod imp {
     /// already catches.
     pub(super) fn unsupported(_err: &io::Error) -> bool {
         false
+    }
+
+    /// No receive coalescing on this system.
+    pub(super) fn enable_gro(_udp: &UdpSocket) -> bool {
+        false
+    }
+
+    /// A plain `recv_from`: one datagram per read.
+    pub(super) fn recv_coalesced(
+        udp: &UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr, Option<usize>)> {
+        let (len, src) = udp.recv_from(buf)?;
+        Ok((len, src, None))
     }
 }
 
@@ -355,6 +500,91 @@ mod tests {
         let run = run_len(&[1450; 64]);
         assert_eq!(run, MAX_BYTES / 1450);
         assert!(run * 1450 <= MAX_BYTES);
+    }
+
+    #[test]
+    fn segments_cover_every_read_length() {
+        let cut: Vec<_> = segments(251, Some(100)).collect();
+        assert_eq!(cut, vec![0..100, 100..200, 200..251]);
+        assert_eq!(
+            segments(200, Some(100)).collect::<Vec<_>>(),
+            vec![0..100, 100..200]
+        );
+        assert_eq!(segments(80, None).collect::<Vec<_>>(), vec![0..80]);
+        assert_eq!(segments(80, Some(0)).collect::<Vec<_>>(), vec![0..80]);
+    }
+
+    #[test]
+    fn negative_segments_of_an_empty_or_huge_read_never_panic() {
+        assert_eq!(segments(0, None).count(), 0);
+        assert_eq!(segments(0, Some(100)).count(), 0);
+        assert_eq!(segments(usize::MAX, Some(usize::MAX)).count(), 1);
+        let last = segments(usize::MAX, Some(usize::MAX - 1)).last().unwrap();
+        assert_eq!(last.end, usize::MAX);
+    }
+
+    /// Datagrams of one sender that the kernel joins come back as the same
+    /// datagrams after [`segments`]; without GRO each read is one datagram.
+    #[test]
+    fn coalesced_reads_give_back_the_sent_datagrams() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let gro = enable_gro(&rx);
+        if cfg!(target_os = "linux") && !gro {
+            panic!("no UDP GRO on Linux");
+        }
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dst = rx.local_addr().unwrap();
+        let sent: Vec<Vec<u8>> = (0u8..8)
+            .map(|i| vec![i; 1000])
+            .chain(std::iter::once(vec![9u8; 77]))
+            .collect();
+        // One batched send where there is one: the kernel then has a whole
+        // run to join on receive.
+        let slices: Vec<&[u8]> = sent.iter().map(Vec::as_slice).collect();
+        if !(probe(&tx) && send_segments(&tx, dst, &slices).is_ok()) {
+            for d in &sent {
+                tx.send_to(d, dst).unwrap();
+            }
+        }
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; 65_535];
+        let mut joined = false;
+        while got.len() < sent.len() {
+            let (len, src, segment) = recv_coalesced(&rx, &mut buf).unwrap();
+            assert_eq!(src, tx.local_addr().unwrap());
+            joined |= segment.is_some_and(|s| s < len);
+            for range in segments(len, segment) {
+                got.push(buf[range].to_vec());
+            }
+        }
+        assert_eq!(got, sent);
+        eprintln!(
+            "UDP GRO {}, joined reads: {joined}",
+            if gro { "on" } else { "off" }
+        );
+    }
+
+    #[test]
+    fn negative_a_read_too_large_for_its_buffer_is_refused() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.send_to(&[7u8; 600], rx.local_addr().unwrap()).unwrap();
+        let mut small = [0u8; 100];
+        let linux_like = cfg!(any(target_os = "linux", target_os = "android"));
+        match recv_coalesced(&rx, &mut small) {
+            // Linux and Android report the cut instead of half a datagram;
+            // Windows' `recv_from` fails as well (`WSAEMSGSIZE`).
+            Err(err) => assert!(
+                !linux_like || err.kind() == io::ErrorKind::InvalidData,
+                "{err}"
+            ),
+            // macOS' `recv_from` cuts silently: the AEAD check drops it.
+            Ok((len, _, _)) => assert!(!linux_like && len <= small.len()),
+        }
     }
 
     #[test]

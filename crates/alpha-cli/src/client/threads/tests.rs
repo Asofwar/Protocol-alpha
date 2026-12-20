@@ -405,6 +405,31 @@ async fn an_idle_tunnel_stops_promptly() {
     );
 }
 
+/// A batch that never reaches the TUN (queue closed, write failed) must not
+/// leave decrypted packets in its buffer; a range that does not fit the
+/// buffer is skipped rather than panicking.
+#[test]
+fn negative_an_rx_batch_that_is_never_written_is_wiped() {
+    let mut buf = vec![0xAAu8; 64];
+    buf[10..20].fill(0x11);
+    buf[30..40].fill(0x22);
+    let mut batch = RxBatch {
+        buf,
+        packets: vec![
+            (PeerId(0), 10..20),
+            (PeerId(0), 30..40),
+            (PeerId(0), 60..80),
+        ],
+    };
+    batch.wipe();
+    assert!(batch.packets.is_empty());
+    assert!(batch.buf[10..20].iter().all(|&b| b == 0));
+    assert!(batch.buf[30..40].iter().all(|&b| b == 0));
+    assert!(batch.buf[..10].iter().all(|&b| b == 0xAA));
+    assert!(batch.buf[20..30].iter().all(|&b| b == 0xAA));
+    assert!(batch.buf[40..].iter().all(|&b| b == 0xAA));
+}
+
 /// A device whose `recv` ignores `close`: it returns only when the test
 /// drops `release`.
 struct DeafTun {
