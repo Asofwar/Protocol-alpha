@@ -1,6 +1,7 @@
 // The Android app (ROADMAP.md T-20.3): the shared screens of :ui on top of
 // the tunnel of :tunnel, plus what only Android has: the Keystore for the
-// keys, the Activity Result API for files and permissions, Wi-Fi names.
+// keys, the Activity Result API for files and permissions, Wi-Fi names, the
+// camera for QR codes.
 //
 // AGP 9 compiles Kotlin itself (built-in Kotlin), as in :tunnel; the Compose
 // compiler plugin comes from the catalog's Kotlin version.
@@ -61,6 +62,12 @@ dependencies {
     implementation(project(":ui"))
     implementation(project(":tunnel"))
     implementation(libs.androidx.activity.compose)
+    // QR codes (T-20.3c): CameraX for the scanner's preview and frames, ZXing
+    // to decode and encode. CameraX needs camera2 at run time.
+    implementation(libs.androidx.camera.camera2)
+    implementation(libs.androidx.camera.lifecycle)
+    implementation(libs.androidx.camera.view)
+    implementation(libs.zxing.core)
     implementation(libs.compose.runtime)
     implementation(libs.kotlinx.coroutines.android)
 

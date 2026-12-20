@@ -14,4 +14,8 @@
     <string name="tile_down">Отключено</string>
     <string name="tile_error">Ошибка</string>
     <string name="tile_no_tunnels">Нет туннелей</string>
+    <string name="qr_scan_hint">Наведите камеру на QR-код профиля</string>
+    <string name="qr_camera_denied">Чтобы сканировать QR-код, нужен доступ к камере</string>
+    <string name="qr_camera_failed">Не удалось открыть камеру</string>
+    <string name="qr_close">Закрыть</string>
 </resources>
