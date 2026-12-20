@@ -2,6 +2,4 @@
 <!-- Taken from the colour schemes of :ui (Theme.kt). -->
 <resources>
     <color name="window_background">#FFF4FBFA</color>
-    <color name="ic_launcher_background">#FF006A6A</color>
-    <color name="ic_launcher_foreground">#FFFFFFFF</color>
 </resources>
