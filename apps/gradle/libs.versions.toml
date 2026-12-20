@@ -4,11 +4,15 @@ kotlin = "2.5.0"
 coroutines = "1.11.0"
 # Android Gradle plugin, used by :tunnel (T-16.4) and the Android app (T-20).
 agp = "9.5.0"
+# org.json for JVM unit tests of :tunnel; on a device it is part of Android.
+json = "20261213"
 
 [libraries]
 kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
 kotlinx-coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "coroutines" }
 kotlin-test = { module = "org.jetbrains.kotlin:kotlin-test", version.ref = "kotlin" }
+kotlin-test-junit5 = { module = "org.jetbrains.kotlin:kotlin-test-junit5", version.ref = "kotlin" }
+org-json = { module = "org.json:json", version.ref = "json" }
 
 [plugins]
 kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }

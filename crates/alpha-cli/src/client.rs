@@ -72,12 +72,7 @@ pub trait TunIo: Send + Sync {
     fn send(&self, packet: &[u8]) -> impl Future<Output = io::Result<usize>> + Send;
 }
 
-#[cfg(any(
-    target_os = "linux",
-    target_os = "windows",
-    target_os = "macos",
-    target_os = "android"
-))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 impl TunIo for tun_rs::AsyncDevice {
     fn recv(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send {
         tun_rs::AsyncDevice::recv(self, buf)

@@ -24,4 +24,5 @@ dependencyResolutionManagement {
 rootProject.name = "protocol-alpha-apps"
 
 include(":tunnel-api")
+include(":tunnel")
 include(":autotunnel")

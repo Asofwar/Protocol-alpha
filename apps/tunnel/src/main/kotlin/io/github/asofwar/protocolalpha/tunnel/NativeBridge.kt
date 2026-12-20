@@ -1,0 +1,68 @@
+package io.github.asofwar.protocolalpha.tunnel
+
+/**
+ * The JNI functions of `libalpha_android.so` (`crates/alpha-android`,
+ * `jni_api.rs`). Each is a static native method of this class, so its JNI
+ * name is `Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_<name>`;
+ * `consumer-rules.pro` keeps the names through R8.
+ *
+ * Keys cross as byte arrays: the Rust side copies them into buffers it wipes,
+ * and the caller wipes every array it made for a call once the call returns
+ * (CLAUDE.md §6.4). A rejected profile or key throws
+ * [IllegalArgumentException] whose message names the field, never a secret;
+ * a JNI failure or a panic throws [RuntimeException].
+ */
+internal object NativeBridge {
+    init {
+        System.loadLibrary("alpha_android")
+    }
+
+    /**
+     * Loads the library now: throws [LinkageError] when it is missing, before
+     * the caller hands anything (a TUN descriptor) to it.
+     */
+    fun ensureLoaded() {}
+
+    /** A fresh X25519 private key from the system CSPRNG. */
+    @JvmStatic
+    external fun generatePrivateKey(): ByteArray
+
+    /** Base64 public key of [privateKey] (32 bytes). */
+    @JvmStatic
+    external fun publicKeyOf(privateKey: ByteArray): String
+
+    /**
+     * Checks a profile in TOML and returns `[json: String, privateKey:
+     * ByteArray, psk: ByteArray?]`; json is the profile without keys
+     * ([ProfileJson]).
+     */
+    @JvmStatic
+    external fun parseProfile(toml: String): Array<Any?>
+
+    /** Writes the profile as TOML. The text holds the keys: treat it as a secret. */
+    @JvmStatic
+    external fun toToml(profileJson: String, privateKey: ByteArray, psk: ByteArray?): String
+
+    /**
+     * Starts a tunnel on the TUN descriptor [fd], which the Rust side owns from
+     * this call on (pass `ParcelFileDescriptor.detachFd()`). Returns a handle
+     * above zero.
+     */
+    @JvmStatic
+    external fun startTunnel(fd: Int, profileJson: String, privateKey: ByteArray, psk: ByteArray?): Long
+
+    /** Stops the tunnel and frees [handle]; blocks until it stopped, so never on the main thread. */
+    @JvmStatic
+    external fun stopTunnel(handle: Long)
+
+    /** Counters as JSON ([StatsJson]), or `null` for an unknown handle. */
+    @JvmStatic
+    external fun tunnelStats(handle: Long): String?
+
+    /**
+     * Waits up to [timeoutMs] for the next event ([TunnelEvent]) and returns
+     * it as JSON; `null` on timeout or for an unknown handle.
+     */
+    @JvmStatic
+    external fun nextEvent(handle: Long, timeoutMs: Long): String?
+}

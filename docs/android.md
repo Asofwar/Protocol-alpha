@@ -169,11 +169,23 @@ while (true) {
 
 ```bash
 rustup target add aarch64-linux-android x86_64-linux-android
-cargo install cargo-ndk
+cargo install cargo-ndk --version 4.1.2 --locked
 export ANDROID_NDK_HOME=/путь/к/ndk
-cargo ndk -t arm64-v8a -t x86_64 -o apps/tunnel/src/main/jniLibs build --release -p alpha-android
+cargo ndk -t arm64-v8a -t x86_64 -o apps/tunnel/build/rustJniLibs build --release -p alpha-android
 ```
 
-`-o` раскладывает библиотеки по каталогам ABI (`arm64-v8a/libalpha_android.so`, `x86_64/libalpha_android.so`), откуда их берёт Gradle. Сборку в CI добавляет T-16.4.
+`-o` раскладывает библиотеки по каталогам ABI (`arm64-v8a/libalpha_android.so`, `x86_64/libalpha_android.so`). Модуль `:tunnel` берёт их из `apps/tunnel/build/rustJniLibs/` (каталог сборки, в git не попадает). Без них модуль собирается, но в нём нет нативного кода, и `NativeBridge` упадёт при загрузке. В CI это делает job `apps`: сначала `.so` для обеих ABI, потом `./gradlew build`, потом проверка, что библиотеки попали в AAR.
 
 На хосте (Linux, macOS) crate собирается и тестируется обычным `cargo test -p alpha-android`: тесты поднимают клиент и сервер на петле, вместо дескриптора TUN используется пара `UnixDatagram` (по пакету на чтение и запись, без заголовка, как у `VpnService`). Fuzz-цель разборщиков профиля: `fuzz/fuzz_targets/app_profile.rs`.
+
+## 6. Модуль `:tunnel` для приложения
+
+`apps/tunnel` это Android library поверх этого crate. Интерфейс для GUI (T-20) лежит в `:tunnel-api`, `:tunnel` его реализует:
+
+- `AndroidTunnelBackend(context)` реализует `TunnelBackend`: `state`, `start(profile)`, `stop()`, `stats()`. Перед первым `start` приложение спрашивает согласие пользователя на VPN: `consentIntent()` возвращает `Intent` из `VpnService.prepare()` или `null`, если согласие уже есть.
+- `NativeProfileCodec` реализует `ProfileCodec`: ключи, разбор и запись профиля через JNI.
+- `AlphaTunnel.configure(provider, notification)` приложение вызывает один раз при старте. `ProfileProvider.profileForSystemStart()` отдаёт профиль, когда туннель запускает сама система (Always-on VPN, загрузка). `NotificationConfig` задаёт действие по нажатию на уведомление и кнопку «Отключить»; текст «Подключено: <имя>» сервис пишет сам.
+
+`AlphaVpnService` это foreground service с типом `systemExempted` (так Android разрешает VPN-приложениям, у которых пользователь принял `VpnService.prepare`). Профиль с ключами передаётся сервису внутри процесса, не через `Intent`: дополнительные данные `Intent` проходят через system_server. Массивы ключей обнуляются после каждого вызова JNI. Когда ядро присылает `stopped`, сервис вызывает `stopTunnel`, чтобы освободить номер туннеля, и уходит из foreground.
+
+Модуль на AGP 9 со встроенным Kotlin (плагин `kotlin-android` не подключается), `compileSdk 37`, `minSdk 26`. Локально без Android SDK он не собирается; чистая логика (JSON профиля, событий и счётчиков, разбиение приложений) покрыта тестами JVM в `apps/tunnel/src/test`.

@@ -62,8 +62,27 @@ jobs:
             apps/**/*.gradle.kts
             apps/gradle/libs.versions.toml
             apps/gradle/wrapper/gradle-wrapper.properties
+      # libalpha_android.so for the :tunnel module (ROADMAP T-16). The runner
+      # ships the Android NDK; cargo-ndk points cargo at its clang.
+      - name: Install Rust Android targets and cargo-ndk
+        working-directory: .
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add aarch64-linux-android x86_64-linux-android
+          cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Build libalpha_android.so
+        working-directory: .
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME"
+          cargo ndk -t arm64-v8a -t x86_64 -o apps/tunnel/build/rustJniLibs build --release -p alpha-android
       - name: Build and test
         run: ./gradlew build --no-daemon --stacktrace
+      - name: Check that the AAR carries the native library
+        run: |
+          for abi in arm64-v8a x86_64; do
+            unzip -l tunnel/build/outputs/aar/tunnel-release.aar | grep -q "jni/$abi/libalpha_android.so"
+          done
       - name: Upload UI screenshots
         if: always()
         uses: actions/upload-artifact@v4
