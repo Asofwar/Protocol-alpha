@@ -1,0 +1,378 @@
+#!/usr/bin/env bash
+# Paired throughput and CPU cost of Protocol Alpha builds and wireguard-go in
+# network namespaces (`ROADMAP.md` T-14.5, method in `docs/benchmarks.md`).
+#
+# Each round runs every build in turn on the same veth pairs, so slow drifts
+# of a shared machine hit all builds alike. Besides throughput it reports
+# the tunnel processes' CPU seconds and context switches per gigabyte
+# moved, which depend much less on the machine's noise.
+#
+# Requires root, iproute2, iperf3, python3; for `wg`, wireguard-tools and a
+# wireguard-go binary. Not part of `cargo test`.
+#
+# Usage: sudo [ROUNDS=3] [SECS=8] [CLIENTS=1] [PIN=1] [VERIFY_MB=100] \
+#            [THREADS=1] [IPERF_ARGS="-P 4"] [WG_GO_BIN=wireguard-go] \
+#            scripts/bench-pair.sh LABEL=BIN [LABEL=BIN ...] [wg]
+#
+#   CLIENTS=K    K clients, each in its own namespace with its own veth to
+#                the server, run iperf3 at the same time (a server with
+#                many clients, T-14.6); the result is their sum
+#   PIN=1        server on CPUs 2,3, clients on CPUs 0,1 (two 2-core hosts)
+#   VERIFY_MB=N  first send N MiB of random bytes through each Alpha build
+#                in both directions (first client) and compare SHA-256
+#                (iperf3 does not check payload)
+#   THREADS=1    per-thread share of run time and run-queue wait
+#   IPERF_ARGS   extra iperf3 client flags, e.g. "-P 4", "-R" (server to
+#                clients) or "-C cubic"
+set -euo pipefail
+umask 077
+
+if [[ "$(id -u)" -ne 0 ]]; then
+    echo "error: this script must be run as root" >&2
+    exit 1
+fi
+if [[ $# -eq 0 ]]; then
+    sed -n '2,26p' "$0" >&2
+    exit 1
+fi
+
+ROUNDS="${ROUNDS:-3}"
+SECS="${SECS:-8}"
+CLIENTS="${CLIENTS:-1}"
+VERIFY_MB="${VERIFY_MB:-0}"
+WG_GO_BIN="${WG_GO_BIN:-wireguard-go}"
+MTU=1380
+NS_SRV="pair-srv"
+SRV_IP="10.77.0.1"
+WG_SRV_IP="10.78.0.1"
+TS_SRV=()
+TS_CLI=()
+if [[ -n "${PIN:-}" ]]; then
+    TS_SRV=(taskset -c 2,3)
+    TS_CLI=(taskset -c 0,1)
+fi
+if ! [[ "$CLIENTS" =~ ^[1-9][0-9]?$ ]]; then
+    echo "error: CLIENTS must be 1..99" >&2
+    exit 1
+fi
+
+for bin in iperf3 ip python3; do
+    command -v "$bin" >/dev/null 2>&1 || { echo "error: $bin not found" >&2; exit 1; }
+done
+LABELS=()
+BINS=()
+for spec in "$@"; do
+    if [[ "$spec" == wg ]]; then
+        for bin in wg "$WG_GO_BIN"; do
+            command -v "$bin" >/dev/null 2>&1 || { echo "error: $bin not found" >&2; exit 1; }
+        done
+        LABELS+=(wg-go)
+        BINS+=("")
+        continue
+    fi
+    [[ "$spec" == *=* ]] || { echo "error: expected LABEL=BIN, got $spec" >&2; exit 1; }
+    [[ -x "${spec#*=}" ]] || { echo "error: ${spec#*=} is not executable" >&2; exit 1; }
+    LABELS+=("${spec%%=*}")
+    BINS+=("${spec#*=}")
+done
+
+# Client i: namespace pair-c<i>, underlay 198.51.<100+i>.0/24, tunnel
+# address 10.77.<i>.2 (Alpha) and 10.78.<i>.2 (wireguard-go).
+cli_ns() { echo "pair-c$1"; }
+cli_underlay() { echo "198.51.$((100 + $1))"; }
+
+WORKDIR="$(mktemp -d /tmp/alpha-pair-XXXXXX)"
+TUNNEL_PIDS=()
+TUNNEL_ROLES=()
+
+stop_tunnel() {
+    local pid
+    for pid in "${TUNNEL_PIDS[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+    for pid in "${TUNNEL_PIDS[@]}"; do wait "$pid" 2>/dev/null || true; done
+    TUNNEL_PIDS=()
+    TUNNEL_ROLES=()
+}
+
+cleanup() {
+    set +e
+    stop_tunnel
+    local i ns
+    for ns in "$NS_SRV" $(for i in $(seq 1 "$CLIENTS"); do cli_ns "$i"; done); do
+        ip netns pids "$ns" 2>/dev/null | xargs -r kill 2>/dev/null
+    done
+    sleep 0.3
+    for i in $(seq 1 "$CLIENTS"); do ip netns del "$(cli_ns "$i")" 2>/dev/null; done
+    ip netns del "$NS_SRV" 2>/dev/null
+    rm -rf "$WORKDIR"
+}
+trap cleanup EXIT
+
+ip netns add "$NS_SRV"
+ip -n "$NS_SRV" link set lo up
+for i in $(seq 1 "$CLIENTS"); do
+    ns="$(cli_ns "$i")"
+    net="$(cli_underlay "$i")"
+    ip netns add "$ns"
+    ip -n "$ns" link set lo up
+    ip link add "veth-ps$i" type veth peer name "veth-pc$i"
+    ip link set "veth-ps$i" netns "$NS_SRV"
+    ip link set "veth-pc$i" netns "$ns"
+    ip -n "$NS_SRV" addr add "$net.1/24" dev "veth-ps$i"
+    ip -n "$ns" addr add "$net.2/24" dev "veth-pc$i"
+    ip -n "$NS_SRV" link set "veth-ps$i" up
+    ip -n "$ns" link set "veth-pc$i" up
+    # One iperf3 server per client: a server runs one test at a time.
+    ip netns exec "$NS_SRV" "${TS_SRV[@]}" iperf3 -s -D -p $((5200 + i)) >/dev/null 2>&1
+done
+
+# Keys and configs for the Alpha builds (generated here, removed on exit).
+first_alpha=""
+for bin in "${BINS[@]}"; do
+    if [[ -n "$bin" ]]; then
+        first_alpha="$bin"
+        break
+    fi
+done
+if [[ -n "$first_alpha" ]]; then
+    "$first_alpha" genkey --output "$WORKDIR/srv.key"
+    SRV_PUB="$("$first_alpha" pubkey < "$WORKDIR/srv.key")"
+    cat > "$WORKDIR/srv.toml" <<EOF
+[interface]
+private_key_file = "$WORKDIR/srv.key"
+listen_port = 51820
+address = ["$SRV_IP/16"]
+mtu = $MTU
+EOF
+    for i in $(seq 1 "$CLIENTS"); do
+        "$first_alpha" genkey --output "$WORKDIR/cli$i.key"
+        cat >> "$WORKDIR/srv.toml" <<EOF
+
+[[peer]]
+public_key = "$("$first_alpha" pubkey < "$WORKDIR/cli$i.key")"
+allowed_ips = ["10.77.$i.2/32"]
+EOF
+        cat > "$WORKDIR/cli$i.toml" <<EOF
+[interface]
+private_key_file = "$WORKDIR/cli$i.key"
+address = ["10.77.$i.2/32"]
+mtu = $MTU
+
+[[peer]]
+public_key = "$SRV_PUB"
+allowed_ips = ["$SRV_IP/32"]
+endpoint = "$(cli_underlay "$i").1:51820"
+EOF
+    done
+fi
+
+# start_alpha <bin>: server and clients up, every tunnel answering.
+start_alpha() {
+    local i
+    ip netns exec "$NS_SRV" "${TS_SRV[@]}" "$1" up "$WORKDIR/srv.toml" \
+        --interface alpha-ps >/dev/null 2>&1 &
+    TUNNEL_PIDS+=($!)
+    TUNNEL_ROLES+=(srv)
+    sleep 0.4
+    for i in $(seq 1 "$CLIENTS"); do
+        # The PID file is per interface name, so every client needs its own.
+        ip netns exec "$(cli_ns "$i")" "${TS_CLI[@]}" "$1" up "$WORKDIR/cli$i.toml" \
+            --interface "alpha-pc$i" >/dev/null 2>&1 &
+        TUNNEL_PIDS+=($!)
+        TUNNEL_ROLES+=("cli$i")
+    done
+    sleep 0.8
+    for i in $(seq 1 "$CLIENTS"); do
+        ip netns exec "$(cli_ns "$i")" ping -c 2 -W 2 "$SRV_IP" >/dev/null
+    done
+}
+
+# start_wg: wireguard-go on every end with fresh keys.
+start_wg() {
+    local i ns peers=()
+    wg genkey > "$WORKDIR/wg-srv.key"
+    ip netns exec "$NS_SRV" "${TS_SRV[@]}" env WG_PROCESS_FOREGROUND=1 \
+        "$WG_GO_BIN" wg-ps >/dev/null 2>&1 &
+    TUNNEL_PIDS+=($!)
+    TUNNEL_ROLES+=(srv)
+    for i in $(seq 1 "$CLIENTS"); do
+        wg genkey > "$WORKDIR/wg-cli$i.key"
+        ip netns exec "$(cli_ns "$i")" "${TS_CLI[@]}" env WG_PROCESS_FOREGROUND=1 \
+            "$WG_GO_BIN" "wg-pc$i" >/dev/null 2>&1 &
+        TUNNEL_PIDS+=($!)
+        TUNNEL_ROLES+=("cli$i")
+        peers+=(peer "$(wg pubkey < "$WORKDIR/wg-cli$i.key")" allowed-ips "10.78.$i.2/32")
+    done
+    sleep 0.7
+    ip netns exec "$NS_SRV" wg set wg-ps listen-port 51821 \
+        private-key "$WORKDIR/wg-srv.key" "${peers[@]}"
+    ip -n "$NS_SRV" addr add "$WG_SRV_IP/16" dev wg-ps
+    ip -n "$NS_SRV" link set wg-ps mtu "$MTU" up
+    for i in $(seq 1 "$CLIENTS"); do
+        ns="$(cli_ns "$i")"
+        ip netns exec "$ns" wg set "wg-pc$i" private-key "$WORKDIR/wg-cli$i.key" \
+            peer "$(wg pubkey < "$WORKDIR/wg-srv.key")" allowed-ips "$WG_SRV_IP/32" \
+            endpoint "$(cli_underlay "$i").1:51821"
+        ip -n "$ns" addr add "10.78.$i.2/32" dev "wg-pc$i"
+        ip -n "$ns" link set "wg-pc$i" mtu "$MTU" up
+        ip -n "$ns" route add "$WG_SRV_IP/32" dev "wg-pc$i"
+    done
+    for i in $(seq 1 "$CLIENTS"); do
+        ip netns exec "$(cli_ns "$i")" ping -c 2 -W 2 "$WG_SRV_IP" >/dev/null
+    done
+}
+
+# Sum of user+system CPU ticks and of context switches over all threads.
+cpu_ticks() {
+    local pid total=0 f
+    for pid in "$@"; do
+        read -r -a f < "/proc/$pid/stat"
+        total=$((total + f[13] + f[14]))
+    done
+    echo "$total"
+}
+ctx_switches() {
+    local pid st k v total=0
+    for pid in "$@"; do
+        for st in /proc/"$pid"/task/*/status; do
+            while read -r k v; do
+                case "$k" in
+                    voluntary_ctxt_switches: | nonvoluntary_ctxt_switches:) total=$((total + v)) ;;
+                esac
+            done < "$st"
+        done
+    done
+    echo "$total"
+}
+# One line per thread: role, thread name, run ns, run-queue wait ns.
+thread_stats() {
+    local i t
+    for i in "${!TUNNEL_PIDS[@]}"; do
+        for t in /proc/"${TUNNEL_PIDS[$i]}"/task/*; do
+            echo "${TUNNEL_ROLES[$i]} $(cat "$t/comm") $(cat "$t/schedstat")"
+        done
+    done
+}
+idle_ticks() { awk '/^cpu /{print $5}' /proc/stat; }
+
+# measure <round> <label> <server ip>: one iperf3 run per client at the same
+# time, one result line for their sum.
+measure() {
+    local round="$1" label="$2" dst="$3" c0 c1 s0 s1 i0 i1 i ipids=()
+    c0="$(cpu_ticks "${TUNNEL_PIDS[@]}")"
+    s0="$(ctx_switches "${TUNNEL_PIDS[@]}")"
+    i0="$(idle_ticks)"
+    if [[ -n "${THREADS:-}" ]]; then thread_stats > "$WORKDIR/sched0"; fi
+    for i in $(seq 1 "$CLIENTS"); do
+        # shellcheck disable=SC2086 # IPERF_ARGS is a list of flags
+        ip netns exec "$(cli_ns "$i")" "${TS_CLI[@]}" iperf3 -c "$dst" -p $((5200 + i)) \
+            -t "$SECS" ${IPERF_ARGS:-} -J > "$WORKDIR/iperf$i.json" &
+        ipids+=($!)
+    done
+    for i in "${ipids[@]}"; do wait "$i"; done
+    if [[ -n "${THREADS:-}" ]]; then thread_stats > "$WORKDIR/sched1"; fi
+    c1="$(cpu_ticks "${TUNNEL_PIDS[@]}")"
+    s1="$(ctx_switches "${TUNNEL_PIDS[@]}")"
+    i1="$(idle_ticks)"
+    python3 -I - "$round" "$label" "$WORKDIR" "$CLIENTS" "$((c1 - c0))" "$((s1 - s0))" \
+        "$((i1 - i0))" "$(getconf CLK_TCK)" "$(nproc)" "$SECS" <<'PY' | tee -a "$WORKDIR/results"
+import json, sys
+rnd, label, workdir, clients, ticks, csw, idle, hz, ncpu, secs = sys.argv[1:]
+bits = nbytes = retr = 0
+for i in range(1, int(clients) + 1):
+    end = json.load(open(f"{workdir}/iperf{i}.json"))["end"]
+    bits += end["sum_received"]["bits_per_second"]
+    nbytes += end["sum_received"]["bytes"]
+    retr += end["sum_sent"].get("retransmits", 0)
+gb = nbytes / 1e9
+cpu = int(ticks) / int(hz)
+print(f"r{rnd} {label:<12} {bits / 1e9:6.3f} Gbit/s  "
+      f"cpu/GB {cpu / gb:5.2f} s  csw/GB {int(csw) / gb / 1e3:5.0f}k  "
+      f"retr {retr}  idle {100 * int(idle) / int(hz) / int(ncpu) / float(secs):3.0f}%")
+PY
+    if [[ -n "${THREADS:-}" ]]; then
+        paste "$WORKDIR/sched0" "$WORKDIR/sched1" | awk -v s="$SECS" '{
+            run = ($8 - $3) / 1e7 / s; wait = ($9 - $4) / 1e7 / s
+            if (run > 2) printf "    %-5s %-14s run %3.0f%%  run-queue wait %3.0f%%\n", $1, $2, run, wait }'
+    fi
+}
+
+# verify <label>: SHA-256 of random bytes sent both ways through the tunnel
+# of the first client.
+verify() {
+    local label="$1" want got dir rx_ns tx_ns ip rx
+    head -c "${VERIFY_MB}M" /dev/urandom > "$WORKDIR/data"
+    want="$(sha256sum < "$WORKDIR/data" | cut -d' ' -f1)"
+    for dir in up down; do
+        rx_ns="$NS_SRV"
+        tx_ns="$(cli_ns 1)"
+        ip="$SRV_IP"
+        if [[ "$dir" == down ]]; then
+            rx_ns="$(cli_ns 1)"
+            tx_ns="$NS_SRV"
+            ip="10.77.1.2"
+        fi
+        ip netns exec "$rx_ns" python3 -I -c '
+import hashlib, socket, sys
+s = socket.create_server((sys.argv[1], 5301))
+c, _ = s.accept()
+h = hashlib.sha256()
+while b := c.recv(1 << 20):
+    h.update(b)
+print(h.hexdigest())' "$ip" > "$WORKDIR/got" &
+        rx=$!
+        sleep 0.3
+        ip netns exec "$tx_ns" python3 -I -c '
+import socket, sys
+c = socket.create_connection((sys.argv[1], 5301))
+with open(sys.argv[2], "rb") as f:
+    while b := f.read(1 << 20):
+        c.sendall(b)
+c.shutdown(socket.SHUT_WR)
+c.recv(1)' "$ip" "$WORKDIR/data"
+        wait "$rx"
+        got="$(cat "$WORKDIR/got")"
+        if [[ "$got" != "$want" ]]; then
+            echo "error: $label corrupted data ($dir): sha256 $got, want $want" >&2
+            exit 1
+        fi
+    done
+    rm -f "$WORKDIR/data"
+    echo "$label: ${VERIFY_MB} MiB both ways, SHA-256 matches"
+}
+
+if [[ "$VERIFY_MB" -gt 0 ]]; then
+    for i in "${!LABELS[@]}"; do
+        if [[ -z "${BINS[$i]}" ]]; then continue; fi
+        start_alpha "${BINS[$i]}"
+        verify "${LABELS[$i]}"
+        stop_tunnel
+    done
+fi
+
+for round in $(seq 1 "$ROUNDS"); do
+    for i in "${!LABELS[@]}"; do
+        if [[ -z "${BINS[$i]}" ]]; then
+            start_wg
+            measure "$round" "${LABELS[$i]}" "$WG_SRV_IP"
+        else
+            start_alpha "${BINS[$i]}"
+            measure "$round" "${LABELS[$i]}" "$SRV_IP"
+        fi
+        stop_tunnel
+        sleep 0.3
+    done
+done
+
+echo "summary over $ROUNDS rounds of ${SECS} s, $CLIENTS client(s)${PIN:+, pinned}${IPERF_ARGS:+, iperf3 $IPERF_ARGS}:"
+python3 -I - "$WORKDIR/results" <<'PY'
+import re, statistics, sys
+rows = {}
+for line in open(sys.argv[1]):
+    m = re.match(r"r\d+ (\S+)\s+([\d.]+) Gbit/s\s+cpu/GB\s+([\d.]+) s\s+csw/GB\s+(\d+)k", line)
+    if m:
+        rows.setdefault(m[1], []).append(tuple(float(x) for x in m.groups()[1:]))
+for label, runs in rows.items():
+    g, c, s = zip(*runs)
+    print(f"  {label:<12} {min(g):.2f}-{max(g):.2f} Gbit/s  "
+          f"cpu/GB median {statistics.median(c):.2f} s  csw/GB median {statistics.median(s):.0f}k")
+PY
