@@ -8,21 +8,22 @@ import org.json.JSONObject
 
 /**
  * [TunnelProfile] as the JSON that crosses JNI: `ProfileView` in
- * `crates/alpha-android/src/profile.rs`, field for field.
+ * `crates/alpha-cli/src/profile.rs`, field for field.
  *
- * The JSON holds everything except the keys and the name. The keys cross JNI
- * as byte arrays that both sides wipe (CLAUDE.md §6.4); the name is the
- * app's label for the tunnel and never reaches the core.
+ * The JSON holds everything except the secret keys and the name. The secret
+ * keys (X25519 private key, ML-KEM seed, PSK) cross JNI as byte arrays that
+ * both sides wipe (CLAUDE.md §6.4); the name is the app's label for the
+ * tunnel and never reaches the core.
  */
 internal object ProfileJson {
     private val PROFILE_FIELDS =
         setOf("addresses", "dns", "mtu", "padding", "included_apps", "excluded_apps", "peer")
     private val PEER_FIELDS = setOf(
         "public_key", "endpoint", "https_endpoint", "https_path", "transport", "allowed_ips",
-        "keepalive",
+        "keepalive", "pq_public_key",
     )
 
-    /** Encodes [profile] without its name and keys. */
+    /** Encodes [profile] without its name and private keys. */
     fun encode(profile: TunnelProfile): String {
         val peer = profile.peer
         val peerJson = JSONObject()
@@ -33,6 +34,9 @@ internal object ProfileJson {
             .put("transport", peer.transport?.let(::transportModeName).orJsonNull())
             .put("allowed_ips", peer.allowedIps.toJsonArray())
             .put("keepalive", peer.keepalive.orJsonNull())
+        // Only when set, so a profile without ML-KEM keys keeps the JSON it had
+        // before; the core reads a missing field and `null` alike.
+        peer.pqPublicKey?.let { peerJson.put("pq_public_key", it) }
         return JSONObject()
             .put("addresses", profile.addresses.toJsonArray())
             .put("dns", profile.dns.toJsonArray())
@@ -49,7 +53,13 @@ internal object ProfileJson {
      * arrays are taken over as they are, not copied. Throws [ProfileError]
      * for JSON the core never writes; the message names the field only.
      */
-    fun decode(name: String, json: String, privateKey: ByteArray, psk: ByteArray?): TunnelProfile =
+    fun decode(
+        name: String,
+        json: String,
+        privateKey: ByteArray,
+        psk: ByteArray?,
+        pqPrivateKey: ByteArray?,
+    ): TunnelProfile =
         try {
             val root = parseJsonObject(json)
             root.checkFields(PROFILE_FIELDS)
@@ -75,9 +85,11 @@ internal object ProfileJson {
                         "allowed_ips", "peer.allowed_ips", required = true,
                     ),
                     keepalive = peer.fieldIntOrNull("keepalive", "peer.keepalive"),
+                    pqPublicKey = peer.fieldStringOrNull("pq_public_key", "peer.pq_public_key"),
                 ),
                 includedApps = root.fieldStringList("included_apps"),
                 excludedApps = root.fieldStringList("excluded_apps"),
+                pqPrivateKey = pqPrivateKey,
             )
         } catch (e: JsonShapeException) {
             throw ProfileError("unexpected profile from the core: ${e.message}")

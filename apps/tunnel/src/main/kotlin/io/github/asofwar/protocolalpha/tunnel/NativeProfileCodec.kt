@@ -25,22 +25,39 @@ public class NativeProfileCodec internal constructor(
     override fun publicKeyOf(privateKey: ByteArray): String =
         rejectedAsProfileError { bridge.publicKeyOf(privateKey) }
 
+    override fun generatePqKeyPair(): KeyPair {
+        val pqPrivateKey = bridge.generatePqPrivateKey()
+        val publicKey = wipingOnFailure(pqPrivateKey) { pqPublicKeyOf(pqPrivateKey) }
+        return KeyPair(pqPrivateKey, publicKey)
+    }
+
+    override fun pqPublicKeyOf(pqPrivateKey: ByteArray): String =
+        rejectedAsProfileError { bridge.pqPublicKeyOf(pqPrivateKey) }
+
     override fun parseProfile(name: String, toml: String): TunnelProfile {
         val parts = rejectedAsProfileError { bridge.parseProfile(toml) }
         val json = parts.getOrNull(0) as? String
         val privateKey = parts.getOrNull(1) as? ByteArray
         val psk = parts.getOrNull(2) as? ByteArray
-        if (parts.size != 3 || json == null || privateKey == null || (parts[2] != null && psk == null)) {
+        val pqPrivateKey = parts.getOrNull(3) as? ByteArray
+        // Exactly four parts: anything else is a library of another version.
+        if (parts.size != 4 || json == null || privateKey == null ||
+            (parts[2] != null && psk == null) || (parts[3] != null && pqPrivateKey == null)
+        ) {
             for (part in parts) (part as? ByteArray)?.fill(0)
             throw ProfileError("unexpected profile from the core")
         }
         // The new profile owns the arrays; they are wiped only if it is not built.
-        return wipingOnFailure(privateKey, psk) { ProfileJson.decode(name, json, privateKey, psk) }
+        return wipingOnFailure(privateKey, psk, pqPrivateKey) {
+            ProfileJson.decode(name, json, privateKey, psk, pqPrivateKey)
+        }
     }
 
     override fun toToml(profile: TunnelProfile): String =
         rejectedAsProfileError {
-            bridge.toToml(ProfileJson.encode(profile), profile.privateKey, profile.peer.psk)
+            bridge.toToml(
+                ProfileJson.encode(profile), profile.privateKey, profile.peer.psk, profile.pqPrivateKey,
+            )
         }
 }
 
@@ -50,9 +67,13 @@ internal interface CodecBridge {
 
     fun publicKeyOf(privateKey: ByteArray): String
 
+    fun generatePqPrivateKey(): ByteArray
+
+    fun pqPublicKeyOf(pqPrivateKey: ByteArray): String
+
     fun parseProfile(toml: String): Array<Any?>
 
-    fun toToml(profileJson: String, privateKey: ByteArray, psk: ByteArray?): String
+    fun toToml(profileJson: String, privateKey: ByteArray, psk: ByteArray?, pqPrivateKey: ByteArray?): String
 }
 
 private object JniCodecBridge : CodecBridge {
@@ -60,10 +81,18 @@ private object JniCodecBridge : CodecBridge {
 
     override fun publicKeyOf(privateKey: ByteArray): String = NativeBridge.publicKeyOf(privateKey)
 
+    override fun generatePqPrivateKey(): ByteArray = NativeBridge.generatePqPrivateKey()
+
+    override fun pqPublicKeyOf(pqPrivateKey: ByteArray): String = NativeBridge.pqPublicKeyOf(pqPrivateKey)
+
     override fun parseProfile(toml: String): Array<Any?> = NativeBridge.parseProfile(toml)
 
-    override fun toToml(profileJson: String, privateKey: ByteArray, psk: ByteArray?): String =
-        NativeBridge.toToml(profileJson, privateKey, psk)
+    override fun toToml(
+        profileJson: String,
+        privateKey: ByteArray,
+        psk: ByteArray?,
+        pqPrivateKey: ByteArray?,
+    ): String = NativeBridge.toToml(profileJson, privateKey, psk, pqPrivateKey)
 }
 
 /**

@@ -160,29 +160,39 @@ impl TunIo for FdTun {
 /// Starts a tunnel for a checked profile on the descriptor of the TUN
 /// device and returns its handle. `fd` is closed if the start fails.
 ///
+/// With the device's ML-KEM seed and the server's ML-KEM public key in the
+/// profile the handshake is the post-quantum v0.2 and never falls back to
+/// v0.1; without the server's key it is v0.1 (`SPEC.md` §4.7.4).
+///
 /// Builds the client setup first, which resolves the name of the HTTPS
 /// server once (`alpha_cli::client::https_client_settings`): call it from a
 /// background thread.
 #[cfg(unix)]
 pub fn start_tunnel(fd: std::os::fd::OwnedFd, profile: &Profile) -> Result<i64, StartError> {
     let config = profile.to_config()?;
-    let setup = TunnelSetup::from_config(&config, profile.static_key(), vec![profile.psk()])
-        .map_err(|e| StartError::Setup(e.to_string()))?;
+    let setup = TunnelSetup::from_config_with_pq(
+        &config,
+        profile.static_key(),
+        profile.pq_static_key(),
+        vec![profile.psk()],
+    )
+    .map_err(|e| StartError::Setup(e.to_string()))?;
     launch(setup, move || FdTun::new(fd))
 }
 
 /// [`start_tunnel`] from the parts `NativeBridge.startTunnel` receives:
-/// the JSON view of the profile and the raw keys. `fd` is closed if the
-/// start fails.
+/// the JSON view of the profile and the raw keys (`pq_private_key` is the
+/// device's 64-byte ML-KEM seed). `fd` is closed if the start fails.
 #[cfg(unix)]
 pub fn start_tunnel_from_parts(
     fd: std::os::fd::OwnedFd,
     profile_json: &str,
     private_key: &[u8],
     psk: Option<&[u8]>,
+    pq_private_key: Option<&[u8]>,
 ) -> Result<i64, StartError> {
     let view = ProfileView::from_json(profile_json)?;
-    let profile = Profile::new(view, private_key, psk)?;
+    let profile = Profile::new(view, private_key, psk, pq_private_key)?;
     start_tunnel(fd, &profile)
 }
 
