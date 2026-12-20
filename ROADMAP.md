@@ -38,6 +38,7 @@
 | T-17 | HTTPS-транспорт и автопереход на Windows | T-13 | `crates/alpha-cli/src/platform/{mod,windows}.rs`, `crates/alpha-cli/src/transport/select.rs` | done |
 | T-18 | Постквантовая аутентификация (SPEC 0.2) | T-13 | `SPEC.md`, `crates/alpha-core/src/{handshake,handshake_v2,kem,assembly,obfs,constants}.rs`, `crates/alpha-core/src/endpoint/*`, `crates/alpha-cli/src/{keys,config,client,diagnose,main}.rs`, `crates/alpha-cli/src/platform/linux.rs`, `scripts/netns-test.sh`, `fuzz/*` | done |
 | T-20 | GUI-клиент в духе WG Tunnel (Android и компьютеры) | T-15, T-16 | `apps/{autotunnel,ui,app,desktop}/*`, `apps/settings.gradle.kts`, `apps/gradle/libs.versions.toml`, `crates/alpha-cli/src/service*`, `docs/gui.md` | in progress |
+| T-21 | Общий профиль приложений и постквантовые ключи в нём | T-16, T-18 | `crates/alpha-cli/src/profile*`, `crates/alpha-android/*`, `apps/tunnel-api/*`, `apps/tunnel/*`, `fuzz/fuzz_targets/app_profile.rs`, `docs/android.md` | in progress |
 
 ## Задачи
 
@@ -343,6 +344,17 @@ keepalive = 25
 - `[T-20.5]` Настольное приложение `:desktop` для Windows, macOS и Linux, установщики в CI релизов. Меняет `.github/`, сливает владелец.
 
 **Проверка:** unit-тесты правил автовключения и логики приложения, снимки экранов в CI, ручная проверка на устройствах перед релизом.
+
+### T-21. Общий профиль приложений и постквантовые ключи в нём
+
+Профиль приложений с ключами внутри (T-16.2) читают и Android, и служба `alpha service` для компьютеров (T-20.4), поэтому он переезжает в библиотеку `alpha-cli`. Затем в профиль добавляются ключи ML-KEM-768 из T-18, чтобы мобильный клиент получал ту же постквантовую защиту, что `alpha up`: `interface.pq_private_key` (зерно 64 байта в base64, секрет) и `peer.pq_public_key`. Без `pq_public_key` у сервера рукопожатие остаётся v0.1, как в CLI. Протокол не меняется.
+
+Задача делится на PR:
+
+- `[T-21.1]` Модуль профиля переезжает в `alpha_cli::profile` без изменений поведения; `alpha-android` его реэкспортирует, fuzz-цель `app_profile` смотрит туда же.
+- `[T-21.2]` Ключи ML-KEM в профиле, JSON-виде и JNI (`generatePqPrivateKey`, `pqPublicKeyOf`, зерно в `parseProfile`, `toToml`, `startTunnel`), запуск через `TunnelSetup::from_config_with_pq`, поля в `:tunnel-api` и `:tunnel`, тесты и `docs/android.md`.
+
+**Проверка:** тесты профиля (круговой путь с ключами ML-KEM, ключ сервера без своего зерна, неверные длины), туннель на петле с рукопожатием v0.2, fuzz-цель профиля, тесты JVM модуля `:tunnel`.
 
 ## После версии 0.1
 
