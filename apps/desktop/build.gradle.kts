@@ -48,7 +48,7 @@ dependencies {
 }
 
 // One version for the project: the workspace version of Cargo.toml, which
-// release.yml checks against the tag. It fits every installer format
+// release.yml checks against the tag. It fits the Windows and Linux formats
 // (MAJOR.MINOR.PATCH, MSI allows up to 255.255.65535).
 val workspaceVersion: String = rootDir.resolve("../Cargo.toml").readLines()
     .dropWhile { it.trim() != "[workspace.package]" }
@@ -58,6 +58,12 @@ val workspaceVersion: String = rootDir.resolve("../Cargo.toml").readLines()
     ?.substringAfter('"')
     ?.substringBefore('"')
     ?: error("no version in [workspace.package] of Cargo.toml")
+
+// jpackage on macOS refuses a version that starts with 0 (CFBundleVersion), so
+// until 1.0 the macOS app calls itself 1.Y.Z for 0.Y.Z (docs/desktop-app.md).
+val macVersion: String = workspaceVersion.split('.').let { parts ->
+    if (parts.first() == "0") (listOf("1") + parts.drop(1)).joinToString(".") else workspaceVersion
+}
 
 compose.desktop {
     application {
@@ -86,6 +92,7 @@ compose.desktop {
             macOS {
                 iconFile.set(project.file("icons/protocol-alpha.icns"))
                 bundleID = "io.github.asofwar.protocolalpha.desktop"
+                packageVersion = macVersion
                 appCategory = "public.app-category.utilities"
                 dockName = "Protocol Alpha"
             }

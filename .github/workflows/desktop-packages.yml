@@ -68,6 +68,9 @@ jobs:
         run: |
           ./gradlew :desktop:packageDistributionForCurrentOS --no-daemon --stacktrace \
             -Pcompose.desktop.application.downloadWix=false
+      - name: Show jpackage logs
+        if: failure()
+        run: cat desktop/build/compose/logs/*/*.txt 2>/dev/null || true
       - name: Collect packages
         run: |
           version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' ../Cargo.toml)"
