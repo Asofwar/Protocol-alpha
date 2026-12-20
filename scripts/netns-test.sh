@@ -27,14 +27,17 @@ SRV_PID=""
 CLI_PID=""
 CLI2_PID=""
 CLI3_PID=""
+SLEEP_PID=""
 
 cleanup() {
     set +e
+    [[ -n "$SLEEP_PID" ]] && kill -TERM "$SLEEP_PID" 2>/dev/null || true
     [[ -n "$CLI3_PID" ]] && kill -TERM "$CLI3_PID" 2>/dev/null || true
     [[ -n "$CLI2_PID" ]] && kill -TERM "$CLI2_PID" 2>/dev/null || true
     [[ -n "$CLI_PID" ]] && kill -TERM "$CLI_PID" 2>/dev/null || true
     [[ -n "$SRV_PID" ]] && kill -TERM "$SRV_PID" 2>/dev/null || true
     wait 2>/dev/null || true
+    rm -f /run/alpha-alpha-c3.pid
     ip netns del "$NS_CLI" 2>/dev/null || true
     ip netns del "$NS_SRV" 2>/dev/null || true
     rm -rf "$WORKDIR"
@@ -209,6 +212,23 @@ ip netns exec "$NS_CLI" ping -c 5 -W 2 10.77.0.1
 kill -TERM "$CLI2_PID"
 wait "$CLI2_PID" 2>/dev/null || true
 CLI2_PID=""
+
+# A PID file left by a killed `alpha up` names a process that is not alpha
+# (here `sleep`): `alpha down` must not signal it, and `alpha up` takes the
+# file over.
+sleep 300 &
+SLEEP_PID=$!
+echo "$SLEEP_PID" > /run/alpha-alpha-c3.pid
+echo "Checking that alpha down leaves a stale PID alone..."
+if "$ALPHA_BIN" down --interface alpha-c3 2>/dev/null; then
+    echo "error: alpha down accepted a PID file that no alpha up holds" >&2
+    exit 1
+fi
+if ! kill -0 "$SLEEP_PID" 2>/dev/null; then
+    echo "error: alpha down signalled the process from a stale PID file" >&2
+    exit 1
+fi
+
 ip netns exec "$NS_CLI" "$ALPHA_BIN" up "$WORKDIR/cli3.toml" --interface alpha-c3 &
 CLI3_PID=$!
 sleep 1.0
@@ -226,10 +246,20 @@ if [[ "$HAVE_IPV6" -eq 1 ]]; then
     ip netns exec "$NS_CLI" ping -6 -c 5 -W 2 fd77::1
 fi
 
-# Stopping removes the route to the server outside the tunnel again.
-kill -TERM "$CLI3_PID"
+# `alpha down` stops the tunnel, which removes the route to the server
+# outside the tunnel and its PID file again.
+echo "Stopping the full tunnel with alpha down..."
+"$ALPHA_BIN" down --interface alpha-c3
 wait "$CLI3_PID" 2>/dev/null || true
 CLI3_PID=""
+if [[ -e /run/alpha-alpha-c3.pid ]]; then
+    echo "error: the PID file stayed after alpha down" >&2
+    exit 1
+fi
+if ! kill -0 "$SLEEP_PID" 2>/dev/null; then
+    echo "error: the process from the stale PID file is gone" >&2
+    exit 1
+fi
 if ip -n "$NS_CLI" -4 route show 198.51.100.1/32 | grep -q .; then
     echo "error: the route to the server stayed after alpha stopped" >&2
     exit 1

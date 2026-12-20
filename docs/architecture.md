@@ -150,6 +150,7 @@ flowchart LR
 | `main.rs` | Команды `genkey`, `pubkey`, `genpsk`, `genpqkey`, `pqpubkey`, `check-config`, `up`, `down`, `diagnose` (на `clap`), логи через `tracing` с уровнем из `RUST_LOG`. Описание команд: [Команды alpha](cli.md). |
 | `platform/mod.rs` | Выбирает реализацию `up` и `down` по ОС, имя интерфейса по умолчанию `alpha0`. |
 | `platform/linux.rs` | Подготовка туннеля на Linux: ключи X25519, ML-KEM и PSK, `Endpoint`, UDP-сокеты с буферами 4 МиБ и TUN с offload (если ядро его не даёт, обычный TUN), у сервера по сокету и очереди TUN на конвейер (см. ниже), адреса и маршруты через `ip`, слушатель или клиент HTTPS на своём небольшом рантайме `tokio`, файл `/run/alpha-<интерфейс>.pid` для `alpha down`. Затем запускает конвейер данных. |
+| `platform/pidfile.rs` | PID-файл `alpha up` на Linux и macOS: процесс держит на нём блокировку `flock`, пока работает; `alpha down` шлёт сигнал только процессу, который держит файл, а файл от убитого процесса `alpha up` перезаписывает. |
 | `platform/dataplane.rs` | Многопоточный конвейер данных Linux (см. ниже). |
 | `platform/windows.rs` | Клиент Windows: Wintun через `tun-rs` (кольцо 8 МиБ), адреса и маршруты через `netsh` и `route`, затем переносимый цикл `run_threaded`. |
 | `platform/macos.rs`, `platform/macos_net.rs` | Клиент macOS на `utun` (T-15.2): создание `utun`, `ifconfig` и `route`, затем переносимый цикл `run_threaded` (T-14.8). Чистые функции (разбор вывода `route`, выбор маршрутов) вынесены в `macos_net.rs` и тестируются на всех ОС. См. [macOS](macos.md). |

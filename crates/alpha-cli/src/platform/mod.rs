@@ -10,6 +10,8 @@ mod macos;
 // Pure helpers of the macOS client, built everywhere so that their tests
 // run on Linux CI too.
 mod macos_net;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod pidfile;
 #[cfg(target_os = "windows")]
 mod windows;
 
