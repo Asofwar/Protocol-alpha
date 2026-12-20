@@ -272,6 +272,32 @@ async fn up_replaces_the_running_tunnel_after_it_stopped() {
 }
 
 #[tokio::test]
+async fn negative_up_after_shutdown_is_refused() {
+    let rig = Rig::new();
+    // Connected before the shutdown, like a client whose connection the
+    // accept loop handed over just before it was stopped.
+    let mut client = rig.connect();
+    client.up("a", "profile-a").await;
+    wait_for_state(
+        &rig.service,
+        |s| matches!(s, State::Up { name, .. } if name == "a"),
+    )
+    .await;
+    rig.service.shutdown().await;
+    assert_eq!(rig.service.state(), State::Down);
+
+    // `fail` ends at once, so without the check this test fails instead of
+    // hanging on a tunnel that nobody stops.
+    let answer = client.up("b", "fail").await;
+    assert_eq!(answer["error"], "the service is stopping", "{answer}");
+    assert_eq!(rig.service.state(), State::Down);
+    assert_eq!(rig.log(), ["run profile-a", "stop profile-a"]);
+    // Status still answers.
+    let status = client.call("status", Value::Null).await;
+    assert_eq!(status["result"]["state"], json!({"state": "down"}));
+}
+
+#[tokio::test]
 async fn failed_tunnel_reports_its_error_until_down() {
     let rig = Rig::new();
     let mut client = rig.connect();

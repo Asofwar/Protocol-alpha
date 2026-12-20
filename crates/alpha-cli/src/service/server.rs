@@ -1,5 +1,6 @@
 //! The service state and one client connection (`ROADMAP.md` T-20.4).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -77,6 +78,8 @@ pub struct Service<R: TunnelRunner> {
     state: watch::Sender<State>,
     clients: Arc<Semaphore>,
     stop_timeout: Duration,
+    /// Set by [`Service::shutdown`]; `up` refuses to start a tunnel after it.
+    closing: AtomicBool,
 }
 
 struct Active<T> {
@@ -94,6 +97,7 @@ impl<R: TunnelRunner> Service<R> {
             state: watch::channel(State::Down).0,
             clients: Arc::new(Semaphore::new(MAX_CLIENTS)),
             stop_timeout: STOP_TIMEOUT,
+            closing: AtomicBool::new(false),
         })
     }
 
@@ -122,6 +126,12 @@ impl<R: TunnelRunner> Service<R> {
     /// Starts the tunnel `name` from `profile`, stopping a running one first.
     pub async fn up(&self, name: String, profile: Zeroizing<Vec<u8>>) -> Result<(), String> {
         let mut slot = self.slot.lock().await;
+        // Read under the slot lock that `shutdown` holds while it sets the
+        // flag: a connection accepted before the shutdown cannot start a
+        // tunnel that nobody stops before the process ends.
+        if self.closing.load(Ordering::Acquire) {
+            return Err("the service is stopping".into());
+        }
         stop_active(&mut slot, self.stop_timeout).await?;
         let tunnel = self.runner.prepare();
         self.state
@@ -166,10 +176,20 @@ impl<R: TunnelRunner> Service<R> {
     }
 
     /// Stops the tunnel when the service itself shuts down.
+    /// Connections still open afterwards may ask for status, but `up` is
+    /// refused from now on.
     pub async fn shutdown(&self) {
-        if let Err(err) = self.down().await {
+        let mut slot = self.slot.lock().await;
+        self.closing.store(true, Ordering::Release);
+        if let Err(err) = stop_active(&mut slot, self.stop_timeout).await {
             warn!(%err, "tunnel did not stop cleanly on shutdown");
+            return;
         }
+        self.state.send_if_modified(|current| {
+            let changed = *current != State::Down;
+            *current = State::Down;
+            changed
+        });
     }
 }
 
