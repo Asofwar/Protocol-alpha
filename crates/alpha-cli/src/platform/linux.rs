@@ -14,8 +14,10 @@ use tokio::signal::unix::{signal, SignalKind};
 use tracing::{info, warn};
 use tun_rs::DeviceBuilder;
 
-use crate::config::{Config, HttpsFileConfig};
-use crate::keys::{parse_public_key_b64, read_private_key_file, read_psk_file};
+use crate::config::{peer_pq_public_keys, Config, HttpsFileConfig};
+use crate::keys::{
+    parse_public_key_b64, read_pq_private_key_file, read_private_key_file, read_psk_file,
+};
 use crate::platform::dataplane::{self, HttpsSide, Queue};
 use crate::platform::{https_client_settings, pid_file_path, HTTPS_INBOUND_DEPTH};
 use crate::routing::RoutingTable;
@@ -108,6 +110,13 @@ pub fn down(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
 fn run(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     let local_static = read_private_key_file(&config.interface.private_key_file)?;
     let local_public = local_static.public_bytes();
+    let local_pq = config
+        .interface
+        .pq_private_key_file
+        .as_deref()
+        .map(read_pq_private_key_file)
+        .transpose()?;
+    let pq_keys = peer_pq_public_keys(&config)?;
     let mtu = config.interface.effective_mtu();
     let role = if config.interface.listen_port.is_some() {
         EndpointRole::Responder
@@ -155,8 +164,14 @@ fn run(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     let mut ep_cfg = EndpointConfig::new(role, local_static);
     ep_cfg.tun_mtu = mtu;
     ep_cfg.padding_mode = config.interface.effective_padding();
+    ep_cfg.local_pq = local_pq;
 
-    let endpoint = Endpoint::new(ep_cfg, peer_configs);
+    let mut endpoint = Endpoint::new(ep_cfg, peer_configs);
+    // SPEC §4.7.4: peers with an ML-KEM key always use handshake v0.2.
+    let pq_peers = alpha_cli::client::apply_peer_pq_keys(&mut endpoint, pq_keys);
+    if pq_peers > 0 {
+        info!(peers = pq_peers, "post-quantum handshake v0.2 enabled");
+    }
     let routing = RoutingTable::new(allowed_lists.clone());
 
     let bind_addr: SocketAddr = match config.interface.listen_port {

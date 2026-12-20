@@ -363,6 +363,8 @@ impl Profile {
                 address: view.addresses.clone(),
                 mtu: view.mtu,
                 padding,
+                // Profiles carry no ML-KEM key yet: v0.1 handshake (SPEC.md §4.7.4).
+                pq_private_key_file: None,
             },
             peers: vec![PeerFileConfig {
                 public_key: view.peer.public_key.clone(),
@@ -373,9 +375,10 @@ impl Profile {
                 https_endpoint,
                 https_path: view.peer.https_path.clone(),
                 https_ca_file: None,
-                transport,
-                // The app profile has no framing setting: `auto` (SPEC.md §12.8).
+                // `auto`: HTTP/2 when the server picks ALPN h2 (SPEC.md §12.8).
                 https_framing: None,
+                transport,
+                pq_public_key: None,
             }],
             https: None,
         })
