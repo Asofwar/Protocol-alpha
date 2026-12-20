@@ -7,8 +7,9 @@
 //! The client also speaks the HTTPS transport (`SPEC.md` §12) with the same
 //! automatic UDP ↔ HTTPS switch as on Linux (`ROADMAP.md` T-17). The packet
 //! loop is the portable one shared with macOS and Android
-//! (`alpha_cli::client`, `ROADMAP.md` T-15); this file sets up wintun,
-//! addresses and routes.
+//! (`alpha_cli::client`, `ROADMAP.md` T-15), in its variant on OS threads
+//! (`client::run_threaded`, T-14.7); this file sets up wintun, addresses and
+//! routes.
 
 use std::net::IpAddr;
 use std::process::Command;
@@ -21,6 +22,9 @@ use tracing::{info, warn};
 use tun_rs::DeviceBuilder;
 
 use crate::config::Config;
+
+/// Wintun ring buffer size in bytes (the driver allows 128 KiB to 64 MiB).
+const WINTUN_RING_CAPACITY: u32 = 0x80_0000;
 
 /// Tracks routes added on Windows and removes them automatically on drop.
 struct InstalledRoutes {
@@ -108,7 +112,16 @@ async fn run_async(
     let setup = TunnelSetup::load(&config).map_err(|e| e as Box<dyn std::error::Error>)?;
     let mtu = setup.mtu();
 
-    let dev = DeviceBuilder::new().name(ifname).mtu(mtu).build_async()?;
+    // Packets run on OS threads with blocking Wintun calls
+    // (`client::run_threaded`, `ROADMAP.md` T-14.7). An 8 MiB ring, as in
+    // wireguard-go, absorbs bursts while a thread is busy sealing.
+    let dev = Arc::new(
+        DeviceBuilder::new()
+            .name(ifname)
+            .mtu(mtu)
+            .ring_capacity(WINTUN_RING_CAPACITY)
+            .build_sync()?,
+    );
 
     for addr in &config.interface.address {
         match addr {
@@ -156,7 +169,7 @@ async fn run_async(
 
     info!(ifname, mtu, "Windows wintun interface is up");
 
-    let result = client::run(setup, &dev, control).await;
+    let result = client::run_threaded(setup, dev, control).await;
     // `installed` removes the routes on drop, after the loop has ended.
     result.map_err(|e| e as Box<dyn std::error::Error>)
 }

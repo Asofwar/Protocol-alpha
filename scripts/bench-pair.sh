@@ -12,8 +12,12 @@
 #
 # Usage: sudo [ROUNDS=3] [SECS=8] [CLIENTS=1] [PIN=1] [VERIFY_MB=100] \
 #            [THREADS=1] [IPERF_ARGS="-P 4"] [WG_GO_BIN=wireguard-go] \
-#            scripts/bench-pair.sh LABEL=BIN [LABEL=BIN ...] [wg]
+#            scripts/bench-pair.sh LABEL=BIN[,CLIENT_BIN] [...] [wg]
 #
+#   BIN          the `alpha` binary of a build; with CLIENT_BIN the clients
+#                run that instead (same `up <config> --interface <name>`
+#                arguments), e.g. `examples/portable_loop` for the loop of
+#                the Windows, macOS and Android clients (T-14.7)
 #   CLIENTS=K    K clients, each in its own namespace with its own veth to
 #                the server, run iperf3 at the same time (a server with
 #                many clients, T-14.6); the result is their sum
@@ -32,7 +36,8 @@ if [[ "$(id -u)" -ne 0 ]]; then
     exit 1
 fi
 if [[ $# -eq 0 ]]; then
-    sed -n '2,26p' "$0" >&2
+    # The comment block at the top of this file.
+    awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0" >&2
     exit 1
 fi
 
@@ -61,6 +66,7 @@ for bin in iperf3 ip python3; do
 done
 LABELS=()
 BINS=()
+CLIENT_BINS=()
 for spec in "$@"; do
     if [[ "$spec" == wg ]]; then
         for bin in wg "$WG_GO_BIN"; do
@@ -68,12 +74,19 @@ for spec in "$@"; do
         done
         LABELS+=(wg-go)
         BINS+=("")
+        CLIENT_BINS+=("")
         continue
     fi
     [[ "$spec" == *=* ]] || { echo "error: expected LABEL=BIN, got $spec" >&2; exit 1; }
-    [[ -x "${spec#*=}" ]] || { echo "error: ${spec#*=} is not executable" >&2; exit 1; }
+    bins="${spec#*=}"
+    server_bin="${bins%%,*}"
+    client_bin="${bins#*,}"
+    for bin in "$server_bin" "$client_bin"; do
+        [[ -x "$bin" ]] || { echo "error: $bin is not executable" >&2; exit 1; }
+    done
     LABELS+=("${spec%%=*}")
-    BINS+=("${spec#*=}")
+    BINS+=("$server_bin")
+    CLIENT_BINS+=("$client_bin")
 done
 
 # Client i: namespace pair-c<i>, underlay 198.51.<100+i>.0/24, tunnel
@@ -165,7 +178,8 @@ EOF
     done
 fi
 
-# start_alpha <bin>: server and clients up, every tunnel answering.
+# start_alpha <bin> <client bin>: server and clients up, every tunnel
+# answering.
 start_alpha() {
     local i
     ip netns exec "$NS_SRV" "${TS_SRV[@]}" "$1" up "$WORKDIR/srv.toml" \
@@ -175,7 +189,7 @@ start_alpha() {
     sleep 0.4
     for i in $(seq 1 "$CLIENTS"); do
         # The PID file is per interface name, so every client needs its own.
-        ip netns exec "$(cli_ns "$i")" "${TS_CLI[@]}" "$1" up "$WORKDIR/cli$i.toml" \
+        ip netns exec "$(cli_ns "$i")" "${TS_CLI[@]}" "$2" up "$WORKDIR/cli$i.toml" \
             --interface "alpha-pc$i" >/dev/null 2>&1 &
         TUNNEL_PIDS+=($!)
         TUNNEL_ROLES+=("cli$i")
@@ -343,7 +357,7 @@ c.recv(1)' "$ip" "$WORKDIR/data"
 if [[ "$VERIFY_MB" -gt 0 ]]; then
     for i in "${!LABELS[@]}"; do
         if [[ -z "${BINS[$i]}" ]]; then continue; fi
-        start_alpha "${BINS[$i]}"
+        start_alpha "${BINS[$i]}" "${CLIENT_BINS[$i]}"
         verify "${LABELS[$i]}"
         stop_tunnel
     done
@@ -355,7 +369,7 @@ for round in $(seq 1 "$ROUNDS"); do
             start_wg
             measure "$round" "${LABELS[$i]}" "$WG_SRV_IP"
         else
-            start_alpha "${BINS[$i]}"
+            start_alpha "${BINS[$i]}" "${CLIENT_BINS[$i]}"
             measure "$round" "${LABELS[$i]}" "$SRV_IP"
         fi
         stop_tunnel
