@@ -205,7 +205,7 @@ async fn run_inner<T: BlockingTun>(
         ..
     } = setup;
     let udp = udp_family::bind_udp(bind)?;
-    let udp_v6 = udp.local_addr()?.is_ipv6();
+    let udp_v6 = udp_family::is_ipv6_socket(&udp);
     tune_udp(&udp)?;
     let batch_sends = batch::probe(&udp);
     let gro = batch::enable_gro(&udp);

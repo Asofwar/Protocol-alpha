@@ -491,7 +491,10 @@ fn pipeline_count(role: EndpointRole) -> usize {
 ///
 /// Fails if anything already holds the port. A plain bind is tried first
 /// for that: otherwise a second server on the same port would quietly join
-/// the group of the first one and take part of its clients.
+/// the group of the first one and take part of its clients. Between closing
+/// that socket and binding the group, another program with `SO_REUSEPORT`
+/// could still take the port; the window is a few system calls long at
+/// start-up, which is enough against a second `alpha up` started by hand.
 ///
 /// `[::]` gives dual-stack sockets, or IPv4 ones on a host without IPv6
 /// (`alpha_cli::udp_family`, `ROADMAP.md` T-23.8).

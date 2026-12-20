@@ -46,3 +46,29 @@ fn negative_closed_stdout_ends_pubkey_quietly() {
     assert_eq!(code, Some(EXIT_STDOUT_CLOSED), "stderr: {stderr}");
     assert!(stderr.is_empty(), "stderr: {stderr}");
 }
+
+/// `check-config` prints its summary after reading a config file; a closed
+/// stdout there ends it quietly as well.
+#[test]
+fn negative_closed_stdout_ends_check_config_quietly() {
+    let dir = std::env::temp_dir().join(format!("alpha-stdout-closed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Test keys: 32 bytes of 0x11 (private) and of 0x22 (the peer), base64.
+    let key = dir.join("client.key");
+    std::fs::write(&key, "ERERERERERERERERERERERERERERERERERERERERERE=\n").unwrap();
+    let config = dir.join("client.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[interface]\nprivate_key_file = '{}'\naddress = [\"10.77.0.2/32\"]\n\n\
+             [[peer]]\npublic_key = \"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=\"\n\
+             endpoint = \"192.0.2.1:51820\"\nallowed_ips = [\"10.77.0.0/24\"]\n",
+            key.display()
+        ),
+    )
+    .unwrap();
+    let (code, stderr) = run_with_closed_stdout(&["check-config", config.to_str().unwrap()], b"");
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(code, Some(EXIT_STDOUT_CLOSED), "stderr: {stderr}");
+    assert!(stderr.is_empty(), "stderr: {stderr}");
+}

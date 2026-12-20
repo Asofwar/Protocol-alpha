@@ -137,7 +137,7 @@ pub(crate) struct Queue {
 
 impl Queue {
     pub(crate) fn new(dev: SyncDevice, udp: UdpSocket) -> Self {
-        let udp_v6 = udp.local_addr().is_ok_and(|a| a.is_ipv6());
+        let udp_v6 = udp_family::is_ipv6_socket(&udp);
         Self { dev, udp, udp_v6 }
     }
 }

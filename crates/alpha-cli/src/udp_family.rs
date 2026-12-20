@@ -22,7 +22,7 @@ use tracing::warn;
 pub fn bind_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
     let (socket, addr) = match open_udp(addr) {
         Ok(socket) => (socket, addr),
-        Err(err) if is_dual_stack(addr) => {
+        Err(err) if is_dual_stack(addr) && is_no_ipv6(&err) => {
             warn!(%err, "no IPv6 on this host, listening on IPv4 only");
             let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), addr.port());
             (open_udp(v4)?, v4)
@@ -41,6 +41,29 @@ fn open_udp(addr: SocketAddr) -> io::Result<Socket> {
         socket.set_only_v6(false)?;
     }
     Ok(socket)
+}
+
+/// Whether `err` says that the system has no IPv6 at all (`EAFNOSUPPORT`:
+/// a kernel without IPv6, or `ipv6.disable=1`). Only then does
+/// [`bind_udp`] fall back to IPv4; any other error, such as too many open
+/// files, is returned.
+fn is_no_ipv6(err: &io::Error) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const EAFNOSUPPORT: Option<i32> = Some(97);
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const EAFNOSUPPORT: Option<i32> = Some(47);
+    // `WSAEAFNOSUPPORT`.
+    #[cfg(windows)]
+    const EAFNOSUPPORT: Option<i32> = Some(10047);
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        windows
+    )))]
+    const EAFNOSUPPORT: Option<i32> = None;
+    EAFNOSUPPORT.is_some_and(|code| err.raw_os_error() == Some(code))
 }
 
 /// Whether binding `addr` asks for a dual-stack socket: `[::]`.
@@ -77,9 +100,11 @@ pub fn for_socket(addr: SocketAddr, socket_v6: bool) -> SocketAddr {
 }
 
 /// Whether `udp` is an IPv6 socket, so that [`for_socket`] maps IPv4
-/// destinations for it.
-pub fn is_ipv6_socket(udp: &UdpSocket) -> io::Result<bool> {
-    Ok(udp.local_addr()?.is_ipv6())
+/// destinations for it. A socket whose address cannot be read counts as
+/// IPv4, the family that needs no mapping.
+#[must_use]
+pub fn is_ipv6_socket(udp: &UdpSocket) -> bool {
+    udp.local_addr().is_ok_and(|a| a.is_ipv6())
 }
 
 #[cfg(test)]
@@ -141,7 +166,7 @@ mod tests {
     fn a_dual_stack_socket_takes_ipv4_or_falls_back_to_it() {
         let udp = bind_udp(addr("[::]:0")).unwrap();
         let local = udp.local_addr().unwrap();
-        let v6 = is_ipv6_socket(&udp).unwrap();
+        let v6 = is_ipv6_socket(&udp);
         assert_eq!(v6, local.is_ipv6());
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
         tx.send_to(b"over IPv4", (Ipv4Addr::LOCALHOST, local.port()))
@@ -159,6 +184,23 @@ mod tests {
             .unwrap();
         let (len, _) = tx.recv_from(&mut buf).unwrap();
         assert_eq!(&buf[..len], b"reply");
+    }
+
+    #[test]
+    fn negative_only_a_missing_ipv6_falls_back() {
+        assert!(!is_no_ipv6(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+        assert!(!is_no_ipv6(&io::Error::other("not an OS error")));
+        // Too many open files is not a missing IPv6.
+        #[cfg(unix)]
+        assert!(!is_no_ipv6(&io::Error::from_raw_os_error(24)));
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert!(is_no_ipv6(&io::Error::from_raw_os_error(97)));
+        // The real error of an IPv6 socket on this host, where it fails.
+        if let Err(err) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) {
+            assert!(is_no_ipv6(&err), "{err}");
+        }
     }
 
     #[test]
