@@ -56,5 +56,17 @@ tun-rs = { version = "2", features = ["async", "interruptible"] }
 crossbeam-channel = "0.5"
 nix = { version = "0.30", default-features = false, features = ["net", "socket", "uio"] }
 
+# `sendmsg` with `UDP_SEGMENT` (UDP GSO) in the loop on OS threads: nix has
+# that control message on Linux only, not on Android. The raw system call
+# bindings already in the tree (through tokio, socket2 and nix).
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"
+
+# `WSASendMsg` with `UDP_SEND_MSG_SIZE` (USO) in the loop on OS threads.
+# Microsoft's raw Windows API bindings, the same version that socket2 and
+# tokio already pull in.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_System_IO"] }
+
 [lints]
 workspace = true

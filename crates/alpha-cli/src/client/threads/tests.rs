@@ -273,7 +273,22 @@ async fn a_burst_arrives_whole_and_in_order() {
     for packet in &burst {
         assert_eq!(&next_packet(&mut server_ends).await, packet);
     }
-    let sent: usize = burst.iter().map(Vec::len).sum::<usize>() + first.len();
+    // Equal packets with a shorter tail: long runs for one batched send
+    // (`batch.rs`) where the system has them, cut back into the same
+    // datagrams.
+    let equal: Vec<Vec<u8>> = (0..2 * TUN_BATCH)
+        .map(|i| {
+            let fill = if i + 1 == 2 * TUN_BATCH { 100 } else { 1200 };
+            up_packet(format!("equal {i:04} {}", "y".repeat(fill)).as_bytes())
+        })
+        .collect();
+    for packet in &equal {
+        client_ends.send.send(packet.clone()).unwrap();
+    }
+    for packet in &equal {
+        assert_eq!(&next_packet(&mut server_ends).await, packet);
+    }
+    let sent: usize = burst.iter().chain(&equal).map(Vec::len).sum::<usize>() + first.len();
     assert_eq!(client_ctl.stats().tx_bytes, sent as u64);
     assert_eq!(server_ctl.stats().rx_bytes, sent as u64);
 
