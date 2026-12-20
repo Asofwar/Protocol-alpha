@@ -4,11 +4,11 @@
     <string name="import_not_text">Файл не похож на текстовый профиль</string>
     <string name="import_unreadable">Не удалось прочитать файл</string>
     <string name="export_failed">Не удалось сохранить файл</string>
-    <string name="vpn_settings_missing">На этом устройстве нет экрана настроек VPN</string>
+    <string name="vpn_settings_missing">На этом устройстве нет системных настроек туннеля</string>
     <string name="auto_tunnel_channel">Автовключение</string>
     <string name="auto_tunnel_notification_title">Автовключение работает</string>
-    <string name="auto_tunnel_notification_text">Включает и выключает VPN по правилам для сетей</string>
-    <string name="auto_tunnel_needs_vpn">Автовключению нужно разрешение на VPN</string>
+    <string name="auto_tunnel_notification_text">Включает и выключает туннель по правилам для сетей</string>
+    <string name="auto_tunnel_needs_vpn">Для автовключения разрешите приложению создавать сетевой туннель</string>
     <string name="tile_up">Подключено</string>
     <string name="tile_connecting">Подключение…</string>
     <string name="tile_down">Отключено</string>

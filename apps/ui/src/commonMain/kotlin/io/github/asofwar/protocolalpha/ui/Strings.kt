@@ -137,11 +137,11 @@ object Strings {
     const val THEME_LIGHT = "Светлое"
     const val THEME_DARK = "Тёмное"
     const val START_ON_BOOT = "Включать последний туннель при запуске системы"
-    const val SYSTEM_VPN = "Постоянный VPN и блокировка без VPN"
-    const val SYSTEM_VPN_HINT = "Настраивается в системе: так трафик не уйдёт мимо туннеля, пока он переподключается."
+    const val SYSTEM_VPN = "Постоянное подключение и блокировка трафика вне туннеля"
+    const val SYSTEM_VPN_HINT = "В настройках Android можно запретить передачу данных, пока туннель переподключается."
     const val OPEN = "Открыть"
     const val ABOUT = "О приложении"
-    const val ABOUT_TEXT = "VPN-протокол на Rust: гибридное постквантовое рукопожатие X25519 + ML-KEM-768, ChaCha20-Poly1305, маскировка трафика и запасной транспорт HTTPS."
+    const val ABOUT_TEXT = "Протокол туннелирования на Rust. Использует гибридное постквантовое рукопожатие X25519 + ML-KEM-768 и шифрование ChaCha20-Poly1305. Поддерживает маскировку трафика и запасной транспорт HTTPS."
     const val VERSION = "Версия"
 
     // Split tunneling
@@ -155,7 +155,7 @@ object Strings {
     const val MSG_EXPORTED = "Профиль сохранён"
     const val MSG_QR_TOO_LARGE = "Профиль не помещается в QR-код, сохраните его в файл"
     const val MSG_CLIPBOARD_EMPTY = "В буфере обмена нет текста"
-    const val MSG_VPN_DENIED = "Без разрешения на VPN туннель не запустить"
+    const val MSG_VPN_DENIED = "Разрешите приложению создать сетевой туннель"
     const val MSG_DUPLICATE = "Туннель с таким именем уже есть"
     const val MSG_BAD_PROFILE = "Профиль не принят"
     const val MSG_FAILED = "Не получилось"

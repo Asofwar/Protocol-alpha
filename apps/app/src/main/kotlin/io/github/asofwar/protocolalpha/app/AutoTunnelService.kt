@@ -141,7 +141,7 @@ class AutoTunnelService : Service() {
             }
             if (active) return true
             if (VpnService.prepare(context) != null) {
-                Log.w(LOG_TAG, "auto-tunneling not started: no VPN consent")
+                Log.w(LOG_TAG, "auto-tunneling not started: no permission to create a network tunnel")
                 return false
             }
             return try {

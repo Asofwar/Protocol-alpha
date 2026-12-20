@@ -161,7 +161,7 @@ private fun EditorForm(session: EditorSession, draft: TunnelDraft, onChange: (Tu
             HintText(Strings.SERVER_PQ_KEY_HINT)
         }
         Field(Strings.UDP_ENDPOINT, draft.endpoint, "endpoint", "203.0.113.10:51820") { onChange(draft.copy(endpoint = it)) }
-        Field(Strings.HTTPS_ENDPOINT, draft.httpsEndpoint, "https-endpoint", "vpn.example.com") {
+        Field(Strings.HTTPS_ENDPOINT, draft.httpsEndpoint, "https-endpoint", "alpha.example.com") {
             onChange(draft.copy(httpsEndpoint = it))
         }
         HintText(Strings.TRANSPORT)

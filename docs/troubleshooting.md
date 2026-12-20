@@ -15,7 +15,7 @@
 
 ```bash
 alpha diagnose /etc/alpha/client.toml
-alpha diagnose /etc/alpha/client.toml --https vpn.example.com   # если в конфиге нет https_endpoint
+alpha diagnose /etc/alpha/client.toml --https alpha.example.com   # если в конфиге нет https_endpoint
 ```
 
 Флаги описаны на странице [Команды alpha](cli.md). Сервер HTTPS, свой путь, кадрирование и сертификат своего УЦ команда берёт из конфига (`https_endpoint`, `https_path`, `https_framing`, `https_ca_file`), флаги `--https`, `--path` и `--https-framing` их заменяют. Если сервера HTTPS нет ни в конфиге, ни во флаге, шаги HTTPS пропускаются.
@@ -27,7 +27,7 @@ alpha diagnose /etc/alpha/client.toml --https vpn.example.com   # если в к
 ```text
 UDP endpoint: 203.0.113.10:51820
 Handshake: v0.1
-HTTPS server: vpn.example.com:443 (path derived, framing auto)
+HTTPS server: alpha.example.com:443 (path derived, framing auto)
 
 STEP              RESULT      TIME  DETAILS
 dns               FAIL        1 ms  cannot resolve: failed to lookup address information: Name or service not known
@@ -237,7 +237,7 @@ sudo nft list ruleset | grep -A3 masquerade
 
 Имя внешнего интерфейса в правилах (`eth0`) и сеть туннеля (`10.77.0.0/24`) должны совпадать с настоящими. Если сервер в облаке, разрешите исходящий трафик в группе безопасности провайдера.
 
-**`ping 1.1.1.1` работает, имена не разрешаются:** `alpha` не настраивает DNS ни на Linux, ни на Windows. Если резолвер в локальной сети (например `192.168.1.1`), он остаётся доступен напрямую, мимо туннеля, и запросы DNS уходят не через VPN. Если резолвер недоступен или вы хотите DNS через туннель, задайте его для интерфейса туннеля вручную:
+**`ping 1.1.1.1` работает, имена не разрешаются:** `alpha` не настраивает DNS ни на Linux, ни на Windows. Если резолвер в локальной сети (например `192.168.1.1`), запросы к нему идут напрямую, минуя туннель. Если резолвер недоступен или вы хотите DNS через туннель, задайте его для интерфейса туннеля вручную:
 
 ```bash
 # Linux с systemd-resolved

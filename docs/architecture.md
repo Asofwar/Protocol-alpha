@@ -281,7 +281,7 @@ Gradle-проект `apps/` сейчас содержит три модуля. �
 
 Третий, **`:tunnel`**, это библиотека Android (AGP 9, `compileSdk 37`, `minSdk 26`), которая реализует `:tunnel-api` поверх `libalpha_android.so`:
 
-- `AlphaVpnService` это служба `VpnService` переднего плана: строит интерфейс TUN через `VpnService.Builder` (адреса, маршруты, DNS, MTU, разбиение приложений), отдаёт его дескриптор ядру на Rust (`NativeBridge.startTunnel`) и превращает события ядра в `TunnelState`. Её может запустить и сама система для постоянного VPN (Always-on), тогда профиль даёт приложение через `ProfileProvider`.
+- `AlphaVpnService` это служба `VpnService` переднего плана: строит интерфейс TUN через `VpnService.Builder` (адреса, маршруты, DNS, MTU, разбиение приложений), отдаёт его дескриптор ядру на Rust (`NativeBridge.startTunnel`) и превращает события ядра в `TunnelState`. Её может запустить и сама система для постоянного подключения (Always-on), тогда профиль даёт приложение через `ProfileProvider`.
 - `AndroidTunnelBackend` реализует `TunnelBackend`, `NativeProfileCodec` реализует `ProfileCodec` через JNI.
 - Профиль с ключами передаётся службе внутри процесса (`ProfileHolder`), а не через `Intent`, массивы ключей обнуляются после каждого вызова JNI. Собственный пакет приложения всегда исключён из туннеля, поэтому сокеты ядра идут к серверу напрямую.
 

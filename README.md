@@ -3,9 +3,9 @@
 [![CI](https://github.com/Asofwar/Protocol-alpha/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Asofwar/Protocol-alpha/actions/workflows/ci.yml)
 [![Лицензия: MIT или Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#лицензия)
 
-VPN-протокол на Rust с постквантовой криптографией и маскировкой трафика. Наблюдатель видит только случайные байты, сервер не находится сканированием, а там, где незнакомый UDP режут, тот же протокол идёт внутри настоящего HTTPS.
+Протокол туннелирования на Rust с постквантовой криптографией и маскировкой трафика. В режиме UDP пакеты выглядят как случайные байты. Сервер отбрасывает без ответа пакеты, которые не прошли проверку. Если сеть блокирует незнакомый UDP-трафик, протокол может работать поверх HTTPS.
 
-> **Статус: экспериментальный.** Спецификация версии 0.2.1, программа 0.1.0. Независимого аудита криптографии ещё не было, готовых сборок пока нет. Не используйте Protocol Alpha там, где от VPN зависит безопасность людей, пока аудит не пройден.
+> **Статус: экспериментальный.** Спецификация версии 0.2.1, программа 0.1.0. Независимого аудита криптографии ещё не было, готовых сборок пока нет. Не используйте Protocol Alpha там, где от защиты трафика зависит безопасность людей, пока аудит не пройден.
 
 ## Возможности
 
@@ -119,4 +119,4 @@ Protocol Alpha распространяется на условиях лицен
 
 ## In English
 
-Protocol Alpha is an experimental VPN protocol written in Rust: ChaCha20-Poly1305 data packets, a hybrid X25519 + ML-KEM-768 handshake (optionally with post-quantum authentication via static ML-KEM keys), traffic that looks like random bytes with a silent server, and a fallback transport inside real HTTPS (TLS 1.3 with WebSocket or HTTP/2) for networks that block UDP. It runs as a server on Linux and as a client on Linux, Windows and macOS, from the command line or in a desktop app, and as an Android app. It has not been audited yet. The specification ([SPEC.md](SPEC.md)) and documentation ([docs/](docs/README.md)) are in Russian. Licensed under MIT or Apache-2.0, at your option.
+Protocol Alpha is an experimental tunneling protocol written in Rust: ChaCha20-Poly1305 data packets, a hybrid X25519 + ML-KEM-768 handshake (optionally with post-quantum authentication via static ML-KEM keys), traffic that looks like random bytes with a silent server, and a fallback transport inside real HTTPS (TLS 1.3 with WebSocket or HTTP/2) for networks that block UDP. It runs as a server on Linux and as a client on Linux, Windows and macOS, from the command line or in a desktop app, and as an Android app. It has not been audited yet. The specification ([SPEC.md](SPEC.md)) and documentation ([docs/](docs/README.md)) are in Russian. Licensed under MIT or Apache-2.0, at your option.

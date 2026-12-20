@@ -73,7 +73,7 @@ compose.desktop {
             targetFormats(TargetFormat.Msi, TargetFormat.Dmg, TargetFormat.Deb, TargetFormat.Rpm)
             packageName = "ProtocolAlpha"
             packageVersion = workspaceVersion
-            description = "Protocol Alpha VPN client"
+            description = "Protocol Alpha client"
             vendor = "Protocol Alpha"
             // The default runtime (java.base, java.desktop, java.logging,
             // jdk.crypto.ec) plus sun.misc.Unsafe, which JNA and Skiko may use.
