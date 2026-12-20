@@ -48,6 +48,9 @@ interface TunnelStore {
     suspend fun setWifiEntries(id: String, entries: List<String>)
 }
 
+/** Suffix of the copy a store keeps of a file it could not read. */
+internal const val BROKEN_SUFFIX = ".broken"
+
 /** Random tunnel id: not a secret, only unique. */
 internal fun newTunnelId(): String =
     Random.nextBytes(12).joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
@@ -136,7 +139,11 @@ class FileTunnelStore(
     private fun readIndex(): List<TunnelEntry> {
         val bytes = storage.read(INDEX) ?: return emptyList()
         return runCatching { json.decodeFromString(ListSerializer(TunnelEntry.serializer()), bytes.decodeToString()) }
-            .getOrDefault(emptyList())
+            .getOrElse {
+                // The next write replaces the index; keep the damaged one for recovery.
+                storage.write(INDEX + BROKEN_SUFFIX, bytes)
+                emptyList()
+            }
     }
 
     private fun writeIndex(list: List<TunnelEntry>) {
@@ -222,7 +229,11 @@ class JsonSettingsStore(private val storage: BlobStorage?) : SettingsStore {
     private fun read(): AppSettings {
         val bytes = storage?.read(FILE) ?: return AppSettings()
         return runCatching { json.decodeFromString(AppSettings.serializer(), bytes.decodeToString()) }
-            .getOrDefault(AppSettings())
+            .getOrElse {
+                // The next change replaces the file; keep the damaged one for recovery.
+                storage.write(FILE + BROKEN_SUFFIX, bytes)
+                AppSettings()
+            }
     }
 
     override suspend fun update(transform: (AppSettings) -> AppSettings): Unit = lock.withLock {

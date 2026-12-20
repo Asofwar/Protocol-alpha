@@ -272,10 +272,25 @@ class StorageTest {
     }
 
     @Test
-    fun brokenSettingsFileFallsBackToDefaults() {
+    fun brokenSettingsFileFallsBackToDefaultsAndIsKept() = runTest {
         val blobs = MemoryBlobStorage()
         blobs.write("settings.json", "{not json".encodeToByteArray())
-        assertEquals(AppSettings(), JsonSettingsStore(blobs).settings.value)
+        val store = JsonSettingsStore(blobs)
+        assertEquals(AppSettings(), store.settings.value)
+        store.update { it.copy(theme = ThemeMode.DARK) }
+        assertEquals("{not json", blobs.files["settings.json.broken"]?.decodeToString())
+    }
+
+    @Test
+    fun brokenIndexIsKeptBeforeItIsReplaced() = runTest {
+        val codec = FakeCodec()
+        val blobs = MemoryBlobStorage()
+        blobs.write("tunnels.json", "[{broken".encodeToByteArray())
+        val store = FileTunnelStore(blobs, XorCipher(), codec)
+        assertEquals(emptyList(), store.tunnels.value)
+        store.create(codec.parseProfile("A", codec.sampleText()))
+        assertEquals("[{broken", blobs.files["tunnels.json.broken"]?.decodeToString())
+        assertEquals(listOf("A"), FileTunnelStore(blobs, XorCipher(), codec).tunnels.value.map { it.name })
     }
 
     @Test
