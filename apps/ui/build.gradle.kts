@@ -3,6 +3,7 @@
 // through :tunnel-api, so the same code runs on top of VpnService (Android) and
 // the alpha service (Windows, macOS, Linux).
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.util.Base64 // TEMPORARY
 
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
@@ -69,7 +70,7 @@ tasks.named<Test>("jvmTest") {
 tasks.named<Test>("jvmTest") {
     doLast {
         layout.buildDirectory.dir("screenshots").get().asFile.listFiles()?.sorted()?.forEach { f ->
-            val b64 = java.util.Base64.getEncoder().encodeToString(f.readBytes())
+            val b64 = Base64.getEncoder().encodeToString(f.readBytes())
             b64.chunked(4000).forEachIndexed { i, part -> println("SHOT ${f.name} $i $part") }
         }
     }
