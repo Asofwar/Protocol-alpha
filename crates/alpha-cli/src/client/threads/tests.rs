@@ -1,6 +1,6 @@
 use super::*;
 
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::sync::mpsc as std_mpsc;
 
 use tokio::sync::broadcast;
@@ -8,8 +8,8 @@ use tokio::sync::broadcast;
 use alpha_core::StaticKeyPair;
 
 use crate::client::tests::{
-    client_setup, free_udp_port, ipv4_packet, public_b64, server_setup, start_https_server,
-    CLIENT_KEY, SERVER_KEY,
+    client_setup, free_udp_port, ipv4_packet, ipv6_loopback_available, public_b64, server_setup,
+    start_https_server, CLIENT_KEY, SERVER_KEY,
 };
 use crate::client::{Transport, TunnelStats};
 use crate::config::parse_and_validate_config;
@@ -237,6 +237,69 @@ async fn packets_cross_a_threaded_loopback_tunnel_both_ways() {
         assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
         assert_eq!(timeout(WAIT, server).await.unwrap().unwrap(), Ok(()));
     }
+}
+
+/// A client whose server has an IPv6 address binds an IPv6 socket and
+/// reaches it (`ROADMAP.md` T-23.8): batched sends and reads work there too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn packets_cross_a_tunnel_to_an_ipv6_server() {
+    if !ipv6_loopback_available() {
+        return;
+    }
+    let port = StdUdpSocket::bind((Ipv6Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let server_setup =
+        server_setup(port, false).with_bind_addr(SocketAddr::from((Ipv6Addr::LOCALHOST, port)));
+    let config = parse_and_validate_config(&format!(
+        "[interface]\nprivate_key_file = \"/unused\"\naddress = [\"10.77.0.2/32\"]\n\n\
+         [[peer]]\npublic_key = \"{}\"\nendpoint = \"[::1]:{port}\"\n\
+         allowed_ips = [\"10.77.0.0/24\"]\nkeepalive = 5\n",
+        public_b64(SERVER_KEY),
+    ))
+    .unwrap();
+    // No bind override: the setup itself must pick an IPv6 socket.
+    let client_setup = TunnelSetup::from_config(
+        &config,
+        StaticKeyPair::from_secret_bytes(CLIENT_KEY),
+        vec![None],
+    )
+    .unwrap();
+    assert_eq!(client_setup.bind_addr(), "[::]:0".parse().unwrap());
+
+    let (server_tun, mut server_ends) = channel_tun();
+    let (client_tun, mut client_ends) = channel_tun();
+    let server_ctl = Control::new();
+    let client_ctl = Control::new();
+    let server = spawn(server_setup, server_tun, Arc::clone(&server_ctl));
+    let client = spawn(client_setup, client_tun, Arc::clone(&client_ctl));
+
+    // The first packet waits for the handshake.
+    let first = up_packet(b"first over IPv6");
+    client_ends.send.send(first.clone()).unwrap();
+    assert_eq!(next_packet(&mut server_ends).await, first);
+    // Then a burst, so that batched sends and coalesced reads get a run.
+    let ups: Vec<Vec<u8>> = (0..32u8).map(|i| up_packet(&[i; 1000])).collect();
+    for up in &ups {
+        client_ends.send.send(up.clone()).unwrap();
+    }
+    for up in &ups {
+        assert_eq!(&next_packet(&mut server_ends).await, up);
+    }
+    let down = down_packet(b"pong over IPv6");
+    server_ends.send.send(down.clone()).unwrap();
+    assert_eq!(next_packet(&mut client_ends).await, down);
+    assert_eq!(
+        client_ctl.stats().endpoint,
+        Some(format!("udp://[::1]:{port}"))
+    );
+
+    client_ctl.stop();
+    server_ctl.stop();
+    assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
+    assert_eq!(timeout(WAIT, server).await.unwrap().unwrap(), Ok(()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

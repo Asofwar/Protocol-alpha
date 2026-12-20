@@ -6,7 +6,9 @@
 # v0.2, `SPEC.md` §4.7); after it, a classic client without ML-KEM keys
 # (v0.1) connects to the same server. Last, the classic client comes back as
 # a full tunnel (`0.0.0.0/0`, and `::/0` with an IPv6 ping inside the tunnel
-# if the kernel has IPv6).
+# if the kernel has IPv6). With IPv6 the classic client also reaches the
+# server over IPv6 outside the tunnel: the server socket is dual-stack
+# (`ROADMAP.md` T-23.8).
 set -euo pipefail
 
 if [[ "$(id -u)" -ne 0 ]]; then
@@ -27,11 +29,13 @@ SRV_PID=""
 CLI_PID=""
 CLI2_PID=""
 CLI3_PID=""
+CLI4_PID=""
 SLEEP_PID=""
 
 cleanup() {
     set +e
     [[ -n "$SLEEP_PID" ]] && kill -TERM "$SLEEP_PID" 2>/dev/null || true
+    [[ -n "$CLI4_PID" ]] && kill -TERM "$CLI4_PID" 2>/dev/null || true
     [[ -n "$CLI3_PID" ]] && kill -TERM "$CLI3_PID" 2>/dev/null || true
     [[ -n "$CLI2_PID" ]] && kill -TERM "$CLI2_PID" 2>/dev/null || true
     [[ -n "$CLI_PID" ]] && kill -TERM "$CLI_PID" 2>/dev/null || true
@@ -220,12 +224,33 @@ sleep 1.0
 echo "Running ping through the classic tunnel (handshake v0.1)..."
 ip netns exec "$NS_CLI" ping -c 5 -W 2 10.77.0.1
 
+# The same client over IPv6 outside the tunnel: the server listens on one
+# dual-stack socket, so IPv4 and IPv6 clients reach the same port.
+if [[ "$HAVE_IPV6" -eq 1 ]]; then
+    kill -TERM "$CLI2_PID"
+    wait "$CLI2_PID" 2>/dev/null || true
+    CLI2_PID=""
+    sed 's/^endpoint = .*/endpoint = "[2001:db8:77::1]:51820"/' "$WORKDIR/cli2.toml" \
+        > "$WORKDIR/cli4.toml"
+    "$ALPHA_BIN" check-config "$WORKDIR/cli4.toml"
+    ip netns exec "$NS_CLI" "$ALPHA_BIN" up "$WORKDIR/cli4.toml" --interface alpha-c4 &
+    CLI4_PID=$!
+    sleep 1.0
+    echo "Running ping through a tunnel to the server's IPv6 address..."
+    ip netns exec "$NS_CLI" ping -c 5 -W 2 10.77.0.1
+    kill -TERM "$CLI4_PID"
+    wait "$CLI4_PID" 2>/dev/null || true
+    CLI4_PID=""
+fi
+
 # Full tunnel: `alpha up` installs the `/1` halves into the tunnel for each
 # family (`ip -6 route add ::/1 ...` for IPv6) and the route to the server
 # that bypasses the tunnel.
-kill -TERM "$CLI2_PID"
-wait "$CLI2_PID" 2>/dev/null || true
-CLI2_PID=""
+if [[ -n "$CLI2_PID" ]]; then
+    kill -TERM "$CLI2_PID"
+    wait "$CLI2_PID" 2>/dev/null || true
+    CLI2_PID=""
+fi
 
 # A PID file left by a killed `alpha up` names a process that is not alpha
 # (here `sleep`): `alpha down` must not signal it, and `alpha up` takes the

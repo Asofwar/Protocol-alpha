@@ -1,6 +1,6 @@
 use super::*;
 
-use std::net::{Ipv4Addr, UdpSocket as StdUdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, UdpSocket as StdUdpSocket};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -80,6 +80,23 @@ pub(super) fn ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u
     p[24..26].copy_from_slice(&u16::try_from(8 + payload.len()).unwrap().to_be_bytes());
     p[28..].copy_from_slice(payload);
     p
+}
+
+/// Whether this host has IPv6 on loopback (`::1`). Some containers have no
+/// IPv6 at all; the CI runners have it, so there (`CI` set) a missing `::1`
+/// fails the test instead of skipping its IPv6 part.
+pub(super) fn ipv6_loopback_available() -> bool {
+    match StdUdpSocket::bind((Ipv6Addr::LOCALHOST, 0)) {
+        Ok(_) => true,
+        Err(err) => {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "no IPv6 loopback in CI: {err}"
+            );
+            eprintln!("no IPv6 loopback here ({err}), IPv6 part not run");
+            false
+        }
+    }
 }
 
 pub(super) fn free_udp_port() -> u16 {
@@ -585,6 +602,54 @@ fn setup_reports_routes_and_role() {
     assert_eq!(server.role(), EndpointRole::Responder);
     assert_eq!(server.server, None);
     assert_eq!(server.bind_addr().port(), 51820);
+}
+
+/// A client config whose single peer has `endpoint_lines` (endpoint,
+/// https_endpoint, transport).
+fn client_config_with(endpoint_lines: &str) -> Config {
+    parse_and_validate_config(&format!(
+        "[interface]\nprivate_key_file = \"/unused\"\naddress = [\"10.77.0.2/32\"]\n\n\
+         [[peer]]\npublic_key = \"{}\"\n{endpoint_lines}\nallowed_ips = [\"10.77.0.0/24\"]\n",
+        public_b64(SERVER_KEY),
+    ))
+    .unwrap()
+}
+
+#[test]
+fn client_binds_the_address_family_of_its_server() {
+    let v4 = client_config_with("endpoint = \"192.0.2.1:51820\"");
+    assert_eq!(udp_bind_addr(&v4), "0.0.0.0:0".parse().unwrap());
+    let v6 = client_config_with("endpoint = \"[2001:db8::1]:51820\"");
+    assert_eq!(udp_bind_addr(&v6), "[::]:0".parse().unwrap());
+    let setup = TunnelSetup::from_config(
+        &v6,
+        StaticKeyPair::from_secret_bytes(CLIENT_KEY),
+        vec![None],
+    )
+    .unwrap();
+    assert_eq!(setup.bind_addr(), "[::]:0".parse().unwrap());
+    // `auto` may use UDP, so the UDP address decides.
+    let auto = client_config_with(
+        "endpoint = \"[2001:db8::1]:51820\"\nhttps_endpoint = \"192.0.2.1:443\"",
+    );
+    assert_eq!(udp_bind_addr(&auto), "[::]:0".parse().unwrap());
+}
+
+#[test]
+fn server_binds_dual_stack_and_https_only_client_ipv4() {
+    let config = parse_and_validate_config(&format!(
+        "[interface]\nprivate_key_file = \"/unused\"\nlisten_port = 51820\naddress = [\"10.77.0.1/24\"]\n\n\
+         [[peer]]\npublic_key = \"{}\"\nallowed_ips = [\"10.77.0.2/32\"]\n",
+        public_b64(CLIENT_KEY),
+    ))
+    .unwrap();
+    // One socket for clients of both families (`udp_family`).
+    assert_eq!(udp_bind_addr(&config), "[::]:51820".parse().unwrap());
+    // `https` never uses the UDP address.
+    let https = client_config_with(
+        "endpoint = \"[2001:db8::1]:51820\"\nhttps_endpoint = \"192.0.2.1:443\"\ntransport = \"https\"",
+    );
+    assert_eq!(udp_bind_addr(&https), "0.0.0.0:0".parse().unwrap());
 }
 
 #[test]

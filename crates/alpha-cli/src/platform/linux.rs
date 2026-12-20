@@ -190,10 +190,7 @@ fn run(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     }
     let routing = RoutingTable::new(allowed_lists.clone());
 
-    let bind_addr: SocketAddr = match config.interface.listen_port {
-        Some(port) => SocketAddr::from(([0, 0, 0, 0], port)),
-        None => SocketAddr::from(([0, 0, 0, 0], 0)),
-    };
+    let bind_addr = alpha_cli::client::udp_bind_addr(&config);
     let udps = bind_udp_group(bind_addr, pipeline_count(role)).map_err(|err| {
         format!("cannot bind UDP {bind_addr}: {err} (is another server using this listen_port?)")
     })?;
@@ -495,11 +492,16 @@ fn pipeline_count(role: EndpointRole) -> usize {
 /// Fails if anything already holds the port. A plain bind is tried first
 /// for that: otherwise a second server on the same port would quietly join
 /// the group of the first one and take part of its clients.
+///
+/// `[::]` gives dual-stack sockets, or IPv4 ones on a host without IPv6
+/// (`alpha_cli::udp_family`, `ROADMAP.md` T-23.8).
 fn bind_udp_group(addr: SocketAddr, count: usize) -> std::io::Result<Vec<UdpSocket>> {
-    let plain = UdpSocket::bind(addr)?;
+    let plain = alpha_cli::udp_family::bind_udp(addr)?;
     if count <= 1 {
         return Ok(vec![plain]);
     }
+    // The family the host gave: `[::]`, or `0.0.0.0` without IPv6.
+    let addr = SocketAddr::new(plain.local_addr()?.ip(), addr.port());
     // The port is free; give it to the group.
     drop(plain);
     let mut group = Vec::with_capacity(count);
@@ -513,12 +515,13 @@ fn bind_udp_group(addr: SocketAddr, count: usize) -> std::io::Result<Vec<UdpSock
         }
     }
     if group.is_empty() {
-        group.push(UdpSocket::bind(addr)?);
+        group.push(alpha_cli::udp_family::bind_udp(addr)?);
     }
     Ok(group)
 }
 
-/// One UDP socket bound to `addr` with `SO_REUSEPORT` set.
+/// One UDP socket bound to `addr` with `SO_REUSEPORT` set; dual-stack for
+/// `[::]`.
 fn bind_reuseport(addr: SocketAddr) -> std::io::Result<UdpSocket> {
     use nix::sys::socket::{
         bind, setsockopt, socket, sockopt, AddressFamily, SockFlag, SockType, SockaddrStorage,
@@ -532,6 +535,9 @@ fn bind_reuseport(addr: SocketAddr) -> std::io::Result<UdpSocket> {
     };
     let fd = socket(family, SockType::Datagram, SockFlag::SOCK_CLOEXEC, None)?;
     setsockopt(&fd, sockopt::ReusePort, &true)?;
+    if alpha_cli::udp_family::is_dual_stack(addr) {
+        setsockopt(&fd, sockopt::Ipv6V6Only, &false)?;
+    }
     bind(fd.as_raw_fd(), &SockaddrStorage::from(addr))?;
     Ok(UdpSocket::from(fd))
 }
@@ -690,6 +696,35 @@ mod tests {
     fn negative_group_on_a_port_held_by_another_program_fails() {
         let addr = free_loopback_addr();
         let _other = bind_reuseport(addr).unwrap();
+        assert_eq!(
+            bind_udp_group(addr, 3).unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+    }
+
+    /// A server group on `[::]` is dual-stack (or IPv4 on a host without
+    /// IPv6): every socket is of one family, IPv4 clients reach it, and
+    /// the port is still not shared with a second server (T-23.8).
+    #[test]
+    fn group_on_the_unspecified_ipv6_address_takes_ipv4_clients() {
+        let port = free_loopback_addr().port();
+        let addr = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port));
+        let group = bind_udp_group(addr, 3).unwrap();
+        let family_v6 = group[0].local_addr().unwrap().is_ipv6();
+        for udp in &group {
+            let local = udp.local_addr().unwrap();
+            assert_eq!((local.is_ipv6(), local.port()), (family_v6, port));
+            udp.set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+        }
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.send_to(b"v4", ("127.0.0.1", port)).unwrap();
+        let mut buf = [0u8; 8];
+        let src = (0..50)
+            .flat_map(|_| group.iter())
+            .find_map(|udp| udp.recv_from(&mut buf).ok())
+            .map(|(_, src)| alpha_cli::udp_family::canonical(src));
+        assert_eq!(src, Some(tx.local_addr().unwrap()));
         assert_eq!(
             bind_udp_group(addr, 3).unwrap_err().kind(),
             std::io::ErrorKind::AddrInUse

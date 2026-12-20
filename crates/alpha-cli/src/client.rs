@@ -14,7 +14,7 @@
 
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -41,6 +41,7 @@ use crate::transport::https_client::{
     HttpsClientSettings,
 };
 use crate::transport::select::{Supervisor, TransportMode};
+use crate::udp_family;
 
 /// How often the transport supervisor and the status check run
 /// (`SPEC.md` §12.8), as on Linux.
@@ -385,7 +386,7 @@ impl TunnelSetup {
         if pq_peers > 0 {
             info!(peers = pq_peers, "post-quantum handshake v0.2 enabled");
         }
-        let bind = SocketAddr::from(([0, 0, 0, 0], config.interface.listen_port.unwrap_or(0)));
+        let bind = udp_bind_addr(config);
         Ok(Self {
             endpoint,
             routing: RoutingTable::new(allowed.clone()),
@@ -436,6 +437,33 @@ impl TunnelSetup {
         self.bind = bind;
         self
     }
+}
+
+/// Local address of the tunnel's UDP socket (`ROADMAP.md` T-23.8).
+///
+/// A server binds `[::]:listen_port`, a dual-stack socket that takes
+/// clients over IPv4 and IPv6 ([`crate::udp_family`]). A client binds port
+/// 0 in the address family of its server's UDP `endpoint`, since an IPv4
+/// socket cannot reach an IPv6 server and the other way round; a client
+/// whose server has no UDP address binds IPv4.
+#[must_use]
+pub fn udp_bind_addr(config: &Config) -> SocketAddr {
+    if let Some(port) = config.interface.listen_port {
+        return SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
+    }
+    // The server of a client is its first peer with an address, as in
+    // `TunnelSetup`; `transport = "https"` never uses UDP (SPEC §12.8).
+    let server_udp = config
+        .peers
+        .iter()
+        .find(|peer| peer.endpoint.is_some() || peer.https_endpoint.is_some())
+        .filter(|peer| peer.effective_transport() != TransportMode::Https)
+        .and_then(|peer| peer.endpoint);
+    let ip = match server_udp {
+        Some(SocketAddr::V6(_)) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        _ => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+    };
+    SocketAddr::new(ip, 0)
 }
 
 /// Settings of the HTTPS transport client for `peer`, or `None` when the
@@ -515,7 +543,10 @@ async fn run_inner<T: TunIo>(
         bind,
         ..
     } = setup;
-    let udp = UdpSocket::bind(bind).await?;
+    let udp = udp_family::bind_udp(bind)?;
+    udp.set_nonblocking(true)?;
+    let udp = UdpSocket::from_std(udp)?;
+    let udp_v6 = udp.local_addr()?.is_ipv6();
     info!(bind = %udp.local_addr()?, "UDP socket bound");
     let mut https = match https {
         Some(peer) => {
@@ -529,6 +560,7 @@ async fn run_inner<T: TunIo>(
     let client = https.as_ref().map(|h| Arc::clone(&h.client));
     let out = Outputs {
         udp: &udp,
+        udp_v6,
         https: client.as_deref(),
         tun,
         routing: &routing,
@@ -561,6 +593,7 @@ async fn run_inner<T: TunIo>(
                     }
                 };
                 let Some(unix_now) = current_tai64n() else { continue };
+                let src = udp_family::canonical(src);
                 endpoint.handle_datagram(start.elapsed(), unix_now, PeerAddr::Udp(src), &udp_buf[..len], &mut OsRng)
             }
             res = tun.recv(&mut tun_buf) => {
@@ -610,6 +643,9 @@ async fn run_inner<T: TunIo>(
 /// Where the actions of the endpoint go.
 struct Outputs<'a, T> {
     udp: &'a UdpSocket,
+    /// The socket is IPv6: IPv4 destinations go in mapped form
+    /// ([`udp_family::for_socket`]).
+    udp_v6: bool,
     https: Option<&'a HttpsClient>,
     tun: &'a T,
     routing: &'a RoutingTable,
@@ -624,7 +660,8 @@ impl<T: TunIo> Outputs<'_, T> {
                     addr: PeerAddr::Udp(dst),
                     bytes,
                 } => {
-                    if let Err(err) = self.udp.send_to(&bytes, dst).await {
+                    let to = udp_family::for_socket(dst, self.udp_v6);
+                    if let Err(err) = self.udp.send_to(&bytes, to).await {
                         warn!(addr = %dst, %err, "failed to send UDP datagram");
                     }
                 }
