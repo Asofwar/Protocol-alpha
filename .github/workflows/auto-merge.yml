@@ -75,11 +75,13 @@ jobs:
             exit 0
           fi
 
-          runs=$(gh api "repos/$R/commits/$head/check-runs?per_page=100")
-          ok() { jq -e --arg n "$1" '[.check_runs[] | select(.name == $n)] | length > 0 and all(.status == "completed" and .conclusion == "success")' <<<"$runs" >/dev/null; }
+          # One name can have several runs on the same commit: a PR opened as a draft gets a skipped `review`,
+          # then a real one after "Ready for review". Only the newest run of each name counts.
+          runs=$(gh api "repos/$R/commits/$head/check-runs?per_page=100" | jq '[.check_runs | group_by(.name)[] | max_by(.id)]')
+          ok() { jq -e --arg n "$1" 'any(.[]; .name == $n and .status == "completed" and .conclusion == "success")' <<<"$runs" >/dev/null; }
           ok check  || { echo "CI job 'check' is not green on $head."; exit 0; }
           ok review || { echo "Claude job 'review' is not green on $head."; exit 0; }
-          if jq -e '[.check_runs[] | select(.name != "merge") | select(.status != "completed" or (.conclusion | IN("success","skipped","neutral") | not))] | length > 0' <<<"$runs" >/dev/null; then
+          if jq -e '[.[] | select(.name != "merge") | select(.status != "completed" or (.conclusion | IN("success","skipped","neutral") | not))] | length > 0' <<<"$runs" >/dev/null; then
             echo "Another check is pending or failed."; exit 0
           fi
 
