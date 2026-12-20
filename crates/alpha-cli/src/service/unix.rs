@@ -61,6 +61,10 @@ pub fn writable_by_others(path: &Path) -> io::Result<bool> {
 ///
 /// The directory of `path` gets the modes above, so it must be a directory
 /// of the service alone, never a shared one like `/tmp`.
+///
+/// Two services that start at once take turns through a lock file next to
+/// the socket: otherwise both could find the same stale socket, and the
+/// second would remove the socket the first one had just bound.
 pub fn bind(path: &Path, gid: Option<u32>) -> io::Result<UnixListener> {
     let dir = path
         .parent()
@@ -81,6 +85,9 @@ pub fn bind(path: &Path, gid: Option<u32>) -> io::Result<UnixListener> {
     }
     fs::set_permissions(dir, fs::Permissions::from_mode(dir_mode))?;
 
+    // Held until this function returns: by then the socket listens, so the
+    // next service's `connect` below finds it alive.
+    let _lock = lock_file(path)?;
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_socket() => {
             if std::os::unix::net::UnixStream::connect(path).is_ok() {
@@ -106,6 +113,36 @@ pub fn bind(path: &Path, gid: Option<u32>) -> io::Result<UnixListener> {
     }
     fs::set_permissions(path, fs::Permissions::from_mode(sock_mode))?;
     Ok(listener)
+}
+
+/// Opens and locks (`flock`, exclusive, waits) the lock file of the socket
+/// at `path`: `.<socket name>.lock` in the same directory. The lock goes
+/// with the returned file.
+fn lock_file(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "socket path has no file name")
+    })?;
+    let mut lock_name = std::ffi::OsString::from(".");
+    lock_name.push(name);
+    lock_name.push(".lock");
+    let lock_path = path.with_file_name(lock_name);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        // Empty; only its lock matters.
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the socket lock path exists and is not a file",
+        ));
+    }
+    file.lock()?;
+    Ok(file)
 }
 
 /// Accepts clients on `listener` until the task is dropped.
@@ -272,6 +309,39 @@ mod tests {
         let _first = bind(&path, None).expect("first bind");
         let err = bind(&path, None).expect_err("a second service must not take over");
         assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn negative_services_starting_at_once_bind_one_socket() {
+        const SERVICES: usize = 8;
+        let dir = TempDir::new();
+        let path = dir.0.join("control.sock");
+        for _ in 0..20 {
+            // A stale socket that every service finds at the same time.
+            drop(bind(&path, None).expect("stale socket"));
+            let start = Arc::new(std::sync::Barrier::new(SERVICES));
+            let tries: Vec<_> = (0..SERVICES)
+                .map(|_| {
+                    let start = Arc::clone(&start);
+                    let path = path.clone();
+                    tokio::task::spawn_blocking(move || {
+                        start.wait();
+                        bind(&path, None)
+                    })
+                })
+                .collect();
+            let mut bound = Vec::new();
+            for attempt in tries {
+                match attempt.await.expect("join") {
+                    Ok(listener) => bound.push(listener),
+                    Err(err) => assert_eq!(err.kind(), io::ErrorKind::AddrInUse, "{err}"),
+                }
+            }
+            assert_eq!(bound.len(), 1, "exactly one service may own the socket");
+            UnixStream::connect(&path)
+                .await
+                .expect("the socket on disk is the winner's");
+        }
     }
 
     #[tokio::test]
