@@ -13,7 +13,6 @@ chacha20poly1305 = "0.10"
 rand_core = "0.6"
 alpha-core = { path = "../crates/alpha-core" }
 alpha-cli = { path = "../crates/alpha-cli" }
-alpha-android = { path = "../crates/alpha-android" }
 bytes = "1"
 http = "1"
 

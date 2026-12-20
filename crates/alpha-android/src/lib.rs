@@ -10,5 +10,6 @@
 //! client running on `alpha-core`.
 
 pub mod jni_api;
-pub mod profile;
+// Profiles are shared with the desktop service (`ROADMAP.md` T-20).
+pub use alpha_cli::profile;
 pub mod tunnel;
