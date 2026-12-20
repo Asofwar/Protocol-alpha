@@ -1,16 +1,21 @@
-//! Key generation, encoding, decoding, and secret file I/O (`ROADMAP.md` T-06).
+//! Key generation, encoding, decoding, and secret file I/O (`ROADMAP.md` T-06,
+//! T-18).
 //!
 //! Secret keys are stored in memory only in zeroizing wrappers (`StaticKeyPair`,
-//! `PresharedKey`, `Zeroizing`) and are never logged (`CLAUDE.md` §6.4, §6.6).
-//! On Unix platforms, secret files are created with mode `0600`.
+//! `PqStaticKeyPair`, `PresharedKey`, `Zeroizing`) and are never logged
+//! (`CLAUDE.md` §6.4, §6.6). On Unix platforms, secret files are created with
+//! mode `0600`.
+//!
+//! The static ML-KEM-768 private key is stored as its 64-byte seed `d || z`
+//! in base64 (`SPEC.md` §3); the public key is 1184 bytes in base64.
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
-use alpha_core::constants::{PSK_LEN, X25519_KEY_LEN};
-use alpha_core::{PresharedKey, StaticKeyPair};
+use alpha_core::constants::{ML_KEM_768_PUB_KEY_LEN, PSK_LEN, X25519_KEY_LEN};
+use alpha_core::{PqPublicKey, PqSeed, PqStaticKeyPair, PresharedKey, StaticKeyPair};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use rand_core::{OsRng, RngCore};
@@ -58,6 +63,46 @@ pub fn generate_psk_b64() -> Zeroizing<String> {
     let mut raw = Zeroizing::new([0u8; PSK_LEN]);
     OsRng.fill_bytes(&mut *raw);
     Zeroizing::new(STANDARD.encode(*raw))
+}
+
+/// Generates a new static ML-KEM-768 private key (its 64-byte seed) encoded
+/// as base64 using `OsRng` (`SPEC.md` §3, §4.1).
+#[must_use]
+pub fn generate_pq_private_key_b64() -> Zeroizing<String> {
+    let seed = PqSeed::generate(&mut OsRng);
+    Zeroizing::new(STANDARD.encode(seed.as_bytes()))
+}
+
+/// Parses a base64-encoded 64-byte ML-KEM-768 seed into a
+/// [`PqStaticKeyPair`] (`SPEC.md` §3).
+pub fn parse_pq_private_key_b64(input: &str) -> Result<PqStaticKeyPair, KeyError> {
+    let err = "invalid ML-KEM private key: expected 64-byte base64";
+    let decoded = decode_b64(input, err)?;
+    let seed = PqSeed::from_slice(&decoded).map_err(|_| KeyError::InvalidKeyFormat(err))?;
+    Ok(PqStaticKeyPair::from_seed(&seed))
+}
+
+/// Parses a base64-encoded ML-KEM-768 public key (1184 bytes) and runs the
+/// FIPS 203 §7.2 modulus check on it (`SPEC.md` §3).
+pub fn parse_pq_public_key_b64(input: &str) -> Result<PqPublicKey, KeyError> {
+    let err = "invalid ML-KEM public key: expected 1184-byte base64 of a valid key";
+    let decoded = decode_b64(input, err)?;
+    if decoded.len() != ML_KEM_768_PUB_KEY_LEN {
+        return Err(KeyError::InvalidKeyFormat(err));
+    }
+    PqPublicKey::from_bytes(&decoded).map_err(|_| KeyError::InvalidKeyFormat(err))
+}
+
+/// Derives the base64-encoded ML-KEM-768 public key from a base64 seed.
+pub fn derive_pq_public_key_b64(private_b64: &str) -> Result<String, KeyError> {
+    let pair = parse_pq_private_key_b64(private_b64)?;
+    Ok(STANDARD.encode(pair.public_key().as_bytes()))
+}
+
+/// Reads and validates an ML-KEM private key file (a base64 seed).
+pub fn read_pq_private_key_file(path: &Path) -> Result<PqStaticKeyPair, KeyError> {
+    let content = Zeroizing::new(fs::read_to_string(path)?);
+    parse_pq_private_key_b64(&content)
 }
 
 /// Parses a base64-encoded 32-byte X25519 private key into a [`StaticKeyPair`].
@@ -112,6 +157,14 @@ pub fn write_secret_file(path: &Path, secret_b64: &str) -> Result<(), KeyError> 
     file.write_all(b"\n")?;
     file.sync_all()?;
     Ok(())
+}
+
+/// Decodes base64 (surrounding whitespace allowed) into a zeroizing buffer.
+fn decode_b64(input: &str, err_msg: &'static str) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+    STANDARD
+        .decode(input.trim())
+        .map(Zeroizing::new)
+        .map_err(|_| KeyError::InvalidKeyFormat(err_msg))
 }
 
 fn decode_key32(input: &str, err_msg: &'static str) -> Result<Zeroizing<[u8; 32]>, KeyError> {
@@ -177,6 +230,87 @@ mod tests {
         assert!(parse_private_key_b64(&STANDARD.encode([0u8; 33])).is_err());
         assert!(parse_psk_b64("").is_err());
         assert!(parse_public_key_b64(&STANDARD.encode([0u8; 16])).is_err());
+    }
+
+    #[test]
+    fn pq_key_generation_and_round_trip() {
+        let seed_b64 = generate_pq_private_key_b64();
+        assert_eq!(STANDARD.decode(seed_b64.as_str()).unwrap().len(), 64);
+        let pair = parse_pq_private_key_b64(&seed_b64).unwrap();
+        let pub_b64 = derive_pq_public_key_b64(&seed_b64).unwrap();
+        assert!(&parse_pq_public_key_b64(&pub_b64).unwrap() == pair.public_key());
+        // Trailing newline from a file or stdin is fine.
+        let with_nl = Zeroizing::new(format!("{}\n", seed_b64.as_str()));
+        assert_eq!(derive_pq_public_key_b64(&with_nl).unwrap(), pub_b64);
+        // Two generated keys differ.
+        assert_ne!(
+            derive_pq_public_key_b64(&generate_pq_private_key_b64()).unwrap(),
+            pub_b64
+        );
+    }
+
+    /// Reads a hex field of the handshake v0.2 test vector.
+    fn vector_hex(name: &str) -> Vec<u8> {
+        let json = include_str!("../../alpha-core/tests/vectors/handshake_v0_2.json");
+        let key = format!("\"{name}\": \"");
+        let start = json.find(&key).expect("field present") + key.len();
+        let hex = &json[start..start + json[start..].find('"').expect("closing quote")];
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    #[test]
+    fn pq_pubkey_matches_handshake_v0_2_vector() {
+        // The vector's ML-KEM keys were reproduced independently (kyber-py
+        // and OpenSSL), so this checks the seed format end to end.
+        for (seed, public) in [
+            ("initiator_pq_seed", "initiator_pq_public"),
+            ("responder_pq_seed", "responder_pq_public"),
+        ] {
+            let seed_b64 = STANDARD.encode(vector_hex(seed));
+            let expected = STANDARD.encode(vector_hex(public));
+            assert_eq!(derive_pq_public_key_b64(&seed_b64).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn negative_invalid_pq_keys_rejected() {
+        assert!(parse_pq_private_key_b64("not-base64!!!").is_err());
+        assert!(parse_pq_private_key_b64(&STANDARD.encode([0u8; 63])).is_err());
+        assert!(parse_pq_private_key_b64(&STANDARD.encode([0u8; 65])).is_err());
+        // An X25519 key is not an ML-KEM key.
+        assert!(parse_pq_private_key_b64(&generate_private_key_b64()).is_err());
+
+        let pub_b64 = derive_pq_public_key_b64(&generate_pq_private_key_b64()).unwrap();
+        let mut raw = STANDARD.decode(&pub_b64).unwrap();
+        assert!(parse_pq_public_key_b64(&STANDARD.encode(&raw[..1183])).is_err());
+        assert!(parse_pq_public_key_b64("").is_err());
+        // A coefficient of 0xFFF (>= q = 3329) fails the FIPS 203 §7.2 check.
+        raw[0] = 0xFF;
+        raw[1] |= 0x0F;
+        assert!(parse_pq_public_key_b64(&STANDARD.encode(&raw)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pq_secret_file_round_trip() {
+        let dir = std::env::temp_dir().join(format!("alpha-cli-pq-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("pq.key");
+        let _ = fs::remove_file(&path);
+
+        let seed = generate_pq_private_key_b64();
+        write_secret_file(&path, &seed).unwrap();
+        let loaded = read_pq_private_key_file(&path).unwrap();
+        assert_eq!(
+            STANDARD.encode(loaded.public_key().as_bytes()),
+            derive_pq_public_key_b64(&seed).unwrap()
+        );
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir(&dir);
     }
 
     #[cfg(unix)]

@@ -16,7 +16,11 @@ use alpha_core::PaddingMode;
 use ipnet::IpNet;
 use serde::Deserialize;
 
-use crate::keys::{parse_public_key_b64, read_private_key_file, read_psk_file, KeyError};
+use crate::keys::{
+    parse_pq_public_key_b64, parse_public_key_b64, read_pq_private_key_file, read_private_key_file,
+    read_psk_file, KeyError,
+};
+use alpha_core::PqPublicKey;
 
 /// Minimum accepted tunnel MTU in configuration.
 const MIN_TUN_MTU: u16 = 576;
@@ -148,6 +152,10 @@ impl HttpsFileConfig {
 pub struct InterfaceConfig {
     /// Path to the file holding the base64-encoded private X25519 key.
     pub private_key_file: PathBuf,
+    /// Path to the file holding the base64-encoded 64-byte seed of the static
+    /// ML-KEM-768 key (`SPEC.md` §3, §4.7). With it, peers that have
+    /// `pq_public_key` use the post-quantum handshake v0.2 (§4.7.4).
+    pub pq_private_key_file: Option<PathBuf>,
     /// UDP port to listen on (server only).
     pub listen_port: Option<u16>,
     /// IP addresses/prefixes assigned to the TUN interface.
@@ -164,6 +172,10 @@ pub struct InterfaceConfig {
 pub struct PeerFileConfig {
     /// Base64-encoded static X25519 public key of the peer.
     pub public_key: String,
+    /// Base64-encoded static ML-KEM-768 public key of the peer (1184 bytes,
+    /// `SPEC.md` §4.7). Needs `interface.pq_private_key_file`; the handshake
+    /// with this peer is then always v0.2 (`SPEC.md` §4.7.4).
+    pub pq_public_key: Option<String>,
     /// Optional path to a file holding the base64-encoded 32-byte PSK.
     pub psk_file: Option<PathBuf>,
     /// Allowed IP prefixes routed through this peer.
@@ -363,8 +375,28 @@ pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
         }
     }
 
+    if let Some(path) = &config.interface.pq_private_key_file {
+        if path.as_os_str().is_empty() {
+            return Err(ConfigError::Validation(
+                "interface.pq_private_key_file must not be empty".to_owned(),
+            ));
+        }
+    }
+
     let mut seen_keys: HashSet<[u8; X25519_KEY_LEN]> = HashSet::new();
     for (idx, peer) in config.peers.iter().enumerate() {
+        if let Some(pq) = &peer.pq_public_key {
+            parse_pq_public_key_b64(pq)
+                .map_err(|e| ConfigError::Validation(format!("peer[{idx}].pq_public_key: {e}")))?;
+            // With the ML-KEM key on one side only the handshake never
+            // succeeds, or silently stays classic (`SPEC.md` §4.7.4).
+            if config.interface.pq_private_key_file.is_none() {
+                return Err(ConfigError::Validation(format!(
+                    "peer[{idx}].pq_public_key needs interface.pq_private_key_file \
+                     (generate one with `alpha genpqkey`)"
+                )));
+            }
+        }
         let pub_bytes = parse_public_key_b64(&peer.public_key)
             .map_err(|e| ConfigError::Validation(format!("peer[{idx}].public_key: {e}")))?;
         if !seen_keys.insert(pub_bytes) {
@@ -407,6 +439,24 @@ pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
     }
 
     Ok(())
+}
+
+/// The ML-KEM public key of each peer, in config order (`None` for peers
+/// without `pq_public_key`), for [`alpha_core::Endpoint::set_peer_pq_public_key`]
+/// (`SPEC.md` §4.7.4).
+pub fn peer_pq_public_keys(config: &Config) -> Result<Vec<Option<PqPublicKey>>, ConfigError> {
+    config
+        .peers
+        .iter()
+        .enumerate()
+        .map(|(idx, peer)| {
+            peer.pq_public_key
+                .as_deref()
+                .map(parse_pq_public_key_b64)
+                .transpose()
+                .map_err(|e| ConfigError::Validation(format!("peer[{idx}].pq_public_key: {e}")))
+        })
+        .collect()
 }
 
 /// Checks the HTTPS transport settings of one `[[peer]]` (`SPEC.md` §12.8).
@@ -470,6 +520,9 @@ pub fn load_and_check_config(path: &Path) -> Result<Config, ConfigError> {
 
     // Validate key files without keeping secrets longer than needed.
     let _ = read_private_key_file(&config.interface.private_key_file)?;
+    if let Some(path) = &config.interface.pq_private_key_file {
+        let _ = read_pq_private_key_file(path)?;
+    }
     for (idx, peer) in config.peers.iter().enumerate() {
         if let Some(psk_path) = &peer.psk_file {
             let _ = read_psk_file(psk_path)?;
@@ -997,5 +1050,120 @@ address = ["10.77.0.1/24"]
 padding = "invalid"
 "#;
         assert!(parse_and_validate_config(bad_padding).is_err());
+    }
+
+    fn sample_pq_pub() -> String {
+        crate::keys::derive_pq_public_key_b64(&crate::keys::generate_pq_private_key_b64()).unwrap()
+    }
+
+    /// A server config with a classic and a post-quantum client.
+    fn pq_server(interface_extra: &str, pq_pub: &str) -> Result<Config, ConfigError> {
+        let (classic, pq) = (sample_pub(0x31), sample_pub(0x32));
+        parse_and_validate_config(&format!(
+            "[interface]\nprivate_key_file = \"/k\"\nlisten_port = 51820\n\
+             address = [\"10.77.0.1/24\"]\n{interface_extra}\n\n\
+             [[peer]]\npublic_key = \"{classic}\"\nallowed_ips = [\"10.77.0.2/32\"]\n\n\
+             [[peer]]\npublic_key = \"{pq}\"\npq_public_key = \"{pq_pub}\"\n\
+             allowed_ips = [\"10.77.0.3/32\"]\n"
+        ))
+    }
+
+    #[test]
+    fn pq_keys_parse_for_mixed_server_and_client() {
+        let pq_pub = sample_pq_pub();
+        let cfg = pq_server("pq_private_key_file = \"/pq.key\"", &pq_pub).unwrap();
+        assert_eq!(
+            cfg.interface.pq_private_key_file.as_deref(),
+            Some(Path::new("/pq.key"))
+        );
+        let keys = peer_pq_public_keys(&cfg).unwrap();
+        assert!(keys[0].is_none());
+        assert_eq!(
+            STANDARD.encode(keys[1].as_ref().unwrap().as_bytes()),
+            pq_pub
+        );
+
+        // A client: own key in [interface], the server's key in [[peer]].
+        let pk = sample_pub(0x66);
+        let cfg = parse_and_validate_config(&format!(
+            "[interface]\nprivate_key_file = \"/k\"\npq_private_key_file = \"/pq.key\"\n\
+             address = [\"10.77.0.2/32\"]\n\n[[peer]]\npublic_key = \"{pk}\"\n\
+             pq_public_key = \"{pq_pub}\"\nallowed_ips = [\"0.0.0.0/0\"]\n\
+             endpoint = \"203.0.113.1:51820\"\n"
+        ))
+        .unwrap();
+        assert!(peer_pq_public_keys(&cfg).unwrap()[0].is_some());
+
+        // An own ML-KEM key without any peer key is fine (migration, §4.7.4).
+        let cfg = client_peer("").unwrap();
+        assert!(peer_pq_public_keys(&cfg).unwrap()[0].is_none());
+    }
+
+    #[test]
+    fn negative_pq_key_settings_rejected() {
+        let pq_pub = sample_pq_pub();
+        // The peer's key without an own ML-KEM key.
+        let err = pq_server("", &pq_pub).unwrap_err();
+        assert!(err.to_string().contains("pq_private_key_file"), "{err}");
+        // Empty path.
+        assert!(pq_server("pq_private_key_file = \"\"", &pq_pub).is_err());
+        // Not a key: wrong length, an X25519 key, out of range.
+        let with_key = "pq_private_key_file = \"/pq.key\"";
+        assert!(pq_server(with_key, &sample_pub(0x01)).is_err());
+        assert!(pq_server(with_key, "not base64").is_err());
+        let mut raw = STANDARD.decode(&pq_pub).unwrap();
+        raw[0] = 0xFF;
+        raw[1] |= 0x0F;
+        assert!(pq_server(with_key, &STANDARD.encode(&raw)).is_err());
+        // Inline ML-KEM private keys are not allowed.
+        let seed = crate::keys::generate_pq_private_key_b64();
+        let inline = format!("pq_private_key = \"{}\"", seed.as_str());
+        assert!(matches!(
+            pq_server(&inline, &pq_pub),
+            Err(ConfigError::Parse(_))
+        ));
+    }
+
+    /// `load_and_check_config` reads the ML-KEM key file.
+    #[test]
+    fn pq_private_key_file_is_checked_on_load() {
+        let dir = std::env::temp_dir().join(format!(
+            "alpha-config-pq-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("cli.key");
+        crate::keys::write_secret_file(&key, &crate::keys::generate_private_key_b64()).unwrap();
+        let pq_good = dir.join("pq.key");
+        crate::keys::write_secret_file(&pq_good, &crate::keys::generate_pq_private_key_b64())
+            .unwrap();
+        // An X25519 key in the ML-KEM slot.
+        let pq_bad = dir.join("pq-bad.key");
+        crate::keys::write_secret_file(&pq_bad, &crate::keys::generate_private_key_b64()).unwrap();
+        let pk = sample_pub(0x7a);
+        let write_cfg = |pq: &Path| {
+            let path = dir.join("cli.toml");
+            fs::write(
+                &path,
+                format!(
+                    "[interface]\nprivate_key_file = {key:?}\npq_private_key_file = {pq:?}\n\
+                     address = [\"10.77.0.2/32\"]\n\n[[peer]]\npublic_key = \"{pk}\"\n\
+                     allowed_ips = [\"10.77.0.1/32\"]\nendpoint = \"203.0.113.1:51820\"\n"
+                ),
+            )
+            .unwrap();
+            path
+        };
+        let ok = load_and_check_config(&write_cfg(&pq_good));
+        let bad = load_and_check_config(&write_cfg(&pq_bad));
+        let missing = load_and_check_config(&write_cfg(&dir.join("missing.key")));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(ok.is_ok(), "{:?}", ok.err());
+        assert!(matches!(bad, Err(ConfigError::Key(_))));
+        assert!(matches!(missing, Err(ConfigError::Key(_))));
     }
 }
