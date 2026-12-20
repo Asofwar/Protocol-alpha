@@ -165,6 +165,23 @@ pub fn service_launch_args(allowed: &[AllowedSid]) -> Vec<String> {
     args
 }
 
+/// True if the Windows path `path` lies below the directory `dir`,
+/// compared without regard to ASCII case, as NTFS compares names. A path
+/// with a `..` component is never inside.
+#[must_use]
+pub fn is_inside(path: &str, dir: &str) -> bool {
+    let dir = dir.trim_end_matches(['\\', '/']);
+    if dir.is_empty() || path.split(['\\', '/']).any(|c| c == "..") {
+        return false;
+    }
+    let (Some(head), Some(rest)) = (path.get(..dir.len()), path.get(dir.len()..)) else {
+        return false;
+    };
+    head.eq_ignore_ascii_case(dir)
+        && rest.len() > 1
+        && (rest.starts_with('\\') || rest.starts_with('/'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,6 +315,38 @@ mod tests {
         assert!(!is_privileged_owner(USER));
         assert!(!is_privileged_owner("S-1-5-32-545"));
         assert!(!is_privileged_owner(""));
+    }
+
+    #[test]
+    fn inside_a_directory() {
+        let pf = r"C:\Program Files";
+        assert!(is_inside(r"C:\Program Files\Protocol Alpha\alpha.exe", pf));
+        assert!(is_inside(r"c:\program files\Alpha\alpha.exe", pf));
+        assert!(is_inside(
+            r"C:\Program Files\alpha.exe",
+            r"C:\Program Files\"
+        ));
+        assert!(is_inside(r"C:\Windows\System32\alpha.exe", r"C:\Windows"));
+    }
+
+    #[test]
+    fn negative_not_inside_a_directory() {
+        let pf = r"C:\Program Files";
+        for path in [
+            r"C:\Program Files",
+            r"C:\Program Files\",
+            r"C:\Program Files (x86)\alpha.exe",
+            r"C:\Program FilesX\alpha.exe",
+            r"C:\Users\me\Downloads\alpha.exe",
+            r"C:\Program Files\..\Users\me\alpha.exe",
+            r"D:\Program Files\alpha.exe",
+            "",
+            "Ü",
+        ] {
+            assert!(!is_inside(path, pf), "{path:?}");
+        }
+        assert!(!is_inside(r"C:\anything", ""));
+        assert!(!is_inside(r"C:\anything", r"\"));
     }
 
     #[test]

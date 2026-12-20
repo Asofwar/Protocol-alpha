@@ -371,3 +371,17 @@ fn negative_store_dir_names_must_be_plain() {
         "nothing created"
     );
 }
+
+#[test]
+fn service_binary_location() {
+    let program_files = std::env::var("ProgramFiles").expect("ProgramFiles is set");
+    assert!(exe_in_protected_dir(
+        &Path::new(&program_files).join(r"Protocol Alpha\alpha.exe")
+    ));
+    assert!(!exe_in_protected_dir(Path::new(
+        r"C:\Users\Public\Downloads\alpha.exe"
+    )));
+    assert!(!exe_in_protected_dir(
+        &Path::new(&program_files).join(r"..\Users\alpha.exe")
+    ));
+}

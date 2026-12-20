@@ -431,6 +431,27 @@ where
     Ok(())
 }
 
+/// True if `exe` lies in a folder that only administrators can change:
+/// Program Files or the Windows folder. A service binary elsewhere (in
+/// Downloads, say) could be replaced by the user and would then run as
+/// SYSTEM.
+#[must_use]
+pub fn exe_in_protected_dir(exe: &Path) -> bool {
+    let Some(exe) = exe.to_str() else {
+        return false;
+    };
+    [
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "SystemRoot",
+    ]
+    .iter()
+    .filter_map(std::env::var_os)
+    .filter_map(|dir| dir.into_string().ok())
+    .any(|dir| access::is_inside(exe, &dir))
+}
+
 /// `%ProgramData%`, or `C:\ProgramData` if it is not set to an absolute
 /// path.
 #[must_use]

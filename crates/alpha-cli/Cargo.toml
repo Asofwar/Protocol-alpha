@@ -62,6 +62,9 @@ nix = { version = "0.30", default-features = false, features = ["net", "socket",
 # security descriptors, SIDs and the owner checks. Already in the tree
 # through tokio and mio; only the features used here.
 [target.'cfg(windows)'.dependencies]
+# The service manager side of `alpha service` (dispatcher, install,
+# uninstall), by Mullvad; built on the same windows-sys 0.61.
+windows-service = "0.8.1"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",

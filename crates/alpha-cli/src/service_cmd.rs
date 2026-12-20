@@ -16,9 +16,24 @@ use zeroize::Zeroizing;
 /// Subcommands of `alpha service`.
 #[derive(Debug, Subcommand)]
 pub enum ServiceCommand {
-    /// Run the service in the foreground, as systemd or launchd start it.
-    /// Needs root.
+    /// Run the service: as systemd or launchd start it on Linux and macOS
+    /// (needs root), under the service manager on Windows (see --console).
     Run(RunArgs),
+    /// Install the service so that it starts with the system, and start it.
+    /// Needs administrator rights.
+    Install(InstallArgs),
+    /// Stop and remove the installed service. Needs administrator rights.
+    Uninstall,
+}
+
+/// Options of `alpha service install`.
+#[derive(Debug, Args)]
+pub struct InstallArgs {
+    /// SID of a user or group that may use the service (repeatable;
+    /// default: the user running the install).
+    #[cfg(target_os = "windows")]
+    #[arg(long = "allow-sid", value_name = "SID", value_parser = parse_sid)]
+    pub(crate) allow_sid: Vec<alpha_cli::service::access::AllowedSid>,
 }
 
 /// Options of `alpha service run`.
@@ -36,6 +51,11 @@ pub struct RunArgs {
     #[cfg(target_os = "windows")]
     #[arg(long = "allow-sid", value_name = "SID", value_parser = parse_sid)]
     pub(crate) allow_sid: Vec<alpha_cli::service::access::AllowedSid>,
+    /// Run in the foreground until Ctrl+C instead of under the service
+    /// manager, for debugging. Needs an elevated prompt.
+    #[cfg(target_os = "windows")]
+    #[arg(long)]
+    pub(crate) console: bool,
 }
 
 /// `--allow-sid`: a strictly checked SID that Windows accepts.
@@ -47,7 +67,16 @@ fn parse_sid(text: &str) -> Result<alpha_cli::service::access::AllowedSid, Strin
 /// Runs `alpha service <command>`.
 pub fn run(command: ServiceCommand) -> Result<(), Box<dyn Error>> {
     match command {
+        // Logs to stderr, except under the Windows service manager.
         ServiceCommand::Run(args) => run_service(args),
+        ServiceCommand::Install(args) => {
+            crate::init_logging();
+            install(args)
+        }
+        ServiceCommand::Uninstall => {
+            crate::init_logging();
+            uninstall()
+        }
     }
 }
 
@@ -103,6 +132,7 @@ fn run_service(args: RunArgs) -> Result<(), Box<dyn Error>> {
     use alpha_cli::service::{defaults, unix, Service};
     use tracing::{error, info, warn};
 
+    crate::init_logging();
     let d = defaults::unix_defaults(std::env::consts::OS).ok_or("no defaults for this OS")?;
     let gid = match &args.group {
         Some(name) => {
@@ -146,12 +176,19 @@ fn run_service(args: RunArgs) -> Result<(), Box<dyn Error>> {
     })
 }
 
-/// `alpha service run` on Windows, in the foreground until Ctrl+C: the
-/// named pipe and the store of [`alpha_cli::service::windows`].
+/// `alpha service run` on Windows: under the service manager
+/// ([`alpha_cli::service::scm`]), or with `--console` in the foreground
+/// until Ctrl+C. Either way the named pipe and the store of
+/// [`alpha_cli::service::windows`].
 #[cfg(target_os = "windows")]
 fn run_service(args: RunArgs) -> Result<(), Box<dyn Error>> {
-    use alpha_cli::service::windows;
+    use alpha_cli::service::{scm, windows};
 
+    if !args.console {
+        scm::run_dispatcher(PlatformRunner, args.allow_sid)?;
+        return Ok(());
+    }
+    crate::init_logging();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -166,6 +203,78 @@ fn run_service(args: RunArgs) -> Result<(), Box<dyn Error>> {
     ))?;
     Ok(())
 }
+
+/// `alpha service install` on Windows: a LocalSystem service that starts
+/// with Windows, for the users of `--allow-sid` (default: the user running
+/// the install).
+#[cfg(target_os = "windows")]
+fn install(args: InstallArgs) -> Result<(), Box<dyn Error>> {
+    use alpha_cli::service::{access, scm, windows};
+    use tracing::warn;
+
+    let allowed = if args.allow_sid.is_empty() {
+        let me = windows::current_user_sid()?;
+        if access::is_privileged_owner(&me) {
+            warn!(sid = %me, "installed by a system account: no user may use the service; pass --allow-sid");
+            Vec::new()
+        } else {
+            vec![windows::check_sid(&me)?]
+        }
+    } else {
+        args.allow_sid
+    };
+    let exe = std::env::current_exe()?;
+    if !windows::exe_in_protected_dir(&exe) {
+        warn!(
+            exe = %exe.display(),
+            "alpha.exe is not under Program Files: a user who can change its folder \
+             could replace it, and the service runs it as SYSTEM"
+        );
+    }
+    scm::install(&exe, &allowed)?;
+    let who: Vec<&str> = allowed.iter().map(|s| s.as_str()).collect();
+    println!(
+        "Installed and started the service {}. Allowed users: {}",
+        scm::SERVICE_NAME,
+        if who.is_empty() {
+            "administrators only".to_owned()
+        } else {
+            who.join(", ")
+        }
+    );
+    Ok(())
+}
+
+/// `alpha service uninstall` on Windows.
+#[cfg(target_os = "windows")]
+fn uninstall() -> Result<(), Box<dyn Error>> {
+    alpha_cli::service::scm::uninstall()?;
+    println!(
+        "Removed the service {}. The profiles stay in {}",
+        alpha_cli::service::scm::SERVICE_NAME,
+        alpha_cli::service::windows::program_data()
+            .join("ProtocolAlpha")
+            .display()
+    );
+    Ok(())
+}
+
+/// `alpha service install` where it is not done by the command yet.
+#[cfg(not(target_os = "windows"))]
+fn install(_args: InstallArgs) -> Result<(), Box<dyn Error>> {
+    Err(NO_INSTALL.into())
+}
+
+/// `alpha service uninstall` where it is not done by the command yet.
+#[cfg(not(target_os = "windows"))]
+fn uninstall() -> Result<(), Box<dyn Error>> {
+    Err(NO_INSTALL.into())
+}
+
+/// Error of `install` and `uninstall` where the command does not do it.
+#[cfg(not(target_os = "windows"))]
+const NO_INSTALL: &str = "on this system, set up the service by hand as in \
+                          docs/desktop-service.md";
 
 /// `alpha service run` elsewhere.
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
