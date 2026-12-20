@@ -308,9 +308,22 @@ alpha diagnose /etc/alpha/client.toml --https vpn.example.com      # или др
 
 Ошибки в аргументах до запуска шагов (код 1): `alpha diagnose needs a client config (one without interface.listen_port)`, `the config has no [[peer]]`, `--path needs --https or https_endpoint in the config`, `--https-framing needs --https or https_endpoint in the config`, `--path must start with '/' and use only letters, digits and -_.~/`, `--https: invalid port`, `--https: invalid host`, `--https: put an IPv6 address in brackets: [ADDR]:PORT`. Неизвестное значение `--https-framing` или `--timeout-secs` вне 1–300 даёт ошибку разбора аргументов с кодом 2.
 
-## В работе
+## `alpha service`
 
-- `alpha service`: служба для графического клиента на компьютерах (ROADMAP, T-20). В `main` её пока нет.
+Служба для настольного приложения: хранит профили и по запросу приложения поднимает и снимает один туннель. Подробно, с моделью безопасности и путями файлов: [Служба для настольного приложения](desktop-service.md).
+
+| Команда | Что делает |
+|---|---|
+| `alpha service install` | ставит службу в автозапуск системы (служба Windows, launchd, systemd) и запускает её. Нужны права администратора |
+| `alpha service uninstall` | останавливает и удаляет службу; профили остаются |
+| `alpha service run` | сама служба: так её запускает systemd, launchd или диспетчер служб Windows. Вручную её запускают для отладки |
+
+Флаги `install` и `run`:
+
+- `--group <NAME>` (Linux и macOS): группа, которой разрешён канал службы. По умолчанию `alpha` на Linux (`install` создаёт её и добавляет пользователя, вызвавшего `sudo`) и `admin` на macOS.
+- `--allow-sid <SID>` (Windows, можно повторять): пользователь или группа, которым разрешён канал. По умолчанию при установке это пользователь, который её запустил.
+- `--allow-unsafe-binary` (только `install`): ставить, даже если файл `alpha` может подменить обычный пользователь. Служба запускает его от SYSTEM или root, поэтому без флага установка отказывается.
+- `--console` (Windows, только `run`): работать в окне до Ctrl+C, а не под диспетчером служб.
 
 ## См. также
 

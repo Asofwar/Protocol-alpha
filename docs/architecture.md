@@ -285,15 +285,22 @@ Gradle-проект `apps/` сейчас содержит три модуля. �
 - `AndroidTunnelBackend` реализует `TunnelBackend`, `NativeProfileCodec` реализует `ProfileCodec` через JNI.
 - Профиль с ключами передаётся службе внутри процесса (`ProfileHolder`), а не через `Intent`, массивы ключей обнуляются после каждого вызова JNI. Собственный пакет приложения всегда исключён из туннеля, поэтому сокеты ядра идут к серверу напрямую.
 
-Модуль ищет `.so` в `apps/tunnel/build/rustJniLibs/<ABI>/`. В CI их собирает job `apps` в `ci.yml`: ставит цели Rust `aarch64-linux-android` и `x86_64-linux-android` и `cargo-ndk` 4.1.2, собирает `cargo ndk -t arm64-v8a -t x86_64 -o apps/tunnel/build/rustJniLibs build --release -p alpha-android` с NDK раннера, затем `./gradlew build` и проверяет, что обе библиотеки попали в AAR `tunnel-release.aar`. Без `.so` модуль тоже собирается, но загрузить ядро не сможет. Подробности о службе и контракте JNI в [docs/android.md](android.md). Приложения с экранами поверх `:tunnel` пока нет, это T-20.3.
+Модуль ищет `.so` в `apps/tunnel/build/rustJniLibs/<ABI>/`. В CI их собирает job `apps` в `ci.yml`: ставит цели Rust `aarch64-linux-android` и `x86_64-linux-android` и `cargo-ndk` 4.1.2, собирает `cargo ndk -t arm64-v8a -t x86_64 -o apps/tunnel/build/rustJniLibs build --release -p alpha-android` с NDK раннера, затем `./gradlew build` и проверяет, что обе библиотеки попали в AAR `tunnel-release.aar`. Без `.so` модуль тоже собирается, но загрузить ядро не сможет. Подробности о службе и контракте JNI в [docs/android.md](android.md). Приложение с экранами поверх `:tunnel` это модуль `:app`, о нём ниже.
 
-## Что в работе и куда оно встанет
+## Графический клиент
 
-Эти части в `main` ещё не вошли (номера из [ROADMAP.md](../ROADMAP.md)):
+Графический клиент в духе WG Tunnel (ROADMAP T-20) лежит в `apps/` рядом с `:tunnel-api` и `:tunnel`:
 
-- **Графический клиент (T-20).** Общие экраны на Compose Multiplatform в модуле `:ui` (T-20.2, открытый PR #58), приложение Android `:app` поверх `:tunnel` (T-20.3), служба `alpha service` для компьютеров (T-20.4) и настольное приложение `:desktop` (T-20.5). Экраны работают с туннелем только через `:tunnel-api`. На компьютерах туннель будет держать служба с правами администратора, а GUI управлять ею по локальному каналу; для неё в `platform/mod.rs` уже есть `run(config, ifname, control)` для Windows и macOS, который крутит переносимый цикл до `Control::stop`. Описание GUI появится в `docs/gui.md`.
+- `:autotunnel`: правила автовключения по сетям на чистом Kotlin, без Android и без часов: на входе сеть и настройки, на выходе действия.
+- `:ui`: общие экраны на Compose Multiplatform (цели Android и JVM) и логика приложения. Экраны работают с туннелем только через `:tunnel-api`.
+- `:app`: приложение для Android поверх `:tunnel`: хранилище профилей с ключом Android Keystore, импорт и экспорт файлом и QR-кодом, автовключение в фоне, плитка, запуск при загрузке ([android.md](android.md#7-приложение-app)).
+- `:desktop`: настольное приложение для Windows, macOS и Linux ([desktop-app.md](desktop-app.md)). Туннелю на компьютере нужны права администратора, поэтому его держит служба `alpha service` (`crates/alpha-cli/src/service*`), а приложение без прав управляет ею по локальному каналу: named pipe на Windows, Unix-сокет на macOS и Linux. Служба хранит профили и запускает туннель на переносимом цикле клиента (`client::run_threaded`); ключи и разбор профилей для приложения тоже делает она ([desktop-service.md](desktop-service.md)).
 
-Внешнего аудита криптографии человеком у проекта ещё не было.
+Установщики приложения (MSI, DMG, DEB, RPM) собирает `.github/workflows/desktop-packages.yml`, на PR и для релиза.
+
+## Чего ещё нет
+
+Внешнего аудита криптографии человеком у проекта ещё не было. Готовых релизов и подписанных установщиков тоже пока нет.
 
 ## См. также
 
