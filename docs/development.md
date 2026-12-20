@@ -144,10 +144,11 @@ cargo +nightly fuzz run h2_records artifacts/h2_records/crash-<хеш>
 Сквозные тесты поднимают настоящие туннели между двумя сетевыми пространствами имён Linux (netns), соединёнными парой veth: сервер получает адрес `198.51.100.1`, клиент `198.51.100.2`. Нужны Linux и root. Сначала соберите бинарник: скрипты берут его из `ALPHA_BIN`, по умолчанию `./target/debug/alpha`.
 
 ```bash
-cargo build --bin alpha
+cargo build --bin alpha --example portable_loop
 sudo bash scripts/netns-test.sh
 sudo bash scripts/obfs-probe-test.sh
 sudo bash scripts/https-fallback-test.sh
+sudo bash scripts/threaded-loop-test.sh
 ```
 
 | Скрипт | Что проверяет |
@@ -155,8 +156,9 @@ sudo bash scripts/https-fallback-test.sh
 | `scripts/netns-test.sh` | Базовый туннель и обе версии рукопожатия: создаёт через `alpha` ключи X25519, ключи ML-KEM и PSK, проверяет конфиги `alpha check-config` и что конфиг с `pq_public_key` без `pq_private_key_file` отвергается. Поднимает сервер с ключом ML-KEM и постквантового клиента (рукопожатие v0.2 вместе с PSK), пингует `10.77.0.1` через туннель и, если есть `iperf3`, гоняет 5 секунд трафика. Затем к тому же серверу подключается клиент без ключей ML-KEM (v0.1), и пинг проверяется ещё раз. |
 | `scripts/obfs-probe-test.sh` | Устойчивость к активному зондированию: шлёт серверу 10 000 случайных UDP-датаграмм длиной 0–1450 байт и через `tcpdump` проверяет, что сервер не ответил ни на одну (SPEC.md, раздел 6.6). |
 | `scripts/https-fallback-test.sh` | Транспорт HTTPS (SPEC.md, раздел 12): а) при открытом UDP туннель идёт по UDP; б) когда `nft` режет UDP-порт сервера, клиент с `transport = "auto"` переходит на HTTPS (с кадрированием по умолчанию это HTTP/2, затем отдельно с `https_framing = "websocket"`) и туннель снова работает, не дольше 45 секунд; в) зонды на порт 443 по HTTP/1.1 и HTTP/2 получают обычный сайт-заглушку (200 на `/`, 404 на случайный путь, одинаковый набор заголовков, ни слова о протоколе), а TCP-соединение на UDP-порт не получает ничего. Тестовый УЦ создаётся `openssl` во временном каталоге, клиент доверяет ему через `https_ca_file`. |
+| `scripts/threaded-loop-test.sh` | Клиентский цикл на потоках ОС (`client::run_threaded`), на котором работают клиенты Windows, macOS и Android, на настоящем TUN Linux через `examples/portable_loop.rs`: пинг, 16 МиБ случайных данных в обе стороны без изменений (SHA-256), остановка по SIGTERM быстрее 1.5 с с удалением интерфейса. |
 
-Скрипты удаляют пространства имён и временные файлы при выходе, в том числе при ошибке. Имена пространств фиксированные, поэтому запускайте скрипты по одному. Сквозных тестов для Windows (Wintun) и macOS (`utun`) нет: для них нужны драйвер и права администратора.
+Скрипты удаляют пространства имён и временные файлы при выходе, в том числе при ошибке. Имена пространств фиксированные, поэтому запускайте скрипты по одному. Сквозных тестов на самих Windows (Wintun) и macOS (`utun`) нет: для них нужны драйвер и права администратора. Их общий цикл проверяет `threaded-loop-test.sh` на Linux.
 
 В CI их запускает workflow `e2e.yml` (job `netns` на `ubuntu-latest`): на PR и push в `main`, если изменились `crates/**`, `scripts/**` или сам workflow, и вручную.
 
@@ -257,7 +259,7 @@ cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warn
 | Файл | Когда запускается | Что делает |
 |---|---|---|
 | `ci.yml` | Каждый PR и push в `main` | Job `check` (Ubuntu): три обязательные проверки. Job `windows`: clippy и тесты на `windows-latest`. Job `macos`: clippy и тесты `alpha-cli` на `macos-latest`. Job `apps`: сборка `libalpha_android.so` через `cargo-ndk`, сборка и тесты Gradle-проекта `apps/`, проверка `.so` в AAR модуля `:tunnel`. |
-| `e2e.yml` | PR и push в `main`, если изменились `crates/**`, `scripts/**` или сам workflow; вручную | Собирает `alpha` и запускает три сквозных теста в netns через `sudo`. |
+| `e2e.yml` | PR и push в `main`, если изменились `crates/**`, `scripts/**` или сам workflow; вручную | Собирает `alpha` и пример `portable_loop`, запускает четыре сквозных теста в netns через `sudo`. |
 | `supply-chain.yml` | PR, меняющий `Cargo.toml`, `Cargo.lock`, `deny.toml`, `.cargo/audit.toml` или сам workflow; push в `main`; каждый понедельник в 04:17 UTC; вручную | `cargo-deny` (уязвимости RustSec, лицензии, источники, запреты по `deny.toml`) и `cargo audit --deny warnings`. Еженедельный запуск ловит новые уязвимости в старых зависимостях. |
 | `fuzz-nightly.yml` | Каждую ночь в 02:23 UTC; вручную | Каждая fuzz-цель по 10 минут, падения выкладываются артефактами. На PR не запускается. |
 | `release.yml` | Push тега `v*` | Сборка и публикация релиза, см. ниже. |
