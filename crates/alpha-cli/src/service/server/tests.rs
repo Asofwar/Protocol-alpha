@@ -315,6 +315,33 @@ async fn negative_stuck_tunnel_blocks_a_second_one() {
 }
 
 #[tokio::test]
+async fn status_answers_while_a_tunnel_is_being_stopped() {
+    let rig = Rig::new();
+    let mut first = rig.connect();
+    first.up("a", "stuck").await;
+    // The second `up` waits for the stuck tunnel until the stop timeout.
+    let replacing = tokio::spawn(async move {
+        first
+            .call(
+                "up",
+                json!({"name": "b", "profile_b64": STANDARD.encode("profile-b")}),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut second = rig.connect();
+    let status = second.call("status", Value::Null).await;
+    assert!(status.get("result").is_some(), "{status}");
+    assert!(
+        !replacing.is_finished(),
+        "status waited for the tunnel to stop"
+    );
+    let answer = replacing.await.expect("task");
+    assert_eq!(answer["error"], "the running tunnel did not stop in time");
+    rig.release.store(true, Ordering::SeqCst);
+}
+
+#[tokio::test]
 async fn store_over_the_channel() {
     let rig = Rig::new();
     let mut client = rig.connect();
