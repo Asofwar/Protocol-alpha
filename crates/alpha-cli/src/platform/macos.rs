@@ -1,9 +1,9 @@
 //! macOS client on a utun interface (`ROADMAP.md` T-15).
 //!
-//! The packet loop is the portable one shared with Windows and Android
-//! (`alpha_cli::client`); this file creates the utun device with `tun-rs`,
-//! sets addresses with `ifconfig` and routes with `route`, and removes the
-//! routes again on exit. A full tunnel is installed as by `wg-quick`:
+//! The packet loop is the one on OS threads shared with Windows
+//! (`alpha_cli::client::run_threaded`, `ROADMAP.md` T-14.8); this file
+//! creates the utun device with `tun-rs`, sets addresses with `ifconfig`
+//! and routes with `route`, and removes the routes again on exit. A full tunnel is installed as by `wg-quick`:
 //! `0.0.0.0/1` and `128.0.0.0/1` (`::/1`, `8000::/1`) into the tunnel and a
 //! host route to each server through the original default route. The
 //! choices and the parsing live in `macos_net.rs`, tested on every OS.
@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use alpha_cli::client::{self, Control, TunnelSetup};
+use alpha_cli::client::{self, Control, InterruptibleTun, TunnelSetup};
 use alpha_core::endpoint::EndpointRole;
 use tokio::signal::unix::{signal, SignalKind};
 use tracing::{debug, info, warn};
@@ -175,8 +175,9 @@ async fn run_async(
     if let Some(utun) = macos_net::requested_utun(ifname) {
         builder = builder.name(utun);
     }
-    let dev = builder.build_async()?;
-    let utun = dev.name()?;
+    // Blocking reads on their own thread, woken by an event on stop.
+    let dev = Arc::new(InterruptibleTun::new(builder.build_sync()?)?);
+    let utun = dev.device().name()?;
     if !macos_net::is_utun_name(&utun) {
         return Err("the kernel returned an unexpected utun interface name".into());
     }
@@ -198,7 +199,7 @@ async fn run_async(
 
     info!(ifname, interface = %utun, mtu, "macOS utun interface is up");
 
-    let result = client::run(setup, &dev, control).await;
+    let result = client::run_threaded(setup, Arc::clone(&dev), control).await;
     // `installed` and `_pid_guard` clean up on drop, after the loop.
     result.map_err(|e| e as Box<dyn std::error::Error>)
 }

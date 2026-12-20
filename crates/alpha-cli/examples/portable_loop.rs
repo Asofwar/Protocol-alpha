@@ -17,39 +17,8 @@ mod linux {
     use std::process::Command;
     use std::sync::Arc;
 
-    use alpha_cli::client::{self, BlockingTun, Control, TunnelSetup};
-    use tun_rs::{DeviceBuilder, InterruptEvent, SyncDevice};
-
-    /// A Linux TUN device read with interruptible blocking calls.
-    struct LinuxTun {
-        dev: SyncDevice,
-        stop: InterruptEvent,
-    }
-
-    impl BlockingTun for LinuxTun {
-        fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-            self.dev.recv_intr(buf, &self.stop)
-        }
-
-        fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-            // The device is non-blocking: a read fails with `WouldBlock`
-            // when nothing is queued.
-            self.dev.recv(buf)
-        }
-
-        fn send(&self, packet: &[u8]) -> io::Result<usize> {
-            loop {
-                match self.dev.send(packet) {
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => std::thread::yield_now(),
-                    other => return other,
-                }
-            }
-        }
-
-        fn close(&self) {
-            let _ = self.stop.trigger();
-        }
-    }
+    use alpha_cli::client::{self, Control, InterruptibleTun, TunnelSetup};
+    use tun_rs::DeviceBuilder;
 
     pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         let args: Vec<String> = std::env::args().collect();
@@ -89,13 +58,8 @@ mod linux {
                 Ok(())
             };
             let result = if threaded {
-                let dev = builder.build_sync()?;
-                dev.set_nonblocking(true)?;
+                let tun = Arc::new(InterruptibleTun::new(builder.build_sync()?)?);
                 add_routes(&setup)?;
-                let tun = Arc::new(LinuxTun {
-                    dev,
-                    stop: InterruptEvent::new()?,
-                });
                 client::run_threaded(setup, tun, &control).await
             } else {
                 let dev = builder.build_async()?;

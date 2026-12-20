@@ -92,6 +92,65 @@ impl BlockingTun for tun_rs::SyncDevice {
     }
 }
 
+/// A `tun-rs` device for [`run_threaded`] on Linux and macOS: non-blocking,
+/// with an event that wakes a waiting [`BlockingTun::recv`] when the tunnel
+/// stops (`tun-rs` has no shutdown for Unix devices).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub struct InterruptibleTun {
+    dev: tun_rs::SyncDevice,
+    stop: tun_rs::InterruptEvent,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl InterruptibleTun {
+    /// Makes `dev` non-blocking, so that [`BlockingTun::try_recv`] can
+    /// drain it, and creates its stop event.
+    pub fn new(dev: tun_rs::SyncDevice) -> io::Result<Self> {
+        dev.set_nonblocking(true)?;
+        Ok(Self {
+            dev,
+            stop: tun_rs::InterruptEvent::new()?,
+        })
+    }
+
+    /// The device, for its name and settings.
+    #[must_use]
+    pub fn device(&self) -> &tun_rs::SyncDevice {
+        &self.dev
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl BlockingTun for InterruptibleTun {
+    fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        // Waits in `poll` on the device and the stop event; after `close`
+        // it fails with `Interrupted` at once.
+        self.dev.recv_intr(buf, &self.stop)
+    }
+
+    fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        // Non-blocking: `WouldBlock` when nothing is queued.
+        self.dev.recv(buf)
+    }
+
+    fn send(&self, packet: &[u8]) -> io::Result<usize> {
+        // The kernel queue is almost never full: try first, and only then
+        // pay for a `poll` that waits for room (or for the stop).
+        match self.dev.send(packet) {
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                self.dev.send_intr(packet, &self.stop)
+            }
+            other => other,
+        }
+    }
+
+    fn close(&self) {
+        if let Err(err) = self.stop.trigger() {
+            warn!(%err, "cannot wake the TUN reader");
+        }
+    }
+}
+
 /// Most IP packets the TUN reader takes per wake-up.
 const TUN_BATCH: usize = 64;
 
@@ -469,11 +528,22 @@ fn spawn_watched<T: BlockingTun>(
 async fn stop_threads<T: BlockingTun>(shared: &Shared<T>, threads: Vec<JoinHandle<()>>) {
     shared.stopping.store(true, Ordering::SeqCst);
     shared.tun.close();
-    let joined = tokio::task::spawn_blocking(move || {
-        for handle in threads {
-            let _ = handle.join();
-        }
-    });
+    // Joined on a thread of its own, not on the runtime's blocking pool: a
+    // runtime waits for its blocking tasks when it is dropped, so a TUN read
+    // that the stop did not wake would keep the process from exiting.
+    let (done, joined) = tokio::sync::oneshot::channel();
+    let joiner = thread::Builder::new()
+        .name("alpha-join".into())
+        .spawn(move || {
+            for handle in threads {
+                let _ = handle.join();
+            }
+            let _ = done.send(());
+        });
+    if let Err(err) = joiner {
+        warn!(%err, "cannot wait for the packet threads");
+        return;
+    }
     if timeout(JOIN_WAIT, joined).await.is_err() {
         warn!("packet threads did not stop in time");
     }
