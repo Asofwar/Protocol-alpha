@@ -1,30 +1,37 @@
-//! Tunnel profile of the apps (`ROADMAP.md` T-16, `docs/android.md`).
+//! Tunnel profile of the apps (`ROADMAP.md` T-16, T-20, `docs/android.md`).
 //!
 //! A profile is the `alpha-cli` client config with the keys written inside
-//! (`private_key`, `psk` in base64) instead of in files, plus the Android
-//! settings `dns`, `included_apps` and `excluded_apps`. On a phone it arrives
-//! as a file or a QR code, so there is no key file to point at.
+//! (`private_key`, `psk`, `pq_private_key` in base64) instead of in files,
+//! plus the app settings `dns`, `included_apps` and `excluded_apps`. It
+//! arrives in an app as a file or a QR code, so there is no key file to point
+//! at. The Android bridge (`alpha-android`) and the desktop service
+//! (`alpha service`) share it, so a profile works the same in every app.
+//!
+//! With the device's ML-KEM-768 seed (`interface.pq_private_key`) and the
+//! server's ML-KEM public key (`peer.pq_public_key`) the tunnel uses the
+//! post-quantum handshake v0.2, as `alpha up` does; without the server's key
+//! it stays v0.1 (`SPEC.md` §4.7.4, `ROADMAP.md` T-21).
 //!
 //! The semantic rules are the ones of `alpha check-config`: a parsed profile
-//! is turned into an [`alpha_cli::config::Config`] and checked by
-//! [`alpha_cli::config::validate_config`]. Rules that only make sense for an
+//! is turned into an [`crate::config::Config`] and checked by
+//! [`crate::config::validate_config`]. Rules that only make sense for an
 //! app (exactly one server, no listener, the app lists) are added here.
 //!
-//! Keys live in [`Zeroizing`] buffers and never appear in error messages or
-//! `Debug` output (`CLAUDE.md` §6.4, §6.6).
+//! Keys live in zeroizing buffers ([`Zeroizing`], [`PqSeed`]) and never
+//! appear in error messages or `Debug` output (`CLAUDE.md` §6.4, §6.6).
 
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
-use alpha_cli::config::{
+use crate::config::{
     validate_config, Config, ConfigError, HttpsEndpoint, InterfaceConfig, PaddingConfig,
     PeerFileConfig,
 };
-use alpha_cli::keys::parse_public_key_b64;
-use alpha_cli::transport::select::TransportMode;
-use alpha_core::constants::{PSK_LEN, X25519_KEY_LEN};
-use alpha_core::{PresharedKey, StaticKeyPair};
+use crate::keys::{parse_pq_public_key_b64, parse_public_key_b64};
+use crate::transport::select::TransportMode;
+use alpha_core::constants::{ML_KEM_SEED_LEN, PSK_LEN, X25519_KEY_LEN};
+use alpha_core::{PqSeed, PqStaticKeyPair, PresharedKey, StaticKeyPair};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use ipnet::IpNet;
@@ -67,7 +74,7 @@ impl std::error::Error for ProfileError {}
 
 impl From<ConfigError> for ProfileError {
     fn from(err: ConfigError) -> Self {
-        // `ConfigError` never carries key material (`alpha_cli::config`).
+        // `ConfigError` never carries key material (`crate::config`).
         Self(err.to_string())
     }
 }
@@ -76,6 +83,9 @@ impl From<ConfigError> for ProfileError {
 pub struct Profile {
     private_key: Zeroizing<[u8; X25519_KEY_LEN]>,
     psk: Option<Zeroizing<[u8; PSK_LEN]>>,
+    /// Seed of the device's static ML-KEM-768 key; [`PqSeed`] is zeroized
+    /// on drop (`SPEC.md` §3).
+    pq_seed: Option<PqSeed>,
     view: ProfileView,
 }
 
@@ -84,6 +94,10 @@ impl fmt::Debug for Profile {
         f.debug_struct("Profile")
             .field("private_key", &"<redacted>")
             .field("psk", &self.psk.as_ref().map(|_| "<redacted>"))
+            .field(
+                "pq_private_key",
+                &self.pq_seed.as_ref().map(|_| "<redacted>"),
+            )
             .field("view", &self.view)
             .finish()
     }
@@ -120,6 +134,12 @@ pub struct ProfileView {
 pub struct PeerView {
     /// Server's public key in base64.
     pub public_key: String,
+    /// Server's ML-KEM-768 public key in base64 (1184 bytes). With it the
+    /// handshake is v0.2 and needs the device's ML-KEM seed; without it,
+    /// v0.1 (`SPEC.md` §4.7.4). May be absent in JSON written before it
+    /// existed.
+    #[serde(default)]
+    pub pq_public_key: Option<String>,
     /// UDP address of the server.
     pub endpoint: Option<SocketAddr>,
     /// HTTPS transport address `host[:port]`.
@@ -174,6 +194,8 @@ struct ProfileFile {
 #[serde(deny_unknown_fields)]
 struct InterfaceSection {
     private_key: Zeroizing<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pq_private_key: Option<Zeroizing<String>>,
     address: Vec<IpNet>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     dns: Vec<IpAddr>,
@@ -191,6 +213,8 @@ struct InterfaceSection {
 #[serde(deny_unknown_fields)]
 struct PeerSection {
     public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pq_public_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     psk: Option<Zeroizing<String>>,
     allowed_ips: Vec<IpNet>,
@@ -233,6 +257,11 @@ impl Profile {
             .as_ref()
             .map(|psk| decode_key(psk, "peer.psk"))
             .transpose()?;
+        let pq_seed = interface
+            .pq_private_key
+            .as_ref()
+            .map(|seed| decode_pq_seed(seed, "interface.pq_private_key"))
+            .transpose()?;
         let view = ProfileView {
             addresses: interface.address,
             dns: interface.dns,
@@ -242,6 +271,7 @@ impl Profile {
             excluded_apps: interface.excluded_apps,
             peer: PeerView {
                 public_key: peer.public_key,
+                pq_public_key: peer.pq_public_key,
                 endpoint: peer.endpoint,
                 https_endpoint: peer.https_endpoint,
                 https_path: peer.https_path,
@@ -250,21 +280,37 @@ impl Profile {
                 keepalive: peer.keepalive,
             },
         };
-        Self::new(view, &private_key[..], psk.as_ref().map(|k| &k[..]))
+        Self::checked(view, private_key, psk, pq_seed)
     }
 
     /// Builds and checks a profile from its parts, as the app passes them
-    /// over JNI. `private_key` and `psk` must be 32 bytes.
+    /// over JNI. `private_key` and `psk` must be 32 bytes, `pq_private_key`
+    /// (the device's ML-KEM-768 seed) 64 bytes.
     pub fn new(
         view: ProfileView,
         private_key: &[u8],
         psk: Option<&[u8]>,
+        pq_private_key: Option<&[u8]>,
     ) -> Result<Self, ProfileError> {
         let private_key = key_from_slice(private_key, "private key")?;
         let psk = psk.map(|k| key_from_slice(k, "PSK")).transpose()?;
+        let pq_seed = pq_private_key
+            .map(|k| pq_seed_from_slice(k, "ML-KEM private key"))
+            .transpose()?;
+        Self::checked(view, private_key, psk, pq_seed)
+    }
+
+    /// Assembles a profile from keys of the right length and checks it.
+    fn checked(
+        view: ProfileView,
+        private_key: Zeroizing<[u8; X25519_KEY_LEN]>,
+        psk: Option<Zeroizing<[u8; PSK_LEN]>>,
+        pq_seed: Option<PqSeed>,
+    ) -> Result<Self, ProfileError> {
         let profile = Self {
             private_key,
             psk,
+            pq_seed,
             view,
         };
         profile.check()?;
@@ -277,7 +323,11 @@ impl Profile {
         let view = &self.view;
         let file = ProfileFile {
             interface: InterfaceSection {
-                private_key: Zeroizing::new(STANDARD.encode(*self.private_key)),
+                private_key: Zeroizing::new(STANDARD.encode(&self.private_key[..])),
+                pq_private_key: self
+                    .pq_seed
+                    .as_ref()
+                    .map(|seed| Zeroizing::new(STANDARD.encode(seed.as_bytes()))),
                 address: view.addresses.clone(),
                 dns: view.dns.clone(),
                 mtu: view.mtu,
@@ -287,10 +337,11 @@ impl Profile {
             },
             peers: vec![PeerSection {
                 public_key: view.peer.public_key.clone(),
+                pq_public_key: view.peer.pq_public_key.clone(),
                 psk: self
                     .psk
                     .as_ref()
-                    .map(|psk| Zeroizing::new(STANDARD.encode(**psk))),
+                    .map(|psk| Zeroizing::new(STANDARD.encode(&psk[..]))),
                 allowed_ips: view.peer.allowed_ips.clone(),
                 endpoint: view.peer.endpoint,
                 keepalive: view.peer.keepalive,
@@ -334,6 +385,19 @@ impl Profile {
         self.psk.as_ref().map(|k| PresharedKey::from_bytes(**k))
     }
 
+    /// Own static ML-KEM-768 key pair, regenerated from the seed
+    /// (`SPEC.md` §3), or `None` without `interface.pq_private_key`.
+    #[must_use]
+    pub fn pq_static_key(&self) -> Option<PqStaticKeyPair> {
+        self.pq_seed.as_ref().map(PqStaticKeyPair::from_seed)
+    }
+
+    /// Raw ML-KEM-768 seed, for handing back to the app (`parseProfile`).
+    #[must_use]
+    pub fn pq_private_key_bytes(&self) -> Option<&[u8; ML_KEM_SEED_LEN]> {
+        self.pq_seed.as_ref().map(PqSeed::as_bytes)
+    }
+
     /// The profile as an `alpha-cli` client config, so the same code runs
     /// it; key file paths are placeholders, the keys come from the profile.
     pub fn to_config(&self) -> Result<Config, ProfileError> {
@@ -363,11 +427,12 @@ impl Profile {
                 address: view.addresses.clone(),
                 mtu: view.mtu,
                 padding,
-                // Profiles carry no ML-KEM key yet: v0.1 handshake (SPEC.md §4.7.4).
-                pq_private_key_file: None,
+                pq_private_key_file: self.pq_seed.as_ref().map(|_| PathBuf::from(INLINE_KEY)),
             },
             peers: vec![PeerFileConfig {
                 public_key: view.peer.public_key.clone(),
+                // With it the handshake is v0.2, without it v0.1 (SPEC.md §4.7.4).
+                pq_public_key: view.peer.pq_public_key.clone(),
                 psk_file: self.psk.as_ref().map(|_| PathBuf::from(INLINE_KEY)),
                 allowed_ips: view.peer.allowed_ips.clone(),
                 endpoint: view.peer.endpoint,
@@ -378,7 +443,6 @@ impl Profile {
                 // `auto`: HTTP/2 when the server picks ALPN h2 (SPEC.md §12.8).
                 https_framing: None,
                 transport,
-                pq_public_key: None,
             }],
             https: None,
         })
@@ -386,6 +450,14 @@ impl Profile {
 
     /// Runs the `alpha check-config` rules and the app rules.
     fn check(&self) -> Result<(), ProfileError> {
+        // `validate_config` says the same about key files, which a profile
+        // does not have: name the profile's own field instead.
+        if self.view.peer.pq_public_key.is_some() && self.pq_seed.is_none() {
+            return Err(ProfileError::new(
+                "peer.pq_public_key needs interface.pq_private_key, the device's own \
+                 ML-KEM key: with only one side's key the handshake never succeeds",
+            ));
+        }
         let config = self.to_config()?;
         validate_config(&config)?;
         let peer = &config.peers[..];
@@ -405,6 +477,15 @@ impl Profile {
             return Err(ProfileError::new(
                 "peer.public_key is this device's own public key",
             ));
+        }
+        if let (Some(server_pq), Some(own)) = (&peer.pq_public_key, self.pq_static_key()) {
+            let server_pq = parse_pq_public_key_b64(server_pq)
+                .map_err(|e| ProfileError::new(format!("peer.pq_public_key: {e}")))?;
+            if &server_pq == own.public_key() {
+                return Err(ProfileError::new(
+                    "peer.pq_public_key is this device's own ML-KEM public key",
+                ));
+            }
         }
         let view = &self.view;
         if view.dns.len() > MAX_DNS {
@@ -451,6 +532,21 @@ pub fn public_key_of(private_key: &[u8]) -> Result<String, ProfileError> {
     Ok(STANDARD.encode(StaticKeyPair::from_secret_bytes(*key).public_bytes()))
 }
 
+/// Generates the seed of a static ML-KEM-768 key from the system CSPRNG
+/// (`SPEC.md` §3, `CLAUDE.md` §6.10): the device's `pq_private_key`.
+#[must_use]
+pub fn generate_pq_private_key() -> PqSeed {
+    PqSeed::generate(&mut rand_core::OsRng)
+}
+
+/// Base64 ML-KEM-768 public key (1184 bytes) of a raw 64-byte seed, for the
+/// server's config (`peer.pq_public_key` there).
+pub fn pq_public_key_of(pq_private_key: &[u8]) -> Result<String, ProfileError> {
+    let seed = pq_seed_from_slice(pq_private_key, "ML-KEM private key")?;
+    let pair = PqStaticKeyPair::from_seed(&seed);
+    Ok(STANDARD.encode(pair.public_key().as_bytes()))
+}
+
 /// Parses an enum value written as in the config (`bucket`, `auto`, ...).
 fn enum_value<T: serde::de::DeserializeOwned>(value: &str, field: &str) -> Result<T, ProfileError> {
     T::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(value))
@@ -475,6 +571,19 @@ fn decode_key(b64: &str, field: &str) -> Result<Zeroizing<[u8; X25519_KEY_LEN]>,
     let bad = || ProfileError::new(format!("{field} must be 32 bytes in base64"));
     let raw = Zeroizing::new(STANDARD.decode(b64.trim()).map_err(|_| bad())?);
     key_from_slice(&raw, field).map_err(|_| bad())
+}
+
+/// Copies an ML-KEM-768 seed straight into a [`PqSeed`], which is zeroized
+/// on drop.
+fn pq_seed_from_slice(bytes: &[u8], what: &str) -> Result<PqSeed, ProfileError> {
+    PqSeed::from_slice(bytes)
+        .map_err(|_| ProfileError::new(format!("{what} must be {ML_KEM_SEED_LEN} bytes")))
+}
+
+fn decode_pq_seed(b64: &str, field: &str) -> Result<PqSeed, ProfileError> {
+    let bad = || ProfileError::new(format!("{field} must be {ML_KEM_SEED_LEN} bytes in base64"));
+    let raw = Zeroizing::new(STANDARD.decode(b64.trim()).map_err(|_| bad())?);
+    pq_seed_from_slice(&raw, field).map_err(|_| bad())
 }
 
 /// Replaces every double-quoted part of a parser message with `"…"`; field

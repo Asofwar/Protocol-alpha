@@ -15,7 +15,8 @@ concurrency:
 
 jobs:
   review:
-    if: github.event.pull_request.draft == false
+    # PRs from forks never get the Claude secret; skip them instead of failing.
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -52,6 +53,10 @@ jobs:
       - uses: anthropics/claude-code-action@v1
         if: env.HAS_CLAUDE_KEY == 'true'
         with:
+          # Commits pushed by ci-autofix (and @claude) come from the Claude GitHub App. Without this the review
+          # refuses to run on them ("Workflow initiated by non-human actor"). Only this one App is allowed, and
+          # only same-repository PRs reach this step: the PR author must still have write access.
+          allowed_bots: "claude[bot]"
           # Workload identity federation (preferred, no stored secret). Identifiers live in repository variables.
           # A static secret below, if set, takes precedence over federation.
           anthropic_federation_rule_id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}

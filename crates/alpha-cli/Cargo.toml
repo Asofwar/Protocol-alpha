@@ -23,6 +23,11 @@ ipnet = { version = "2", features = ["serde"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
+# The JSON view of app profiles (`profile`); already in the tree.
+serde_json = "1"
+# Socket buffer sizes of the portable packet threads (`client::threads`);
+# already in the tree through tokio.
+socket2 = "0.6"
 subtle = "2.6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "io-util", "sync", "fs"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
@@ -31,10 +36,15 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std"] }
 webpki-roots = "1"
-zeroize = "1.8"
+# `serde`: app profiles (`profile`) decode keys straight into zeroizing buffers.
+zeroize = { version = "1.8", features = ["serde"] }
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# `examples/portable_loop.rs` stops its blocking TUN reads with an event.
+tun-rs = { version = "2", features = ["async", "interruptible"] }
 
 # Not on Android: the app's TUN is the VpnService descriptor (alpha-android's
 # FdTun), and tun-rs would add its own cdylib to the APK.

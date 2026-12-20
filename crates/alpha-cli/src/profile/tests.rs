@@ -1,12 +1,15 @@
 use super::*;
 
-use alpha_cli::keys::derive_public_key_b64;
+use crate::keys::{derive_pq_public_key_b64, derive_public_key_b64};
 
 /// Test-only private keys (`CLAUDE.md` §6.11): fixed bytes, never used
 /// outside these tests.
 const DEVICE_KEY: [u8; 32] = [0x11; 32];
 const SERVER_KEY: [u8; 32] = [0x22; 32];
 const TEST_PSK: [u8; 32] = [0x33; 32];
+/// Test-only ML-KEM-768 seeds (`CLAUDE.md` §6.11), like the keys above.
+const DEVICE_PQ_SEED: [u8; ML_KEM_SEED_LEN] = [0x46; ML_KEM_SEED_LEN];
+const SERVER_PQ_SEED: [u8; ML_KEM_SEED_LEN] = [0x57; ML_KEM_SEED_LEN];
 
 fn b64(bytes: &[u8]) -> String {
     STANDARD.encode(bytes)
@@ -14,6 +17,10 @@ fn b64(bytes: &[u8]) -> String {
 
 fn server_public() -> String {
     public_key_of(&SERVER_KEY).unwrap()
+}
+
+fn server_pq_public() -> String {
+    pq_public_key_of(&SERVER_PQ_SEED).unwrap()
 }
 
 /// A full profile with every optional field set.
@@ -60,6 +67,24 @@ allowed_ips = ["10.77.0.0/24"]
     )
 }
 
+/// [`full_toml`] with the device's ML-KEM seed and the server's ML-KEM
+/// public key: the post-quantum handshake v0.2.
+fn pq_toml() -> String {
+    let text = full_toml()
+        .replacen(
+            "address = [",
+            &format!("pq_private_key = \"{}\"\naddress = [", b64(&DEVICE_PQ_SEED)),
+            1,
+        )
+        .replacen(
+            "psk = ",
+            &format!("pq_public_key = \"{}\"\npsk = ", server_pq_public()),
+            1,
+        );
+    assert!(text.contains("pq_private_key") && text.contains("pq_public_key"));
+    text
+}
+
 fn err_of(text: &str) -> String {
     match Profile::from_toml(text) {
         Ok(_) => panic!("profile accepted"),
@@ -69,7 +94,7 @@ fn err_of(text: &str) -> String {
 
 /// Every error message must be free of key material (`CLAUDE.md` §6.6).
 fn assert_no_secrets(msg: &str) {
-    for secret in [b64(&DEVICE_KEY), b64(&TEST_PSK)] {
+    for secret in [b64(&DEVICE_KEY), b64(&TEST_PSK), b64(&DEVICE_PQ_SEED)] {
         assert!(!msg.contains(&secret), "message leaks a key: {msg}");
         // A truncated key in a quoted TOML line would leak too.
         assert!(!msg.contains(&secret[..12]), "message leaks a key: {msg}");
@@ -120,13 +145,14 @@ fn minimal_profile_parses() {
 
 #[test]
 fn toml_round_trip_keeps_everything() {
-    for text in [full_toml(), minimal_toml()] {
+    for text in [full_toml(), minimal_toml(), pq_toml()] {
         let first = Profile::from_toml(&text).unwrap();
         let written = first.to_toml().unwrap();
         let second = Profile::from_toml(&written).unwrap();
         assert_eq!(first.view(), second.view());
         assert_eq!(first.private_key_bytes(), second.private_key_bytes());
         assert_eq!(first.psk_bytes(), second.psk_bytes());
+        assert_eq!(first.pq_private_key_bytes(), second.pq_private_key_bytes());
     }
 }
 
@@ -137,7 +163,7 @@ fn json_view_round_trip() {
     assert!(!json.contains(&b64(&DEVICE_KEY)));
     assert!(!json.contains(&b64(&TEST_PSK)));
     let view = ProfileView::from_json(&json).unwrap();
-    let rebuilt = Profile::new(view, &DEVICE_KEY, Some(&TEST_PSK)).unwrap();
+    let rebuilt = Profile::new(view, &DEVICE_KEY, Some(&TEST_PSK), None).unwrap();
     assert_eq!(rebuilt.view(), profile.view());
 }
 
@@ -162,11 +188,16 @@ fn config_matches_profile() {
 
 #[test]
 fn debug_hides_keys() {
-    let profile = Profile::from_toml(&full_toml()).unwrap();
+    let profile = Profile::from_toml(&pq_toml()).unwrap();
     let text = format!("{profile:?}");
     assert!(text.contains("<redacted>"));
+    assert!(
+        text.contains("pq_private_key: Some(\"<redacted>\")"),
+        "{text}"
+    );
     assert!(!text.contains("17, 17, 17"));
     assert!(!text.contains("51, 51, 51"));
+    assert!(!text.contains("70, 70, 70"));
     assert_no_secrets(&text);
 }
 
@@ -216,6 +247,11 @@ fn rejects_server_settings_and_unknown_fields() {
     assert!(err_of(&with_https).contains("https"));
     let with_ca = minimal_toml().replace("allowed_ips", "https_ca_file = \"/ca.pem\"\nallowed_ips");
     assert!(err_of(&with_ca).contains("https_ca_file"));
+    let with_pq_file = minimal_toml().replace(
+        "[interface]\n",
+        "[interface]\npq_private_key_file = \"/pq\"\n",
+    );
+    assert!(err_of(&with_pq_file).contains("pq_private_key_file"));
 }
 
 #[test]
@@ -360,23 +396,25 @@ fn rejects_oversized_profile() {
 #[test]
 fn new_checks_key_lengths_and_view() {
     let view = Profile::from_toml(&full_toml()).unwrap().view().clone();
-    assert!(Profile::new(view.clone(), &DEVICE_KEY[..31], None).is_err());
-    assert!(Profile::new(view.clone(), &DEVICE_KEY, Some(&TEST_PSK[..5])).is_err());
+    assert!(Profile::new(view.clone(), &DEVICE_KEY[..31], None, None).is_err());
+    assert!(Profile::new(view.clone(), &DEVICE_KEY, Some(&TEST_PSK[..5]), None).is_err());
     let mut bad = view.clone();
     bad.padding = Some("huge".to_owned());
-    assert!(Profile::new(bad, &DEVICE_KEY, None).is_err());
+    assert!(Profile::new(bad, &DEVICE_KEY, None, None).is_err());
     let mut bad = view;
     bad.peer.transport = Some("AUTO".to_owned());
-    assert!(Profile::new(bad, &DEVICE_KEY, None).is_err());
+    assert!(Profile::new(bad, &DEVICE_KEY, None, None).is_err());
 }
 
 #[test]
 fn json_view_rejects_unknown_fields() {
     let profile = Profile::from_toml(&minimal_toml()).unwrap();
     let json = profile.view().to_json().unwrap();
-    let extra = json.replacen('{', "{\"private_key\":\"x\",", 1);
-    let err = ProfileView::from_json(&extra).unwrap_err().to_string();
-    assert!(err.contains("private_key"), "{err}");
+    for key in ["private_key", "psk", "pq_private_key"] {
+        let extra = json.replacen('{', &format!("{{\"{key}\":\"x\","), 1);
+        let err = ProfileView::from_json(&extra).unwrap_err().to_string();
+        assert!(err.contains(key), "{err}");
+    }
 }
 
 #[test]
@@ -416,4 +454,208 @@ fn generated_keys_are_fresh_and_match_cli() {
         derive_public_key_b64(&b64(&a[..])).unwrap()
     );
     assert!(public_key_of(&a[..31]).is_err());
+}
+
+#[test]
+fn pq_profile_round_trips_through_toml_and_json() {
+    let profile = Profile::from_toml(&pq_toml()).unwrap();
+    assert_eq!(profile.pq_private_key_bytes(), Some(&DEVICE_PQ_SEED));
+    assert_eq!(
+        profile.view().peer.pq_public_key.as_deref(),
+        Some(server_pq_public().as_str())
+    );
+    let own = profile.pq_static_key().unwrap();
+    assert_eq!(
+        STANDARD.encode(own.public_key().as_bytes()),
+        pq_public_key_of(&DEVICE_PQ_SEED).unwrap()
+    );
+
+    // TOML: export and import again.
+    let written = profile.to_toml().unwrap();
+    assert!(written.contains(&format!("pq_private_key = \"{}\"", b64(&DEVICE_PQ_SEED))));
+    assert!(written.contains(&format!("pq_public_key = \"{}\"", server_pq_public())));
+    let again = Profile::from_toml(&written).unwrap();
+    assert_eq!(again.view(), profile.view());
+    assert_eq!(again.pq_private_key_bytes(), Some(&DEVICE_PQ_SEED));
+
+    // JNI: the view carries the server's key, the seed travels apart.
+    let json = profile.view().to_json().unwrap();
+    assert!(
+        json.contains(&format!("\"pq_public_key\":\"{}\"", server_pq_public())),
+        "{json}"
+    );
+    assert_no_secrets(&json);
+    let view = ProfileView::from_json(&json).unwrap();
+    let rebuilt = Profile::new(view, &DEVICE_KEY, Some(&TEST_PSK), Some(&DEVICE_PQ_SEED)).unwrap();
+    assert_eq!(rebuilt.view(), profile.view());
+    assert_eq!(rebuilt.to_toml().unwrap().as_str(), written.as_str());
+}
+
+#[test]
+fn config_carries_pq_keys() {
+    let config = Profile::from_toml(&pq_toml()).unwrap().to_config().unwrap();
+    assert_eq!(
+        config.interface.pq_private_key_file,
+        Some(PathBuf::from(INLINE_KEY))
+    );
+    assert_eq!(config.peers[0].pq_public_key, Some(server_pq_public()));
+
+    let config = Profile::from_toml(&full_toml())
+        .unwrap()
+        .to_config()
+        .unwrap();
+    assert_eq!(config.interface.pq_private_key_file, None);
+    assert_eq!(config.peers[0].pq_public_key, None);
+}
+
+#[test]
+fn pq_seed_without_server_pq_key_is_allowed() {
+    // The seed waits for the server's ML-KEM key; until then the handshake
+    // is v0.1 (SPEC.md §4.7.4).
+    let text = minimal_toml().replacen(
+        "address",
+        &format!("pq_private_key = \"{}\"\naddress", b64(&DEVICE_PQ_SEED)),
+        1,
+    );
+    let profile = Profile::from_toml(&text).unwrap();
+    assert_eq!(profile.pq_private_key_bytes(), Some(&DEVICE_PQ_SEED));
+    assert_eq!(profile.view().peer.pq_public_key, None);
+    let config = profile.to_config().unwrap();
+    assert!(config.interface.pq_private_key_file.is_some());
+    assert_eq!(config.peers[0].pq_public_key, None);
+    let again = Profile::from_toml(&profile.to_toml().unwrap()).unwrap();
+    assert_eq!(again.pq_private_key_bytes(), Some(&DEVICE_PQ_SEED));
+}
+
+#[test]
+fn rejects_server_pq_key_without_own_seed() {
+    let text = pq_toml().replace(
+        &format!("pq_private_key = \"{}\"\n", b64(&DEVICE_PQ_SEED)),
+        "",
+    );
+    let msg = err_of(&text);
+    assert!(
+        msg.contains("peer.pq_public_key needs interface.pq_private_key"),
+        "{msg}"
+    );
+    // The profile has no key files to point at.
+    assert!(!msg.contains("_file"), "{msg}");
+    assert!(!msg.contains(&server_pq_public()[..12]), "{msg}");
+    assert_no_secrets(&msg);
+
+    // The same over JNI: a view with the server's key and no seed.
+    let view = Profile::from_toml(&pq_toml()).unwrap().view().clone();
+    let err = Profile::new(view, &DEVICE_KEY, None, None).unwrap_err();
+    assert_eq!(err.to_string(), msg);
+}
+
+#[test]
+fn rejects_bad_pq_seed() {
+    let good = b64(&DEVICE_PQ_SEED);
+    for bad in [
+        "",
+        "AAAA",
+        "not base64 at all!",
+        &b64(&[0x46; 63]),
+        &b64(&[0x46; 65]),
+        // An X25519 key is not an ML-KEM seed.
+        &b64(&DEVICE_KEY),
+    ] {
+        let msg = err_of(&pq_toml().replace(&good, bad));
+        assert!(
+            msg.contains("interface.pq_private_key must be 64 bytes"),
+            "{msg}"
+        );
+        assert_no_secrets(&msg);
+    }
+    let view = Profile::from_toml(&pq_toml()).unwrap().view().clone();
+    for len in [0, 32, 63, 65] {
+        let seed = vec![0x46; len];
+        let err = Profile::new(view.clone(), &DEVICE_KEY, None, Some(&seed)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("ML-KEM private key must be 64 bytes"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn rejects_bad_pq_public_key_without_quoting_it() {
+    let good = server_pq_public();
+    let mut raw = STANDARD.decode(&good).unwrap();
+    let short = b64(&raw[..raw.len() - 1]);
+    // A coefficient of 0xFFF (>= q = 3329) fails the FIPS 203 §7.2 check.
+    raw[0] = 0xFF;
+    raw[1] |= 0x0F;
+    let out_of_range = b64(&raw);
+    let x25519 = server_public();
+    for bad in [
+        "",
+        "not base64 at all!",
+        short.as_str(),
+        out_of_range.as_str(),
+        x25519.as_str(),
+    ] {
+        let text = pq_toml().replace(&good, bad);
+        let msg = err_of(&text);
+        assert!(msg.contains("pq_public_key"), "{msg}");
+        if bad.len() >= 12 {
+            assert!(!msg.contains(&bad[..12]), "{msg}");
+        }
+        assert_no_secrets(&msg);
+
+        // The same key in the JSON view.
+        let mut view = Profile::from_toml(&pq_toml()).unwrap().view().clone();
+        view.peer.pq_public_key = Some(bad.to_owned());
+        let err = Profile::new(view, &DEVICE_KEY, None, Some(&DEVICE_PQ_SEED))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("pq_public_key"), "{err}");
+        if bad.len() >= 12 {
+            assert!(!err.contains(&bad[..12]), "{err}");
+        }
+    }
+}
+
+#[test]
+fn rejects_own_pq_key_as_server() {
+    let own = pq_public_key_of(&DEVICE_PQ_SEED).unwrap();
+    let msg = err_of(&pq_toml().replace(&server_pq_public(), &own));
+    assert!(msg.contains("own ML-KEM public key"), "{msg}");
+}
+
+#[test]
+fn json_view_without_pq_public_key_still_parses() {
+    // JSON stored by an app before profiles had ML-KEM keys.
+    let json = Profile::from_toml(&full_toml())
+        .unwrap()
+        .view()
+        .to_json()
+        .unwrap();
+    assert!(json.contains("\"pq_public_key\":null"), "{json}");
+    let old = json.replacen("\"pq_public_key\":null,", "", 1);
+    assert!(!old.contains("pq_public_key"), "{old}");
+    let view = ProfileView::from_json(&old).unwrap();
+    assert_eq!(view.peer.pq_public_key, None);
+    let profile = Profile::new(view, &DEVICE_KEY, Some(&TEST_PSK), Some(&DEVICE_PQ_SEED)).unwrap();
+    assert_eq!(profile.pq_private_key_bytes(), Some(&DEVICE_PQ_SEED));
+}
+
+#[test]
+fn generated_pq_keys_are_fresh_and_match_cli() {
+    let a = generate_pq_private_key();
+    let b = generate_pq_private_key();
+    assert_ne!(a.as_bytes(), b.as_bytes());
+    assert_ne!(a.as_bytes(), &[0u8; ML_KEM_SEED_LEN]);
+    let public = pq_public_key_of(a.as_bytes()).unwrap();
+    assert_eq!(
+        public,
+        derive_pq_public_key_b64(&b64(a.as_bytes())).unwrap()
+    );
+    assert_eq!(STANDARD.decode(&public).unwrap().len(), 1184);
+    for len in [0, 32, 63, 65] {
+        let err = pq_public_key_of(&vec![0x46; len]).unwrap_err();
+        assert!(err.to_string().contains("64 bytes"), "{err}");
+    }
 }

@@ -3,8 +3,10 @@
 //!
 //! The Kotlin side declares them in an `object` as `@JvmStatic external fun`,
 //! so each receives the class as its second argument. Keys cross the
-//! boundary only as `byte[]`, which both sides wipe after use; the rest of a
-//! profile crosses as JSON ([`ProfileView`]).
+//! boundary only as `byte[]`, which both sides wipe after use: the X25519
+//! private key, the PSK and the 64-byte ML-KEM-768 seed. The rest of a
+//! profile, the server's public keys included, crosses as JSON
+//! ([`ProfileView`]).
 //!
 //! Errors become Java exceptions: a rejected profile, key or descriptor
 //! throws `IllegalArgumentException` with a message that names the field and
@@ -27,7 +29,10 @@ use jni::sys::{jint, jlong};
 use jni::{jni_str, Env, EnvUnowned};
 use zeroize::Zeroizing;
 
-use crate::profile::{generate_private_key, public_key_of, Profile, ProfileError, ProfileView};
+use crate::profile::{
+    generate_pq_private_key, generate_private_key, pq_public_key_of, public_key_of, Profile,
+    ProfileError, ProfileView,
+};
 use crate::tunnel::{self, StartError};
 
 /// Failure of a bridge call, turned into a Java exception by [`ThrowToJava`].
@@ -156,14 +161,17 @@ fn profile_from_parts(
     json: &JString<'_>,
     private_key: &JByteArray<'_>,
     psk: &JByteArray<'_>,
+    pq_private_key: &JByteArray<'_>,
 ) -> Result<Profile, BridgeError> {
     let view = ProfileView::from_json(&json.try_to_string(env)?)?;
     let private_key = read_secret(env, private_key)?;
     let psk = read_optional_secret(env, psk)?;
+    let pq_private_key = read_optional_secret(env, pq_private_key)?;
     Ok(Profile::new(
         view,
         &private_key,
         psk.as_deref().map(|k| &k[..]),
+        pq_private_key.as_deref().map(|k| &k[..]),
     )?)
 }
 
@@ -203,8 +211,48 @@ pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_
         .resolve::<ThrowToJava>()
 }
 
+/// `NativeBridge.generatePqPrivateKey(): ByteArray`: the 64-byte seed of a
+/// fresh ML-KEM-768 key from the system CSPRNG (`SPEC.md` §3).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_generatePqPrivateKey<
+    'local,
+>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JByteArray<'local> {
+    unowned
+        .with_env(|env| -> Result<_, BridgeError> {
+            let seed = generate_pq_private_key();
+            Ok(env.byte_array_from_slice(seed.as_bytes())?)
+        })
+        .resolve::<ThrowToJava>()
+}
+
+/// `NativeBridge.pqPublicKeyOf(pqPrivateKey: ByteArray): String`: the base64
+/// ML-KEM-768 public key (1184 bytes) for the server's config, as
+/// `alpha pqpubkey` prints it; throws `IllegalArgumentException` unless the
+/// seed is 64 bytes.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_pqPublicKeyOf<
+    'local,
+>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pq_private_key: JByteArray<'local>,
+) -> JString<'local> {
+    unowned
+        .with_env(|env| -> Result<_, BridgeError> {
+            let seed = read_secret(env, &pq_private_key)?;
+            let public = pq_public_key_of(&seed)?;
+            Ok(JString::from_str(env, public)?)
+        })
+        .resolve::<ThrowToJava>()
+}
+
 /// `NativeBridge.parseProfile(toml: String): Array<Any?>`: checks a profile
-/// and returns `[json: String, privateKey: ByteArray, psk: ByteArray?]`.
+/// and returns `[json: String, privateKey: ByteArray, psk: ByteArray?,
+/// pqPrivateKey: ByteArray?]`; `pqPrivateKey` is the 64-byte ML-KEM-768
+/// seed, `null` when the profile has none.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_parseProfile<
     'local,
@@ -218,7 +266,7 @@ pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_
             let text = read_secret_string(env, &toml)?;
             let profile = Profile::from_toml(&text)?;
             let json = profile.view().to_json()?;
-            let out = JObjectArray::<JObject>::new(env, 3, JObject::null())?;
+            let out = JObjectArray::<JObject>::new(env, 4, JObject::null())?;
             let json = JString::from_str(env, json)?;
             out.set_element(env, 0, &json)?;
             let private_key = env.byte_array_from_slice(profile.private_key_bytes())?;
@@ -227,12 +275,16 @@ pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_
                 let psk = env.byte_array_from_slice(psk)?;
                 out.set_element(env, 2, &psk)?;
             }
+            if let Some(seed) = profile.pq_private_key_bytes() {
+                let seed = env.byte_array_from_slice(seed)?;
+                out.set_element(env, 3, &seed)?;
+            }
             Ok(out)
         })
         .resolve::<ThrowToJava>()
 }
 
-/// `NativeBridge.toToml(json: String, privateKey: ByteArray, psk: ByteArray?): String`:
+/// `NativeBridge.toToml(json: String, privateKey: ByteArray, psk: ByteArray?, pqPrivateKey: ByteArray?): String`:
 /// checks the profile and writes it in the import format, keys included.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_toToml<'local>(
@@ -241,18 +293,21 @@ pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_
     json: JString<'local>,
     private_key: JByteArray<'local>,
     psk: JByteArray<'local>,
+    pq_private_key: JByteArray<'local>,
 ) -> JString<'local> {
     unowned
         .with_env(|env| -> Result<_, BridgeError> {
-            let profile = profile_from_parts(env, &json, &private_key, &psk)?;
+            let profile = profile_from_parts(env, &json, &private_key, &psk, &pq_private_key)?;
             let text = profile.to_toml()?;
             Ok(JString::from_str(env, text.as_str())?)
         })
         .resolve::<ThrowToJava>()
 }
 
-/// `NativeBridge.startTunnel(fd: Int, profileJson: String, privateKey: ByteArray, psk: ByteArray?): Long`:
+/// `NativeBridge.startTunnel(fd: Int, profileJson: String, privateKey: ByteArray, psk: ByteArray?, pqPrivateKey: ByteArray?): Long`:
 /// starts a tunnel on the TUN descriptor and returns its handle (1 and up).
+/// With `pqPrivateKey` and the server's `pq_public_key` in the profile the
+/// handshake is the post-quantum v0.2 (`SPEC.md` §4.7.4).
 ///
 /// Takes ownership of `fd` (`ParcelFileDescriptor.detachFd()`) whatever
 /// happens: it is closed if the call throws and when the tunnel ends.
@@ -267,10 +322,11 @@ pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_
     profile_json: JString<'local>,
     private_key: JByteArray<'local>,
     psk: JByteArray<'local>,
+    pq_private_key: JByteArray<'local>,
 ) -> jlong {
     unowned
         .with_env(|env| -> Result<_, BridgeError> {
-            start_tunnel(env, fd, &profile_json, &private_key, &psk)
+            start_tunnel(env, fd, &profile_json, &private_key, &psk, &pq_private_key)
         })
         .resolve::<ThrowToJava>()
 }
@@ -282,6 +338,7 @@ fn start_tunnel(
     profile_json: &JString<'_>,
     private_key: &JByteArray<'_>,
     psk: &JByteArray<'_>,
+    pq_private_key: &JByteArray<'_>,
 ) -> Result<jlong, BridgeError> {
     use std::os::fd::{FromRawFd, OwnedFd};
 
@@ -296,11 +353,13 @@ fn start_tunnel(
     let json = profile_json.try_to_string(env)?;
     let private_key = read_secret(env, private_key)?;
     let psk = read_optional_secret(env, psk)?;
+    let pq_private_key = read_optional_secret(env, pq_private_key)?;
     Ok(tunnel::start_tunnel_from_parts(
         fd,
         &json,
         &private_key,
         psk.as_deref().map(|k| &k[..]),
+        pq_private_key.as_deref().map(|k| &k[..]),
     )?)
 }
 
@@ -311,6 +370,7 @@ fn start_tunnel(
     _profile_json: &JString<'_>,
     _private_key: &JByteArray<'_>,
     _psk: &JByteArray<'_>,
+    _pq_private_key: &JByteArray<'_>,
 ) -> Result<jlong, BridgeError> {
     // Only Unix targets hand over a descriptor; nothing is owned here.
     Err(StartError::Unsupported.into())

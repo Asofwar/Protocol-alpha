@@ -64,6 +64,9 @@ const EVENT_BACKLOG: usize = 64;
 /// (`CLAUDE.md` §6.6).
 pub type ClientError = Box<dyn std::error::Error + Send + Sync>;
 
+/// Messages the HTTPS transport client received, with the server address.
+type HttpsInbound = std::sync::mpsc::Receiver<(SocketAddr, Vec<u8>)>;
+
 /// A TUN device as the loop uses it: one IP packet per call.
 pub trait TunIo: Send + Sync {
     /// Reads one IP packet into `buf`.
@@ -669,7 +672,9 @@ impl<T: TunIo> Outputs<'_, T> {
 /// the messages it received and the transport supervisor.
 struct ClientHttps {
     client: Arc<HttpsClient>,
-    inbound: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+    /// Received messages for the async loop; `None` when the packet threads
+    /// of [`run_threaded`] read them themselves.
+    inbound: Option<mpsc::Receiver<(SocketAddr, Vec<u8>)>>,
     peer: PeerId,
     sup: Supervisor,
     was_on_https: Option<bool>,
@@ -679,11 +684,10 @@ impl ClientHttps {
     /// Starts the client on the current tokio runtime, initially disabled;
     /// the supervisor turns it on.
     fn start(peer: HttpsPeer) -> io::Result<Self> {
-        let (tx, rx) = std::sync::mpsc::sync_channel(HTTPS_INBOUND_DEPTH);
-        let client = start_client(peer.settings, tx);
-        // `start_client` hands messages to a std channel so that the Linux
-        // packet threads can block on it; this thread moves them into the
-        // tokio loop. It ends when the client or the loop goes away.
+        let (mut https, rx) = Self::start_blocking(peer);
+        // `start_client` hands messages to a std channel so that packet
+        // threads can block on it; this thread moves them into the tokio
+        // loop. It ends when the client or the loop goes away.
         let (fwd, inbound) = mpsc::channel(HTTPS_INBOUND_DEPTH);
         std::thread::Builder::new()
             .name("alpha-https-in".into())
@@ -694,13 +698,23 @@ impl ClientHttps {
                     }
                 }
             })?;
-        Ok(Self {
+        https.inbound = Some(inbound);
+        Ok(https)
+    }
+
+    /// Like [`Self::start`], but returns the received messages on a std
+    /// channel for a packet thread to block on.
+    fn start_blocking(peer: HttpsPeer) -> (Self, HttpsInbound) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(HTTPS_INBOUND_DEPTH);
+        let client = start_client(peer.settings, tx);
+        let https = Self {
             client,
-            inbound,
+            inbound: None,
             peer: peer.peer,
             sup: Supervisor::new(peer.mode, peer.udp_endpoint),
             was_on_https: None,
-        })
+        };
+        (https, rx)
     }
 
     /// One supervisor step (`SPEC.md` §12.8): turns the HTTPS client on or
@@ -738,8 +752,11 @@ impl Drop for ClientHttps {
 /// Next message received over HTTPS; never resolves without a client.
 async fn recv_https(https: &mut Option<ClientHttps>) -> Option<(SocketAddr, Vec<u8>)> {
     match https {
-        Some(h) => h.inbound.recv().await,
-        None => std::future::pending().await,
+        Some(ClientHttps {
+            inbound: Some(inbound),
+            ..
+        }) => inbound.recv().await,
+        _ => std::future::pending().await,
     }
 }
 
@@ -827,6 +844,9 @@ fn current_tai64n() -> Option<Tai64n> {
     }
     now
 }
+
+mod threads;
+pub use threads::{run_threaded, BlockingTun};
 
 #[cfg(test)]
 mod tests;

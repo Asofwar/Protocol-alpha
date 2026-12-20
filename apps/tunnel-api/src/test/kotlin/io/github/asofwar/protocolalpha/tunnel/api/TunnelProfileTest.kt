@@ -6,10 +6,16 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotSame
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class TunnelProfileTest {
     private fun key(fill: Int) = ByteArray(KEY_LEN) { fill.toByte() }
+
+    private fun seed(fill: Int) = ByteArray(PQ_SEED_LEN) { fill.toByte() }
+
+    // Stands in for a 1184-byte ML-KEM-768 public key in base64 (1580 chars).
+    private val serverPqKey = "cHEtc2VydmVy" + "A".repeat(1568)
 
     private fun profile() = TunnelProfile(
         name = "home",
@@ -22,7 +28,9 @@ class TunnelProfileTest {
             endpoint = "203.0.113.10:51820",
             httpsPath = "/secret-path",
             allowedIps = listOf("0.0.0.0/0"),
+            pqPublicKey = serverPqKey,
         ),
+        pqPrivateKey = seed(0x43),
     )
 
     @Test
@@ -30,11 +38,38 @@ class TunnelProfileTest {
         val text = profile().toString()
         assertTrue("<redacted>" in text)
         assertFalse("secret-path" in text)
-        // 0x41 = 'A', 0x42 = 'B': neither raw bytes nor base64 of the keys appear.
+        // 0x41 = 'A', 0x42 = 'B', 0x43 = 'C': neither raw bytes nor base64 of the keys appear.
         assertFalse("QUFB" in text)
         assertFalse("QkJC" in text)
+        assertFalse("Q0ND" in text)
         assertFalse("[65, 65" in text)
         assertFalse("[66, 66" in text)
+        assertFalse("[67, 67" in text)
+        assertTrue("pqPrivateKey=<redacted>" in text)
+    }
+
+    @Test
+    fun toStringShortensThePqPublicKey() {
+        val text = profile().peer.toString()
+        assertFalse(serverPqKey in text)
+        assertTrue("pqPublicKey=cHEtc2Vy...(1580 chars)" in text, text)
+        assertTrue("pqPublicKey=null" in profile().peer.copy(pqPublicKey = null).toString())
+        assertTrue("pqPrivateKey=null" in profile().copy(pqPrivateKey = null).toString())
+    }
+
+    @Test
+    fun pqKeysAreOptional() {
+        // Callers written before the ML-KEM keys still compile and get none.
+        val plain = TunnelProfile(
+            name = "plain",
+            privateKey = key(1),
+            addresses = listOf("10.77.0.2/32"),
+            peer = PeerProfile(publicKey = "pk", allowedIps = listOf("0.0.0.0/0")),
+        )
+        assertNull(plain.pqPrivateKey)
+        assertNull(plain.peer.pqPublicKey)
+        plain.wipe()
+        assertNull(plain.copy().pqPrivateKey)
     }
 
     @Test
@@ -45,11 +80,14 @@ class TunnelProfileTest {
     }
 
     @Test
-    fun wipeZeroesBothKeys() {
+    fun wipeZeroesEveryKey() {
         val p = profile()
         p.wipe()
         assertContentEquals(ByteArray(KEY_LEN), p.privateKey)
         assertContentEquals(ByteArray(KEY_LEN), p.peer.psk)
+        assertContentEquals(ByteArray(PQ_SEED_LEN), p.pqPrivateKey)
+        // The public key is not a secret and stays.
+        assertEquals(serverPqKey, p.peer.pqPublicKey)
     }
 
     @Test
@@ -58,10 +96,22 @@ class TunnelProfileTest {
         val c = p.copy(name = "work")
         assertNotSame(p.privateKey, c.privateKey)
         assertNotSame(p.peer.psk, c.peer.psk)
+        assertNotSame(p.pqPrivateKey, c.pqPrivateKey)
         p.wipe()
         assertContentEquals(key(0x41), c.privateKey)
         assertContentEquals(key(0x42), c.peer.psk)
+        assertContentEquals(seed(0x43), c.pqPrivateKey)
+        assertEquals(serverPqKey, c.peer.pqPublicKey)
         assertEquals("work", c.name)
+    }
+
+    @Test
+    fun copyCopiesAGivenPqKey() {
+        val given = seed(0x44)
+        val c = profile().copy(pqPrivateKey = given)
+        assertNotSame(given, c.pqPrivateKey)
+        given.fill(0)
+        assertContentEquals(seed(0x44), c.pqPrivateKey)
     }
 
     @Test
@@ -73,6 +123,24 @@ class TunnelProfileTest {
         assertNotEquals(profile(), noPsk)
         assertNotEquals(noPsk, profile())
         assertEquals(noPsk, noPsk.copy())
+    }
+
+    @Test
+    fun equalityComparesPqKeys() {
+        assertNotEquals(profile(), profile().copy(pqPrivateKey = seed(0x44)))
+        val noPq = profile().copy(pqPrivateKey = null)
+        assertNotEquals(profile(), noPq)
+        assertNotEquals(noPq, profile())
+        assertEquals(noPq, noPq.copy())
+        // The private seed stays out of the hash, the public key does not.
+        assertEquals(profile().hashCode(), noPq.hashCode())
+        val peer = profile().peer
+        val noPqPeer = peer.copy(pqPublicKey = null)
+        assertNotEquals(peer, noPqPeer)
+        assertNotEquals(noPqPeer, peer)
+        assertEquals(peer.hashCode(), peer.copy().hashCode())
+        assertNotEquals(peer.hashCode(), noPqPeer.hashCode())
+        assertNotEquals(peer, peer.copy(pqPublicKey = serverPqKey.replace('A', 'B')))
     }
 }
 

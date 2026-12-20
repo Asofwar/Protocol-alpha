@@ -29,6 +29,7 @@ fn client_view(port: u16, server_secret: [u8; 32]) -> ProfileView {
         excluded_apps: Vec::new(),
         peer: PeerView {
             public_key: public_key_of(&server_secret).unwrap(),
+            pq_public_key: None,
             endpoint: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port))),
             https_endpoint: None,
             https_path: None,
@@ -40,7 +41,7 @@ fn client_view(port: u16, server_secret: [u8; 32]) -> ProfileView {
 }
 
 fn client_setup(port: u16) -> TunnelSetup {
-    let profile = Profile::new(client_view(port, SERVER_KEY), &DEVICE_KEY, None).unwrap();
+    let profile = Profile::new(client_view(port, SERVER_KEY), &DEVICE_KEY, None, None).unwrap();
     let config = profile.to_config().unwrap();
     TunnelSetup::from_config(&config, profile.static_key(), vec![profile.psk()]).unwrap()
 }
@@ -256,12 +257,25 @@ mod fd {
     use std::time::SystemTime;
 
     use alpha_cli::config::parse_and_validate_config;
-    use alpha_core::{PresharedKey, StaticKeyPair};
+    use alpha_core::{PqSeed, PqStaticKeyPair, PresharedKey, StaticKeyPair};
     use nix::fcntl::{fcntl, FcntlArg, OFlag};
 
-    /// Test-only keys (`CLAUDE.md` §6.11), like the ones above.
+    use crate::profile::pq_public_key_of;
+
+    /// Test-only keys and ML-KEM-768 seeds (`CLAUDE.md` §6.11), like the
+    /// ones above.
     const OTHER_KEY: [u8; 32] = [0x63; 32];
     const TEST_PSK: [u8; 32] = [0x64; 32];
+    const DEVICE_PQ_SEED: [u8; 64] = [0x65; 64];
+    const SERVER_PQ_SEED: [u8; 64] = [0x66; 64];
+
+    /// [`client_view`] with the server's ML-KEM public key: the handshake is
+    /// the post-quantum v0.2 (`SPEC.md` §4.7.4).
+    fn pq_client_view(port: u16) -> ProfileView {
+        let mut view = client_view(port, SERVER_KEY);
+        view.peer.pq_public_key = Some(pq_public_key_of(&SERVER_PQ_SEED).unwrap());
+        view
+    }
 
     /// The queue of a running tunnel, as a `nextEvent` call that is already
     /// waiting holds it: it outlives `stop_tunnel`.
@@ -322,19 +336,42 @@ mod fd {
 
     /// A server tunnel on `127.0.0.1:port` that knows the device key.
     fn start_server(port: u16, psk: bool) -> (i64, UnixDatagram) {
+        start_server_with(port, psk, false)
+    }
+
+    /// [`start_server`]; with `pq` the server also has its own ML-KEM key
+    /// and the device's ML-KEM public key, so it accepts only the
+    /// post-quantum handshake v0.2 from the device (`SPEC.md` §4.7.4).
+    fn start_server_with(port: u16, psk: bool, pq: bool) -> (i64, UnixDatagram) {
         let psk_line = if psk { "psk_file = \"/unused\"\n" } else { "" };
+        let (pq_own, pq_device) = if pq {
+            (
+                "pq_private_key_file = \"/unused\"\n".to_owned(),
+                format!(
+                    "pq_public_key = \"{}\"\n",
+                    pq_public_key_of(&DEVICE_PQ_SEED).unwrap()
+                ),
+            )
+        } else {
+            (String::new(), String::new())
+        };
         let config = parse_and_validate_config(&format!(
-            "[interface]\nprivate_key_file = \"/unused\"\nlisten_port = {port}\n\
+            "[interface]\nprivate_key_file = \"/unused\"\n{pq_own}listen_port = {port}\n\
              address = [\"10.77.0.1/24\"]\n\n[[peer]]\npublic_key = \"{device}\"\n\
-             {psk_line}allowed_ips = [\"10.77.0.2/32\"]\n",
+             {pq_device}{psk_line}allowed_ips = [\"10.77.0.2/32\"]\n",
             device = public_key_of(&DEVICE_KEY).unwrap(),
         ))
         .unwrap();
         let psks = vec![psk.then(|| PresharedKey::from_bytes(TEST_PSK))];
-        let setup =
-            TunnelSetup::from_config(&config, StaticKeyPair::from_secret_bytes(SERVER_KEY), psks)
-                .unwrap()
-                .with_bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+        let local_pq = pq.then(|| PqStaticKeyPair::from_seed(&PqSeed::from_bytes(SERVER_PQ_SEED)));
+        let setup = TunnelSetup::from_config_with_pq(
+            &config,
+            StaticKeyPair::from_secret_bytes(SERVER_KEY),
+            local_pq,
+            psks,
+        )
+        .unwrap()
+        .with_bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
         let (fd, system) = tun_pair();
         let handle = launch(setup, move || FdTun::new(fd)).unwrap();
         wait_until_bound(port);
@@ -376,6 +413,63 @@ mod fd {
     fn now_ms() -> u64 {
         let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         u64::try_from(since.as_millis()).unwrap()
+    }
+
+    /// Sends a packet up through the client and one down through the
+    /// server, checks both arrive, and returns them.
+    fn exchange_packets(
+        client_system: &UnixDatagram,
+        server_system: &UnixDatagram,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let up = ipv4_packet(
+            Ipv4Addr::new(10, 77, 0, 2),
+            Ipv4Addr::new(10, 77, 0, 1),
+            b"ping",
+        );
+        client_system.send(&up).unwrap();
+        assert_eq!(recv_packet(server_system), up);
+        let down = ipv4_packet(
+            Ipv4Addr::new(10, 77, 0, 1),
+            Ipv4Addr::new(10, 77, 0, 2),
+            b"pong!",
+        );
+        server_system.send(&down).unwrap();
+        assert_eq!(recv_packet(client_system), down);
+        (up, down)
+    }
+
+    /// Checks that a client the server ignores (`SPEC.md` §6.6) only
+    /// retries its handshake and never comes up, then stops it.
+    fn assert_handshake_only_retries(client: i64, client_system: &UnixDatagram) {
+        assert_eq!(next(client), json!({ "type": "connecting" }));
+        let packet = ipv4_packet(
+            Ipv4Addr::new(10, 77, 0, 2),
+            Ipv4Addr::new(10, 77, 0, 1),
+            b"lost",
+        );
+        client_system.send(&packet).unwrap();
+        // REKEY_TIMEOUT is 5 s: the second Init is the first retry.
+        assert_eq!(
+            next(client),
+            json!({ "type": "handshake_retry", "attempt": 2 })
+        );
+        let stats = stats(client);
+        assert_eq!(stats["rx_bytes"], json!(0));
+        assert_eq!(stats["transport"], Value::Null);
+        assert_eq!(stats["last_handshake_ms"], Value::Null);
+
+        let events = queue_of(client);
+        stop_tunnel(client);
+        let mut rest = Vec::new();
+        while let Some(event) = events.pop(WAIT) {
+            rest.push(parse(&event));
+        }
+        let (last, before_last) = rest.split_last().unwrap();
+        assert_eq!(*last, json!({ "type": "stopped", "error": null }));
+        assert!(
+            before_last.iter().all(|e| e["type"] == "handshake_retry"),
+            "{rest:?}"
+        );
     }
 
     #[test]
@@ -426,25 +520,13 @@ mod fd {
                 &client_view(port, SERVER_KEY).to_json().unwrap(),
                 &DEVICE_KEY,
                 psk.then_some(&TEST_PSK[..]),
+                None,
             )
             .unwrap();
             assert!(client > 0 && server > 0 && client != server);
             assert_eq!(next(client), json!({ "type": "connecting" }));
 
-            let up = ipv4_packet(
-                Ipv4Addr::new(10, 77, 0, 2),
-                Ipv4Addr::new(10, 77, 0, 1),
-                b"ping",
-            );
-            client_system.send(&up).unwrap();
-            assert_eq!(recv_packet(&server_system), up);
-            let down = ipv4_packet(
-                Ipv4Addr::new(10, 77, 0, 1),
-                Ipv4Addr::new(10, 77, 0, 2),
-                b"pong!",
-            );
-            server_system.send(&down).unwrap();
-            assert_eq!(recv_packet(&client_system), down);
+            let (up, down) = exchange_packets(&client_system, &server_system);
             assert_eq!(next(client), json!({ "type": "up", "transport": "udp" }));
 
             // The receive counter moves right after the packet is written.
@@ -483,43 +565,67 @@ mod fd {
     }
 
     #[test]
+    fn post_quantum_profile_brings_the_tunnel_up() {
+        let port = free_udp_port();
+        // The server has the device's ML-KEM key, so it accepts the device
+        // only over the handshake v0.2 (`SPEC.md` §4.7.4).
+        let (server, server_system) = start_server_with(port, true, true);
+        let (fd, client_system) = tun_pair();
+        let client = start_tunnel_from_parts(
+            fd,
+            &pq_client_view(port).to_json().unwrap(),
+            &DEVICE_KEY,
+            Some(&TEST_PSK),
+            Some(&DEVICE_PQ_SEED),
+        )
+        .unwrap();
+        assert_eq!(next(client), json!({ "type": "connecting" }));
+        let (_, down) = exchange_packets(&client_system, &server_system);
+        assert_eq!(next(client), json!({ "type": "up", "transport": "udp" }));
+        let deadline = Instant::now() + WAIT;
+        while stats(client)["rx_bytes"] != json!(down.len()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(stats(client)["rx_bytes"], json!(down.len()));
+        assert!(stats(client)["last_handshake_ms"].is_u64());
+
+        stop_tunnel(client);
+        assert_closed(&client_system);
+        stop_tunnel(server);
+        assert_closed(&server_system);
+    }
+
+    #[test]
     fn negative_wrong_server_key_retries_and_never_comes_up() {
         let port = free_udp_port();
         let (server, _server_system) = start_server(port, false);
         let (fd, client_system) = tun_pair();
         // The server has SERVER_KEY: it cannot open the Init and stays
         // silent (`SPEC.md` §6.6).
-        let profile = Profile::new(client_view(port, OTHER_KEY), &DEVICE_KEY, None).unwrap();
+        let profile = Profile::new(client_view(port, OTHER_KEY), &DEVICE_KEY, None, None).unwrap();
         let client = start_tunnel(fd, &profile).unwrap();
-        assert_eq!(next(client), json!({ "type": "connecting" }));
-        let packet = ipv4_packet(
-            Ipv4Addr::new(10, 77, 0, 2),
-            Ipv4Addr::new(10, 77, 0, 1),
-            b"lost",
-        );
-        client_system.send(&packet).unwrap();
-        // REKEY_TIMEOUT is 5 s: the second Init is the first retry.
-        assert_eq!(
-            next(client),
-            json!({ "type": "handshake_retry", "attempt": 2 })
-        );
-        let stats = stats(client);
-        assert_eq!(stats["rx_bytes"], json!(0));
-        assert_eq!(stats["transport"], Value::Null);
-        assert_eq!(stats["last_handshake_ms"], Value::Null);
+        assert_handshake_only_retries(client, &client_system);
+        stop_tunnel(server);
+    }
 
-        let events = queue_of(client);
-        stop_tunnel(client);
-        let mut rest = Vec::new();
-        while let Some(event) = events.pop(WAIT) {
-            rest.push(parse(&event));
-        }
-        let (last, before_last) = rest.split_last().unwrap();
-        assert_eq!(*last, json!({ "type": "stopped", "error": null }));
-        assert!(
-            before_last.iter().all(|e| e["type"] == "handshake_retry"),
-            "{rest:?}"
-        );
+    #[test]
+    fn negative_classic_handshake_from_a_post_quantum_device_is_refused() {
+        let port = free_udp_port();
+        // The server has the device's ML-KEM key; the profile has the
+        // device's seed but not the server's ML-KEM key, so the client
+        // speaks v0.1. The server must not fall back to it: it stays
+        // silent (`SPEC.md` §4.7.4, downgrade protection).
+        let (server, _server_system) = start_server_with(port, false, true);
+        let (fd, client_system) = tun_pair();
+        let profile = Profile::new(
+            client_view(port, SERVER_KEY),
+            &DEVICE_KEY,
+            None,
+            Some(&DEVICE_PQ_SEED),
+        )
+        .unwrap();
+        let client = start_tunnel(fd, &profile).unwrap();
+        assert_handshake_only_retries(client, &client_system);
         stop_tunnel(server);
     }
 
@@ -530,6 +636,7 @@ mod fd {
             fd,
             &client_view(free_udp_port(), SERVER_KEY).to_json().unwrap(),
             &DEVICE_KEY,
+            None,
             None,
         )
         .unwrap();
@@ -552,18 +659,27 @@ mod fd {
         assert_eq!(tunnel_stats(client), None);
     }
 
-    /// One refused start: profile JSON, private key, PSK, expected message.
-    type BadStart<'a> = (&'a str, &'a [u8], Option<&'a [u8]>, &'a str);
+    /// One refused start: profile JSON, private key, PSK, ML-KEM seed,
+    /// expected message.
+    type BadStart<'a> = (
+        &'a str,
+        &'a [u8],
+        Option<&'a [u8]>,
+        Option<&'a [u8]>,
+        &'a str,
+    );
 
     #[test]
     fn negative_bad_profile_or_keys_are_refused_and_close_the_fd() {
         let view = client_view(free_udp_port(), SERVER_KEY).to_json().unwrap();
         let own_key = client_view(1, DEVICE_KEY).to_json().unwrap();
-        let cases: [BadStart<'_>; 5] = [
-            ("{not json", &DEVICE_KEY, None, "invalid profile JSON"),
+        let pq_view = pq_client_view(free_udp_port()).to_json().unwrap();
+        let cases: [BadStart<'_>; 8] = [
+            ("{not json", &DEVICE_KEY, None, None, "invalid profile JSON"),
             (
                 "{\"addresses\":[]}",
                 &DEVICE_KEY,
+                None,
                 None,
                 "invalid profile JSON",
             ),
@@ -571,19 +687,43 @@ mod fd {
                 &view,
                 &DEVICE_KEY[..31],
                 None,
+                None,
                 "private key must be 32 bytes",
             ),
             (
                 &view,
                 &DEVICE_KEY,
                 Some(&TEST_PSK[..16]),
+                None,
                 "PSK must be 32 bytes",
             ),
-            (&own_key, &DEVICE_KEY, None, "own public key"),
+            (&own_key, &DEVICE_KEY, None, None, "own public key"),
+            (
+                &view,
+                &DEVICE_KEY,
+                None,
+                Some(&DEVICE_PQ_SEED[..63]),
+                "ML-KEM private key must be 64 bytes",
+            ),
+            (
+                &pq_view,
+                &DEVICE_KEY,
+                None,
+                Some(&[0x65; 65]),
+                "ML-KEM private key must be 64 bytes",
+            ),
+            // The server's ML-KEM key without the device's own.
+            (
+                &pq_view,
+                &DEVICE_KEY,
+                None,
+                None,
+                "peer.pq_public_key needs interface.pq_private_key",
+            ),
         ];
-        for (json, key, psk, expected) in cases {
+        for (json, key, psk, pq, expected) in cases {
             let (fd, system) = tun_pair();
-            let err = start_tunnel_from_parts(fd, json, key, psk).unwrap_err();
+            let err = start_tunnel_from_parts(fd, json, key, psk, pq).unwrap_err();
             assert!(matches!(err, StartError::Profile(_)), "{err:?}");
             let msg = err.to_string();
             assert!(msg.contains(expected), "{msg}");
@@ -598,7 +738,7 @@ mod fd {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("not-a-tun");
         let file = std::fs::File::create(&path).unwrap();
-        let profile = Profile::new(client_view(9, SERVER_KEY), &DEVICE_KEY, None).unwrap();
+        let profile = Profile::new(client_view(9, SERVER_KEY), &DEVICE_KEY, None, None).unwrap();
         let err = start_tunnel(OwnedFd::from(file), &profile).unwrap_err();
         assert!(matches!(err, StartError::Setup(_)), "{err:?}");
         assert!(err.to_string().contains("TUN descriptor"), "{err}");

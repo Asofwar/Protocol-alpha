@@ -31,17 +31,30 @@ internal object NativeBridge {
     @JvmStatic
     external fun publicKeyOf(privateKey: ByteArray): String
 
+    /** A fresh ML-KEM-768 private key, its 64-byte seed, from the system CSPRNG. */
+    @JvmStatic
+    external fun generatePqPrivateKey(): ByteArray
+
+    /** Base64 ML-KEM-768 public key (1184 bytes) of the 64-byte seed [pqPrivateKey]. */
+    @JvmStatic
+    external fun pqPublicKeyOf(pqPrivateKey: ByteArray): String
+
     /**
      * Checks a profile in TOML and returns `[json: String, privateKey:
-     * ByteArray, psk: ByteArray?]`; json is the profile without keys
-     * ([ProfileJson]).
+     * ByteArray, psk: ByteArray?, pqPrivateKey: ByteArray?]`; json is the
+     * profile without keys ([ProfileJson]).
      */
     @JvmStatic
     external fun parseProfile(toml: String): Array<Any?>
 
     /** Writes the profile as TOML. The text holds the keys: treat it as a secret. */
     @JvmStatic
-    external fun toToml(profileJson: String, privateKey: ByteArray, psk: ByteArray?): String
+    external fun toToml(
+        profileJson: String,
+        privateKey: ByteArray,
+        psk: ByteArray?,
+        pqPrivateKey: ByteArray?,
+    ): String
 
     /**
      * Starts a tunnel on the TUN descriptor [fd], which the Rust side owns from
@@ -49,7 +62,13 @@ internal object NativeBridge {
      * above zero.
      */
     @JvmStatic
-    external fun startTunnel(fd: Int, profileJson: String, privateKey: ByteArray, psk: ByteArray?): Long
+    external fun startTunnel(
+        fd: Int,
+        profileJson: String,
+        privateKey: ByteArray,
+        psk: ByteArray?,
+        pqPrivateKey: ByteArray?,
+    ): Long
 
     /** Stops the tunnel and frees [handle]; blocks until it stopped, so never on the main thread. */
     @JvmStatic

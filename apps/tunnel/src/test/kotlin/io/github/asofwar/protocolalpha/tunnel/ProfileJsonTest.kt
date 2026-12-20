@@ -1,6 +1,7 @@
 package io.github.asofwar.protocolalpha.tunnel
 
 import io.github.asofwar.protocolalpha.tunnel.api.KEY_LEN
+import io.github.asofwar.protocolalpha.tunnel.api.PQ_SEED_LEN
 import io.github.asofwar.protocolalpha.tunnel.api.Padding
 import io.github.asofwar.protocolalpha.tunnel.api.PeerProfile
 import io.github.asofwar.protocolalpha.tunnel.api.ProfileError
@@ -16,6 +17,11 @@ import kotlin.test.assertTrue
 
 class ProfileJsonTest {
     private fun key(fill: Int) = ByteArray(KEY_LEN) { fill.toByte() }
+
+    private fun seed(fill: Int) = ByteArray(PQ_SEED_LEN) { fill.toByte() }
+
+    // Stands in for a 1184-byte ML-KEM-768 public key in base64.
+    private val serverPqKey = "cHEtc2VydmVy" + "A".repeat(1568)
 
     private fun profile() = TunnelProfile(
         name = "home",
@@ -33,11 +39,13 @@ class ProfileJsonTest {
             transport = TransportMode.AUTO,
             allowedIps = listOf("0.0.0.0/0", "::/0"),
             keepalive = 25,
+            pqPublicKey = serverPqKey,
         ),
         excludedApps = listOf("com.example.bank"),
+        pqPrivateKey = seed(0x43),
     )
 
-    // What serde_json writes for `ProfileView` (crates/alpha-android/src/profile.rs).
+    // What serde_json writes for `ProfileView` (crates/alpha-cli/src/profile.rs).
     private val rustJson = """
         {"addresses":["10.77.0.2/32"],"dns":[],"mtu":null,"padding":null,
          "included_apps":["org.example.browser"],"excluded_apps":[],
@@ -57,10 +65,11 @@ class ProfileJsonTest {
         assertEquals(
             setOf(
                 "public_key", "endpoint", "https_endpoint", "https_path", "transport",
-                "allowed_ips", "keepalive",
+                "allowed_ips", "keepalive", "pq_public_key",
             ),
             peer.keys().asSequence().toSet(),
         )
+        assertEquals(serverPqKey, peer.get("pq_public_key"))
         assertEquals("random", json.get("padding"))
         assertEquals(1280, json.get("mtu"))
         assertEquals("auto", peer.get("transport"))
@@ -74,9 +83,10 @@ class ProfileJsonTest {
         assertFalse("home" in text)
         assertFalse("private_key" in text)
         assertFalse("psk" in text)
-        // 0x41 = 'A', 0x42 = 'B': base64 of the keys starts with QUFB / QkJC.
+        // 0x41 = 'A', 0x42 = 'B', 0x43 = 'C': base64 of the keys starts with QUFB / QkJC / Q0ND.
         assertFalse("QUFB" in text)
         assertFalse("QkJC" in text)
+        assertFalse("Q0ND" in text)
     }
 
     @Test
@@ -95,6 +105,8 @@ class ProfileJsonTest {
         for (field in listOf("https_endpoint", "https_path", "transport", "keepalive")) {
             assertTrue(peer.isNull(field), field)
         }
+        // Without an ML-KEM key the field is left out, as before T-21.
+        assertFalse(peer.has("pq_public_key"))
     }
 
     @Test
@@ -102,14 +114,31 @@ class ProfileJsonTest {
         val original = profile()
         val decoded = ProfileJson.decode(
             original.name, ProfileJson.encode(original), original.privateKey, original.peer.psk,
+            original.pqPrivateKey,
         )
         assertEquals(original, decoded)
+        assertSame(original.pqPrivateKey, decoded.pqPrivateKey)
+        assertEquals(serverPqKey, decoded.peer.pqPublicKey)
+    }
+
+    @Test
+    fun roundTripWithoutPqKeys() {
+        val original = profile().copy(
+            pqPrivateKey = null,
+            peer = profile().peer.copy(pqPublicKey = null),
+        )
+        val decoded = ProfileJson.decode(
+            original.name, ProfileJson.encode(original), original.privateKey, original.peer.psk, null,
+        )
+        assertEquals(original, decoded)
+        assertEquals(null, decoded.pqPrivateKey)
+        assertEquals(null, decoded.peer.pqPublicKey)
     }
 
     @Test
     fun decodeReadsRustOutputAndTakesTheKeyArrays() {
         val privateKey = key(7)
-        val decoded = ProfileJson.decode("office", rustJson, privateKey, null)
+        val decoded = ProfileJson.decode("office", rustJson, privateKey, null, null)
         assertEquals("office", decoded.name)
         assertSame(privateKey, decoded.privateKey)
         assertEquals(listOf("org.example.browser"), decoded.includedApps)
@@ -120,6 +149,20 @@ class ProfileJsonTest {
         assertEquals("vpn.example.com", decoded.peer.httpsEndpoint)
         assertEquals(null, decoded.peer.endpoint)
         assertEquals(null, decoded.peer.psk)
+        assertEquals(null, decoded.peer.pqPublicKey)
+        assertEquals(null, decoded.pqPrivateKey)
+    }
+
+    @Test
+    fun decodeReadsThePqKeys() {
+        val pqPrivateKey = seed(9)
+        val withKey = mutated { it.getJSONObject("peer").put("pq_public_key", serverPqKey) }
+        val decoded = ProfileJson.decode("office", withKey, key(7), null, pqPrivateKey)
+        assertEquals(serverPqKey, decoded.peer.pqPublicKey)
+        assertSame(pqPrivateKey, decoded.pqPrivateKey)
+        // serde_json writes `None` as `null` unless the field is skipped.
+        val withNull = mutated { it.getJSONObject("peer").put("pq_public_key", JSONObject.NULL) }
+        assertEquals(null, ProfileJson.decode("office", withNull, key(7), null, null).peer.pqPublicKey)
     }
 
     @Test
@@ -128,13 +171,13 @@ class ProfileJsonTest {
         json.remove("dns")
         json.remove("included_apps")
         json.remove("excluded_apps")
-        val decoded = ProfileJson.decode("x", json.toString(), key(1), null)
+        val decoded = ProfileJson.decode("x", json.toString(), key(1), null, null)
         assertEquals(emptyList(), decoded.dns)
         assertEquals(emptyList(), decoded.includedApps)
     }
 
     private fun assertRejected(json: String, field: String) {
-        val error = assertFailsWith<ProfileError> { ProfileJson.decode("x", json, key(1), null) }
+        val error = assertFailsWith<ProfileError> { ProfileJson.decode("x", json, key(1), null, null) }
         assertTrue(field in (error.message ?: ""), "message should name $field: ${error.message}")
     }
 
@@ -148,6 +191,9 @@ class ProfileJsonTest {
     fun decodeRejectsUnknownFields() {
         assertRejected(mutated { it.put("name", "x") }, "name")
         assertRejected(mutated { it.getJSONObject("peer").put("psk", "QkJC") }, "peer.psk")
+        // The ML-KEM seed never travels in the JSON.
+        assertRejected(mutated { it.put("pq_private_key", "Q0ND") }, "pq_private_key")
+        assertRejected(mutated { it.getJSONObject("peer").put("pq_private_key", "Q0ND") }, "peer.pq_private_key")
     }
 
     @Test
@@ -166,6 +212,7 @@ class ProfileJsonTest {
         assertRejected(mutated { it.put("addresses", "10.0.0.2/32") }, "addresses")
         assertRejected(mutated { it.getJSONObject("peer").put("keepalive", "25") }, "peer.keepalive")
         assertRejected(mutated { it.getJSONObject("peer").put("public_key", 42) }, "peer.public_key")
+        assertRejected(mutated { it.getJSONObject("peer").put("pq_public_key", 42) }, "peer.pq_public_key")
         assertRejected(mutated { it.put("peer", "server") }, "peer")
     }
 
@@ -185,9 +232,9 @@ class ProfileJsonTest {
     @Test
     fun decodeRejectsMalformedJsonWithoutQuotingIt() {
         val secretLooking = "{\"addresses\": [\"QUFBQUFBQUFB\" "
-        val error = assertFailsWith<ProfileError> { ProfileJson.decode("x", secretLooking, key(1), null) }
+        val error = assertFailsWith<ProfileError> { ProfileJson.decode("x", secretLooking, key(1), null, null) }
         assertFalse("QUFB" in (error.message ?: ""))
-        assertFailsWith<ProfileError> { ProfileJson.decode("x", "[]", key(1), null) }
-        assertFailsWith<ProfileError> { ProfileJson.decode("x", "", key(1), null) }
+        assertFailsWith<ProfileError> { ProfileJson.decode("x", "[]", key(1), null, null) }
+        assertFailsWith<ProfileError> { ProfileJson.decode("x", "", key(1), null, null) }
     }
 }
