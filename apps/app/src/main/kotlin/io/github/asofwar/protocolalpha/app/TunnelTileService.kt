@@ -1,5 +1,6 @@
 package io.github.asofwar.protocolalpha.app
 
+import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
@@ -92,6 +93,8 @@ class TunnelTileService : TileService() {
     }
 
     // The Intent variant is the only one before Android 14 and throws from 14 on.
+    // Lint flags any call of it, even one behind the version check below.
+    @SuppressLint("StartActivityAndCollapseDeprecated")
     private fun openApp() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startActivityAndCollapse(app.openAppIntent())
