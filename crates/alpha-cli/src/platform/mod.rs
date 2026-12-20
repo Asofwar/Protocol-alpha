@@ -51,8 +51,6 @@ pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>
 /// are not applied yet. Windows and macOS, where the client runs the
 /// portable loop (`alpha_cli::client`).
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-// Windows serves the desktop service once its named pipe is in place.
-#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub fn run(
     config: &Config,
     setup: alpha_cli::client::TunnelSetup,

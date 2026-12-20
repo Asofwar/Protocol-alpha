@@ -261,7 +261,8 @@ fn run(cmd: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
             return run_diagnose(&file, flags);
         }
         Command::Service { command } => {
-            init_logging();
+            // Logging is set up by the command: a Windows service has no
+            // stderr and logs to a file.
             service_cmd::run(command)?;
         }
     }
@@ -562,6 +563,78 @@ https_path = "/custom/path""#,
             panic!("parsed as {:?}", cli.command);
         };
         assert_eq!(args.group.as_deref(), Some("staff"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn service_run_takes_sids() {
+        let user = "S-1-5-21-3623811015-3361044348-30300820-1013";
+        let cli = Cli::try_parse_from([
+            "alpha",
+            "service",
+            "run",
+            "--allow-sid",
+            user,
+            "--allow-sid",
+            "S-1-5-32-545",
+        ])
+        .expect("parse");
+        let Command::Service {
+            command: service_cmd::ServiceCommand::Run(args),
+        } = cli.command
+        else {
+            panic!("parsed as {:?}", cli.command);
+        };
+        let sids: Vec<&str> = args.allow_sid.iter().map(|s| s.as_str()).collect();
+        assert_eq!(sids, [user, "S-1-5-32-545"]);
+    }
+
+    #[test]
+    fn service_install_and_uninstall_parse() {
+        let cli = Cli::try_parse_from(["alpha", "service", "install"]).expect("parse");
+        assert!(matches!(
+            cli.command,
+            Command::Service {
+                command: service_cmd::ServiceCommand::Install(_)
+            }
+        ));
+        let cli = Cli::try_parse_from(["alpha", "service", "uninstall"]).expect("parse");
+        assert!(matches!(
+            cli.command,
+            Command::Service {
+                command: service_cmd::ServiceCommand::Uninstall
+            }
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn service_run_console_flag() {
+        let parse = |args: &[&str]| {
+            let mut argv = vec!["alpha", "service", "run"];
+            argv.extend_from_slice(args);
+            match Cli::try_parse_from(argv).expect("parse").command {
+                Command::Service {
+                    command: service_cmd::ServiceCommand::Run(args),
+                } => args.console,
+                other => panic!("parsed as {other:?}"),
+            }
+        };
+        assert!(!parse(&[]));
+        assert!(parse(&["--console"]));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn negative_service_run_refuses_bad_sids() {
+        for bad in ["S-1-5-1)(A;;GA;;;WD", "WD", "S-1-1-0", ""] {
+            for command in ["run", "install"] {
+                assert!(
+                    Cli::try_parse_from(["alpha", "service", command, "--allow-sid", bad]).is_err(),
+                    "{command} accepted {bad:?}"
+                );
+            }
+        }
     }
 
     #[test]

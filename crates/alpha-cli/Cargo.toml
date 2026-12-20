@@ -69,11 +69,24 @@ nix = { version = "0.30", default-features = false, features = ["user"] }
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = "0.2"
 
-# `WSASendMsg` with `UDP_SEND_MSG_SIZE` (USO) in the loop on OS threads.
 # Microsoft's raw Windows API bindings, the same version that socket2 and
-# tokio already pull in.
+# tokio already pull in:
+# - `WSASendMsg` with `UDP_SEND_MSG_SIZE` (USO) in the loop on OS threads;
+# - the named pipe and the profile store of `alpha service` (ROADMAP
+#   T-20.4): security descriptors, SIDs and the owner checks.
+# windows-service (by Mullvad, on the same windows-sys 0.61) is the service
+# manager side of `alpha service`: dispatcher, install, uninstall.
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_System_IO"] }
+windows-service = "0.8.1"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }
 
 [lints]
 workspace = true
