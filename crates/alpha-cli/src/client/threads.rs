@@ -1,0 +1,668 @@
+//! The portable tunnel loop on OS threads (`ROADMAP.md` T-14.7): what the
+//! Linux data plane does (`platform/dataplane.rs`), with one packet per
+//! system call so that it runs on every platform.
+//!
+//! The single tokio task of [`super::run`] handles every packet itself:
+//! encryption and decryption share one core, and each packet costs a round
+//! through `select!`. On Windows it is worse: `tun-rs` waits for a Wintun
+//! packet on a helper thread with a fresh event for every wait, and
+//! `select!` cancels that wait on every UDP datagram. Here each direction
+//! has its own thread with blocking I/O:
+//!
+//! - `alpha-tun-rd` reads IP packets (draining what is already queued),
+//!   plans them under the endpoint lock, seals each one in place outside
+//!   the lock and sends it;
+//! - `alpha-udp-rd` and `alpha-https-rd` find the session of each message
+//!   under the lock, open it in place outside the lock, commit it under the
+//!   lock (`CLAUDE.md` §6.9) and write the IP packet to TUN;
+//! - the tokio task keeps the rest: timers, the transport supervisor
+//!   (`SPEC.md` §12.8), the status events and stopping.
+//!
+//! [`Control`]'s counters and events mean the same as in [`super::run`].
+
+use std::io::{self, ErrorKind};
+use std::net::UdpSocket;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant as StdInstant};
+
+use alpha_core::constants::AEAD_TAG_LEN;
+use alpha_core::data::SEAL_HEADROOM;
+use alpha_core::endpoint::{Action, Endpoint, PeerAddr, PeerId, PreparedSend};
+use rand_core::OsRng;
+use tokio::sync::{mpsc, Notify};
+use tokio::time::{interval, sleep_until, timeout, Instant, MissedTickBehavior};
+use tracing::{debug, info, warn};
+use zeroize::Zeroize;
+
+use super::{
+    current_tai64n, ClientError, ClientHttps, Control, HttpsInbound, StatusTracker, TunnelEvent,
+    TunnelSetup, MAX_UDP_BUF, SUPERVISOR_PERIOD, TUN_BUF_SLACK,
+};
+use crate::routing::RoutingTable;
+use crate::transport::https_client::HttpsClient;
+
+/// A TUN device that the packet threads read and write with blocking calls.
+///
+/// One thread calls [`BlockingTun::recv`] and [`BlockingTun::try_recv`],
+/// others call [`BlockingTun::send`] at the same time.
+pub trait BlockingTun: Send + Sync + 'static {
+    /// Reads one IP packet into `buf`, waiting until one arrives. After
+    /// [`BlockingTun::close`] it must return (an error is fine) instead of
+    /// waiting.
+    fn recv(&self, buf: &mut [u8]) -> io::Result<usize>;
+
+    /// Reads one IP packet if one is already waiting, otherwise fails with
+    /// [`ErrorKind::WouldBlock`]. Lets the reader take what queued up while
+    /// it was sealing; the default never has one.
+    fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        let _ = buf;
+        Err(ErrorKind::WouldBlock.into())
+    }
+
+    /// Writes one IP packet.
+    fn send(&self, packet: &[u8]) -> io::Result<usize>;
+
+    /// Makes a waiting [`BlockingTun::recv`] return; called once when the
+    /// tunnel stops.
+    fn close(&self);
+}
+
+#[cfg(target_os = "windows")]
+impl BlockingTun for tun_rs::SyncDevice {
+    fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        tun_rs::SyncDevice::recv(self, buf)
+    }
+
+    fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        tun_rs::SyncDevice::try_recv(self, buf)
+    }
+
+    fn send(&self, packet: &[u8]) -> io::Result<usize> {
+        tun_rs::SyncDevice::send(self, packet)
+    }
+
+    fn close(&self) {
+        // Wakes the Wintun wait in `recv`, which then fails.
+        if let Err(err) = self.shutdown() {
+            warn!(%err, "cannot shut down the TUN device");
+        }
+    }
+}
+
+/// Most IP packets the TUN reader takes per wake-up.
+const TUN_BATCH: usize = 64;
+
+/// How often a blocked UDP or HTTPS read wakes up to check for a stop.
+const STOP_POLL: Duration = Duration::from_millis(200);
+
+/// How long stopping waits for the packet threads to end.
+const JOIN_WAIT: Duration = Duration::from_secs(2);
+
+/// UDP socket buffers: room for bursts at several Gbit/s. The OS may grant
+/// less (Linux caps it at `net.core.rmem_max` without privileges).
+const UDP_SOCKET_BUF: usize = 4 << 20;
+
+/// Pause after a failed read so a lasting error does not spin a core and
+/// flood the log.
+const ERROR_BACKOFF: Duration = Duration::from_millis(10);
+
+/// Runs the tunnel like [`super::run`], with the packets on OS threads (see
+/// the module docs). Returns after [`Control::stop`] or a fatal error, once
+/// the packet threads have ended; ends with a [`TunnelEvent::Stopped`].
+pub async fn run_threaded<T: BlockingTun>(
+    setup: TunnelSetup,
+    tun: Arc<T>,
+    control: &Arc<Control>,
+) -> Result<(), ClientError> {
+    let result = run_inner(setup, tun, control).await;
+    control.emit(TunnelEvent::Stopped {
+        error: result.as_ref().err().map(ToString::to_string),
+    });
+    result
+}
+
+async fn run_inner<T: BlockingTun>(
+    setup: TunnelSetup,
+    tun: Arc<T>,
+    control: &Arc<Control>,
+) -> Result<(), ClientError> {
+    let TunnelSetup {
+        endpoint,
+        routing,
+        https,
+        server,
+        mtu,
+        bind,
+        ..
+    } = setup;
+    let udp = UdpSocket::bind(bind)?;
+    tune_udp(&udp)?;
+    info!(bind = %udp.local_addr()?, "UDP socket bound");
+    let (mut https, https_inbound) = match https {
+        Some(peer) => {
+            let mode = peer.mode;
+            let (https, inbound) = ClientHttps::start_blocking(peer);
+            info!(?mode, "HTTPS transport client ready");
+            (Some(https), Some(inbound))
+        }
+        None => (None, None),
+    };
+    let shared = Arc::new(Shared {
+        endpoint: Mutex::new(endpoint),
+        routing,
+        udp,
+        https: https.as_ref().map(|h| Arc::clone(&h.client)),
+        tun,
+        control: Arc::clone(control),
+        start: StdInstant::now(),
+        mtu,
+        timer: Timer::new(),
+        stopping: AtomicBool::new(false),
+    });
+    let (failed_tx, mut failed) = mpsc::unbounded_channel();
+    let threads = match spawn_threads(&shared, https_inbound, &failed_tx) {
+        Ok(threads) => threads,
+        Err(err) => {
+            stop_threads(&shared, Vec::new()).await;
+            return Err(err.into());
+        }
+    };
+    drop(failed_tx);
+
+    let mut second = interval(SUPERVISOR_PERIOD);
+    second.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut tracker = StatusTracker::new(server);
+    if server.is_some() {
+        control.emit(TunnelEvent::Connecting);
+    }
+    shared.timer.reset(shared.now() + Duration::from_secs(1));
+
+    let result = loop {
+        let tick_at = Instant::from_std(shared.start + shared.timer.deadline());
+        tokio::select! {
+            () = control.stopped() => {
+                info!("stopping the tunnel");
+                break Ok(());
+            }
+            Some(err) = failed.recv() => break Err(err),
+            () = shared.timer.changed.notified() => {}
+            _ = second.tick() => {
+                let now = shared.now();
+                let mut actions = Vec::new();
+                {
+                    let mut endpoint = shared.endpoint();
+                    if let Some(https) = https.as_mut() {
+                        if let Some(unix_now) = current_tai64n() {
+                            actions = https.step(&mut endpoint, now, unix_now);
+                        }
+                    }
+                    if let Some(peer) = server {
+                        let status = endpoint.handshake_status(now, peer);
+                        tracker.observe(status, endpoint.peer_addr(peer), std::time::SystemTime::now(), control);
+                    }
+                }
+                shared.dispatch(actions);
+            }
+            () = sleep_until(tick_at) => {
+                let now = shared.now();
+                // Before the tick, so a nearer tick it or a packet thread
+                // asks for is kept.
+                shared.timer.reset(now + Duration::from_secs(1));
+                let Some(unix_now) = current_tai64n() else { continue };
+                let actions = shared.endpoint().tick(now, unix_now, &mut OsRng);
+                shared.dispatch(actions);
+            }
+        }
+    };
+    stop_threads(&shared, threads).await;
+    // `https` closes the HTTPS connection on drop.
+    drop(https);
+    result
+}
+
+/// What the packet threads and the tokio task share.
+struct Shared<T> {
+    endpoint: Mutex<Endpoint>,
+    routing: RoutingTable,
+    udp: UdpSocket,
+    https: Option<Arc<HttpsClient>>,
+    tun: Arc<T>,
+    control: Arc<Control>,
+    start: StdInstant,
+    mtu: u16,
+    timer: Timer,
+    stopping: AtomicBool,
+}
+
+impl<T: BlockingTun> Shared<T> {
+    fn endpoint(&self) -> MutexGuard<'_, Endpoint> {
+        // A panic in another thread must not wedge the tunnel; every
+        // Endpoint call leaves it consistent on its own.
+        self.endpoint.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn now(&self) -> Duration {
+        self.start.elapsed()
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// Executes endpoint actions: handshakes, keepalives, queued packets,
+    /// timer requests.
+    ///
+    /// Datagrams from the timer and the receive path go out from their own
+    /// threads, so a keepalive may overtake a packet the TUN reader is still
+    /// sealing; the replay window (`SPEC.md` §5) accepts that.
+    fn dispatch(&self, actions: Vec<Action>) {
+        for action in actions {
+            match action {
+                Action::SendDatagram { addr, bytes } => self.send_message(addr, &bytes),
+                Action::DeliverIpPacket { peer_id, bytes } => self.deliver(peer_id, &bytes),
+                Action::ScheduleTick { at } => self.timer.schedule(at),
+            }
+        }
+    }
+
+    /// Sends one protocol message on the transport of `addr`. A message
+    /// that cannot be sent is dropped like a lost datagram.
+    fn send_message(&self, addr: PeerAddr, bytes: &[u8]) {
+        match addr {
+            PeerAddr::Udp(dst) => {
+                if let Err(err) = self.udp.send_to(bytes, dst) {
+                    debug!(%addr, %err, "failed to send UDP datagram");
+                }
+            }
+            PeerAddr::Https(dst) => {
+                // One connection: `dst` is its server address, which the
+                // supervisor keeps the peer on (`SPEC.md` §12.5).
+                let sent = self
+                    .https
+                    .as_ref()
+                    .is_some_and(|c| c.remote_addr() == Some(dst) && c.send(bytes));
+                if !sent {
+                    debug!(%addr, "HTTPS connection gone or queue full, dropping message");
+                }
+            }
+        }
+    }
+
+    /// Writes a decrypted IP packet to TUN if the peer may use its source
+    /// address (cryptokey routing).
+    fn deliver(&self, peer_id: PeerId, packet: &[u8]) {
+        if !self.routing.is_allowed_source(peer_id, packet) {
+            return;
+        }
+        match self.tun.send(packet) {
+            Ok(_) => {
+                self.control
+                    .rx_bytes
+                    .fetch_add(packet.len() as u64, Ordering::Relaxed);
+            }
+            Err(err) => debug!(?peer_id, %err, "failed to write IP packet to TUN"),
+        }
+    }
+
+    /// Handles one received message (`SPEC.md` §6.5, §12.4): a data packet
+    /// is opened in place outside the endpoint lock and committed under it
+    /// only after AEAD succeeded (`CLAUDE.md` §6.9); anything else goes
+    /// through `Endpoint::handle_datagram`. The plaintext is wiped from
+    /// `message` once it is written to TUN.
+    fn receive(&self, src: PeerAddr, message: &mut [u8]) {
+        let now = self.now();
+        let target = self.endpoint().data_target(now, src, message);
+        let Some(target) = target else {
+            let Some(unix_now) = current_tai64n() else {
+                return;
+            };
+            let actions = self
+                .endpoint()
+                .handle_datagram(now, unix_now, src, message, &mut OsRng);
+            self.dispatch(actions);
+            return;
+        };
+        // Failed AEAD: `open_in_place` wiped the message; drop it silently
+        // (`SPEC.md` §6.6). A handshake whose masked bytes happen to unmask
+        // to a session's index (2^-32 per session) is lost with it, like any
+        // lost datagram, and is sent again.
+        let Ok((counter, ip)) = target.cipher.open_in_place(&target.header, message) else {
+            return;
+        };
+        let keepalive = ip.is_empty();
+        let committed = {
+            let mut endpoint = self.endpoint();
+            // A replay inside the window fails the commit and is dropped
+            // silently (`SPEC.md` §5, §6.6).
+            let committed = endpoint.commit_data(now, &target, counter, src, keepalive);
+            if committed {
+                if let Some(at) = endpoint.timer_deadline(now) {
+                    self.timer.schedule(at);
+                }
+            }
+            committed
+        };
+        if let Some(packet) = message.get_mut(ip) {
+            if committed && !keepalive {
+                self.deliver(target.peer_id, packet);
+            }
+            packet.zeroize();
+        }
+    }
+}
+
+/// Wakes the tokio task when a packet thread asks for an earlier timer
+/// tick than the one it waits for.
+struct Timer {
+    /// Next tick, in nanoseconds since [`Shared::start`].
+    deadline: AtomicU64,
+    changed: Notify,
+}
+
+impl Timer {
+    fn new() -> Self {
+        Self {
+            deadline: AtomicU64::new(u64::MAX),
+            changed: Notify::new(),
+        }
+    }
+
+    fn nanos(at: Duration) -> u64 {
+        u64::try_from(at.as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    /// Moves the next tick to `at` if that is earlier.
+    fn schedule(&self, at: Duration) {
+        let at = Self::nanos(at);
+        if at < self.deadline.fetch_min(at, Ordering::SeqCst) {
+            self.changed.notify_one();
+        }
+    }
+
+    /// Sets the next tick to `at`, earlier or later.
+    fn reset(&self, at: Duration) {
+        self.deadline.store(Self::nanos(at), Ordering::SeqCst);
+    }
+
+    fn deadline(&self) -> Duration {
+        Duration::from_nanos(self.deadline.load(Ordering::SeqCst))
+    }
+}
+
+/// Large socket buffers, and a read timeout so the UDP reader notices a
+/// stop.
+fn tune_udp(udp: &UdpSocket) -> io::Result<()> {
+    let sock = socket2::SockRef::from(udp);
+    for (what, result) in [
+        ("receive", sock.set_recv_buffer_size(UDP_SOCKET_BUF)),
+        ("send", sock.set_send_buffer_size(UDP_SOCKET_BUF)),
+    ] {
+        if let Err(err) = result {
+            info!(%err, "cannot enlarge the UDP {what} buffer");
+        }
+    }
+    udp.set_read_timeout(Some(STOP_POLL))
+}
+
+/// Reports a packet thread that ended while the tunnel was running, also by
+/// a panic, so the tokio task stops the tunnel: packets no longer flow.
+struct Watch<T: BlockingTun> {
+    name: &'static str,
+    shared: Arc<Shared<T>>,
+    failed: mpsc::UnboundedSender<ClientError>,
+}
+
+impl<T: BlockingTun> Drop for Watch<T> {
+    fn drop(&mut self) {
+        if !self.shared.is_stopping() {
+            let _ = self
+                .failed
+                .send(format!("packet thread {} ended", self.name).into());
+        }
+    }
+}
+
+fn spawn_threads<T: BlockingTun>(
+    shared: &Arc<Shared<T>>,
+    https_inbound: Option<HttpsInbound>,
+    failed: &mpsc::UnboundedSender<ClientError>,
+) -> io::Result<Vec<JoinHandle<()>>> {
+    let tun_failed = failed.clone();
+    let mut threads = vec![
+        spawn_watched("alpha-tun-rd", shared, failed, move |s| {
+            if let Err(err) = tun_reader(s) {
+                let _ = tun_failed.send(err);
+            }
+        })?,
+        spawn_watched("alpha-udp-rd", shared, failed, udp_reader)?,
+    ];
+    if let Some(inbound) = https_inbound {
+        threads.push(spawn_watched("alpha-https-rd", shared, failed, move |s| {
+            https_reader(s, &inbound)
+        })?);
+    }
+    Ok(threads)
+}
+
+/// Starts a packet thread watched by a [`Watch`].
+fn spawn_watched<T: BlockingTun>(
+    name: &'static str,
+    shared: &Arc<Shared<T>>,
+    failed: &mpsc::UnboundedSender<ClientError>,
+    body: impl FnOnce(&Shared<T>) + Send + 'static,
+) -> io::Result<JoinHandle<()>> {
+    let watch = Watch {
+        name,
+        shared: Arc::clone(shared),
+        failed: failed.clone(),
+    };
+    thread::Builder::new().name(name.into()).spawn(move || {
+        body(&watch.shared);
+        drop(watch);
+    })
+}
+
+/// Stops the packet threads and waits for them, at most [`JOIN_WAIT`].
+async fn stop_threads<T: BlockingTun>(shared: &Shared<T>, threads: Vec<JoinHandle<()>>) {
+    shared.stopping.store(true, Ordering::SeqCst);
+    shared.tun.close();
+    let joined = tokio::task::spawn_blocking(move || {
+        for handle in threads {
+            let _ = handle.join();
+        }
+    });
+    if timeout(JOIN_WAIT, joined).await.is_err() {
+        warn!("packet threads did not stop in time");
+    }
+}
+
+/// Room in a TUN read buffer: the headroom for sealing in place, the
+/// largest packet a device may hand over, and the tag.
+fn tun_buf_capacity(mtu: u16) -> usize {
+    SEAL_HEADROOM + usize::from(mtu) + TUN_BUF_SLACK + AEAD_TAG_LEN
+}
+
+/// TUN -> network: reads IP packets straight into send buffers behind the
+/// headroom, plans them under the endpoint lock, seals each in place and
+/// sends it, all on this thread.
+///
+/// The buffers stay with this thread. A packet that is not sealed (no route,
+/// or the slow path, which copies it) stays in its buffer until the next
+/// read overwrites it, like a TUN read buffer.
+fn tun_reader<T: BlockingTun>(s: &Shared<T>) -> Result<(), ClientError> {
+    let read_len = tun_buf_capacity(s.mtu) - AEAD_TAG_LEN;
+    let mut bufs: Vec<Vec<u8>> = (0..TUN_BATCH)
+        .map(|_| Vec::with_capacity(tun_buf_capacity(s.mtu)))
+        .collect();
+    let mut sizes = [0usize; TUN_BATCH];
+    // Destination peer and buffer index of each routable packet, in order.
+    let mut routed: Vec<(PeerId, usize)> = Vec::with_capacity(TUN_BATCH);
+    loop {
+        let count = read_tun_batch(s, &mut bufs, &mut sizes, read_len)?;
+        if count == 0 {
+            return Ok(());
+        }
+        let Some(unix_now) = current_tai64n() else {
+            continue;
+        };
+        routed.clear();
+        for (i, &len) in sizes.iter().enumerate().take(count) {
+            let Some(packet) = packet_at(&bufs, i, len) else {
+                continue;
+            };
+            if let Some(peer_id) = s.routing.lookup_destination(packet) {
+                s.control.tx_bytes.fetch_add(len as u64, Ordering::Relaxed);
+                routed.push((peer_id, i));
+            }
+        }
+        // Consecutive packets for the same peer are planned together.
+        let mut rest = routed.as_slice();
+        while let Some(&(peer_id, _)) = rest.first() {
+            let run_len = rest.iter().take_while(|(p, _)| *p == peer_id).count();
+            let (run, later) = rest.split_at(run_len);
+            rest = later;
+            let planned = {
+                let packets: Vec<&[u8]> = run
+                    .iter()
+                    .filter_map(|&(_, i)| packet_at(&bufs, i, *sizes.get(i)?))
+                    .collect();
+                let now = s.now();
+                let mut endpoint = s.endpoint();
+                let planned = endpoint.prepare_send(now, unix_now, peer_id, &packets, &mut OsRng);
+                if planned.is_ok() {
+                    if let Some(at) = endpoint.timer_deadline(now) {
+                        s.timer.schedule(at);
+                    }
+                }
+                planned
+            };
+            match planned {
+                Ok(prepared) => seal_and_send(s, prepared, run, &mut bufs, &sizes),
+                Err(actions) => s.dispatch(actions),
+            }
+        }
+    }
+}
+
+/// Reads up to [`TUN_BATCH`] packets: waits for the first, then takes what
+/// is already queued. Returns 0 once the tunnel is stopping.
+fn read_tun_batch<T: BlockingTun>(
+    s: &Shared<T>,
+    bufs: &mut [Vec<u8>],
+    sizes: &mut [usize; TUN_BATCH],
+    read_len: usize,
+) -> Result<usize, ClientError> {
+    let mut count = 0;
+    for (buf, size) in bufs.iter_mut().zip(sizes.iter_mut()) {
+        buf.resize(read_len, 0);
+        let Some(space) = buf.get_mut(SEAL_HEADROOM..) else {
+            break;
+        };
+        loop {
+            let read = if count == 0 {
+                s.tun.recv(space)
+            } else {
+                s.tun.try_recv(space)
+            };
+            match read {
+                Ok(len) => {
+                    *size = len;
+                    count += 1;
+                    break;
+                }
+                Err(_) if s.is_stopping() => return Ok(0),
+                Err(err) if err.kind() == ErrorKind::WouldBlock && count > 0 => return Ok(count),
+                Err(err)
+                    if matches!(err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
+                // A device that failed once (closed, revoked, removed) keeps
+                // failing: end the tunnel instead of spinning on it.
+                Err(err) => return Err(format!("TUN device failed: {err}").into()),
+            }
+        }
+    }
+    Ok(count)
+}
+
+/// The IP packet read into buffer `i`: `len` bytes behind the headroom.
+fn packet_at(bufs: &[Vec<u8>], i: usize, len: usize) -> Option<&[u8]> {
+    let end = SEAL_HEADROOM.checked_add(len)?;
+    bufs.get(i)?.get(SEAL_HEADROOM..end)
+}
+
+/// Seals the packets of one planned run in their buffers and sends them.
+/// A packet that fails to seal is wiped by `seal_in_place` and dropped.
+fn seal_and_send<T: BlockingTun>(
+    s: &Shared<T>,
+    prepared: PreparedSend,
+    run: &[(PeerId, usize)],
+    bufs: &mut [Vec<u8>],
+    sizes: &[usize],
+) {
+    let PreparedSend {
+        addr,
+        cipher,
+        slots,
+    } = prepared;
+    // `prepare_send` returns one slot per packet; a run whose packets could
+    // not all be read again (never expected) is dropped whole, so a padding
+    // length never meets another packet.
+    if slots.len() != run.len() {
+        return;
+    }
+    for ((counter, pad), &(_, i)) in slots.into_iter().zip(run) {
+        let (Some(buf), Some(&len)) = (bufs.get_mut(i), sizes.get(i)) else {
+            continue;
+        };
+        buf.truncate(SEAL_HEADROOM.saturating_add(len));
+        if cipher.seal_in_place(counter, buf, pad).is_ok() {
+            s.send_message(addr, buf);
+        }
+    }
+}
+
+/// UDP -> TUN: one datagram per read. Wakes every [`STOP_POLL`] to notice
+/// a stop.
+fn udp_reader<T: BlockingTun>(s: &Shared<T>) {
+    let mut buf = vec![0u8; MAX_UDP_BUF];
+    while !s.is_stopping() {
+        match s.udp.recv_from(&mut buf) {
+            Ok((len, src)) => {
+                if let Some(message) = buf.get_mut(..len) {
+                    s.receive(PeerAddr::Udp(src), message);
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
+            // Windows reports an ICMP "port unreachable" for an earlier
+            // send as a failed receive; the socket keeps working.
+            Err(err) if err.kind() == ErrorKind::ConnectionReset => {}
+            Err(err) => {
+                warn!(%err, "UDP receive error");
+                thread::sleep(ERROR_BACKOFF);
+            }
+        }
+    }
+}
+
+/// HTTPS -> TUN: the same as [`udp_reader`] for the messages the HTTPS
+/// transport received (`SPEC.md` §12.4: each one is parsed like a UDP
+/// datagram).
+fn https_reader<T: BlockingTun>(s: &Shared<T>, inbound: &HttpsInbound) {
+    while !s.is_stopping() {
+        match inbound.recv_timeout(STOP_POLL) {
+            Ok((src, mut message)) => s.receive(PeerAddr::Https(src), &mut message),
+            Err(RecvTimeoutError::Timeout) => {}
+            // The HTTPS client is gone; UDP keeps working.
+            Err(RecvTimeoutError::Disconnected) => thread::sleep(STOP_POLL),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
