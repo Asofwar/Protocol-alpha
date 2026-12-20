@@ -198,6 +198,25 @@ class AppControllerTest {
     }
 
     @Test
+    fun codecFailuresAreReportedNotThrown() = runTest {
+        val rig = Rig(this)
+        val entry = assertNotNull(rig.controller.importProfile(rig.codec.sampleText(), "Дом"))
+        val session = assertNotNull(rig.controller.openEditor(null))
+        val before = session.publicKey.value
+        rig.codec.gone = true
+
+        assertNull(rig.controller.describe(entry.id))
+        assertNull(rig.controller.openEditor(null))
+        assertNull(rig.controller.openEditor(entry.id))
+        rig.controller.exportTunnel(entry.id)
+        advanceUntilIdle()
+        assertNull(rig.platform.savedFile)
+        assertFalse(session.regenerateKeys())
+        assertEquals(before, session.publicKey.value)
+        assertEquals(List(4) { Strings.MSG_FAILED }, rig.messages.drop(1))
+    }
+
+    @Test
     fun splitTunnelAppsAreSaved() = runTest {
         val rig = Rig(this)
         val entry = assertNotNull(rig.controller.importProfile(rig.codec.sampleText(), "Дом"))

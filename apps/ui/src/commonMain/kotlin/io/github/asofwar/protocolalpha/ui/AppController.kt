@@ -84,12 +84,21 @@ class EditorSession internal constructor(
     /** True while a pre-shared key is set. */
     val hasPsk: StateFlow<Boolean> = hasPskState.asStateFlow()
 
-    /** Replaces the key pair with a fresh one from the system CSPRNG. */
-    fun regenerateKeys() {
-        val pair = codec.generateKeyPair()
+    /**
+     * Replaces the key pair with a fresh one from the system CSPRNG. False,
+     * with the old keys kept, when the codec fails (on desktop it is the
+     * service, which may be gone).
+     */
+    fun regenerateKeys(): Boolean {
+        val pair = try {
+            codec.generateKeyPair()
+        } catch (e: Exception) {
+            return false
+        }
         privateKey.fill(0)
         privateKey = pair.privateKey
         publicKeyState.value = pair.publicKey
+        return true
     }
 
     /** Drops the pre-shared key. */
@@ -287,9 +296,12 @@ class AppController(
     suspend fun describe(id: String): ProfileView? {
         val profile = runOrSay { store.load(id) } ?: return null
         try {
+            // On desktop the codec is the service, which may be gone: every
+            // codec call goes through runOrSay like the store's.
+            val publicKey = runOrSay { codec.publicKeyOf(profile.privateKey) } ?: return null
             return ProfileView(
                 name = profile.name,
-                publicKey = codec.publicKeyOf(profile.privateKey),
+                publicKey = publicKey,
                 addresses = profile.addresses,
                 dns = profile.dns,
                 mtu = profile.mtu,
@@ -312,7 +324,7 @@ class AppController(
     /** Starts editing tunnel [id], or a new tunnel with fresh keys when null. */
     suspend fun openEditor(id: String?): EditorSession? {
         if (id == null) {
-            val pair = codec.generateKeyPair()
+            val pair = runOrSay { codec.generateKeyPair() } ?: return null
             return EditorSession(
                 id = null,
                 initial = TunnelDraft(name = freeName(DEFAULT_NAME)),
@@ -327,6 +339,7 @@ class AppController(
         }
         val profile = runOrSay { store.load(id) } ?: return null
         try {
+            val publicKey = runOrSay { codec.publicKeyOf(profile.privateKey) } ?: return null
             return EditorSession(
                 id = id,
                 initial = TunnelDraft(
@@ -343,7 +356,7 @@ class AppController(
                     keepalive = profile.peer.keepalive?.toString() ?: "",
                 ),
                 privateKey = profile.privateKey.copyOf(),
-                publicKey = codec.publicKeyOf(profile.privateKey),
+                publicKey = publicKey,
                 psk = profile.peer.psk?.copyOf(),
                 httpsPath = profile.peer.httpsPath,
                 includedApps = profile.includedApps,
@@ -403,10 +416,10 @@ class AppController(
         scope.launch {
             val profile = runOrSay { store.load(id) } ?: return@launch
             val text = try {
-                codec.toToml(profile)
+                runOrSay { codec.toToml(profile) }
             } finally {
                 profile.wipe()
-            }
+            } ?: return@launch
             if (platform.saveProfileFile("${profile.name}.toml", text)) say(Strings.MSG_EXPORTED)
         }
     }
