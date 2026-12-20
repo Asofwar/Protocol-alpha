@@ -486,6 +486,22 @@ fn https_settings_for_auto_and_https_peers() {
 }
 
 #[test]
+fn https_settings_carry_the_configured_framing() {
+    use crate::transport::https_client::HttpsFraming;
+    let base = "https_endpoint = \"203.0.113.1\"";
+    for (extra, want) in [
+        ("", HttpsFraming::Auto),
+        ("\nhttps_framing = \"auto\"", HttpsFraming::Auto),
+        ("\nhttps_framing = \"h2\"", HttpsFraming::H2),
+        ("\nhttps_framing = \"websocket\"", HttpsFraming::WebSocket),
+    ] {
+        let p = peer(&format!("{base}{extra}"));
+        let settings = https_client_settings(&p, &SERVER_PUB).unwrap().unwrap();
+        assert_eq!(settings.framing, want, "{extra:?}");
+    }
+}
+
+#[test]
 fn negative_no_https_settings_for_udp_peers() {
     let udp = peer("endpoint = \"203.0.113.1:51820\"");
     assert!(https_client_settings(&udp, &SERVER_PUB).unwrap().is_none());

@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# End-to-end test of the HTTPS transport (`ROADMAP.md` T-13.5, `SPEC.md` §12):
+# End-to-end test of the HTTPS transport (`ROADMAP.md` T-13.5, T-13.6,
+# `SPEC.md` §12):
 #   a. the tunnel works over UDP while UDP is open;
 #   b. with the server's UDP port dropped by nft, a client started in
-#      `transport = "auto"` falls back to HTTPS and the tunnel works again;
-#   c. active probes on 443 get an ordinary static site, and a TCP connect to
-#      the UDP port gets nothing.
+#      `transport = "auto"` falls back to HTTPS and the tunnel works again:
+#      with the default framing (server `http2` on, client `https_framing`
+#      `auto`) over HTTP/2, then with `https_framing = "websocket"` over the
+#      WebSocket;
+#   c. active probes on 443 over HTTP/1.1 and over HTTP/2 (ALPN h2) get an
+#      ordinary static site, and a TCP connect to the UDP port gets nothing.
 # Requires root privileges (`sudo`), `iproute2`, `iputils-ping`, `nftables`,
 # `openssl`, `curl` and `python3`. Not part of `cargo test`.
 #
@@ -114,11 +118,12 @@ wait_for_ping() {
 }
 
 start_client() {
-    local log="$1"
+    local config="$1" log="$2"
     # Not through `in_cli`: a backgrounded function would leave `$!` naming
-    # a subshell instead of the client process.
-    RUST_LOG=info ip netns exec "$NS_CLI" "$ALPHA_BIN" up "$WORKDIR/cli.toml" --interface alpha-hc \
-        >"$log" 2>&1 &
+    # a subshell instead of the client process. Debug for the library shows
+    # `https transport connected ... framing=...`.
+    RUST_LOG="info,alpha_cli=debug" ip netns exec "$NS_CLI" "$ALPHA_BIN" up "$config" \
+        --interface alpha-hc >"$log" 2>&1 &
     CLI_PID=$!
     for _ in $(seq 1 50); do
         if in_cli ip link show alpha-hc >/dev/null 2>&1; then
@@ -140,6 +145,39 @@ stop_client() {
         sleep 0.1
     done
     fatal "client tunnel interface did not go away"
+}
+
+# check_https_tunnel LOG FRAMING: the running client reached the server over
+# HTTPS, pings go over TCP to :443 and not over UDP, and every HTTPS
+# connection in LOG used FRAMING (`h2` or `websocket`).
+check_https_tunnel() {
+    local log="$1" framing="$2" tcp_before udp_before tcp_after udp_after conns connected
+    tcp_before="$(counter tcp_in)"
+    udp_before="$(counter udp_in)"
+    in_cli ping -c 5 -i 0.2 -W 2 "$TUN_SRV_IP" >/dev/null || fail "ping over HTTPS lost packets"
+    tcp_after="$(counter tcp_in)"
+    udp_after="$(counter udp_in)"
+    conns="$(https_conns)"
+    if ((conns == 1)) && ((tcp_after > tcp_before)) && ((udp_after == udp_before)); then
+        pass "tunnel uses HTTPS (1 TCP connection to :443, $((tcp_after - tcp_before)) TCP packets for 5 pings)"
+    else
+        fail "expected HTTPS: conns=$conns tcp_in $tcp_before->$tcp_after udp_in $udp_before->$udp_after"
+    fi
+    if grep -q "moving tunnel to HTTPS transport" "$log"; then
+        pass "client log reports the move to HTTPS ($(counter udp_dropped) UDP packets dropped)"
+    else
+        fail "client log does not report the move to HTTPS"
+    fi
+    # tracing prints the field as framing=h2 or framing="h2".
+    local pattern="framing=\"?$framing\"?( |\$)"
+    connected="$(grep "https transport connected" "$log" || true)"
+    if [[ -z "$connected" ]]; then
+        fail "client log has no 'https transport connected' line"
+    elif grep -Eviq "$pattern" <<<"$connected"; then
+        fail "an HTTPS connection did not use framing $framing: $(grep -Evi "$pattern" <<<"$connected" | head -n 1)"
+    else
+        pass "client log shows framing=$framing for $(wc -l <<<"$connected") HTTPS connection(s)"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -209,6 +247,7 @@ EOF
 SRV_PUB="$("$ALPHA_BIN" pubkey <"$WORKDIR/srv.key")"
 CLI_PUB="$("$ALPHA_BIN" pubkey <"$WORKDIR/cli.key")"
 
+# `[https] http2` is left at its default (on): ALPN h2, http/1.1.
 cat >"$WORKDIR/srv.toml" <<EOF
 [interface]
 private_key_file = "$WORKDIR/srv.key"
@@ -247,9 +286,16 @@ https_ca_file = "$WORKDIR/ca.pem"
 transport = "auto"
 keepalive = 25
 EOF
+# The same client with the WebSocket forced, as for servers before HTTP/2;
+# `[[peer]]` is the last section, so the key lands there.
+{
+    cat "$WORKDIR/cli.toml"
+    echo 'https_framing = "websocket"'
+} >"$WORKDIR/cli-ws.toml"
 
 "$ALPHA_BIN" check-config "$WORKDIR/srv.toml" >/dev/null
 "$ALPHA_BIN" check-config "$WORKDIR/cli.toml" >/dev/null
+"$ALPHA_BIN" check-config "$WORKDIR/cli-ws.toml" >/dev/null
 
 RUST_LOG=info ip netns exec "$NS_SRV" "$ALPHA_BIN" up "$WORKDIR/srv.toml" --interface alpha-hs \
     >"$WORKDIR/srv.log" 2>&1 &
@@ -264,7 +310,7 @@ in_srv ss -Htln "( sport = :443 )" | grep -q ":443" || fatal "server is not list
 
 # ---------------------------------------------------------------------------
 echo "== a. UDP open: the tunnel runs over UDP"
-start_client "$WORKDIR/cli-udp.log"
+start_client "$WORKDIR/cli.toml" "$WORKDIR/cli-udp.log"
 if secs="$(wait_for_ping 20)"; then
     pass "ping through the tunnel after ${secs}s"
 else
@@ -280,7 +326,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-echo "== b. UDP dropped: the client falls back to HTTPS"
+echo "== b. UDP dropped: the client falls back to HTTPS (default framing: HTTP/2)"
 # The drop rule goes first in the chain, so udp_in stops counting.
 in_srv nft insert rule inet alpha_e2e input udp dport "$UDP_PORT" counter name udp_dropped drop
 if in_cli ping -c 2 -W 1 "$TUN_SRV_IP" >/dev/null 2>&1; then
@@ -293,83 +339,104 @@ fi
 # that was already up and carries data notices by the dead peer rule
 # (`SPEC.md` §5) in about 20-25 s; this step covers the fresh start.
 stop_client
-start_client "$WORKDIR/cli-https.log"
+start_client "$WORKDIR/cli.toml" "$WORKDIR/cli-h2.log"
 if secs="$(wait_for_ping "$FALLBACK_LIMIT_SECS")"; then
     pass "ping through the tunnel again after ${secs}s (limit ${FALLBACK_LIMIT_SECS}s)"
 else
     fatal "tunnel did not come up over HTTPS within ${FALLBACK_LIMIT_SECS}s"
 fi
-tcp_before="$(counter tcp_in)"
-udp_before="$(counter udp_in)"
-in_cli ping -c 5 -i 0.2 -W 2 "$TUN_SRV_IP" >/dev/null || fail "ping over HTTPS lost packets"
-tcp_after="$(counter tcp_in)"
-udp_after="$(counter udp_in)"
-conns="$(https_conns)"
-if ((conns == 1)) && ((tcp_after > tcp_before)) && ((udp_after == udp_before)); then
-    pass "tunnel uses HTTPS (1 TCP connection to :443, $((tcp_after - tcp_before)) TCP packets for 5 pings)"
+# `https_framing` defaults to `auto` and the server offers h2: HTTP/2.
+check_https_tunnel "$WORKDIR/cli-h2.log" h2
+
+echo "== b2. UDP dropped, https_framing = \"websocket\": the client falls back to the WebSocket"
+stop_client
+start_client "$WORKDIR/cli-ws.toml" "$WORKDIR/cli-ws.log"
+if secs="$(wait_for_ping "$FALLBACK_LIMIT_SECS")"; then
+    pass "ping through the tunnel again after ${secs}s (limit ${FALLBACK_LIMIT_SECS}s)"
 else
-    fail "expected HTTPS: conns=$conns tcp_in $tcp_before->$tcp_after udp_in $udp_before->$udp_after"
+    fatal "tunnel did not come up over the WebSocket within ${FALLBACK_LIMIT_SECS}s"
 fi
-if grep -q "moving tunnel to HTTPS transport" "$WORKDIR/cli-https.log"; then
-    pass "client log reports the move to HTTPS ($(counter udp_dropped) UDP packets dropped)"
-else
-    fail "client log does not report the move to HTTPS"
-fi
+check_https_tunnel "$WORKDIR/cli-ws.log" websocket
 
 # ---------------------------------------------------------------------------
-echo "== c. Active probing on 443 and on the UDP port"
+echo "== c. Active probing on 443 (HTTP/1.1 and HTTP/2) and on the UDP port"
 probe() {
-    # probe NAME PATH [curl args...]: writes NAME.hdr and NAME.body, prints the status.
-    local name="$1" path="$2"
-    shift 2
-    in_cli curl -sS --http1.1 --max-time 10 --cacert "$WORKDIR/ca.pem" \
-        -D "$WORKDIR/$name.hdr" -o "$WORKDIR/$name.body" -w '%{http_code}' \
+    # probe NAME VERSION PATH [curl args...]: VERSION is 1.1 or 2. Writes
+    # NAME.hdr and NAME.body, prints the status and the HTTP version used.
+    local name="$1" version="$2" path="$3"
+    shift 3
+    # Straight to the server, whatever proxy the environment names.
+    in_cli curl -sS "--http$version" --noproxy '*' --max-time 10 --cacert "$WORKDIR/ca.pem" \
+        -D "$WORKDIR/$name.hdr" -o "$WORKDIR/$name.body" -w '%{http_code} %{http_version}' \
         "$@" "https://$SRV_IP$path"
 }
-
-code="$(probe root /)" || code="error"
-if [[ "$code" == "200" ]] && grep -qF "$SITE_MARKER" "$WORKDIR/root.body"; then
-    pass "GET / returns the decoy site (200)"
-else
-    fail "GET / returned $code without the decoy page"
-fi
-
-RANDOM_PATH="/$(openssl rand -hex 12)"
-code="$(probe random "$RANDOM_PATH")" || code="error"
-if [[ "$code" == "404" ]]; then
-    pass "GET on a random path returns 404"
-else
-    fail "GET on a random path returned $code"
-fi
-
-code="$(probe upgrade "/$(openssl rand -hex 12)" \
-    -H "Connection: Upgrade" -H "Upgrade: websocket" \
-    -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==")" ||
-    code="error"
-if [[ "$code" == "404" ]]; then
-    pass "WebSocket upgrade on a random path returns 404"
-else
-    fail "WebSocket upgrade on a random path returned $code"
-fi
 
 # Header names must be the same for every answer, and nothing may name the
 # protocol or the software behind it.
 header_names() {
     tail -n +2 "$1" | tr -d '\r' | cut -d: -f1 | tr 'A-Z' 'a-z' | grep -v '^$' | sort
 }
-if [[ "$(header_names "$WORKDIR/root.hdr")" == "$(header_names "$WORKDIR/random.hdr")" ]] &&
-    [[ "$(header_names "$WORKDIR/random.hdr")" == "$(header_names "$WORKDIR/upgrade.hdr")" ]]; then
-    pass "same header set on 200 and 404 answers ($(header_names "$WORKDIR/root.hdr" | paste -sd, -))"
-else
-    fail "header sets differ between answers"
-fi
-if cat "$WORKDIR"/root.hdr "$WORKDIR"/random.hdr "$WORKDIR"/random.body \
-    "$WORKDIR"/upgrade.hdr "$WORKDIR"/upgrade.body |
-    grep -qiE 'alpha|websocket|tungstenite|rustls|hyper|tokio|server:|x-powered'; then
-    fail "probe answers reveal the protocol or software"
-else
-    pass "probe answers name no protocol or software"
-fi
+
+# probe_site VERSION: the decoy checks over HTTP/1.1 or HTTP/2 (ALPN h2).
+probe_site() {
+    local v="$1" p="h$1" got what
+    echo "-- HTTP/$v"
+    got="$(probe "$p-root" "$v" /)" || got="error"
+    if [[ "$got" == "200 $v" ]] && grep -qF "$SITE_MARKER" "$WORKDIR/$p-root.body"; then
+        pass "HTTP/$v GET / returns the decoy site (200)"
+    else
+        fail "HTTP/$v GET / returned '$got' without the decoy page"
+    fi
+
+    got="$(probe "$p-random" "$v" "/$(openssl rand -hex 12)")" || got="error"
+    if [[ "$got" == "404 $v" ]]; then
+        pass "HTTP/$v GET on a random path returns 404"
+    else
+        fail "HTTP/$v GET on a random path returned '$got'"
+    fi
+
+    if [[ "$v" == "1.1" ]]; then
+        got="$(probe "$p-other" "$v" "/$(openssl rand -hex 12)" \
+            -H "Connection: Upgrade" -H "Upgrade: websocket" \
+            -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==")" ||
+            got="error"
+        what="WebSocket upgrade"
+    else
+        # The HTTP/2 tunnel is a POST on the secret path; elsewhere it is
+        # an ordinary request to the site.
+        got="$(probe "$p-other" "$v" "/$(openssl rand -hex 12)" \
+            -H "Content-Type: application/octet-stream" --data-binary "$(openssl rand -hex 32)")" ||
+            got="error"
+        what="POST"
+    fi
+    if [[ "$got" == "404 $v" ]]; then
+        pass "HTTP/$v $what on a random path returns 404"
+    else
+        fail "HTTP/$v $what on a random path returned '$got'"
+    fi
+
+    if [[ ! -s "$WORKDIR/$p-root.hdr" || ! -s "$WORKDIR/$p-random.hdr" ||
+        ! -s "$WORKDIR/$p-other.hdr" ]]; then
+        fail "HTTP/$v not every probe got an answer to compare headers"
+    elif [[ "$(header_names "$WORKDIR/$p-root.hdr")" == "$(header_names "$WORKDIR/$p-random.hdr")" ]] &&
+        [[ "$(header_names "$WORKDIR/$p-random.hdr")" == "$(header_names "$WORKDIR/$p-other.hdr")" ]]; then
+        pass "HTTP/$v same header set on 200 and 404 answers ($(header_names "$WORKDIR/$p-root.hdr" | paste -sd, -))"
+    else
+        fail "HTTP/$v header sets differ between answers"
+    fi
+    # Files as arguments, not a pipe: with pipefail an early grep -q exit
+    # could make the pipeline fail and hide a match.
+    if grep -qsiE 'alpha|websocket|tungstenite|rustls|hyper|tokio|server:|x-powered' \
+        "$WORKDIR/$p-root.hdr" "$WORKDIR/$p-random.hdr" "$WORKDIR/$p-random.body" \
+        "$WORKDIR/$p-other.hdr" "$WORKDIR/$p-other.body"; then
+        fail "HTTP/$v probe answers reveal the protocol or software"
+    else
+        pass "HTTP/$v probe answers name no protocol or software"
+    fi
+}
+
+probe_site 1.1
+probe_site 2
 
 tcp_probe="$(in_cli python3 - "$SRV_IP" "$UDP_PORT" <<'PY'
 import socket, sys
