@@ -17,7 +17,7 @@
 
 Сервер HTTPS это секция `[https]` в конфиге сервера ([Транспорт HTTPS](https-transport.md)). На Windows и macOS `alpha up` с такой секцией завершается ошибкой `the HTTPS transport server ([https]) runs on Linux only`.
 
-Постквантовые ключи ML-KEM (`alpha genpqkey`, рукопожатие v0.2) `alpha` поддерживает на Linux, Windows и macOS. В профиле Android их пока нет: там рукопожатие всегда v0.1.
+Постквантовые ключи ML-KEM (`alpha genpqkey`, рукопожатие v0.2) поддерживаются на Linux, Windows и macOS и в профиле Android.
 
 ## Готовые сборки
 

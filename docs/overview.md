@@ -71,7 +71,7 @@ Protocol Alpha закрывает сразу три проблемы:
 | Linux | Клиент и сервер, транспорты UDP и HTTPS. Сервер HTTPS работает только на Linux. Сервер запускает по конвейеру пакетов на ядро процессора, до 8 | Служба `alpha service` для графического клиента (ROADMAP T-20) |
 | Windows | Клиент через драйвер Wintun, транспорт `udp`, `https` или `auto` ([Клиент для Windows](windows.md)) | Графический клиент (ROADMAP T-20) |
 | macOS | Клиент на интерфейсе utun, транспорт `udp`, `https` или `auto` ([Клиент для macOS](macos.md)) | Графический клиент (ROADMAP T-20) |
-| Android | Rust-ядро для JNI (`crates/alpha-android`) и Android-библиотека `:tunnel` со службой `AlphaVpnService` ([описание](android.md)). Приложения с экранами, которое можно установить, пока нет. Профиль Android не содержит ключей ML-KEM, поэтому туннель на Android работает только по v0.1 | Приложение для Android (ROADMAP T-20) |
+| Android | Rust-ядро для JNI (`crates/alpha-android`) и Android-библиотека `:tunnel` со службой `AlphaVpnService` ([описание](android.md)). Приложения с экранами, которое можно установить, пока нет. Ключи ML-KEM (рукопожатие v0.2) профиль Android поддерживает | Приложение для Android (ROADMAP T-20) |
 | Графический клиент | Нет. В `apps/` есть модули `:tunnel-api`, `:tunnel` и правила автоподключения `:autotunnel` | Клиент в духе WG Tunnel для Android и компьютеров (ROADMAP T-20) |
 
 Полный план и статус задач в [ROADMAP.md](../ROADMAP.md).

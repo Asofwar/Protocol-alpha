@@ -141,7 +141,7 @@ flowchart LR
 | `transport::select` | `Supervisor`: выбор транспорта на клиенте (см. ниже). |
 | `client` | Переносимый клиентский цикл для Windows, macOS и Android, на потоках ОС (`run_threaded`) и на `tokio` (`run`), см. ниже, и `apply_peer_pq_keys`, общая для всех платформ передача ключей ML-KEM в `Endpoint`. |
 | `diagnose` | `alpha diagnose`: шаги DNS, TCP, TLS, сайт-заглушка, рукопожатие по UDP и HTTPS, вердикт (SPEC.md, раздел 12.9). |
-| `profile` | Профиль приложений: конфиг `alpha-cli` с ключами внутри (base64) и настройками Android `dns`, `included_apps`, `excluded_apps`. Проверяется теми же правилами, что `alpha check-config`, плюс правила приложения (ровно один сервер, без серверных полей). Его читают мост Android и будущая служба `alpha service` (T-20.4). Ключей ML-KEM в профиле пока нет, они придут в T-21.2. |
+| `profile` | Профиль приложений: конфиг `alpha-cli` с ключами внутри (base64) и настройками Android `dns`, `included_apps`, `excluded_apps`. Проверяется теми же правилами, что `alpha check-config`, плюс правила приложения (ровно один сервер, без серверных полей). Ключи ML-KEM в нём тоже есть (`pq_private_key`, `pq_public_key`, T-21.2). Его читают мост Android и будущая служба `alpha service` (T-20.4). |
 
 Бинарник (`main.rs` и `platform/`):
 
@@ -162,7 +162,7 @@ flowchart LR
 2. Свой ключ читает `keys::read_pq_private_key_file` и кладёт в `EndpointConfig::local_pq` до создания `Endpoint`.
 3. `config::peer_pq_public_keys` возвращает ключи собеседников в порядке `[[peer]]`, где номер в списке совпадает с `PeerId`. `client::apply_peer_pq_keys` передаёт каждый ключ в `Endpoint::set_peer_pq_public_key` и возвращает число постквантовых собеседников, которое попадает в журнал строкой `post-quantum handshake v0.2 enabled`.
 
-Конвейер Linux (`platform/linux.rs`) делает шаги 2 и 3 сам. Переносимый цикл делает их в `TunnelSetup::load`, который читает файлы и вызывает `TunnelSetup::from_config_with_pq`; `TunnelSetup::from_config` без своего ключа ML-KEM отказывается работать, если у собеседника есть `pq_public_key`. `alpha diagnose` собирает свой `Endpoint` с теми же ключами, поэтому проверяет рукопожатие той версией, которой пойдёт туннель. Профиль приложений (`alpha_cli::profile`) ключей ML-KEM пока не содержит и передаёт `None`, поэтому туннель на Android идёт по v0.1; ключи в профиле добавит T-21.2.
+Конвейер Linux (`platform/linux.rs`) делает шаги 2 и 3 сам. Переносимый цикл делает их в `TunnelSetup::load`, который читает файлы и вызывает `TunnelSetup::from_config_with_pq`; `TunnelSetup::from_config` без своего ключа ML-KEM отказывается работать, если у собеседника есть `pq_public_key`. `alpha diagnose` собирает свой `Endpoint` с теми же ключами, поэтому проверяет рукопожатие той версией, которой пойдёт туннель. Профиль приложений (`alpha_cli::profile`) передаёт зерно ML-KEM из профиля в `from_config_with_pq`, поэтому Android проходит те же шаги 2 и 3.
 
 ## Конвейер данных Linux
 
@@ -268,7 +268,7 @@ flowchart LR
 |---|---|
 | `profile` | Реэкспорт `alpha_cli::profile` (модуль переехал в библиотеку в T-21.1). Через JNI ходит JSON без ключей. |
 | `tunnel` | Запущенные туннели: каждый в своём потоке со своим рантаймом `tokio`, Java видит только номер (`i64`). Владеет дескриптором TUN от `VpnService` и закрывает его на любом пути. События копятся в очереди до 64 штук. |
-| `jni_api` | Функции `NativeBridge`: `generatePrivateKey`, `publicKeyOf`, `parseProfile`, `toToml`, `startTunnel`, `stopTunnel`, `tunnelStats`, `nextEvent`. Ошибки становятся исключениями Java, паника не уходит в JVM. |
+| `jni_api` | Функции `NativeBridge`: `generatePrivateKey`, `publicKeyOf`, `generatePqPrivateKey`, `pqPublicKeyOf`, `parseProfile`, `toToml`, `startTunnel`, `stopTunnel`, `tunnelStats`, `nextEvent`. Ошибки становятся исключениями Java, паника не уходит в JVM. |
 
 Контракт JNI, формат профиля и сборка `.so` описаны в [docs/android.md](android.md). На хосте crate тестируется обычным `cargo test -p alpha-android`: вместо дескриптора TUN тесты используют пару `UnixDatagram`.
 
@@ -290,7 +290,6 @@ Gradle-проект `apps/` сейчас содержит три модуля. �
 Эти части в `main` ещё не вошли (номера из [ROADMAP.md](../ROADMAP.md)):
 
 - **Графический клиент (T-20).** Общие экраны на Compose Multiplatform в модуле `:ui` (T-20.2, открытый PR #58), приложение Android `:app` поверх `:tunnel` (T-20.3), служба `alpha service` для компьютеров (T-20.4) и настольное приложение `:desktop` (T-20.5). Экраны работают с туннелем только через `:tunnel-api`. На компьютерах туннель будет держать служба с правами администратора, а GUI управлять ею по локальному каналу; для неё в `platform/mod.rs` уже есть `run(config, ifname, control)` для Windows и macOS, который крутит переносимый цикл до `Control::stop`. Описание GUI появится в `docs/gui.md`.
-- **Ключи ML-KEM в профиле Android.** Профиль Android пока не несёт ключей ML-KEM, поэтому туннель на Android работает по рукопожатию v0.1. Модуль профиля уже переехал в `alpha_cli::profile` (T-21.1), ключи ML-KEM в нём добавит T-21.2.
 
 Внешнего аудита криптографии человеком у проекта ещё не было.
 
