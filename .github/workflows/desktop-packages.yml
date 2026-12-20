@@ -1,0 +1,116 @@
+name: Desktop packages
+
+# Installers of the desktop app (ROADMAP T-20.5c): MSI for Windows x64, DMG for
+# macOS on Apple silicon, DEB and RPM for Linux x86_64, built by jpackage
+# through the Compose Gradle plugin on each OS. Runs on pull requests that
+# touch the apps, and from release.yml, which attaches the packages to the
+# release. The packages hold only the app; the `alpha service` it talks to
+# comes from the `alpha` archive of the release (docs/desktop-app.md).
+
+on:
+  pull_request:
+    paths:
+      - "apps/**"
+      - "Cargo.toml"
+      - ".github/workflows/desktop-packages.yml"
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04 # older glibc, so the packages install on more distributions
+            name: linux-x86_64
+          - os: windows-latest
+            name: windows-x64
+          - os: macos-latest
+            name: macos-arm64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # The runner images carry Temurin 21, which has jpackage; no setup action
+      # is needed, so every action here stays pinned by commit.
+      - name: Select JDK 21
+        run: |
+          jdk="${JAVA_HOME_21_X64:-${JAVA_HOME_21_arm64:-}}"
+          if [[ -z "$jdk" ]]; then
+            echo "no JDK 21 on this runner" >&2
+            exit 1
+          fi
+          echo "JAVA_HOME=$jdk" >> "$GITHUB_ENV"
+      - name: Install packaging tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q fakeroot rpm xvfb
+      # jpackage needs WiX 3 for MSI. The Compose plugin would download it
+      # without a checksum, so the workflow fetches the same release, checks
+      # its SHA-256 and hands it to the plugin through WIX_PATH; the build flag
+      # below turns the plugin's own download off.
+      - name: Install WiX 3.11.2 (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          zip="$RUNNER_TEMP/wix311-binaries.zip"
+          curl -fsSL --retry 3 -o "$zip" \
+            https://github.com/wixtoolset/wix3/releases/download/wix3112rtm/wix311-binaries.zip
+          echo "2c1888d5d1dba377fc7fa14444cf556963747ff9a0a289a3599cf09da03b9e2e  $zip" | sha256sum -c -
+          7z x -y -o"$RUNNER_TEMP/wix" "$zip" > /dev/null
+          echo "WIX_PATH=$(cygpath -w "$RUNNER_TEMP/wix")" >> "$GITHUB_ENV"
+      - name: Build the installer
+        run: |
+          ./gradlew :desktop:packageDistributionForCurrentOS --no-daemon --stacktrace \
+            -Pcompose.desktop.application.downloadWix=false
+      - name: Show jpackage logs
+        if: failure()
+        run: cat desktop/build/compose/logs/*/*.txt 2>/dev/null || true
+      - name: Collect packages
+        run: |
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' ../Cargo.toml)"
+          out=desktop/build/compose/binaries/main
+          mkdir -p ../dist
+          case "${{ runner.os }}" in
+            Windows) cp "$out"/msi/*.msi "../dist/ProtocolAlpha-$version-windows-x64.msi" ;;
+            macOS) cp "$out"/dmg/*.dmg "../dist/ProtocolAlpha-$version-macos-arm64.dmg" ;;
+            Linux) cp "$out"/deb/*.deb "$out"/rpm/*.rpm ../dist/ ;;
+          esac
+          ls -l ../dist
+      # Installs the DEB and starts the app for 20 s without a display server
+      # of its own: a missing runtime module or a crash at start fails here. The
+      # service is absent, so the window shows why instead of the tunnels.
+      - name: Install and start the app (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          # The package adds a menu entry with xdg-desktop-menu, which fails
+          # without the system menu directories that a desktop has and this
+          # headless runner lacks (docs/desktop-app.md).
+          sudo mkdir -p /etc/xdg/menus /usr/share/applications /usr/share/desktop-directories
+          sudo apt-get install -y -q ../dist/*.deb
+          launcher="$(dpkg -L protocol-alpha | grep -E '/bin/ProtocolAlpha$')"
+          set +e
+          SKIKO_RENDER_API=SOFTWARE timeout 20 xvfb-run -a "$launcher" > "$RUNNER_TEMP/app.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/app.log"
+          if [[ $status -ne 124 ]]; then
+            echo "the app exited with status $status within 20 s" >&2
+            exit 1
+          fi
+          if grep -E 'Exception|Error:' "$RUNNER_TEMP/app.log"; then
+            echo "the app logged an error" >&2
+            exit 1
+          fi
+          sudo apt-get remove -y -q protocol-alpha
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error

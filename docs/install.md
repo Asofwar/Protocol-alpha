@@ -23,13 +23,19 @@
 
 **Релизов пока нет.** На 20.12.2026 в репозитории нет ни одного тега `v*` и ни одного релиза, поэтому сейчас программу нужно собрать из исходников (следующий раздел).
 
-Когда релиз выйдет, на странице [Releases](https://github.com/Asofwar/Protocol-alpha/releases) появятся файлы, которые собирает workflow `.github/workflows/release.yml` (сборки для macOS в нём нет, на macOS программу пока собирают из исходников):
+Когда релиз выйдет, на странице [Releases](https://github.com/Asofwar/Protocol-alpha/releases) появятся файлы, которые собирает workflow `.github/workflows/release.yml`:
 
 | Файл | Что внутри |
 |---|---|
 | `alpha-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` | `alpha` для Linux x86_64, `README.md`, `SPEC.md`, папка `docs/` |
 | `alpha-vX.Y.Z-x86_64-pc-windows-msvc.zip` | `alpha.exe` для Windows x86_64, те же документы; `wintun.dll` в архив не входит |
-| `SHA256SUMS` | контрольные суммы SHA-256 обоих архивов |
+| `alpha-vX.Y.Z-aarch64-apple-darwin.tar.gz` | `alpha` для macOS на Apple silicon (M1 и новее), те же документы; для Mac на Intel сборки нет |
+| `ProtocolAlpha-X.Y.Z-windows-x64.msi` | [Настольное приложение](desktop-app.md) для Windows x64 |
+| `ProtocolAlpha-X.Y.Z-macos-arm64.dmg` | Настольное приложение для macOS на Apple silicon |
+| `protocol-alpha_X.Y.Z-1_amd64.deb`, `protocol-alpha-X.Y.Z-1.x86_64.rpm` | Настольное приложение для Linux x86_64 (Debian и Ubuntu; Fedora, RHEL и openSUSE) |
+| `SHA256SUMS` | контрольные суммы SHA-256 всех файлов |
+
+Настольное приложение работает только вместе со службой `alpha service`, которая ставится из архива `alpha` того же релиза ([Настольное приложение](desktop-app.md#установка)).
 
 Перед распаковкой сверьте контрольную сумму. На Linux, в папке со скачанными файлами:
 

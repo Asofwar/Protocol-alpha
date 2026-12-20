@@ -14,6 +14,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
@@ -49,6 +50,7 @@ fun main() {
                 exitApplication()
             },
             title = Strings.APP_NAME,
+            icon = rememberVectorPainter(AppIcon),
             state = rememberWindowState(size = DpSize(480.dp, 820.dp)),
         ) {
             LaunchedEffect(window) { app.window = window }
