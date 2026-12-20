@@ -147,6 +147,7 @@ object Strings {
     // Split tunneling
     const val SPLIT_TITLE = "Приложения"
     const val SPLIT_SEARCH = "Поиск"
+    const val SPLIT_EMPTY = "Приложения не найдены"
 
     // Messages
     const val MSG_IMPORTED = "Туннель добавлен"

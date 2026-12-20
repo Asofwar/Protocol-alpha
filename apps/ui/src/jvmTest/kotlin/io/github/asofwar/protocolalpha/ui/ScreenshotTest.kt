@@ -1,13 +1,29 @@
 package io.github.asofwar.protocolalpha.ui
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.ImageComposeScene
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import io.github.asofwar.protocolalpha.tunnel.api.Transport
 import io.github.asofwar.protocolalpha.tunnel.api.TunnelState
 import kotlinx.coroutines.CoroutineScope
@@ -62,12 +78,12 @@ class ScreenshotTest {
         }
     }
 
-    private fun shoot(name: String, rig: Rig, widthDp: Int = 412, heightDp: Int = 892) {
+    private fun shoot(name: String, rig: Rig, widthDp: Int = 412, heightDp: Int = 892, fontScale: Float = 1f) {
         val scale = 2f
         val scene = ImageComposeScene(
             width = (widthDp * scale).toInt(),
             height = (heightDp * scale).toInt(),
-            density = Density(scale),
+            density = Density(scale, fontScale),
         ) {
             AlphaApp(rig.controller)
         }
@@ -91,6 +107,7 @@ class ScreenshotTest {
     fun tunnelsList() {
         val rig = Rig()
         rig.withThreeTunnels()
+        runBlocking { rig.settings.update { it.copy(theme = ThemeMode.LIGHT) } }
         shoot("02-tunnels", rig)
     }
 
@@ -148,7 +165,146 @@ class ScreenshotTest {
     fun desktopWindow() {
         val rig = Rig(FakePlatform.DESKTOP)
         rig.withThreeTunnels()
+        runBlocking { rig.settings.update { it.copy(theme = ThemeMode.LIGHT) } }
         shoot("09-desktop-tunnels", rig, widthDp = 900, heightDp = 620)
+    }
+
+    @Test
+    fun compactListWithFailureAndLargerText() {
+        val rig = Rig()
+        val name = "Офис в Санкт-Петербурге"
+        rig.add(name, "203.0.113.10:51820")
+        rig.add("Дом", "198.51.100.7:51820")
+        rig.backend.force(TunnelState.Error(name, "Сервер не отвечает"))
+        shoot("10-compact-error", rig, widthDp = 320, heightDp = 640, fontScale = 1.3f)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun navigationFollowsWindowSizeAndKeepsTheSelectedTab() = runComposeUiTest {
+        val rig = Rig(FakePlatform.DESKTOP)
+        val width = mutableStateOf(340.dp)
+        setContent {
+            Box(Modifier.requiredSize(width.value, 560.dp)) { AlphaApp(rig.controller) }
+        }
+        onNodeWithTag("bottom-tabs").assertIsDisplayed()
+        onNodeWithTag("tab-settings").performClick()
+        runOnIdle { width.value = 880.dp }
+        onNodeWithTag("bottom-tabs").assertDoesNotExist()
+        onNodeWithTag("sidebar").assertIsDisplayed()
+        onNodeWithTag("tab-settings").assertIsSelected()
+        onNodeWithText(Strings.THEME).assertIsDisplayed()
+        onNodeWithText(Strings.START_ON_BOOT).assertDoesNotExist()
+        onNodeWithText(Strings.SYSTEM_VPN).assertDoesNotExist()
+        onNodeWithTag("tab-tunnels").performClick()
+        onNodeWithText(Strings.IMPORT_QR).assertDoesNotExist()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun resizeKeepsAnUnsavedProfile() = runComposeUiTest {
+        val rig = Rig()
+        rig.controller.open(Screen.TunnelEditor(null))
+        val width = mutableStateOf(360.dp)
+        setContent {
+            Box(Modifier.requiredSize(width.value, 560.dp)) { AlphaApp(rig.controller) }
+        }
+        onNodeWithTag("field-name").performTextReplacement("Командировка")
+        runOnIdle { width.value = 920.dp }
+        onNodeWithText("Командировка").assertIsDisplayed()
+        onNodeWithTag("save").assertIsDisplayed()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun keyboardToggleAndProfileHaveSeparateActions() = runComposeUiTest {
+        val rig = Rig()
+        rig.add("Дом", "203.0.113.10:51820")
+        setContent { AlphaApp(rig.controller) }
+        val toggle = onNodeWithTag("switch-Дом")
+        toggle.performSemanticsAction(SemanticsActions.RequestFocus).assertIsFocused()
+        toggle.performKeyInput { pressKey(Key.Enter) }
+        toggle.assertIsOn()
+        onNodeWithTag("tunnel-list").assertIsDisplayed()
+        onNodeWithTag("tunnel-Дом").performClick()
+        onNodeWithTag("detail-switch").assertIsOn()
+        assertEquals(listOf("Дом"), rig.backend.started)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun permissionRefusalKeepsProfileOff() = runComposeUiTest {
+        val rig = Rig()
+        rig.add("Дом", "203.0.113.10:51820")
+        rig.platform.vpnAllowed = false
+        setContent { AlphaApp(rig.controller) }
+        onNodeWithTag("switch-Дом").performClick()
+        onNodeWithText(Strings.MSG_VPN_DENIED).assertExists()
+        assertTrue(rig.backend.started.isEmpty())
+        assertEquals(TunnelState.Down, rig.backend.state.value)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun autoShortcutAndSettingsRowsHaveOneToggleAction() = runComposeUiTest {
+        val rig = Rig()
+        rig.withThreeTunnels()
+        setContent { AlphaApp(rig.controller) }
+        onNodeWithTag("auto-shortcut").performClick()
+        onNodeWithTag("tab-auto").assertIsSelected()
+        onNodeWithTag("auto-enabled").assertIsOn().performClick()
+        onNodeWithTag("auto-enabled").assertIsOff()
+        onNodeWithTag("tab-tunnels").performClick()
+        onNodeWithTag("auto-shortcut").assertDoesNotExist()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun filteringAppsKeepsSelectionsThatAreOffScreen() = runComposeUiTest {
+        val rig = Rig()
+        val entry = rig.add("Работа", "203.0.113.10:51820")
+        rig.controller.open(Screen.SplitTunnel(entry.id))
+        setContent { AlphaApp(rig.controller) }
+        onNodeWithText(Strings.APPS_ONLY).performClick()
+        onNodeWithTag("app-org.mozilla.firefox").performScrollTo().performClick()
+        onNodeWithTag("app-search").performTextReplacement("NothingMatches")
+        onNodeWithText(Strings.SPLIT_EMPTY).assertExists()
+        onNodeWithTag("app-search").performTextReplacement("Telegram")
+        onNodeWithTag("app-org.telegram.messenger").performScrollTo().performClick()
+        onNodeWithTag("save-apps").performClick()
+        waitForIdle()
+        val view = runBlocking { rig.controller.describe(entry.id) }
+        assertEquals(listOf("org.mozilla.firefox", "org.telegram.messenger"), view?.includedApps)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun unreadableProfileCannotBeSavedWithAnEmptyAppSelection() = runComposeUiTest {
+        val rig = Rig()
+        val entry = rig.add("Дом", "203.0.113.10:51820")
+        rig.controller.open(Screen.SplitTunnel(entry.id))
+        rig.codec.gone = true
+        setContent { AlphaApp(rig.controller) }
+        waitForIdle()
+        onNodeWithTag("save-apps").assertDoesNotExist()
+        onNodeWithTag("tunnel-list").assertIsDisplayed()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun cancellingWarningsNeverSharesOrDeletesAProfile() = runComposeUiTest {
+        val rig = Rig()
+        val entry = rig.add("Дом", "203.0.113.10:51820")
+        rig.controller.open(Screen.TunnelDetail(entry.id))
+        setContent { AlphaApp(rig.controller) }
+        onNodeWithTag("export").performClick()
+        onNodeWithText(Strings.EXPORT_TEXT).assertIsDisplayed()
+        onNodeWithTag("cancel").performClick()
+        assertEquals(null, rig.platform.shownQr)
+        assertEquals(null, rig.platform.savedFile)
+        onNodeWithTag("delete").performClick()
+        onNodeWithTag("cancel").performClick()
+        assertEquals(entry.id, rig.controller.tunnels.value.single().id)
     }
 
     @OptIn(ExperimentalTestApi::class)

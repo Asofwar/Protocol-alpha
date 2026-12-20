@@ -1,26 +1,15 @@
 package io.github.asofwar.protocolalpha.ui.screens
 
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -34,14 +23,18 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import io.github.asofwar.protocolalpha.tunnel.api.Padding
 import io.github.asofwar.protocolalpha.tunnel.api.TransportMode
 import io.github.asofwar.protocolalpha.ui.AppController
+import io.github.asofwar.protocolalpha.ui.Choice
+import io.github.asofwar.protocolalpha.ui.ChoiceRow
 import io.github.asofwar.protocolalpha.ui.EditorSession
+import io.github.asofwar.protocolalpha.ui.FormField
+import io.github.asofwar.protocolalpha.ui.GroupDivider
 import io.github.asofwar.protocolalpha.ui.HintText
 import io.github.asofwar.protocolalpha.ui.InfoRow
+import io.github.asofwar.protocolalpha.ui.ListGroup
 import io.github.asofwar.protocolalpha.ui.ScreenFrame
 import io.github.asofwar.protocolalpha.ui.SectionHeader
 import io.github.asofwar.protocolalpha.ui.Strings
@@ -76,6 +69,7 @@ fun TunnelEditorScreen(controller: AppController, id: String?) {
             IconButton(
                 onClick = { session?.let { s -> scope.launch { controller.saveEditor(s, draft) } } },
                 modifier = Modifier.testTag("save"),
+                enabled = session != null,
             ) {
                 Icon(Icons.Default.Check, contentDescription = Strings.SAVE)
             }
@@ -88,32 +82,66 @@ fun TunnelEditorScreen(controller: AppController, id: String?) {
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun EditorForm(session: EditorSession, draft: TunnelDraft, onChange: (TunnelDraft) -> Unit, onCopy: (String) -> Unit) {
-    val publicKey by session.publicKey.collectAsState()
     val pqPublicKey by session.pqPublicKey.collectAsState()
     val hasPsk by session.hasPsk.collectAsState()
-    Column(
-        Modifier.fillMaxWidth()
-            .verticalScroll(rememberScrollState())
-            .windowInsetsPadding(WindowInsets.navigationBars)
-            .imePadding()
-            .padding(bottom = 24.dp),
-    ) {
-        Field(Strings.NAME, draft.name, "name") { onChange(draft.copy(name = it)) }
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+        ListGroup {
+            Field(Strings.NAME, draft.name, "name") { onChange(draft.copy(name = it)) }
+        }
 
         SectionHeader(Strings.SECTION_INTERFACE)
+        DeviceKeys(session, pqPublicKey, onCopy) { onChange(draft.copy(serverPqKey = "")) }
+
+        ListGroup(Modifier.padding(top = 16.dp)) {
+            Field(Strings.ADDRESSES, draft.addresses, "addresses", Strings.COMMA_HINT) { onChange(draft.copy(addresses = it)) }
+            GroupDivider()
+            Field(Strings.DNS, draft.dns, "dns", Strings.COMMA_HINT) { onChange(draft.copy(dns = it)) }
+            GroupDivider()
+            Field(Strings.MTU, draft.mtu, "mtu", Strings.DEFAULT, numeric = true) { onChange(draft.copy(mtu = it)) }
+            GroupDivider()
+            ChoiceRow(
+                Strings.PADDING,
+                draft.padding,
+                listOf<Choice<Padding?>>(
+                    Choice(null, Strings.DEFAULT_CHOICE),
+                    Choice(Padding.NONE, Strings.PADDING_NONE),
+                    Choice(Padding.BUCKET, Strings.PADDING_BUCKET),
+                    Choice(Padding.RANDOM, Strings.PADDING_RANDOM),
+                ),
+            ) { onChange(draft.copy(padding = it)) }
+        }
+
+        SectionHeader(Strings.SECTION_SERVER)
+        ServerFields(draft, pqPublicKey != null, onChange)
+        if (hasPsk) {
+            ListGroup(Modifier.padding(top = 16.dp)) {
+                InfoRow(Strings.PSK, Strings.PSK_SET)
+                GroupDivider()
+                TextButton(onClick = { session.removePsk() }, modifier = Modifier.padding(horizontal = 8.dp)) {
+                    Text(Strings.REMOVE_PSK, color = MaterialTheme.colorScheme.error)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeviceKeys(session: EditorSession, pqPublicKey: String?, onCopy: (String) -> Unit, onRemovePq: () -> Unit) {
+    val publicKey by session.publicKey.collectAsState()
+    ListGroup {
         InfoRow(Strings.PUBLIC_KEY, publicKey, monospace = true) { onCopy(publicKey) }
         if (session.id == null) HintText(Strings.NEW_KEYS_HINT)
         TextButton(onClick = { session.regenerateKeys() }, modifier = Modifier.padding(horizontal = 8.dp)) {
             Text(Strings.NEW_KEYS)
         }
+        GroupDivider()
         val pqKey = pqPublicKey
         if (pqKey != null) {
             InfoRow(Strings.PQ_PUBLIC_KEY, shortKey(pqKey), monospace = true) { onCopy(pqKey) }
             HintText(Strings.PQ_KEY_HINT)
-            Row(Modifier.padding(horizontal = 8.dp)) {
+            Column(Modifier.padding(horizontal = 8.dp)) {
                 TextButton(onClick = { session.generatePqKeys() }, modifier = Modifier.testTag("new-pq-keys")) {
                     Text(Strings.NEW_PQ_KEYS)
                 }
@@ -121,11 +149,11 @@ private fun EditorForm(session: EditorSession, draft: TunnelDraft, onChange: (Tu
                     onClick = {
                         session.removePqKeys()
                         // The server's key alone is refused (SPEC.md §4.7).
-                        onChange(draft.copy(serverPqKey = ""))
+                        onRemovePq()
                     },
                     modifier = Modifier.testTag("remove-pq-keys"),
                 ) {
-                    Text(Strings.REMOVE_PQ_KEYS)
+                    Text(Strings.REMOVE_PQ_KEYS, color = MaterialTheme.colorScheme.error)
                 }
             }
         } else {
@@ -137,55 +165,39 @@ private fun EditorForm(session: EditorSession, draft: TunnelDraft, onChange: (Tu
                 Text(Strings.ADD_PQ_KEYS)
             }
         }
-        Field(Strings.ADDRESSES, draft.addresses, "addresses", Strings.COMMA_HINT) { onChange(draft.copy(addresses = it)) }
-        Field(Strings.DNS, draft.dns, "dns", Strings.COMMA_HINT) { onChange(draft.copy(dns = it)) }
-        Field(Strings.MTU, draft.mtu, "mtu", Strings.DEFAULT, numeric = true) { onChange(draft.copy(mtu = it)) }
-        HintText(Strings.PADDING)
-        FlowRow(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf(
-                null to Strings.DEFAULT_CHOICE,
-                Padding.NONE to Strings.PADDING_NONE,
-                Padding.BUCKET to Strings.PADDING_BUCKET,
-                Padding.RANDOM to Strings.PADDING_RANDOM,
-            ).forEach { (value, label) ->
-                FilterChip(selected = draft.padding == value, onClick = { onChange(draft.copy(padding = value)) }, label = { Text(label) })
-            }
-        }
+    }
+}
 
-        SectionHeader(Strings.SECTION_SERVER)
+@Composable
+private fun ServerFields(draft: TunnelDraft, hasPq: Boolean, onChange: (TunnelDraft) -> Unit) {
+    ListGroup {
         Field(Strings.SERVER_KEY, draft.serverKey, "server-key") { onChange(draft.copy(serverKey = it)) }
-        if (pqPublicKey != null) {
+        if (hasPq) {
+            GroupDivider()
             Field(Strings.SERVER_PQ_KEY, draft.serverPqKey, "server-pq-key", maxLines = 4) {
                 onChange(draft.copy(serverPqKey = it))
             }
             HintText(Strings.SERVER_PQ_KEY_HINT)
         }
+        GroupDivider()
         Field(Strings.UDP_ENDPOINT, draft.endpoint, "endpoint", "203.0.113.10:51820") { onChange(draft.copy(endpoint = it)) }
         Field(Strings.HTTPS_ENDPOINT, draft.httpsEndpoint, "https-endpoint", "vpn.example.com") {
             onChange(draft.copy(httpsEndpoint = it))
         }
-        HintText(Strings.TRANSPORT)
-        FlowRow(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        GroupDivider()
+        ChoiceRow(
+            Strings.TRANSPORT,
+            draft.transport ?: TransportMode.AUTO,
             listOf(
-                null to Strings.TRANSPORT_AUTO,
-                TransportMode.UDP to Strings.TRANSPORT_UDP,
-                TransportMode.HTTPS to Strings.TRANSPORT_HTTPS,
-            ).forEach { (value, label) ->
-                FilterChip(
-                    selected = draft.transport == value || (value == null && draft.transport == TransportMode.AUTO),
-                    onClick = { onChange(draft.copy(transport = value)) },
-                    label = { Text(label) },
-                )
-            }
-        }
+                Choice(TransportMode.AUTO, Strings.TRANSPORT_AUTO),
+                Choice(TransportMode.UDP, Strings.TRANSPORT_UDP),
+                Choice(TransportMode.HTTPS, Strings.TRANSPORT_HTTPS),
+            ),
+        ) { mode -> onChange(draft.copy(transport = mode.takeUnless { it == TransportMode.AUTO })) }
+        GroupDivider()
         Field(Strings.ALLOWED_IPS, draft.allowedIps, "allowed-ips", Strings.COMMA_HINT) { onChange(draft.copy(allowedIps = it)) }
+        GroupDivider()
         Field(Strings.KEEPALIVE, draft.keepalive, "keepalive", Strings.DEFAULT, numeric = true) { onChange(draft.copy(keepalive = it)) }
-        if (hasPsk) {
-            InfoRow(Strings.PSK, Strings.PSK_SET)
-            OutlinedButton(onClick = { session.removePsk() }, modifier = Modifier.padding(horizontal = 16.dp)) {
-                Text(Strings.REMOVE_PSK)
-            }
-        }
     }
 }
 
@@ -200,14 +212,13 @@ private fun Field(
     maxLines: Int = 1,
     onChange: (String) -> Unit,
 ) {
-    OutlinedTextField(
-        value = value,
-        onValueChange = onChange,
-        label = { Text(label) },
-        placeholder = placeholder?.let { { Text(it) } },
-        singleLine = maxLines == 1,
+    FormField(
+        label,
+        value,
+        onChange,
+        modifier = Modifier.fillMaxWidth().testTag("field-$tag"),
+        placeholder = placeholder,
+        numeric = numeric,
         maxLines = maxLines,
-        keyboardOptions = if (numeric) KeyboardOptions(keyboardType = KeyboardType.Number) else KeyboardOptions.Default,
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).testTag("field-$tag"),
     )
 }
