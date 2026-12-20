@@ -15,12 +15,19 @@ json = "20261213"
 # AndroidX Activity (Google, Jetpack): ComponentActivity, setContent, edge to
 # edge and the Activity Result API of the Android app (T-20.3).
 androidx-activity = "1.13.1"
+# Java Native Access (Apache-2.0 or LGPL-2.1, maintained by the JNA project
+# for over 15 years, used by IntelliJ IDEA and Elasticsearch): the named pipe
+# of `alpha service` on Windows in the desktop app (T-20.5), which needs exact
+# access rights and an owner check that plain Java cannot do. No audit known.
+jna = "5.19.1"
 
 [libraries]
 kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
 kotlinx-coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "coroutines" }
 # Dispatchers.Main on Android for the app's scope (JetBrains, same release as -core).
 kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
+# Dispatchers.Main on the Swing event thread for the desktop app (JetBrains, same release as -core).
+kotlinx-coroutines-swing = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-swing", version.ref = "coroutines" }
 kotlin-test = { module = "org.jetbrains.kotlin:kotlin-test", version.ref = "kotlin" }
 kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "serialization" }
 compose-runtime = { module = "org.jetbrains.compose.runtime:runtime", version.ref = "compose-multiplatform" }
@@ -32,6 +39,7 @@ compose-material-icons-core = { module = "org.jetbrains.compose.material:materia
 kotlin-test-junit5 = { module = "org.jetbrains.kotlin:kotlin-test-junit5", version.ref = "kotlin" }
 org-json = { module = "org.json:json", version.ref = "json" }
 androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "androidx-activity" }
+jna-platform = { module = "net.java.dev.jna:jna-platform", version.ref = "jna" }
 
 [plugins]
 kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }

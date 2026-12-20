@@ -211,7 +211,8 @@ sudo CLIENTS=4 IPERF_ARGS="-R" scripts/bench-pair.sh new=/tmp/alpha-new wg
 
 - `:tunnel-api`: интерфейс туннеля для GUI (`TunnelBackend`, `ProfileCodec`, `TunnelProfile` и другие типы), чистый Kotlin/JVM;
 - `:autotunnel`: правила автовключения туннеля по сетям, чистый Kotlin/JVM;
-- `:tunnel`: библиотека Android (`compileSdk 37`, `minSdk 26`) со службой `AlphaVpnService` поверх `libalpha_android.so`, см. [Устройство кода](architecture.md) и [docs/android.md](android.md), раздел 6.
+- `:tunnel`: библиотека Android (`compileSdk 37`, `minSdk 26`) со службой `AlphaVpnService` поверх `libalpha_android.so`, см. [Устройство кода](architecture.md) и [docs/android.md](android.md), раздел 6;
+- `:desktop`: настольное приложение на Compose Desktop поверх службы `alpha service`, см. [Настольное приложение](desktop-app.md).
 
 Нужны JDK 17 или новее и, из-за модуля `:tunnel`, Android SDK. Чистая логика `:tunnel` (JSON профиля, событий и счётчиков, разбиение приложений) покрыта обычными тестами JVM в `apps/tunnel/src/test`.
 
@@ -238,7 +239,7 @@ cargo ndk -t arm64-v8a -t x86_64 -o apps/tunnel/build/rustJniLibs build --releas
 4. проверка, что обе библиотеки попали в `tunnel/build/outputs/aar/tunnel-release.aar`;
 5. если модуль `:ui` создаст снимки экранов, они выкладываются артефактом `ui-screenshots`.
 
-Приложения с экранами в проекте пока нет: модули `:ui`, `:app` и `:desktop` графического клиента появятся в задачах T-20.
+Модули `:ui` и `:app` графического клиента описаны в задачах T-20 (ROADMAP.md).
 
 ## Проверка кода Windows с Linux
 

@@ -23,12 +23,21 @@ import kotlin.random.Random
  * screens; the real rules are tested in Rust.
  */
 class FakeCodec(private val random: Random = Random(7)) : ProfileCodec {
+    /** When true, key and export calls fail like a desktop service that went away. */
+    var gone = false
+
+    private fun checkAlive() {
+        if (gone) throw IllegalStateException("the service is not connected")
+    }
+
     override fun generateKeyPair(): KeyPair {
+        checkAlive()
         val private = random.nextBytes(KEY_LEN)
         return KeyPair(private, publicKeyOf(private))
     }
 
     override fun publicKeyOf(privateKey: ByteArray): String {
+        checkAlive()
         if (privateKey.size != KEY_LEN) throw ProfileError("private_key")
         // Looks like base64 of 32 bytes; not real X25519.
         val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -87,6 +96,7 @@ class FakeCodec(private val random: Random = Random(7)) : ProfileCodec {
     }
 
     override fun toToml(profile: TunnelProfile): String = buildString {
+        checkAlive()
         appendLine("private_key = ${hex(profile.privateKey)}")
         appendLine("address = ${profile.addresses.joinToString(",")}")
         appendLine("dns = ${profile.dns.joinToString(",")}")

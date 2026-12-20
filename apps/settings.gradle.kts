@@ -5,7 +5,8 @@
 // :autotunnel   plain Kotlin/JVM: auto-tunneling rules shared by the apps (T-20)
 // :ui           Compose Multiplatform: screens shared by Android and desktop (T-20)
 // :app          Android application: :ui on top of :tunnel (T-20.3)
-// The desktop app (:desktop) comes with the rest of T-20.
+// :desktop      Compose Desktop app for Windows, macOS and Linux on top of the
+//               `alpha service` (T-20.5)
 
 pluginManagement {
     repositories {
@@ -30,3 +31,4 @@ include(":tunnel")
 include(":autotunnel")
 include(":ui")
 include(":app")
+include(":desktop")
