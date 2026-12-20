@@ -21,6 +21,7 @@ use ipnet::IpNet;
 use tracing::{info, warn};
 use tun_rs::DeviceBuilder;
 
+use super::windows_net;
 use crate::config::Config;
 
 /// Wintun ring buffer size in bytes (the driver allows 128 KiB to 64 MiB).
@@ -62,8 +63,12 @@ impl Drop for InstalledRoutes {
     }
 }
 
-/// Brings the tunnel up and runs it until Ctrl+C.
+/// Brings the tunnel up and runs it until Ctrl+C. DNS settings are left
+/// alone.
 pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
+    // Keys, peers and the HTTPS server name (resolved once, before the
+    // routes exist) for the portable loop (`ROADMAP.md` T-15).
+    let setup = TunnelSetup::load(&config).map_err(|e| e as Box<dyn std::error::Error>)?;
     let control = Control::new();
     let stopper = Arc::clone(&control);
     runtime()?.block_on(async move {
@@ -73,19 +78,24 @@ pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>
                 stopper.stop();
             }
         });
-        run_async(config, ifname, &control).await
+        run_async(&config, setup, ifname, &control, None).await
     })
 }
 
-/// Brings the tunnel up and runs it until `control` is stopped; the caller
-/// reads its counters and events through `control` (the desktop service,
-/// `ROADMAP.md` T-20). Signals are left to the caller.
+/// Brings the tunnel of `setup` up with exactly the DNS servers `dns` on
+/// the adapter and runs it until `control` is stopped; the caller reads its
+/// counters and events through `control` (the desktop service,
+/// `ROADMAP.md` T-20.4). Signals are left to the caller.
+// Served by the desktop service once its named pipe is in place.
+#[allow(dead_code)]
 pub fn run(
-    config: Config,
+    config: &Config,
+    setup: TunnelSetup,
+    dns: &[IpAddr],
     ifname: &str,
     control: Arc<Control>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    runtime()?.block_on(run_async(config, ifname, &control))
+    runtime()?.block_on(run_async(config, setup, ifname, &control, Some(dns)))
 }
 
 fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -98,18 +108,20 @@ pub fn down(_ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     Err("on Windows, stop the running `alpha up` process with Ctrl+C".into())
 }
 
+/// Sets the tunnel up, runs the client loop until `control` stops it and
+/// removes the routes. `dns`: the DNS servers of the adapter, `None` to
+/// leave them alone (`alpha up`).
 async fn run_async(
-    config: Config,
+    config: &Config,
+    setup: TunnelSetup,
     ifname: &str,
     control: &Arc<Control>,
+    dns: Option<&[IpAddr]>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     validate_ifname(ifname)?;
     if config.https.is_some() {
         return Err("the HTTPS transport server ([https]) runs on Linux only".into());
     }
-    // Keys, peers and the HTTPS server name (resolved once, before the
-    // routes exist) for the portable loop (`ROADMAP.md` T-15).
-    let setup = TunnelSetup::load(&config).map_err(|e| e as Box<dyn std::error::Error>)?;
     let mtu = setup.mtu();
 
     // Packets run on OS threads with blocking Wintun calls
@@ -155,6 +167,10 @@ async fn run_async(
                 )?;
             }
         }
+    }
+
+    if let Some(dns) = dns {
+        set_dns(ifname, dns)?;
     }
 
     let mut installed = InstalledRoutes::new();
@@ -295,6 +311,25 @@ fn install_client_routes_windows(
         )?;
     }
 
+    Ok(())
+}
+
+/// Gives the adapter exactly the DNS servers `dns` (see
+/// [`windows_net::dns_commands`]). The settings go with the adapter when
+/// the tunnel stops.
+fn set_dns(ifname: &str, dns: &[IpAddr]) -> Result<(), Box<dyn std::error::Error>> {
+    for cmd in windows_net::dns_commands(ifname, dns) {
+        match run_cmd("netsh", &cmd.args) {
+            Ok(()) => {}
+            Err(err) if cmd.clears => {
+                warn!(%err, "could not clear the DNS servers of a family");
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    if !dns.is_empty() {
+        info!(ifname, servers = dns.len(), "DNS servers set on the tunnel");
+    }
     Ok(())
 }
 

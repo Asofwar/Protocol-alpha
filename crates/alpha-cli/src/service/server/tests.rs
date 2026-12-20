@@ -411,3 +411,41 @@ async fn line_reader_zeroizes_consumed_lines() {
         "no trace of the old line"
     );
 }
+
+/// Runs each tunnel on a runtime of its own, as the platform runners of
+/// Windows and macOS do.
+struct OwnRuntimeRunner;
+
+impl TunnelRunner for OwnRuntimeRunner {
+    type Tunnel = Control;
+
+    fn prepare(&self) -> Arc<Control> {
+        Control::new()
+    }
+
+    fn run(&self, _profile: Zeroizing<Vec<u8>>, tunnel: &Arc<Control>) -> Result<(), ClientError> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            while !tunnel.is_stopping() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn runner_may_start_a_runtime_of_its_own() {
+    let dir = TempDir::new();
+    let store = ProfileStore::open(dir.0.join("profiles")).expect("store");
+    let service = Service::new(OwnRuntimeRunner, store);
+    service
+        .up("own".into(), Zeroizing::new(b"x".to_vec()))
+        .await
+        .expect("up");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    service.down().await.expect("down");
+    assert_eq!(service.state(), State::Down, "stopped cleanly, no panic");
+}
