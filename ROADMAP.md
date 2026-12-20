@@ -355,10 +355,10 @@ keepalive = 25
   - `[T-20.4b]` Команда `alpha service run`: профиль с ключами внутри (`alpha_cli::profile`) запускается через `platform::run` на Windows и macOS, DNS профиля на Windows. На Linux служба пока хранит профили, но туннель не запускает. Готово: PR #83.
   - `[T-20.4c]` Windows: named pipe с DACL только для SYSTEM, администраторов и заданных пользователей, защищённый каталог профилей в `%ProgramData%`, работа под диспетчером служб, `alpha service install` и `uninstall`. Готово: PR #91; до выпуска проверить вручную на Windows: `alpha service install`, `sc query ProtocolAlpha`, `sc stop`, `alpha service uninstall`.
   - `[T-20.4e]` macOS: установка службы в launchd; описание службы в `docs/desktop-service.md`. Готово: PR #92; до выпуска проверить вручную на Mac: `sudo alpha service install`, `sudo launchctl print system/io.github.asofwar.protocolalpha`, `sudo alpha service uninstall`.
-  - `[T-20.4g]` Замечания ревью службы: установка отказывается от файла `alpha`, который может заменить пользователь (флаг `--allow-unsafe-binary`), предупреждение о широких группах в `--allow-sid`, запись plist без замены существующего файла.
+  - `[T-20.4g]` Замечания ревью службы: установка отказывается от файла `alpha`, который может заменить пользователь (флаг `--allow-unsafe-binary`), предупреждение о широких группах в `--allow-sid`, запись plist без замены существующего файла. Готово: PR #93.
   - `[T-20.4f]` Linux: запуск туннеля из службы и unit systemd.
 - `[T-20.5]` Настольное приложение `:desktop` для Windows, macOS и Linux поверх службы из T-20.4. Делится на PR:
-  - `[T-20.5a]` Методы службы для ключей и профилей (`key_generate`, `key_public`, `pq_key_generate`, `pq_key_public`, `profile_parse`, `profile_build`): приложение разбирает и собирает профили по правилам Rust через службу, без своего разборщика.
+  - `[T-20.5a]` Методы службы для ключей и профилей (`key_generate`, `key_public`, `pq_key_generate`, `pq_key_public`, `profile_parse`, `profile_build`): приложение разбирает и собирает профили по правилам Rust через службу, без своего разборщика. Готово: PR #94.
   - `[T-20.5b]` Приложение `:desktop`: канал к службе (Unix-сокет; named pipe на Windows через JNA с проверкой владельца канала), туннели в хранилище службы, переподключение; описание в `docs/desktop-app.md`.
   - `[T-20.5c]` Установщики (jpackage) в CI релизов. Меняет `.github/`, сливает владелец.
 
