@@ -1,6 +1,6 @@
 use super::*;
 
-use alpha_cli::keys::derive_public_key_b64;
+use crate::keys::derive_public_key_b64;
 
 /// Test-only private keys (`CLAUDE.md` §6.11): fixed bytes, never used
 /// outside these tests.

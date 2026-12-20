@@ -1,11 +1,12 @@
-//! Library part of `alpha-cli`: configuration, keys, cryptokey routing, the
-//! transports and `alpha diagnose`. Shared by the `alpha` binary, the fuzz
-//! targets in `fuzz/` (`CLAUDE.md` §7) and the other clients (`ROADMAP.md`
-//! T-15, T-16).
+//! Library part of `alpha-cli`: configuration, keys, app profiles, cryptokey
+//! routing, the transports and `alpha diagnose`. Shared by the `alpha`
+//! binary, the fuzz targets in `fuzz/` (`CLAUDE.md` §7) and the other
+//! clients (`ROADMAP.md` T-15, T-16, T-20).
 
 pub mod client;
 pub mod config;
 pub mod diagnose;
 pub mod keys;
+pub mod profile;
 pub mod routing;
 pub mod transport;

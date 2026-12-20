@@ -1,13 +1,13 @@
 #![no_main]
 
-//! Drives the profile parsers of the Android bridge (`docs/android.md`)
+//! Drives the profile parsers of the apps (`alpha_cli::profile`, `docs/android.md`)
 //! with arbitrary text: the TOML profile imported from a file or a QR code
 //! (`Profile::from_toml`, `parseProfile`) and the JSON view the app passes
 //! to `startTunnel` and `toToml` (`ProfileView::from_json`). They must never
 //! panic, and whatever they accept must survive the trips the app makes:
 //! TOML → profile → TOML, and view + keys → TOML → profile.
 
-use alpha_android::profile::{Profile, ProfileView};
+use alpha_cli::profile::{Profile, ProfileView};
 use libfuzzer_sys::fuzz_target;
 
 /// Fuzz-only key (`CLAUDE.md` §6.11), never used outside this target.

@@ -1,13 +1,15 @@
-//! Tunnel profile of the apps (`ROADMAP.md` T-16, `docs/android.md`).
+//! Tunnel profile of the apps (`ROADMAP.md` T-16, T-20, `docs/android.md`).
 //!
 //! A profile is the `alpha-cli` client config with the keys written inside
-//! (`private_key`, `psk` in base64) instead of in files, plus the Android
-//! settings `dns`, `included_apps` and `excluded_apps`. On a phone it arrives
-//! as a file or a QR code, so there is no key file to point at.
+//! (`private_key`, `psk` in base64) instead of in files, plus the app
+//! settings `dns`, `included_apps` and `excluded_apps`. It arrives in an app
+//! as a file or a QR code, so there is no key file to point at. The Android
+//! bridge (`alpha-android`) and the desktop service (`alpha service`) share
+//! it, so a profile works the same in every app.
 //!
 //! The semantic rules are the ones of `alpha check-config`: a parsed profile
-//! is turned into an [`alpha_cli::config::Config`] and checked by
-//! [`alpha_cli::config::validate_config`]. Rules that only make sense for an
+//! is turned into an [`crate::config::Config`] and checked by
+//! [`crate::config::validate_config`]. Rules that only make sense for an
 //! app (exactly one server, no listener, the app lists) are added here.
 //!
 //! Keys live in [`Zeroizing`] buffers and never appear in error messages or
@@ -17,12 +19,12 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
-use alpha_cli::config::{
+use crate::config::{
     validate_config, Config, ConfigError, HttpsEndpoint, InterfaceConfig, PaddingConfig,
     PeerFileConfig,
 };
-use alpha_cli::keys::parse_public_key_b64;
-use alpha_cli::transport::select::TransportMode;
+use crate::keys::parse_public_key_b64;
+use crate::transport::select::TransportMode;
 use alpha_core::constants::{PSK_LEN, X25519_KEY_LEN};
 use alpha_core::{PresharedKey, StaticKeyPair};
 use base64::engine::general_purpose::STANDARD;
@@ -67,7 +69,7 @@ impl std::error::Error for ProfileError {}
 
 impl From<ConfigError> for ProfileError {
     fn from(err: ConfigError) -> Self {
-        // `ConfigError` never carries key material (`alpha_cli::config`).
+        // `ConfigError` never carries key material (`crate::config`).
         Self(err.to_string())
     }
 }
