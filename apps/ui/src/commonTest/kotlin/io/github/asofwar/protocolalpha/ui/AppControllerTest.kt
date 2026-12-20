@@ -172,6 +172,23 @@ class AppControllerTest {
     }
 
     @Test
+    fun editingKeepsPostQuantumKeys() = runTest {
+        val rig = Rig(this)
+        val own = rig.codec.generatePqKeyPair()
+        val server = rig.codec.generatePqKeyPair()
+        val text = rig.codec.sampleText().trimEnd() +
+            "\npq_private_key = ${own.privateKey.joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }}" +
+            "\npq_public_key = ${server.publicKey}\n"
+        val entry = assertNotNull(rig.controller.importProfile(text, "Дом"))
+        val session = assertNotNull(rig.controller.openEditor(entry.id))
+        assertTrue(rig.controller.saveEditor(session, session.initial.copy(name = "Дача")))
+        val saved = rig.store.load(entry.id)
+        assertContentEquals(own.privateKey, saved.pqPrivateKey)
+        assertEquals(server.publicKey, saved.peer.pqPublicKey)
+        saved.wipe()
+    }
+
+    @Test
     fun regeneratedKeysChangePublicKey() = runTest {
         val rig = Rig(this)
         val session = assertNotNull(rig.controller.openEditor(null))

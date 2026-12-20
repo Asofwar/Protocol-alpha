@@ -1,6 +1,7 @@
 package io.github.asofwar.protocolalpha.ui
 
 import io.github.asofwar.protocolalpha.tunnel.api.KEY_LEN
+import io.github.asofwar.protocolalpha.tunnel.api.PQ_SEED_LEN
 import io.github.asofwar.protocolalpha.tunnel.api.KeyPair
 import io.github.asofwar.protocolalpha.tunnel.api.Padding
 import io.github.asofwar.protocolalpha.tunnel.api.PeerProfile
@@ -34,6 +35,18 @@ class FakeCodec(private val random: Random = Random(7)) : ProfileCodec {
         return (0 until 43).joinToString("") { i -> alphabet[(privateKey[i % KEY_LEN].toInt() + i * 7) and 63].toString() } + "="
     }
 
+    override fun generatePqKeyPair(): KeyPair {
+        val seed = random.nextBytes(PQ_SEED_LEN)
+        return KeyPair(seed, pqPublicKeyOf(seed))
+    }
+
+    override fun pqPublicKeyOf(pqPrivateKey: ByteArray): String {
+        if (pqPrivateKey.size != PQ_SEED_LEN) throw ProfileError("pq_private_key")
+        // As long as base64 of a 1184-byte ML-KEM-768 key; not real ML-KEM.
+        val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        return (0 until 1579).joinToString("") { i -> alphabet[(pqPrivateKey[i % PQ_SEED_LEN].toInt() + i * 5) and 63].toString() } + "="
+    }
+
     override fun parseProfile(name: String, toml: String): TunnelProfile {
         val fields = toml.lines().mapNotNull { line ->
             val i = line.indexOf('=')
@@ -65,9 +78,11 @@ class FakeCodec(private val random: Random = Random(7)) : ProfileCodec {
                 transport = opt("transport")?.let { TransportMode.valueOf(it) },
                 allowedIps = allowed,
                 keepalive = opt("keepalive")?.toIntOrNull(),
+                pqPublicKey = opt("pq_public_key"),
             ),
             includedApps = list("included_apps"),
             excludedApps = list("excluded_apps"),
+            pqPrivateKey = opt("pq_private_key")?.let { hex(it) },
         )
     }
 
@@ -87,6 +102,8 @@ class FakeCodec(private val random: Random = Random(7)) : ProfileCodec {
         appendLine("keepalive = ${profile.peer.keepalive ?: ""}")
         appendLine("included_apps = ${profile.includedApps.joinToString(",")}")
         appendLine("excluded_apps = ${profile.excludedApps.joinToString(",")}")
+        appendLine("pq_private_key = ${profile.pqPrivateKey?.let { hex(it) } ?: ""}")
+        appendLine("pq_public_key = ${profile.peer.pqPublicKey ?: ""}")
     }
 
     /** A valid profile text for imports. */

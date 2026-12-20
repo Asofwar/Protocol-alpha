@@ -69,6 +69,11 @@ class EditorSession internal constructor(
     private val includedApps: List<String>,
     private val excludedApps: List<String>,
     private val codec: ProfileCodec,
+    // Post-quantum keys (SPEC.md §4.7) are kept as loaded: the editor has no
+    // fields for them yet, and dropping them would fall back to handshake v0.1,
+    // which a server that knows this client's ML-KEM key refuses.
+    private val pqPrivateKey: ByteArray? = null,
+    private val serverPqPublicKey: String? = null,
 ) {
     private val publicKeyState = MutableStateFlow(publicKey)
     private val hasPskState = MutableStateFlow(psk != null)
@@ -121,9 +126,11 @@ class EditorSession internal constructor(
                 transport = draft.transport,
                 allowedIps = splitList(draft.allowedIps),
                 keepalive = keepalive,
+                pqPublicKey = serverPqPublicKey,
             ),
             includedApps = includedApps,
             excludedApps = excludedApps,
+            pqPrivateKey = pqPrivateKey?.copyOf(),
         )
         try {
             return codec.parseProfile(raw.name, codec.toToml(raw))
@@ -136,6 +143,7 @@ class EditorSession internal constructor(
     fun close() {
         privateKey.fill(0)
         psk?.fill(0)
+        pqPrivateKey?.fill(0)
     }
 
     private fun parseOptionalInt(text: String, field: String): Int? {
@@ -341,6 +349,8 @@ class AppController(
                 includedApps = profile.includedApps,
                 excludedApps = profile.excludedApps,
                 codec = codec,
+                pqPrivateKey = profile.pqPrivateKey?.copyOf(),
+                serverPqPublicKey = profile.peer.pqPublicKey,
             )
         } finally {
             profile.wipe()
