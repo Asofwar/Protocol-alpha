@@ -1,10 +1,17 @@
 package io.github.asofwar.protocolalpha.desktop
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -14,7 +21,9 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
@@ -51,7 +60,7 @@ fun main() {
             },
             title = Strings.APP_NAME,
             icon = rememberVectorPainter(AppIcon),
-            state = rememberWindowState(size = DpSize(480.dp, 820.dp)),
+            state = rememberWindowState(size = DpSize(900.dp, 680.dp)),
         ) {
             LaunchedEffect(window) { app.window = window }
             LaunchedEffect(status) { if (status is ServiceStatus.Connected) app.ensureController() }
@@ -69,25 +78,44 @@ fun main() {
 @Composable
 private fun ServicePage(status: ServiceStatus) {
     AlphaTheme(ThemeMode.SYSTEM) {
-        Surface(Modifier.fillMaxSize()) {
-            Column(
-                Modifier.fillMaxSize().padding(32.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Text(DesktopStrings.SERVICE_TITLE, style = MaterialTheme.typography.titleLarge)
-                when (status) {
-                    is ServiceStatus.Unavailable -> {
-                        Text(DesktopStrings.unavailable(status.reason), style = MaterialTheme.typography.bodyLarge)
-                        Text(DesktopStrings.RETRYING, style = MaterialTheme.typography.bodyMedium)
-                        if (status.reason == Unavailability.NOT_INSTALLED) {
-                            Text(DesktopStrings.DOCS_HINT, style = MaterialTheme.typography.bodyMedium)
+        val colors = MaterialTheme.colorScheme
+        Surface(Modifier.fillMaxSize(), color = colors.background) {
+            Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp), contentAlignment = Alignment.Center) {
+                Surface(Modifier.widthIn(max = 460.dp).fillMaxWidth(), shape = MaterialTheme.shapes.large) {
+                    Column(
+                        Modifier.padding(24.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Icon(AppIcon, null, Modifier.size(56.dp), tint = Color.Unspecified)
+                        Text(DesktopStrings.SERVICE_TITLE, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
+                        when (status) {
+                            is ServiceStatus.Unavailable -> {
+                                Text(
+                                    DesktopStrings.unavailable(status.reason),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    textAlign = TextAlign.Center,
+                                )
+                                Text(
+                                    DesktopStrings.RETRYING,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    textAlign = TextAlign.Center,
+                                    color = colors.onSurfaceVariant,
+                                )
+                                if (status.reason == Unavailability.NOT_INSTALLED) {
+                                    Text(
+                                        DesktopStrings.DOCS_HINT,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
+                            }
+
+                            else -> {
+                                CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                                Text(DesktopStrings.CONNECTING, style = MaterialTheme.typography.bodyMedium)
+                            }
                         }
-                    }
-                    // Connecting, or connected while the tunnel list loads.
-                    else -> {
-                        CircularProgressIndicator()
-                        Text(DesktopStrings.CONNECTING, style = MaterialTheme.typography.bodyMedium)
                     }
                 }
             }

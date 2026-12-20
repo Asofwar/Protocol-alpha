@@ -1,24 +1,24 @@
 package io.github.asofwar.protocolalpha.ui.screens
 
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -29,9 +29,16 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import io.github.asofwar.protocolalpha.ui.AppController
 import io.github.asofwar.protocolalpha.ui.AppInfo
+import io.github.asofwar.protocolalpha.ui.FormField
+import io.github.asofwar.protocolalpha.ui.GroupDivider
+import io.github.asofwar.protocolalpha.ui.GroupedRow
+import io.github.asofwar.protocolalpha.ui.HintText
+import io.github.asofwar.protocolalpha.ui.ListGroup
 import io.github.asofwar.protocolalpha.ui.ScreenFrame
 import io.github.asofwar.protocolalpha.ui.Strings
 import kotlinx.coroutines.launch
@@ -40,10 +47,9 @@ import kotlinx.coroutines.launch
 private enum class SplitMode { ALL, ONLY, EXCEPT }
 
 /** Choice of apps that use or bypass the tunnel (Android `VpnService`). */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SplitTunnelScreen(controller: AppController, id: String) {
-    var apps by remember { mutableStateOf<List<AppInfo>>(emptyList()) }
+    var apps by remember(id) { mutableStateOf<List<AppInfo>?>(null) }
     var mode by remember(id) { mutableStateOf(SplitMode.ALL) }
     var selected by remember(id) { mutableStateOf<Set<String>>(emptySet()) }
     var query by remember { mutableStateOf("") }
@@ -51,14 +57,17 @@ fun SplitTunnelScreen(controller: AppController, id: String) {
 
     LaunchedEffect(id) {
         val view = controller.describe(id)
-        if (view != null) {
-            mode = when {
-                view.includedApps.isNotEmpty() -> SplitMode.ONLY
-                view.excludedApps.isNotEmpty() -> SplitMode.EXCEPT
-                else -> SplitMode.ALL
-            }
-            selected = (view.includedApps + view.excludedApps).toSet()
+        if (view == null) {
+            // The controller has reported the read failure. Never offer to save an empty selection.
+            controller.back()
+            return@LaunchedEffect
         }
+        mode = when {
+            view.includedApps.isNotEmpty() -> SplitMode.ONLY
+            view.excludedApps.isNotEmpty() -> SplitMode.EXCEPT
+            else -> SplitMode.ALL
+        }
+        selected = (view.includedApps + view.excludedApps).toSet()
         apps = controller.platform.listApps()
     }
 
@@ -66,7 +75,7 @@ fun SplitTunnelScreen(controller: AppController, id: String) {
         title = Strings.SPLIT_TITLE,
         onBack = { controller.back() },
         actions = {
-            IconButton(onClick = {
+            IconButton(enabled = apps != null, modifier = Modifier.testTag("save-apps"), onClick = {
                 val list = selected.sorted()
                 scope.launch {
                     val ok = when (mode) {
@@ -81,44 +90,71 @@ fun SplitTunnelScreen(controller: AppController, id: String) {
             }
         },
     ) {
-        Column(Modifier.fillMaxSize()) {
-            FlowRow(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(
-                    SplitMode.ALL to Strings.APPS_ALL,
-                    SplitMode.ONLY to Strings.APPS_ONLY,
-                    SplitMode.EXCEPT to Strings.APPS_EXCEPT,
-                ).forEach { (value, label) ->
-                    FilterChip(selected = mode == value, onClick = { mode = value }, label = { Text(label) })
+        val colors = MaterialTheme.colorScheme
+        val modes = listOf(
+            SplitMode.ALL to Strings.APPS_ALL,
+            SplitMode.ONLY to Strings.APPS_ONLY,
+            SplitMode.EXCEPT to Strings.APPS_EXCEPT,
+        )
+        val shown = remember(apps, query) {
+            apps.orEmpty().filter {
+                query.isBlank() || it.label.contains(query, ignoreCase = true) || it.packageName.contains(query, ignoreCase = true)
+            }
+        }
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+            item {
+                ListGroup {
+                    Column(Modifier.selectableGroup()) {
+                        modes.forEachIndexed { index, (value, label) ->
+                            if (index > 0) GroupDivider()
+                            val active = mode == value
+                            Row(
+                                Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                                    .selectable(active, enabled = apps != null, role = Role.RadioButton) { mode = value }
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                                if (active) {
+                                    Icon(
+                                        Icons.Default.Check,
+                                        null,
+                                        modifier = Modifier.padding(start = 8.dp),
+                                        tint = colors.primary,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            if (mode != SplitMode.ALL) {
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    label = { Text(Strings.SPLIT_SEARCH) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                )
-                val shown = apps.filter {
-                    query.isBlank() || it.label.contains(query, ignoreCase = true) || it.packageName.contains(query, ignoreCase = true)
+            if (apps == null) {
+                item { Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() } }
+            } else if (mode != SplitMode.ALL) {
+                item {
+                    ListGroup(Modifier.padding(vertical = 16.dp)) {
+                        FormField(Strings.SPLIT_SEARCH, query, { query = it }, Modifier.fillMaxWidth().testTag("app-search"))
+                    }
                 }
-                LazyColumn(Modifier.fillMaxSize()) {
-                    items(shown, key = { it.packageName }) { app ->
-                        val checked = app.packageName in selected
+                if (shown.isEmpty()) {
+                    item { HintText(Strings.SPLIT_EMPTY, Modifier.padding(horizontal = 12.dp)) }
+                }
+                itemsIndexed(shown, key = { _, app -> app.packageName }) { index, app ->
+                    val checked = app.packageName in selected
+                    GroupedRow(index, shown.size, inset = 16.dp, modifier = Modifier.padding(horizontal = 16.dp)) {
                         Row(
-                            Modifier.fillMaxWidth()
-                                .clickable { selected = if (checked) selected - app.packageName else selected + app.packageName }
-                                .padding(horizontal = 8.dp),
+                            Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                                .toggleable(checked, role = Role.Checkbox) { on ->
+                                    selected = if (on) selected + app.packageName else selected - app.packageName
+                                }
+                                .testTag("app-${app.packageName}").padding(horizontal = 16.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Checkbox(
-                                checked = checked,
-                                onCheckedChange = { on -> selected = if (on) selected + app.packageName else selected - app.packageName },
-                            )
                             Column(Modifier.weight(1f)) {
                                 Text(app.label, style = MaterialTheme.typography.bodyLarge)
-                                Text(app.packageName, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(app.packageName, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                             }
+                            if (checked) Icon(Icons.Default.Check, null, modifier = Modifier.padding(start = 8.dp), tint = colors.primary)
                         }
                     }
                 }

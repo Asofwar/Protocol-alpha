@@ -263,7 +263,7 @@ class FakePlatform(
             canScanQr = false,
             supportsSplitTunneling = false,
             reportsCaptivePortal = false,
-            supportsStartOnBoot = true,
+            supportsStartOnBoot = false,
             hasSystemVpnSettings = false,
         )
     }
