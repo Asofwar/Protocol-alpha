@@ -236,7 +236,7 @@ fn run(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
         &["dev".to_owned(), ifname.to_owned(), "up".to_owned()],
     )?;
 
-    let _pid_file = PidFile::acquire(pid_file_path(ifname))?;
+    let _pid_guard = PidFile::acquire(pid_file_path(ifname))?;
     let mut installed = InstalledRoutes::new();
     if role == EndpointRole::Initiator {
         install_client_routes(ifname, &allowed_lists, &server_endpoints, &mut installed)?;

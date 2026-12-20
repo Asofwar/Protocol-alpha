@@ -130,7 +130,7 @@ async fn run_async(
         stop_on_signals(control)?;
     }
 
-    let _pid_file = PidFile::acquire(pid_file_path(ifname))?;
+    let _pid_guard = PidFile::acquire(pid_file_path(ifname))?;
 
     let mut builder = DeviceBuilder::new().mtu(mtu);
     if let Some(utun) = macos_net::requested_utun(ifname) {
