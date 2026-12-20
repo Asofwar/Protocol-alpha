@@ -41,8 +41,15 @@ jobs:
           if ! [[ "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]]; then echo "Unsafe branch name; skipping."; echo "pr=" >> "$GITHUB_OUTPUT"; exit 0; fi
           HEAD=$(gh api "repos/$R/pulls/$PR" --jq .head.sha)
           MSG=$(gh api "repos/$R/commits/$SHA" --jq .commit.message)
+          # claude-code-action commits as "claude[bot]" (git author name; the e-mail maps to github-actions[bot]).
+          AUTHOR=$(gh api "repos/$R/commits/$SHA" --jq '.commit.author.name // ""')
           { echo "pr=$PR"; echo "branch=$BRANCH"; echo "stale=$([ "$HEAD" != "$SHA" ] && echo true || echo false)"; } >> "$GITHUB_OUTPUT"
-          if grep -q '\[autofix\]' <<<"$MSG"; then echo "is_autofix=true" >> "$GITHUB_OUTPUT"; else echo "is_autofix=false" >> "$GITHUB_OUTPUT"; fi
+          # A commit by claude[bot] comes from an autofix too (for example its merge of main), so it gets no second attempt.
+          if grep -q '\[autofix\]' <<<"$MSG" || [ "$AUTHOR" = "claude[bot]" ]; then
+            echo "is_autofix=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_autofix=false" >> "$GITHUB_OUTPUT"
+          fi
 
           : > /tmp/errors.txt
           for job in $(gh api "repos/$R/actions/runs/$RUN_ID/jobs" --jq '.jobs[] | select(.conclusion == "failure") | .id'); do
@@ -131,8 +138,17 @@ jobs:
           BRANCH: ${{ steps.info.outputs.branch }}
         run: |
           set -euo pipefail
-          git fetch -q origin "$BRANCH"
-          touched=$(git diff --name-only "$SHA" "origin/$BRANCH" | grep -E '^(\.github/|SPEC\.md$|CLAUDE\.md$|AGENTS\.md$)' || true)
+          git fetch -q origin "$BRANCH" main
+          # The autofix may merge main into the branch when the failure comes from main, which brings main's own
+          # changes to protected files along. Flag a protected file only if the autofix changed it AND the PR now
+          # changes it relative to main: its content differs from the merge base, the main commit the PR builds on.
+          base=$(git merge-base "origin/$BRANCH" origin/main)
+          blob() { git rev-parse -q --verify "$1:$2" 2>/dev/null || echo missing; }
+          touched=""
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            [ "$(blob "origin/$BRANCH" "$f")" = "$(blob "$base" "$f")" ] || touched+="$f"$'\n'
+          done < <(git diff --name-only "$SHA" "origin/$BRANCH" | grep -E '^(\.github/|SPEC\.md$|CLAUDE\.md$|AGENTS\.md$)' || true)
           if [ -n "$touched" ]; then
             gh api "repos/$R/issues/$PR/labels" -f 'labels[]=needs-owner' >/dev/null
             printf 'Autofix изменил защищённые файлы, PR передан владельцу:\n\n```text\n%s\n```\n' "$touched" > /tmp/guard.md
