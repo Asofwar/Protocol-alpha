@@ -272,6 +272,7 @@ CI на каждый PR собирает проект на `windows-latest` и �
 - [Быстрый старт](quickstart.md)
 - [Клиент на Linux](linux-client.md)
 - [macOS](macos.md)
+- [Служба для настольного приложения](desktop-service.md)
 - [Транспорт HTTPS](https-transport.md)
 - [Справочник по конфигурации](configuration.md)
 - [Команды `alpha`](cli.md)
