@@ -111,7 +111,7 @@ private fun EditorForm(session: EditorSession, draft: TunnelDraft, onChange: (Tu
         HintText(Strings.PADDING)
         FlowRow(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf(
-                null to Strings.DEFAULT,
+                null to Strings.DEFAULT_CHOICE,
                 Padding.NONE to Strings.PADDING_NONE,
                 Padding.BUCKET to Strings.PADDING_BUCKET,
                 Padding.RANDOM to Strings.PADDING_RANDOM,

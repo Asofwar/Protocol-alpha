@@ -48,6 +48,7 @@ object Strings {
     const val PSK_SET = "задан"
     const val PSK_NONE = "нет"
     const val DEFAULT = "по умолчанию"
+    const val DEFAULT_CHOICE = "По умолчанию"
     const val WIFI_FOR_TUNNEL = "Wi-Fi, на которых выбирать этот туннель"
     const val WIFI_FOR_TUNNEL_HINT = "Имя сети или адрес точки доступа. Шаблоны * ? ! работают, если они включены в автовключении."
     const val APPS_ALL = "Все приложения идут через туннель"
@@ -75,7 +76,7 @@ object Strings {
     const val EDIT_TUNNEL = "Изменить туннель"
     const val NAME = "Имя"
     const val NEW_KEYS = "Новая пара ключей"
-    const val NEW_KEYS_HINT = "Передайте публичный ключ администратору сервера, чтобы он добавил вас в [[peer]]."
+    const val NEW_KEYS_HINT = "Передайте публичный ключ администратору сервера, чтобы он добавил вас на сервер."
     const val TRANSPORT_AUTO = "Авто"
     const val TRANSPORT_UDP = "UDP"
     const val TRANSPORT_HTTPS = "HTTPS"
@@ -87,7 +88,7 @@ object Strings {
 
     // Auto-tunneling
     const val AUTO_ENABLE = "Включать и выключать туннель по сети"
-    const val AUTO_ENABLE_HINT = "Как в WG Tunnel: на доверенных Wi-Fi туннель выключается, в остальных сетях включается."
+    const val AUTO_ENABLE_HINT = "На доверенных Wi-Fi туннель выключается, в остальных сетях включается."
     const val AUTO_NETWORKS = "Где держать туннель"
     const val AUTO_ON_WIFI = "На чужих Wi-Fi"
     const val AUTO_ON_MOBILE = "В мобильной сети"

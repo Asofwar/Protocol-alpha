@@ -21,6 +21,15 @@ private val LightColors = lightColorScheme(
     surface = Color(0xFFF4FBFA),
     surfaceVariant = Color(0xFFDAE5E4),
     onSurfaceVariant = Color(0xFF3F4948),
+    // Containers (cards, navigation bar) tinted to match the teal, not the
+    // purple Material baseline.
+    surfaceDim = Color(0xFFD5DBDA),
+    surfaceBright = Color(0xFFF4FBFA),
+    surfaceContainerLowest = Color(0xFFFFFFFF),
+    surfaceContainerLow = Color(0xFFEFF5F4),
+    surfaceContainer = Color(0xFFE9EFEE),
+    surfaceContainerHigh = Color(0xFFE3E9E8),
+    surfaceContainerHighest = Color(0xFFDDE4E3),
     error = Color(0xFFBA1A1A),
 )
 
@@ -37,6 +46,13 @@ private val DarkColors = darkColorScheme(
     surface = Color(0xFF0E1514),
     surfaceVariant = Color(0xFF3F4948),
     onSurfaceVariant = Color(0xFFBEC9C8),
+    surfaceDim = Color(0xFF0E1514),
+    surfaceBright = Color(0xFF343A3A),
+    surfaceContainerLowest = Color(0xFF090F0F),
+    surfaceContainerLow = Color(0xFF161D1D),
+    surfaceContainer = Color(0xFF1A2121),
+    surfaceContainerHigh = Color(0xFF252B2B),
+    surfaceContainerHighest = Color(0xFF303636),
     error = Color(0xFFFFB4AB),
 )
 

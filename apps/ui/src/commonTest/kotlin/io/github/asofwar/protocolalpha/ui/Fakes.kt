@@ -131,7 +131,7 @@ class FakeBackend : TunnelBackend {
     var transport: Transport = Transport.UDP
 
     /** Counters the fake reports while up. */
-    var upStats = TunnelStats(rxBytes = 48_234_112, txBytes = 3_481_221, lastHandshakeMs = 1_000_000L, transport = Transport.UDP, endpoint = "203.0.113.10:51820")
+    var upStats = TunnelStats(rxBytes = 48_234_112, txBytes = 3_481_221, lastHandshakeMs = 1_000_000_000L, transport = Transport.UDP, endpoint = "udp://203.0.113.10:51820")
 
     override val state: StateFlow<TunnelState> = stateFlow
 

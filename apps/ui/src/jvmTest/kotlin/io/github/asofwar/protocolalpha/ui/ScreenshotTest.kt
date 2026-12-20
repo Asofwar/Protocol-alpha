@@ -55,6 +55,7 @@ class ScreenshotTest {
                 }
             }
             backend.transport = Transport.HTTPS
+            backend.upStats = backend.upStats.copy(endpoint = "https://203.0.113.10:443")
             backend.force(TunnelState.Up("Дом", Transport.HTTPS))
             return listOf(home, work, dacha)
         }
