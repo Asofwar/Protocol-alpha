@@ -108,7 +108,8 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - name: Clippy
         run: cargo clippy -p alpha-cli --all-targets -- -D warnings
-      # The whole workspace, as release.yml tests it before building `alpha`
-      # for macOS.
+      # What release.yml tests before building `alpha` for macOS: the crates
+      # in that binary. alpha-android targets Android; its fd tests rely on how
+      # Linux blocks a full Unix datagram socket, which macOS does differently.
       - name: Test
-        run: cargo test --workspace
+        run: cargo test -p alpha-core -p alpha-cli

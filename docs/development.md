@@ -259,7 +259,7 @@ cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warn
 
 | Файл | Когда запускается | Что делает |
 |---|---|---|
-| `ci.yml` | Каждый PR и push в `main` | Job `check` (Ubuntu): три обязательные проверки. Job `windows`: clippy и тесты на `windows-latest`. Job `macos`: clippy `alpha-cli` и тесты всего workspace на `macos-latest`, как перед сборкой релиза для macOS. Job `apps`: сборка `libalpha_android.so` через `cargo-ndk`, сборка и тесты Gradle-проекта `apps/`, проверка `.so` в AAR модуля `:tunnel`. |
+| `ci.yml` | Каждый PR и push в `main` | Job `check` (Ubuntu): три обязательные проверки. Job `windows`: clippy и тесты на `windows-latest`. Job `macos`: clippy `alpha-cli` и тесты `alpha-core` и `alpha-cli` на `macos-latest`, те же, что перед сборкой релиза для macOS (тесты дескриптора в `alpha-android` рассчитаны на сокеты Linux и на macOS не проходят). Job `apps`: сборка `libalpha_android.so` через `cargo-ndk`, сборка и тесты Gradle-проекта `apps/`, проверка `.so` в AAR модуля `:tunnel`. |
 | `e2e.yml` | PR и push в `main`, если изменились `crates/**`, `scripts/**` или сам workflow; вручную | Собирает `alpha` и пример `portable_loop`, запускает четыре сквозных теста в netns через `sudo`. |
 | `supply-chain.yml` | PR, меняющий `Cargo.toml`, `Cargo.lock`, `deny.toml`, `.cargo/audit.toml` или сам workflow; push в `main`; каждый понедельник в 04:17 UTC; вручную | `cargo-deny` (уязвимости RustSec, лицензии, источники, запреты по `deny.toml`) и `cargo audit --deny warnings`. Еженедельный запуск ловит новые уязвимости в старых зависимостях. |
 | `fuzz-nightly.yml` | Каждую ночь в 02:23 UTC; вручную | Каждая fuzz-цель по 10 минут, падения выкладываются артефактами. На PR не запускается. |
@@ -338,7 +338,7 @@ git push origin v0.1.0
 3. Workflow для Linux (`x86_64-unknown-linux-gnu`, собирается на Ubuntu 22.04 ради старой glibc), Windows (`x86_64-pc-windows-msvc`) и macOS (`aarch64-apple-darwin`):
    - проверяет, что тег равен `v` плюс версия из `Cargo.toml`;
    - отказывается работать, если задан `RUSTFLAGS`;
-   - запускает `cargo test --workspace --locked --release`;
+   - запускает `cargo test --workspace --locked --release` (на macOS только `-p alpha-core -p alpha-cli`, из них собран `alpha`);
    - собирает `cargo build --release --locked --bin alpha`;
    - упаковывает `alpha-<тег>-<цель>.tar.gz` (Linux, macOS) или `.zip` (Windows): бинарник, `README.md`, `SPEC.md` и все `docs/*.md`;
    - параллельно `desktop-packages.yml` собирает установщики настольного приложения (версия берётся из того же `Cargo.toml`);

@@ -21,12 +21,17 @@ jobs:
           - os: ubuntu-22.04 # older glibc, so the binary runs on more distributions
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
+            tests: --workspace
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
-          - os: macos-latest # Apple silicon
+            tests: --workspace
+          # Apple silicon. The crates in `alpha` only, as the `macos` job of
+          # ci.yml: the Android crate's fd tests assume Linux sockets.
+          - os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
+            tests: -p alpha-core -p alpha-cli
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -51,7 +56,7 @@ jobs:
             exit 1
           fi
       - name: Test
-        run: cargo test --workspace --locked --release
+        run: cargo test ${{ matrix.tests }} --locked --release
       - name: Build
         run: cargo build --release --locked --bin alpha --target ${{ matrix.target }}
       - name: Package
