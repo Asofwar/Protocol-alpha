@@ -56,7 +56,7 @@ SID в `--allow-sid` проверяется строго: только вид `S
 Служба запускает `alpha` от root или SYSTEM. Если пользователь может заменить файл `alpha` или папку над ним, он получит права root или SYSTEM. Поэтому:
 
 - на Windows кладите `alpha.exe` и `wintun.dll` в `C:\Program Files\Protocol Alpha\`. `alpha service install` отказывается ставить службу, если `alpha.exe` лежит вне Program Files и папки Windows;
-- на macOS и Linux кладите `alpha` в каталог, который может менять только root. `alpha service install` на macOS отказывается ставить службу, если файл или папку над ним может изменить кто-то кроме root. `/Applications` для этого не подходит: её могут менять все администраторы без `sudo`.
+- на macOS и Linux кладите `alpha` в каталог, который может менять только root. `alpha service install` отказывается ставить службу, если файл или папку над ним может изменить кто-то кроме root. На macOS `/Applications` для этого не подходит: её могут менять все администраторы без `sudo`. На Linux подходит, например, `/usr/local/bin`, если он принадлежит root и его не может менять группа (проверьте `ls -ld /usr/local/bin`); сборка в домашнем каталоге не подходит.
 
 Флаг `--allow-unsafe-binary` снимает этот отказ, остаётся только предупреждение. Он нужен разве что для отладки на своей машине.
 
@@ -106,37 +106,34 @@ sudo ./alpha service uninstall                    # профили остают�
 
 ### Linux
 
-`alpha service install` на Linux пока не работает, unit для systemd ставится вручную, `/etc/systemd/system/alpha-service.service`:
+```bash
+sudo install -m 0755 -o root -g root target/release/alpha /usr/local/bin/alpha
 
-```ini
-[Unit]
-Description=Protocol Alpha desktop service
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-ExecStart=/usr/local/bin/alpha service run
-Restart=on-failure
-TimeoutStopSec=30
-
-[Install]
-WantedBy=multi-user.target
+sudo alpha service install                        # группа alpha, в неё добавляется пользователь, вызвавший sudo
+sudo alpha service install --group vpn            # своя группа, она должна уже существовать
+sudo alpha service uninstall                      # профили и группа остаются
 ```
+
+`install` без `--group` создаёт системную группу `alpha`, если её нет, и добавляет в неё пользователя, который запустил `sudo`. После этого ему нужно выйти из системы и войти снова, иначе приложение не получит доступ к сокету. Других пользователей добавляют так: `sudo usermod --append --groups alpha <пользователь>`.
+
+Затем `install` пишет unit `/etc/systemd/system/alpha-service.service` и выполняет `systemctl daemon-reload` и `systemctl enable --now alpha-service.service`: служба запускается сразу и при каждой загрузке, а после выхода перезапускается через 2 секунды. Существующий unit с тем же именем не заменяется, сначала нужен `uninstall`. Unit запускает службу от root с ограничениями `NoNewPrivileges`, `ProtectSystem=full`, `ProtectHome` и `PrivateTmp`. `uninstall` выполняет `systemctl disable --now`: служба получает SIGTERM, туннель снимает маршруты, затем unit удаляется.
+
+Полезные команды:
 
 ```bash
-sudo groupadd --system alpha
-sudo usermod -aG alpha "$USER"                    # затем выйти и войти снова
-sudo systemctl daemon-reload
-sudo systemctl enable --now alpha-service
-journalctl -u alpha-service -f
+systemctl status alpha-service                    # состояние
+journalctl -u alpha-service -f                    # лог
+sudo systemctl restart alpha-service
 ```
+
+Туннель службы работает на переносимом цикле клиента, как на Windows и macOS, и ставит те же маршруты, что `alpha up` ([linux-client.md](linux-client.md)): половины `0.0.0.0/1` и `128.0.0.0/1` в туннель и маршрут к серверу через прежний шлюз. DNS-серверы профиля служба передаёт systemd-resolved для интерфейса туннеля: `resolvectl dns alpha-gui <серверы>` и `resolvectl domain alpha-gui '~.'`, так что все запросы DNS идут через туннель. При остановке туннеля настройки снимаются. Если systemd-resolved нет, служба пишет предупреждение, и DNS остаётся прежним.
 
 ## Текущие ограничения
 
-- **Linux:** служба хранит профили и отвечает приложению, но туннели не запускает. На запрос `up` приходит ошибка `tunnels from the service run on Windows and macOS for now`. Туннель на Linux запускает `alpha up`.
+- **Linux:** DNS профиля ставится только через systemd-resolved. Без него (чистый `/etc/resolv.conf`, NetworkManager без systemd-resolved) DNS не меняется, в логе остаётся предупреждение. Маршрут к серверу в обход туннеля ставится при включении туннеля и при смене сети (другой Wi-Fi, кабель) не обновляется, как и у `alpha up`: туннель нужно выключить и включить снова.
 - **macOS:** DNS-серверы из профиля пока не применяются, в логе остаётся предупреждение.
 - **Windows:** DNS-серверы профиля ставятся на адаптер туннеля через `netsh`. Защиты от утечки DNS-запросов через другие интерфейсы нет.
 - Туннель один на всю службу. Его интерфейс называется `alpha-gui` (на Windows так называется адаптер Wintun), так что он не мешает `alpha up` с `alpha0`.
 - Профили на диске не шифруются, их защищают только права ОС.
 - Список допущенных пользователей задаётся при установке. Чтобы его поменять, службу нужно переустановить.
-- Тесты в CI проверяют протокол, хранилище, права канала и каталогов на Windows и сокет на Linux и macOS. Установку службы и туннель через службу CI не проверяет, это делается вручную на настоящей машине.
+- Тесты в CI проверяют протокол, хранилище, права канала и каталогов на Windows и сокет на Linux и macOS. Туннель через службу на Linux проверяет `scripts/service-test.sh` в сетевых пространствах имён (job `netns` в `e2e.yml`): профиль с ключами внутри, состояние, счётчики, данные в обе стороны и снятие маршрутов. Установку службы и туннель через службу на Windows и macOS CI не проверяет, это делается вручную на настоящей машине.

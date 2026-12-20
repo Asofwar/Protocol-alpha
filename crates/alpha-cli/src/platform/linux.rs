@@ -1,10 +1,16 @@
 //! Linux TUN, UDP, and routing implementation using `tokio` and `tun-rs`
 //! (`ROADMAP.md` T-07).
+//!
+//! `alpha up` runs the Linux data plane (`dataplane.rs`). The desktop
+//! service runs a client tunnel on the portable loop instead
+//! ([`run`], `ROADMAP.md` T-20.4f), which reports state and counters
+//! through `client::Control`, and with the same routes.
 
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::process::Command;
 use std::sync::Arc;
 
+use alpha_cli::client::{self, Control, InterruptibleTun, TunnelSetup};
 use alpha_core::endpoint::{Endpoint, EndpointConfig, EndpointRole, PeerAddr, PeerConfig, PeerId};
 use ipnet::IpNet;
 use tokio::signal::unix::{signal, SignalKind};
@@ -110,7 +116,124 @@ impl Drop for InstalledRoutes {
 
 pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     validate_ifname(ifname)?;
-    run(config, ifname)
+    run_up(config, ifname)
+}
+
+/// Brings the client tunnel of `setup` up and runs it until `control` is
+/// stopped; the caller reads its counters and events through `control`
+/// (the desktop service, `ROADMAP.md` T-20.4f). The packet loop is the
+/// portable one on OS threads (`client::run_threaded`), as on macOS and
+/// Windows; the routes are those of `alpha up`. The DNS servers `dns` go
+/// to systemd-resolved for the interface. Signals are left to the caller,
+/// and no PID file is written: `alpha down` does not reach this tunnel.
+pub fn run(
+    config: &Config,
+    setup: TunnelSetup,
+    dns: &[IpAddr],
+    ifname: &str,
+    control: Arc<Control>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    validate_ifname(ifname)?;
+    if config.https.is_some() || setup.role() != EndpointRole::Initiator {
+        return Err("the service runs client tunnels only".into());
+    }
+    let mtu = setup.mtu();
+    // Blocking reads on their own thread, woken by an event on stop.
+    let dev = Arc::new(InterruptibleTun::new(
+        DeviceBuilder::new().name(ifname).mtu(mtu).build_sync()?,
+    )?);
+    for addr in &config.interface.address {
+        run_ip_cmd(
+            &["addr".to_owned(), "add".to_owned()],
+            &[addr.to_string(), "dev".to_owned(), ifname.to_owned()],
+        )?;
+    }
+    run_ip_cmd(
+        &["link".to_owned(), "set".to_owned()],
+        &["dev".to_owned(), ifname.to_owned(), "up".to_owned()],
+    )?;
+    // Declared after `dev`, so dropped first: the routes and the DNS
+    // settings go while the interface still exists.
+    let mut installed = InstalledRoutes::new();
+    install_client_routes(
+        ifname,
+        setup.allowed_ips(),
+        setup.server_addrs(),
+        &mut installed,
+    )?;
+    let _dns = LinkDns::apply(ifname, dns);
+    info!(ifname, mtu, "tunnel interface of the service is up");
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(client::run_threaded(setup, Arc::clone(&dev), &control));
+    // `_dns` and `installed` clean up on drop, after the loop.
+    result.map_err(|e| e as Box<dyn std::error::Error>)
+}
+
+/// DNS servers of the tunnel interface in systemd-resolved, reverted on
+/// drop. The settings belong to the interface, so systemd-resolved also
+/// drops them when the interface goes away.
+struct LinkDns<'a> {
+    ifname: &'a str,
+    applied: bool,
+}
+
+impl<'a> LinkDns<'a> {
+    /// Sends every DNS query through the tunnel to `dns`, as
+    /// `docs/linux-client.md` suggests after `alpha up`. Without
+    /// systemd-resolved the settings stay as they are, with a warning.
+    fn apply(ifname: &'a str, dns: &[IpAddr]) -> Self {
+        let mut this = Self {
+            ifname,
+            applied: false,
+        };
+        if dns.is_empty() {
+            return this;
+        }
+        for args in resolvectl_args(ifname, dns) {
+            if let Err(err) = run_resolvectl(&args) {
+                warn!(%err, "the DNS servers of the profile were not applied");
+                return this;
+            }
+            this.applied = true;
+        }
+        info!(ifname, servers = dns.len(), "DNS of the tunnel is set");
+        this
+    }
+}
+
+impl Drop for LinkDns<'_> {
+    fn drop(&mut self) {
+        if self.applied {
+            let args = ["revert".to_owned(), self.ifname.to_owned()];
+            if let Err(err) = run_resolvectl(&args) {
+                warn!(%err, "failed to revert the DNS settings of the tunnel");
+            }
+        }
+    }
+}
+
+/// The `resolvectl` commands that set `dns` on `ifname` and route every
+/// domain (`~.`) to them.
+fn resolvectl_args(ifname: &str, dns: &[IpAddr]) -> [Vec<String>; 2] {
+    let mut servers = vec!["dns".to_owned(), ifname.to_owned()];
+    servers.extend(dns.iter().map(IpAddr::to_string));
+    let domains = vec!["domain".to_owned(), ifname.to_owned(), "~.".to_owned()];
+    [servers, domains]
+}
+
+fn run_resolvectl(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let status = Command::new("resolvectl")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .map_err(|err| format!("cannot run resolvectl (is systemd-resolved installed?): {err}"))?;
+    if !status.success() {
+        return Err(format!("`resolvectl {}` exited with {status}", args.join(" ")).into());
+    }
+    Ok(())
 }
 
 pub fn down(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -123,7 +246,7 @@ pub fn down(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn run(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
+fn run_up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     let local_static = read_private_key_file(&config.interface.private_key_file)?;
     let local_public = local_static.public_bytes();
     let local_pq = config
@@ -332,21 +455,18 @@ fn start_https_client(
 
 /// Installs client routes without modifying the host's existing default route.
 ///
-/// Full-tunnel prefixes (`0.0.0.0/0`, `::/0`) are split into `/1` halves and
-/// require a detectable default gateway for server endpoint bypass routes.
+/// Full-tunnel prefixes (`0.0.0.0/0`, `::/0`) are split into `/1` halves.
+/// A server of that family needs a host route around the tunnel through
+/// the default gateway, so then the gateway must be found; without a
+/// server of that family (`::/0` on an IPv4-only network) the halves need
+/// none.
 fn install_client_routes(
     ifname: &str,
     allowed_lists: &[Vec<IpNet>],
     server_endpoints: &[IpAddr],
     installed: &mut InstalledRoutes,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let wants_default = |v6: bool| {
-        allowed_lists
-            .iter()
-            .flatten()
-            .any(|p| p.prefix_len() == 0 && matches!(p, IpNet::V6(_)) == v6)
-    };
-    let gateway_v4 = if wants_default(false) {
+    let gateway_v4 = if needs_gateway(allowed_lists, server_endpoints, false) {
         Some(
             detect_default_gateway("-4")
                 .ok_or("full tunnel 0.0.0.0/0 requested, but no IPv4 default gateway found")?,
@@ -354,7 +474,7 @@ fn install_client_routes(
     } else {
         None
     };
-    let gateway_v6 = if wants_default(true) {
+    let gateway_v6 = if needs_gateway(allowed_lists, server_endpoints, true) {
         Some(
             detect_default_gateway("-6")
                 .ok_or("full tunnel ::/0 requested, but no IPv6 default gateway found")?,
@@ -362,6 +482,8 @@ fn install_client_routes(
     } else {
         None
     };
+    let ipv6 = ipv6_available();
+    let mut skipped = 0usize;
     for route in plan_client_routes(
         ifname,
         allowed_lists,
@@ -369,15 +491,48 @@ fn install_client_routes(
         gateway_v4.as_ref(),
         gateway_v6.as_ref(),
     ) {
+        // A kernel without IPv6 (`ipv6.disable=1`) refuses IPv6 routes and
+        // has no IPv6 traffic that could leave outside the tunnel.
+        if route.v6 && !ipv6 {
+            skipped += 1;
+            continue;
+        }
         installed.add_route(route)?;
+    }
+    if skipped > 0 {
+        info!(
+            routes = skipped,
+            "IPv6 is off in this kernel, IPv6 routes skipped"
+        );
     }
     Ok(())
 }
 
+/// Whether the kernel has IPv6 at all: without it there is no
+/// `/proc/net/if_inet6`.
+fn ipv6_available() -> bool {
+    std::path::Path::new("/proc/net/if_inet6").exists()
+}
+
+/// Whether the routes of the family (`v6`) need its default gateway: a
+/// full tunnel with a server of that family, which must stay reachable
+/// outside the tunnel.
+fn needs_gateway(allowed_lists: &[Vec<IpNet>], server_endpoints: &[IpAddr], v6: bool) -> bool {
+    wants_full_tunnel(allowed_lists, v6) && server_endpoints.iter().any(|ip| ip.is_ipv6() == v6)
+}
+
+/// Whether `allowed_lists` has a default prefix of the family (`v6`).
+fn wants_full_tunnel(allowed_lists: &[Vec<IpNet>], v6: bool) -> bool {
+    allowed_lists
+        .iter()
+        .flatten()
+        .any(|p| p.prefix_len() == 0 && matches!(p, IpNet::V6(_)) == v6)
+}
+
 /// The routes of a client in the order they are added: per family with a
-/// default prefix in `allowed_ips` (and its default gateway `(via, dev)`),
-/// host routes to the server's addresses of that family outside the tunnel,
-/// then the two `/1` halves into the tunnel; after that one route into the
+/// default prefix in `allowed_ips`, host routes to the server's addresses
+/// of that family through its default gateway `(via, dev)`, if given, then
+/// the two `/1` halves into the tunnel; after that one route into the
 /// tunnel per other allowed prefix.
 fn plan_client_routes(
     ifname: &str,
@@ -391,11 +546,13 @@ fn plan_client_routes(
         (false, gateway_v4, ["0.0.0.0/1", "128.0.0.0/1"]),
         (true, gateway_v6, ["::/1", "8000::/1"]),
     ] {
-        let Some((gw, dev)) = gateway else {
+        if !wants_full_tunnel(allowed_lists, v6) {
             continue;
-        };
-        for ip in server_endpoints.iter().filter(|ip| ip.is_ipv6() == v6) {
-            routes.push(Route::via(*ip, gw, dev));
+        }
+        if let Some((gw, dev)) = gateway {
+            for ip in server_endpoints.iter().filter(|ip| ip.is_ipv6() == v6) {
+                routes.push(Route::via(*ip, gw, dev));
+            }
         }
         for half in halves {
             if let Ok(prefix) = half.parse::<IpNet>() {
@@ -830,8 +987,56 @@ mod tests {
                 assert!(cmd[route_at..].iter().all(|w| w != "-6" && w != "-4"));
             }
         }
-        // No IPv4 default gateway was asked for, so no IPv4 halves.
+        // No IPv4 full tunnel was asked for, so no IPv4 halves.
         assert!(routes.iter().all(|r| r.args[0] != "0.0.0.0/1"));
+    }
+
+    #[test]
+    fn full_tunnel_without_a_server_of_its_family_needs_no_gateway() {
+        // `::/0` on an IPv4-only network: the IPv6 halves go into the
+        // tunnel, and only the IPv4 server needs a route around it.
+        let allowed = [vec![net("0.0.0.0/0"), net("::/0")]];
+        let servers = ["203.0.113.10".parse().unwrap()];
+        assert!(needs_gateway(&allowed, &servers, false));
+        assert!(!needs_gateway(&allowed, &servers, true));
+        let gw4 = ("192.0.2.1".to_owned(), "eth0".to_owned());
+        let routes = plan_client_routes("alpha0", &allowed, &servers, Some(&gw4), None);
+        assert_eq!(
+            commands(&routes, "add"),
+            vec![
+                argv("route add 203.0.113.10/32 via 192.0.2.1 dev eth0"),
+                argv("route add 0.0.0.0/1 dev alpha0"),
+                argv("route add 128.0.0.0/1 dev alpha0"),
+                argv("-6 route add ::/1 dev alpha0"),
+                argv("-6 route add 8000::/1 dev alpha0"),
+            ]
+        );
+    }
+
+    #[test]
+    fn negative_split_tunnel_never_needs_a_gateway() {
+        let allowed = [vec![net("10.0.0.0/8"), net("fd00::/8")]];
+        let servers = [
+            "203.0.113.10".parse().unwrap(),
+            "2001:db8::10".parse().unwrap(),
+        ];
+        assert!(!needs_gateway(&allowed, &servers, false));
+        assert!(!needs_gateway(&allowed, &servers, true));
+    }
+
+    #[test]
+    fn resolvectl_sends_every_domain_to_the_tunnel_dns() {
+        let dns = [
+            "1.1.1.1".parse().unwrap(),
+            "2606:4700:4700::1111".parse().unwrap(),
+        ];
+        assert_eq!(
+            resolvectl_args("alpha-gui", &dns),
+            [
+                argv("dns alpha-gui 1.1.1.1 2606:4700:4700::1111"),
+                argv("domain alpha-gui ~."),
+            ]
+        );
     }
 
     #[test]

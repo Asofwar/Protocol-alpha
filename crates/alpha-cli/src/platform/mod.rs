@@ -47,10 +47,11 @@ pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>
 /// reads its counters itself instead of waiting for a signal: the desktop
 /// service (`ROADMAP.md` T-20.4). `setup` comes with its keys (from a
 /// profile, not from key files); `config` gives the addresses and routes.
-/// On Windows the adapter gets exactly the DNS servers `dns`; on macOS they
-/// are not applied yet. Windows and macOS, where the client runs the
-/// portable loop (`alpha_cli::client`).
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+/// On Windows the adapter gets exactly the DNS servers `dns`, on Linux
+/// systemd-resolved gets them for the interface; on macOS they are not
+/// applied yet. The tunnel runs the portable loop (`alpha_cli::client`)
+/// everywhere, on Linux too, where `alpha up` has its own data plane.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub fn run(
     config: &Config,
     setup: alpha_cli::client::TunnelSetup,
@@ -65,6 +66,10 @@ pub fn run(
     #[cfg(target_os = "macos")]
     {
         macos::run(config, setup, dns, ifname, control)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::run(config, setup, dns, ifname, control)
     }
 }
 

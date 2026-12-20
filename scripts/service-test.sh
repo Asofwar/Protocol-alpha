@@ -1,0 +1,273 @@
+#!/usr/bin/env bash
+# End-to-end test of a tunnel started by the desktop service on Linux
+# (`alpha service run`, `ROADMAP.md` T-20.4f), in network namespaces.
+#
+# The server runs `alpha up`. The service runs in the client namespace, and
+# a small client of the control channel (`docs/desktop-service.md`) asks it
+# to bring up a full-tunnel profile with inline keys (`0.0.0.0/0` and
+# `::/0`; the client namespace has no IPv6 default route, as on an
+# IPv4-only network). Checks: the tunnel starts, ping and 4 MiB of random
+# data each way arrive unchanged, the state is `up` over UDP and the
+# counters count the data, and after
+# `down` the interface and its routes are gone and the service keeps
+# running; then SIGTERM stops it.
+#
+# Uses the default paths of the service (/run/alpha, /var/lib/alpha), so
+# it refuses to run where a service is installed. Requires root, iproute2,
+# ping and python3. Not part of `cargo test`; CI runs it in
+# `.github/workflows/e2e.yml`.
+#
+#   cargo build --bin alpha
+#   sudo scripts/service-test.sh
+set -euo pipefail
+
+if [[ "$(id -u)" -ne 0 ]]; then
+    echo "error: this script must be run as root" >&2
+    exit 1
+fi
+
+ALPHA_BIN="${ALPHA_BIN:-./target/debug/alpha}"
+if [[ ! -x "$ALPHA_BIN" ]]; then
+    echo "error: $ALPHA_BIN not found (run cargo build --bin alpha)" >&2
+    exit 1
+fi
+SOCKET=/run/alpha/control.sock
+if [[ -e "$SOCKET" ]]; then
+    echo "error: $SOCKET exists: stop the installed service first" >&2
+    exit 1
+fi
+
+MIB="${MIB:-4}"
+WORKDIR="$(mktemp -d /tmp/alpha-service-XXXXXX)"
+NS_SRV="alpha-svc-srv"
+NS_CLI="alpha-svc-cli"
+SRV_PID=""
+SVC_PID=""
+
+cleanup() {
+    set +e
+    [[ -n "$SVC_PID" ]] && kill -TERM "$SVC_PID" 2>/dev/null
+    [[ -n "$SRV_PID" ]] && kill -TERM "$SRV_PID" 2>/dev/null
+    wait 2>/dev/null
+    ip netns del "$NS_CLI" 2>/dev/null
+    ip netns del "$NS_SRV" 2>/dev/null
+    rm -rf "$WORKDIR"
+}
+trap cleanup EXIT
+
+ip netns add "$NS_SRV"
+ip netns add "$NS_CLI"
+ip link add veth-svc-s type veth peer name veth-svc-c
+ip link set veth-svc-s netns "$NS_SRV"
+ip link set veth-svc-c netns "$NS_CLI"
+ip -n "$NS_SRV" addr add 198.51.100.1/24 dev veth-svc-s
+ip -n "$NS_SRV" link set veth-svc-s up
+ip -n "$NS_SRV" link set lo up
+ip -n "$NS_CLI" addr add 198.51.100.2/24 dev veth-svc-c
+ip -n "$NS_CLI" link set veth-svc-c up
+ip -n "$NS_CLI" link set lo up
+# A full tunnel needs the original default route for the server's host route.
+ip -n "$NS_CLI" route add default via 198.51.100.1
+
+umask 077
+"$ALPHA_BIN" genkey --output "$WORKDIR/srv.key"
+"$ALPHA_BIN" genkey --output "$WORKDIR/cli.key"
+"$ALPHA_BIN" genpsk --output "$WORKDIR/shared.psk"
+"$ALPHA_BIN" genpqkey --output "$WORKDIR/srv.pqkey"
+"$ALPHA_BIN" genpqkey --output "$WORKDIR/cli.pqkey"
+SRV_PUB="$("$ALPHA_BIN" pubkey < "$WORKDIR/srv.key")"
+CLI_PUB="$("$ALPHA_BIN" pubkey < "$WORKDIR/cli.key")"
+SRV_PQ_PUB="$("$ALPHA_BIN" pqpubkey < "$WORKDIR/srv.pqkey")"
+CLI_PQ_PUB="$("$ALPHA_BIN" pqpubkey < "$WORKDIR/cli.pqkey")"
+
+cat > "$WORKDIR/srv.toml" <<EOF
+[interface]
+private_key_file = "$WORKDIR/srv.key"
+pq_private_key_file = "$WORKDIR/srv.pqkey"
+listen_port = 51820
+address = ["10.77.0.1/24"]
+
+[[peer]]
+public_key = "$CLI_PUB"
+pq_public_key = "$CLI_PQ_PUB"
+psk_file = "$WORKDIR/shared.psk"
+allowed_ips = ["10.77.0.2/32"]
+EOF
+
+# The profile of the app: the keys inside (docs/android.md).
+cat > "$WORKDIR/profile.toml" <<EOF
+[interface]
+private_key = "$(tr -d '\n' < "$WORKDIR/cli.key")"
+pq_private_key = "$(tr -d '\n' < "$WORKDIR/cli.pqkey")"
+address = ["10.77.0.2/32"]
+
+[[peer]]
+public_key = "$SRV_PUB"
+pq_public_key = "$SRV_PQ_PUB"
+psk = "$(tr -d '\n' < "$WORKDIR/shared.psk")"
+endpoint = "198.51.100.1:51820"
+allowed_ips = ["0.0.0.0/0", "::/0"]
+EOF
+
+ip netns exec "$NS_SRV" "$ALPHA_BIN" up "$WORKDIR/srv.toml" --interface alpha-ss &
+SRV_PID=$!
+ip netns exec "$NS_CLI" "$ALPHA_BIN" service run &
+SVC_PID=$!
+for _ in $(seq 50); do
+    [[ -S "$SOCKET" ]] && break
+    sleep 0.1
+done
+
+# One request per call; waits for `want` in the state events when given.
+cat > "$WORKDIR/ctl.py" <<'EOF'
+import base64, json, socket, sys, time
+sock_path, method = sys.argv[1], sys.argv[2]
+s = socket.socket(socket.AF_UNIX); s.connect(sock_path); s.settimeout(20)
+f = s.makefile("rwb")
+def call(i, method, params=None):
+    msg = {"id": i, "method": method}
+    if params is not None:
+        msg["params"] = params
+    f.write(json.dumps(msg).encode() + b"\n"); f.flush()
+    while True:
+        line = json.loads(f.readline())
+        if line.get("id") == i:
+            if "error" in line:
+                sys.exit(f"{method}: {line['error']}")
+            return line["result"]
+if method == "up":
+    profile = base64.b64encode(open(sys.argv[3], "rb").read()).decode()
+    call(1, "subscribe")
+    call(2, "up", {"name": "e2e", "profile_b64": profile})
+    # The handshake starts with the first packet, like WireGuard: here the
+    # tunnel only has to be running.
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        line = json.loads(f.readline())
+        state = line.get("state", {}).get("state")
+        if line.get("event") == "state" and state in ("connecting", "up"):
+            print("tunnel running, state", state); break
+        if state == "error":
+            sys.exit("tunnel error: " + line["state"]["message"])
+    else:
+        sys.exit("the tunnel did not start")
+else:
+    print(json.dumps(call(1, method)))
+EOF
+
+echo "Bringing the profile up through the service..."
+python3 -I "$WORKDIR/ctl.py" "$SOCKET" up "$WORKDIR/profile.toml"
+# The state is `connecting` before the runner has set the interface up.
+for _ in $(seq 50); do
+    ip -n "$NS_CLI" route show 0.0.0.0/1 | grep -q 'dev alpha-gui' && break
+    sleep 0.1
+done
+ip -n "$NS_CLI" route show
+for want in "0.0.0.0/1 dev alpha-gui" "128.0.0.0/1 dev alpha-gui" \
+    "198.51.100.1 via 198.51.100.1 dev veth-svc-c"; do
+    if ! ip -n "$NS_CLI" route show | grep -q "^$want"; then
+        echo "error: no route $want" >&2
+        exit 1
+    fi
+done
+# Without an IPv6 default route the IPv6 halves still go into the tunnel;
+# a kernel without IPv6 gets none.
+if ip netns exec "$NS_CLI" test -e /proc/net/if_inet6; then
+    ip -n "$NS_CLI" -6 route show
+    for want in "::/1 dev alpha-gui" "8000::/1 dev alpha-gui"; do
+        if ! ip -n "$NS_CLI" -6 route show | grep -q "^$want"; then
+            echo "error: no route $want" >&2
+            exit 1
+        fi
+    done
+else
+    echo "IPv6 is off in this kernel: no IPv6 routes to check"
+fi
+
+echo "Ping through the service's tunnel..."
+ip netns exec "$NS_CLI" ping -c 3 -W 2 10.77.0.1
+
+cat > "$WORKDIR/xfer.py" <<'EOF'
+import hashlib, os, socket, sys
+role, host, mib = sys.argv[1], sys.argv[2], int(sys.argv[3])
+if role == "recv":
+    srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((host, 5201)); srv.listen(1); srv.settimeout(30)
+    conn, _ = srv.accept(); conn.settimeout(30)
+    h = hashlib.sha256(); n = 0
+    while True:
+        b = conn.recv(1 << 16)
+        if not b:
+            break
+        h.update(b); n += len(b)
+    print(h.hexdigest(), n)
+else:
+    conn = socket.create_connection((host, 5201), timeout=30)
+    h = hashlib.sha256(); n = 0
+    for _ in range(mib * 16):
+        b = os.urandom(1 << 16); h.update(b); n += len(b); conn.sendall(b)
+    conn.close()
+    print(h.hexdigest(), n)
+EOF
+
+transfer() {
+    local name="$1" recv_ns="$2" recv_ip="$3" send_ns="$4"
+    ip netns exec "$recv_ns" python3 -I "$WORKDIR/xfer.py" recv "$recv_ip" "$MIB" > "$WORKDIR/$name.recv" &
+    local recv_pid=$!
+    sleep 0.3
+    ip netns exec "$send_ns" python3 -I "$WORKDIR/xfer.py" send "$recv_ip" "$MIB" > "$WORKDIR/$name.send"
+    wait "$recv_pid"
+    if ! cmp -s "$WORKDIR/$name.send" "$WORKDIR/$name.recv"; then
+        echo "error: $name data changed in the tunnel" >&2
+        exit 1
+    fi
+    echo "$name: $MIB MiB arrived unchanged"
+}
+transfer "client->server" "$NS_SRV" 10.77.0.1 "$NS_CLI"
+transfer "server->client" "$NS_CLI" 10.77.0.2 "$NS_SRV"
+
+python3 -I - "$WORKDIR/ctl.py" "$SOCKET" "$MIB" <<'EOF'
+import json, subprocess, sys
+ctl, sock, mib = sys.argv[1], sys.argv[2], int(sys.argv[3])
+out = subprocess.run([sys.executable, "-I", ctl, sock, "status"], check=True,
+                     capture_output=True, text=True).stdout
+status = json.loads(out)
+assert status["state"] == {"state": "up", "name": "e2e", "transport": "udp"}, status
+stats = status["stats"]
+assert stats["rx_bytes"] >= mib << 20 and stats["tx_bytes"] >= mib << 20, stats
+assert stats["endpoint"] == "udp://198.51.100.1:51820", stats
+print("counters:", stats["rx_bytes"], "bytes in,", stats["tx_bytes"], "bytes out")
+EOF
+
+echo "Stopping the tunnel through the service..."
+python3 -I "$WORKDIR/ctl.py" "$SOCKET" down
+for _ in $(seq 50); do
+    ip -n "$NS_CLI" link show alpha-gui >/dev/null 2>&1 || break
+    sleep 0.1
+done
+if ip -n "$NS_CLI" link show alpha-gui >/dev/null 2>&1; then
+    echo "error: the TUN interface is still there after down" >&2
+    exit 1
+fi
+if ip -n "$NS_CLI" route show | grep -q -e '0.0.0.0/1' -e '198.51.100.1 via' ||
+    ip -n "$NS_CLI" -6 route show 2>/dev/null | grep -q -e '^::/1' -e '^8000::/1'; then
+    echo "error: routes of the tunnel are left after down" >&2
+    ip -n "$NS_CLI" route show >&2
+    exit 1
+fi
+python3 -I "$WORKDIR/ctl.py" "$SOCKET" status | grep -q '"state": "down"'
+echo "tunnel down, routes removed, service still answers"
+
+kill -TERM "$SVC_PID"
+rc=0
+wait "$SVC_PID" || rc=$?
+SVC_PID=""
+if [[ "$rc" -ne 0 ]]; then
+    echo "error: the service exited with status $rc after SIGTERM" >&2
+    exit 1
+fi
+if [[ -e "$SOCKET" ]]; then
+    echo "error: the service left its socket behind" >&2
+    exit 1
+fi
+echo "service-test.sh OK"

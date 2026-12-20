@@ -29,6 +29,10 @@ pub mod protocol;
 pub mod runner;
 mod server;
 pub mod store;
+#[cfg(unix)]
+pub mod system_file;
+#[cfg(any(target_os = "linux", test))]
+pub mod systemd;
 // Linux and macOS only: the Android app runs its tunnel in-process.
 #[cfg(windows)]
 pub mod scm;

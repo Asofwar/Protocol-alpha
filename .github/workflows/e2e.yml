@@ -36,3 +36,5 @@ jobs:
         run: sudo bash scripts/https-fallback-test.sh
       - name: Run client loop on OS threads test
         run: sudo bash scripts/threaded-loop-test.sh
+      - name: Run desktop service tunnel test
+        run: sudo bash scripts/service-test.sh
