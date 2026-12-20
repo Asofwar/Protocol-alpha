@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import io.github.asofwar.protocolalpha.R
 import io.github.asofwar.protocolalpha.tunnel.R as TunnelR
 import kotlinx.coroutines.CoroutineScope
@@ -139,16 +140,24 @@ class AutoTunnelService : Service() {
                 return true
             }
             if (active) return true
-            if (VpnService.prepare(context) != null) return false
+            if (VpnService.prepare(context) != null) {
+                Log.w(LOG_TAG, "auto-tunneling not started: no VPN consent")
+                return false
+            }
             return try {
                 context.startForegroundService(intent)
                 true
             } catch (e: IllegalStateException) {
                 // ForegroundServiceStartNotAllowedException is one.
+                Log.w(LOG_TAG, "Android refused to start auto-tunneling: ${e.javaClass.simpleName}")
                 false
             } catch (e: SecurityException) {
+                Log.w(LOG_TAG, "Android refused to start auto-tunneling: ${e.javaClass.simpleName}")
                 false
             }
         }
+
+        /** Tag of the log lines, readable with `adb logcat -s AlphaAutoTunnel`. */
+        private const val LOG_TAG = "AlphaAutoTunnel"
     }
 }

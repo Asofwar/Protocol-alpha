@@ -197,6 +197,8 @@ impl<'a> LinkDns<'a> {
                 warn!(%err, "the DNS servers of the profile were not applied");
                 return this;
             }
+            // Set after the first command: if the second one fails, the
+            // servers are in place and `revert` on drop removes them.
             this.applied = true;
         }
         info!(ifname, servers = dns.len(), "DNS of the tunnel is set");

@@ -122,6 +122,19 @@ class WindowsPipeConnector(private val name: String = ServiceProtocol.WINDOWS_PI
     }
 }
 
+/** Progress of a write through `WriteFile`, which may write less than asked. */
+internal object PipeWrites {
+    /**
+     * Bytes written after a call that reported [written] more of [len], with
+     * [done] written before it. A call that wrote nothing, or reported more
+     * than was left, fails: retrying it would spin forever under the lock.
+     */
+    fun advance(done: Int, len: Int, written: Int): Int {
+        if (written <= 0 || written > len - done) throw IOException("pipe write made no progress")
+        return done + written
+    }
+}
+
 /** Which owners of the pipe are trusted; the rule of `access::is_privileged_owner`. */
 internal object PipeOwner {
     /** LocalSystem. */
@@ -199,7 +212,7 @@ internal class PipeLink(private val handle: WinNT.HANDLE) : Link {
                         if (!PipeIo.INSTANCE.WriteFile(handle, native.share(done.toLong()), len - done, written, null)) {
                             throw IOException("pipe write failed")
                         }
-                        done += written.value
+                        done = PipeWrites.advance(done, len, written.value)
                     }
                 }
             } finally {
