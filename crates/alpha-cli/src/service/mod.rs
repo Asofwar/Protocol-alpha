@@ -19,6 +19,8 @@
 #[cfg(any(windows, test))]
 pub mod access;
 pub mod defaults;
+#[cfg(any(target_os = "macos", test))]
+pub mod launchd;
 pub mod protocol;
 pub mod runner;
 mod server;
