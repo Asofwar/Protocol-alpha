@@ -9,8 +9,8 @@ use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use alpha_cli::transport::https_client::HttpsFraming;
-use alpha_cli::transport::select::TransportMode;
+use crate::transport::https_client::HttpsFraming;
+use crate::transport::select::TransportMode;
 use alpha_core::constants::{DEFAULT_TUN_MTU, KEEPALIVE_SECS, X25519_KEY_LEN};
 use alpha_core::PaddingMode;
 use ipnet::IpNet;
@@ -137,7 +137,6 @@ impl HttpsFileConfig {
     /// Returns whether the server also serves HTTP/2 (`SPEC.md` §12.2).
     /// Only the Linux server reads it.
     #[must_use]
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn effective_http2(&self) -> bool {
         self.http2.unwrap_or(Self::DEFAULT_HTTP2)
     }
@@ -306,7 +305,14 @@ impl PeerFileConfig {
 /// reading referenced key files.
 pub fn parse_and_validate_config(toml_str: &str) -> Result<Config, ConfigError> {
     let config: Config = toml::from_str(toml_str).map_err(|e| ConfigError::Parse(e.to_string()))?;
+    validate_config(&config)?;
+    Ok(config)
+}
 
+/// Checks the semantic rules of a parsed configuration without reading the
+/// referenced key files. Other config front ends (the Android profile,
+/// `ROADMAP.md` T-16) build a [`Config`] and run the same rules.
+pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
     if config.interface.private_key_file.as_os_str().is_empty() {
         return Err(ConfigError::Validation(
             "interface.private_key_file must not be empty".to_owned(),
@@ -400,7 +406,7 @@ pub fn parse_and_validate_config(toml_str: &str) -> Result<Config, ConfigError> 
         ));
     }
 
-    Ok(config)
+    Ok(())
 }
 
 /// Checks the HTTPS transport settings of one `[[peer]]` (`SPEC.md` §12.8).
@@ -469,12 +475,12 @@ pub fn load_and_check_config(path: &Path) -> Result<Config, ConfigError> {
             let _ = read_psk_file(psk_path)?;
         }
         if let Some(ca) = &peer.https_ca_file {
-            alpha_cli::transport::https_client::client_tls_config_with_ca_file(ca)
+            crate::transport::https_client::client_tls_config_with_ca_file(ca)
                 .map_err(|e| ConfigError::Validation(format!("peer[{idx}].https_ca_file: {e}")))?;
         }
     }
     if let Some(https) = &config.https {
-        alpha_cli::transport::https::server_tls_config(&https.cert_file, &https.key_file)
+        crate::transport::https::server_tls_config(&https.cert_file, &https.key_file)
             .map_err(|e| ConfigError::Validation(format!("https: {e}")))?;
     }
 
