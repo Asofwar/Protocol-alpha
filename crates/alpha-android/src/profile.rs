@@ -373,6 +373,7 @@ impl Profile {
                 https_endpoint,
                 https_path: view.peer.https_path.clone(),
                 https_ca_file: None,
+                https_framing: None,
                 transport,
             }],
             https: None,
