@@ -1,0 +1,788 @@
+//! Portable tunnel loop for every client but the Linux one (`ROADMAP.md`
+//! T-15): Windows, macOS and Android.
+//!
+//! The Linux client keeps its own multi-threaded data plane
+//! (`platform/dataplane.rs`). Everywhere else one tokio task runs the
+//! packets, the timers and the transport supervisor: UDP, the HTTPS
+//! transport and the automatic UDP ↔ HTTPS switch (`SPEC.md` §12.8). The
+//! platform code only creates the TUN device and sets addresses and routes;
+//! the device reaches this loop through [`TunIo`].
+//!
+//! A running tunnel is driven through [`Control`]: stop it, read
+//! [`TunnelStats`] and receive [`TunnelEvent`]s (the desktop service and the
+//! Android bridge forward them to the GUI, `ROADMAP.md` T-20).
+
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use alpha_core::endpoint::{
+    Action, Endpoint, EndpointConfig, EndpointRole, HandshakeStatus, PeerAddr, PeerConfig, PeerId,
+};
+use alpha_core::{PresharedKey, StaticKeyPair, Tai64n};
+use ipnet::IpNet;
+use rand_core::OsRng;
+use tokio::net::UdpSocket;
+use tokio::sync::{broadcast, mpsc, Notify};
+use tokio::time::{interval, sleep_until, Instant, MissedTickBehavior};
+use tracing::{debug, info, warn};
+
+use crate::config::{Config, HttpsEndpoint, PeerFileConfig};
+use crate::keys::{parse_public_key_b64, read_private_key_file, read_psk_file, KeyError};
+use crate::routing::RoutingTable;
+use crate::transport::https::ws_path;
+use crate::transport::https_client::{
+    client_tls_config, client_tls_config_with_ca_file, start_client, HttpsClient,
+    HttpsClientSettings,
+};
+use crate::transport::select::{Supervisor, TransportMode};
+
+/// How often the transport supervisor and the status check run
+/// (`SPEC.md` §12.8), as on Linux.
+pub const SUPERVISOR_PERIOD: Duration = Duration::from_secs(1);
+
+/// Most received HTTPS messages waiting for the packet loop; beyond this
+/// they are dropped like lost UDP datagrams (`SPEC.md` §12.7).
+pub const HTTPS_INBOUND_DEPTH: usize = 4096;
+
+/// Receive buffer for one UDP datagram: the largest a socket can return, so
+/// a big tunnel MTU never truncates a packet.
+const MAX_UDP_BUF: usize = 65_535;
+
+/// Room above the MTU in the TUN read buffer (a device may prepend a header).
+const TUN_BUF_SLACK: usize = 64;
+
+/// Most events a slow subscriber may fall behind before it misses some.
+const EVENT_BACKLOG: usize = 64;
+
+/// Error of the client loop or its setup. Messages never hold key material
+/// (`CLAUDE.md` §6.6).
+pub type ClientError = Box<dyn std::error::Error + Send + Sync>;
+
+/// A TUN device as the loop uses it: one IP packet per call.
+pub trait TunIo: Send + Sync {
+    /// Reads one IP packet into `buf`.
+    fn recv(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
+    /// Writes one IP packet.
+    fn send(&self, packet: &[u8]) -> impl Future<Output = io::Result<usize>> + Send;
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "android"
+))]
+impl TunIo for tun_rs::AsyncDevice {
+    fn recv(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send {
+        tun_rs::AsyncDevice::recv(self, buf)
+    }
+
+    fn send(&self, packet: &[u8]) -> impl Future<Output = io::Result<usize>> + Send {
+        tun_rs::AsyncDevice::send(self, packet)
+    }
+}
+
+/// Transport the tunnel runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    /// UDP with the noise obfuscation (`SPEC.md` §6).
+    Udp,
+    /// WebSocket over TLS (`SPEC.md` §12).
+    Https,
+}
+
+impl Transport {
+    fn of(addr: PeerAddr) -> Self {
+        if addr.is_udp() {
+            Self::Udp
+        } else {
+            Self::Https
+        }
+    }
+}
+
+/// What a tunnel reports while it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TunnelEvent {
+    /// No session with the server yet, or the session was lost.
+    Connecting,
+    /// A session with the server is established.
+    Up {
+        /// Transport the session runs on.
+        transport: Transport,
+    },
+    /// The session moved to another transport (`SPEC.md` §12.8).
+    TransportChanged {
+        /// Previous transport.
+        from: Transport,
+        /// New transport.
+        to: Transport,
+    },
+    /// The handshake in progress sent Init number `attempt` (2 and up)
+    /// without an answer yet.
+    HandshakeRetry {
+        /// Init messages sent by this handshake so far.
+        attempt: u32,
+    },
+    /// The tunnel stopped; `error` is `None` after [`Control::stop`].
+    Stopped {
+        /// Why the loop ended, safe to show (no secrets).
+        error: Option<String>,
+    },
+}
+
+/// Counters and state of a tunnel.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TunnelStats {
+    /// Bytes of IP packets received from the tunnel and written to the TUN.
+    pub rx_bytes: u64,
+    /// Bytes of IP packets read from the TUN and sent into the tunnel.
+    pub tx_bytes: u64,
+    /// When the last handshake with the server completed (to the second).
+    pub last_handshake: Option<SystemTime>,
+    /// Transport of the current session, `None` without one.
+    pub transport: Option<Transport>,
+    /// Current address of the server (`udp://ip:port` or `https://ip:port`).
+    pub endpoint: Option<String>,
+}
+
+/// Shared control block of a running tunnel: stop it, read its counters and
+/// subscribe to its events. Cheap to clone through `Arc`.
+#[derive(Debug)]
+pub struct Control {
+    stopping: AtomicBool,
+    wake: Notify,
+    rx_bytes: AtomicU64,
+    tx_bytes: AtomicU64,
+    status: Mutex<Status>,
+    events: broadcast::Sender<TunnelEvent>,
+}
+
+#[derive(Debug, Default)]
+struct Status {
+    last_handshake: Option<SystemTime>,
+    transport: Option<Transport>,
+    endpoint: Option<String>,
+}
+
+impl Control {
+    /// A control block for a tunnel that has not started yet.
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        let (events, _) = broadcast::channel(EVENT_BACKLOG);
+        Arc::new(Self {
+            stopping: AtomicBool::new(false),
+            wake: Notify::new(),
+            rx_bytes: AtomicU64::new(0),
+            tx_bytes: AtomicU64::new(0),
+            status: Mutex::new(Status::default()),
+            events,
+        })
+    }
+
+    /// Asks the loop to stop; it returns after cleaning up. Idempotent.
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+
+    /// True once [`Control::stop`] was called.
+    #[must_use]
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// Current counters.
+    #[must_use]
+    pub fn stats(&self) -> TunnelStats {
+        let status = self.lock_status();
+        TunnelStats {
+            rx_bytes: self.rx_bytes.load(Ordering::Relaxed),
+            tx_bytes: self.tx_bytes.load(Ordering::Relaxed),
+            last_handshake: status.last_handshake,
+            transport: status.transport,
+            endpoint: status.endpoint.clone(),
+        }
+    }
+
+    /// Events from now on. A subscriber that falls more than 64 events
+    /// behind gets `RecvError::Lagged` and continues with newer ones.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<TunnelEvent> {
+        self.events.subscribe()
+    }
+
+    fn emit(&self, event: TunnelEvent) {
+        debug!(?event, "tunnel event");
+        // No subscriber is fine: nobody is watching.
+        let _ = self.events.send(event);
+    }
+
+    fn lock_status(&self) -> MutexGuard<'_, Status> {
+        // Each critical section only assigns or clones fields, so the
+        // state stays consistent even if a holder panicked.
+        self.status.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    async fn stopped(&self) {
+        loop {
+            let notified = self.wake.notified();
+            if self.is_stopping() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// The HTTPS transport peer of a client (`SPEC.md` §12.8).
+struct HttpsPeer {
+    peer: PeerId,
+    mode: TransportMode,
+    udp_endpoint: Option<SocketAddr>,
+    settings: HttpsClientSettings,
+}
+
+/// Everything the loop needs, built from a [`Config`] and its keys.
+pub struct TunnelSetup {
+    endpoint: Endpoint,
+    routing: RoutingTable,
+    allowed: Vec<Vec<IpNet>>,
+    https: Option<HttpsPeer>,
+    /// The peer whose state the events report: the server of a client.
+    server: Option<PeerId>,
+    server_addrs: Vec<IpAddr>,
+    role: EndpointRole,
+    mtu: u16,
+    bind: SocketAddr,
+}
+
+impl TunnelSetup {
+    /// Reads the key files the config names and builds the setup (`alpha up`).
+    pub fn load(config: &Config) -> Result<Self, ClientError> {
+        let local_static = read_private_key_file(&config.interface.private_key_file)?;
+        let psks = config
+            .peers
+            .iter()
+            .map(|p| p.psk_file.as_deref().map(read_psk_file).transpose())
+            .collect::<Result<Vec<_>, KeyError>>()?;
+        Self::from_config(config, local_static, psks)
+    }
+
+    /// Builds the setup from a checked config and keys that do not come
+    /// from files (the Android profile): `psks[i]` belongs to `config.peers[i]`.
+    ///
+    /// Resolves the HTTPS server name once, see [`https_client_settings`].
+    pub fn from_config(
+        config: &Config,
+        local_static: StaticKeyPair,
+        psks: Vec<Option<PresharedKey>>,
+    ) -> Result<Self, ClientError> {
+        if psks.len() != config.peers.len() {
+            return Err("one PSK slot per peer expected".into());
+        }
+        let role = if config.interface.listen_port.is_some() {
+            EndpointRole::Responder
+        } else {
+            EndpointRole::Initiator
+        };
+        let mtu = config.interface.effective_mtu();
+        let mut peer_configs = Vec::with_capacity(config.peers.len());
+        let mut allowed = Vec::with_capacity(config.peers.len());
+        let mut server_addrs = Vec::new();
+        let mut https = None;
+        let mut server = None;
+        for (idx, (peer, psk)) in config.peers.iter().zip(psks).enumerate() {
+            let public_key = parse_public_key_b64(&peer.public_key)?;
+            let mode = peer.effective_transport();
+            if let Some(ep) = peer.endpoint {
+                if mode != TransportMode::Https {
+                    server_addrs.push(ep.ip());
+                }
+            }
+            if let Some(settings) = https_client_settings(peer, &public_key)? {
+                server_addrs.extend(settings.addrs.iter().map(SocketAddr::ip));
+                https = Some(HttpsPeer {
+                    peer: PeerId(idx),
+                    mode,
+                    udp_endpoint: peer.endpoint,
+                    settings,
+                });
+            }
+            if role == EndpointRole::Initiator
+                && server.is_none()
+                && (peer.endpoint.is_some() || peer.https_endpoint.is_some())
+            {
+                server = Some(PeerId(idx));
+            }
+            allowed.push(peer.allowed_ips.clone());
+            peer_configs.push(PeerConfig {
+                public_key,
+                psk,
+                // SPEC §12.8: `https` never uses UDP; its address is set by
+                // the supervisor once the HTTPS connection is up.
+                endpoint: match mode {
+                    TransportMode::Https => None,
+                    TransportMode::Udp | TransportMode::Auto => peer.endpoint.map(PeerAddr::Udp),
+                },
+                keepalive_secs: peer.keepalive,
+            });
+        }
+        server_addrs.sort_unstable();
+        server_addrs.dedup();
+
+        let mut ep_cfg = EndpointConfig::new(role, local_static);
+        ep_cfg.tun_mtu = mtu;
+        ep_cfg.padding_mode = config.interface.effective_padding();
+        let bind = SocketAddr::from(([0, 0, 0, 0], config.interface.listen_port.unwrap_or(0)));
+        Ok(Self {
+            endpoint: Endpoint::new(ep_cfg, peer_configs),
+            routing: RoutingTable::new(allowed.clone()),
+            allowed,
+            https,
+            server,
+            server_addrs,
+            role,
+            mtu,
+            bind,
+        })
+    }
+
+    /// Server addresses (UDP endpoints and resolved HTTPS addresses) that a
+    /// full tunnel must route around the TUN.
+    #[must_use]
+    pub fn server_addrs(&self) -> &[IpAddr] {
+        &self.server_addrs
+    }
+
+    /// `allowed_ips` of each peer, in config order: the routes of a client.
+    #[must_use]
+    pub fn allowed_ips(&self) -> &[Vec<IpNet>] {
+        &self.allowed
+    }
+
+    /// Initiator (client) or responder (server).
+    #[must_use]
+    pub fn role(&self) -> EndpointRole {
+        self.role
+    }
+
+    /// Tunnel MTU.
+    #[must_use]
+    pub fn mtu(&self) -> u16 {
+        self.mtu
+    }
+
+    /// Local UDP address to bind (port 0 on a client).
+    #[must_use]
+    pub fn bind_addr(&self) -> SocketAddr {
+        self.bind
+    }
+
+    /// Replaces the local UDP address, for tests on loopback.
+    #[must_use]
+    pub fn with_bind_addr(mut self, bind: SocketAddr) -> Self {
+        self.bind = bind;
+        self
+    }
+}
+
+/// Settings of the HTTPS transport client for `peer`, or `None` when the
+/// peer is not reached over HTTPS (`transport = "udp"` or no
+/// `https_endpoint`, `SPEC.md` §12.8). Resolves the server name once, see
+/// [`resolve_https_endpoint`].
+pub fn https_client_settings(
+    peer: &PeerFileConfig,
+    server_public: &[u8; 32],
+) -> Result<Option<HttpsClientSettings>, ClientError> {
+    let (Some(https), TransportMode::Https | TransportMode::Auto) =
+        (&peer.https_endpoint, peer.effective_transport())
+    else {
+        return Ok(None);
+    };
+    Ok(Some(HttpsClientSettings {
+        host: https.host.clone(),
+        port: https.port,
+        addrs: resolve_https_endpoint(https)?,
+        ws_path: peer
+            .https_path
+            .clone()
+            .unwrap_or_else(|| ws_path(server_public)),
+        tls: match &peer.https_ca_file {
+            Some(ca) => client_tls_config_with_ca_file(ca)?,
+            None => client_tls_config(),
+        },
+        // SPEC §12.8: the client offers ALPN by this setting.
+        framing: peer.effective_https_framing(),
+    }))
+}
+
+/// Resolves the HTTPS server name once, before the tunnel routes exist.
+///
+/// The client then connects only to these addresses, and each of them gets
+/// a bypass route around a full tunnel; a later DNS answer could point into
+/// the tunnel, which is down exactly when the fallback is needed.
+pub fn resolve_https_endpoint(https: &HttpsEndpoint) -> Result<Vec<SocketAddr>, ClientError> {
+    let mut addrs: Vec<SocketAddr> = (https.host.as_str(), https.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("cannot resolve https_endpoint host: {e}"))?
+        .collect();
+    addrs.sort_unstable();
+    addrs.dedup();
+    if addrs.is_empty() {
+        return Err("https_endpoint host resolves to no address".into());
+    }
+    Ok(addrs)
+}
+
+/// Runs the tunnel until [`Control::stop`] or a fatal error, on the current
+/// tokio runtime. Binds the UDP socket itself; the HTTPS client, if any,
+/// runs on the same runtime. Ends with a [`TunnelEvent::Stopped`].
+pub async fn run<T: TunIo>(
+    setup: TunnelSetup,
+    tun: &T,
+    control: &Arc<Control>,
+) -> Result<(), ClientError> {
+    let result = run_inner(setup, tun, control).await;
+    control.emit(TunnelEvent::Stopped {
+        error: result.as_ref().err().map(ToString::to_string),
+    });
+    result
+}
+
+async fn run_inner<T: TunIo>(
+    setup: TunnelSetup,
+    tun: &T,
+    control: &Arc<Control>,
+) -> Result<(), ClientError> {
+    let TunnelSetup {
+        mut endpoint,
+        routing,
+        https,
+        server,
+        mtu,
+        bind,
+        ..
+    } = setup;
+    let udp = UdpSocket::bind(bind).await?;
+    info!(bind = %udp.local_addr()?, "UDP socket bound");
+    let mut https = match https {
+        Some(peer) => {
+            let mode = peer.mode;
+            let https = ClientHttps::start(peer)?;
+            info!(?mode, "HTTPS transport client ready");
+            Some(https)
+        }
+        None => None,
+    };
+    let client = https.as_ref().map(|h| Arc::clone(&h.client));
+    let out = Outputs {
+        udp: &udp,
+        https: client.as_deref(),
+        tun,
+        routing: &routing,
+        control,
+    };
+
+    let start = Instant::now();
+    let mut next_tick_at = start + Duration::from_secs(1);
+    let mut udp_buf = vec![0u8; MAX_UDP_BUF];
+    let mut tun_buf = vec![0u8; usize::from(mtu) + TUN_BUF_SLACK];
+    let mut second = interval(SUPERVISOR_PERIOD);
+    second.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut tracker = StatusTracker::new(server);
+    if server.is_some() {
+        control.emit(TunnelEvent::Connecting);
+    }
+
+    loop {
+        let actions = tokio::select! {
+            () = control.stopped() => {
+                info!("stopping the tunnel");
+                return Ok(());
+            }
+            res = udp.recv_from(&mut udp_buf) => {
+                let (len, src) = match res {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        warn!(%err, "UDP receive error");
+                        continue;
+                    }
+                };
+                let Some(unix_now) = current_tai64n() else { continue };
+                endpoint.handle_datagram(start.elapsed(), unix_now, PeerAddr::Udp(src), &udp_buf[..len], &mut OsRng)
+            }
+            res = tun.recv(&mut tun_buf) => {
+                let len = match res {
+                    Ok(n) => n,
+                    Err(err) if matches!(err.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => continue,
+                    // A device that failed once (closed fd, revoked VPN,
+                    // removed adapter) keeps failing: end the loop instead of
+                    // spinning on it.
+                    Err(err) => return Err(format!("TUN device failed: {err}").into()),
+                };
+                let pkt = &tun_buf[..len];
+                let Some(peer_id) = routing.lookup_destination(pkt) else { continue };
+                let Some(unix_now) = current_tai64n() else { continue };
+                control.tx_bytes.fetch_add(len as u64, Ordering::Relaxed);
+                endpoint.send_ip_packet(start.elapsed(), unix_now, peer_id, pkt, &mut OsRng)
+            }
+            Some((src, bytes)) = recv_https(&mut https) => {
+                let Some(unix_now) = current_tai64n() else { continue };
+                // SPEC §12.4: each message is parsed like a UDP datagram.
+                endpoint.handle_datagram(start.elapsed(), unix_now, PeerAddr::Https(src), &bytes, &mut OsRng)
+            }
+            _ = second.tick() => {
+                let now = start.elapsed();
+                let mut actions = Vec::new();
+                if let Some(https) = https.as_mut() {
+                    if let Some(unix_now) = current_tai64n() {
+                        actions = https.step(&mut endpoint, now, unix_now);
+                    }
+                }
+                if let Some(peer) = server {
+                    let status = endpoint.handshake_status(now, peer);
+                    tracker.observe(status, endpoint.peer_addr(peer), SystemTime::now(), control);
+                }
+                actions
+            }
+            () = sleep_until(next_tick_at) => {
+                next_tick_at = Instant::now() + Duration::from_secs(1);
+                let Some(unix_now) = current_tai64n() else { continue };
+                endpoint.tick(start.elapsed(), unix_now, &mut OsRng)
+            }
+        };
+        out.dispatch(actions, start, &mut next_tick_at).await;
+    }
+}
+
+/// Where the actions of the endpoint go.
+struct Outputs<'a, T> {
+    udp: &'a UdpSocket,
+    https: Option<&'a HttpsClient>,
+    tun: &'a T,
+    routing: &'a RoutingTable,
+    control: &'a Control,
+}
+
+impl<T: TunIo> Outputs<'_, T> {
+    async fn dispatch(&self, actions: Vec<Action>, start: Instant, next_tick_at: &mut Instant) {
+        for action in actions {
+            match action {
+                Action::SendDatagram {
+                    addr: PeerAddr::Udp(dst),
+                    bytes,
+                } => {
+                    if let Err(err) = self.udp.send_to(&bytes, dst).await {
+                        warn!(addr = %dst, %err, "failed to send UDP datagram");
+                    }
+                }
+                Action::SendDatagram {
+                    addr: PeerAddr::Https(dst),
+                    bytes,
+                } => {
+                    // One connection: `dst` is its server address, which the
+                    // supervisor keeps the peer on (`SPEC.md` §12.5). A
+                    // message that cannot be queued is dropped like a lost
+                    // datagram.
+                    let sent = self
+                        .https
+                        .is_some_and(|c| c.remote_addr() == Some(dst) && c.send(&bytes));
+                    if !sent {
+                        debug!(addr = %dst, "HTTPS connection gone or queue full, dropping message");
+                    }
+                }
+                Action::DeliverIpPacket { peer_id, bytes } => {
+                    // Cryptokey routing: a peer may only send from its own
+                    // allowed_ips.
+                    if self.routing.is_allowed_source(peer_id, &bytes) {
+                        match self.tun.send(&bytes).await {
+                            Ok(_) => {
+                                self.control
+                                    .rx_bytes
+                                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                            }
+                            Err(err) => warn!(?peer_id, %err, "failed to write IP packet to TUN"),
+                        }
+                    }
+                }
+                Action::ScheduleTick { at } => {
+                    let candidate = start + at;
+                    if candidate < *next_tick_at {
+                        *next_tick_at = candidate;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The HTTPS transport client of a tunnel (`SPEC.md` §12): the connection,
+/// the messages it received and the transport supervisor.
+struct ClientHttps {
+    client: Arc<HttpsClient>,
+    inbound: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+    peer: PeerId,
+    sup: Supervisor,
+    was_on_https: Option<bool>,
+}
+
+impl ClientHttps {
+    /// Starts the client on the current tokio runtime, initially disabled;
+    /// the supervisor turns it on.
+    fn start(peer: HttpsPeer) -> io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(HTTPS_INBOUND_DEPTH);
+        let client = start_client(peer.settings, tx);
+        // `start_client` hands messages to a std channel so that the Linux
+        // packet threads can block on it; this thread moves them into the
+        // tokio loop. It ends when the client or the loop goes away.
+        let (fwd, inbound) = mpsc::channel(HTTPS_INBOUND_DEPTH);
+        std::thread::Builder::new()
+            .name("alpha-https-in".into())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    if fwd.blocking_send(msg).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            client,
+            inbound,
+            peer: peer.peer,
+            sup: Supervisor::new(peer.mode, peer.udp_endpoint),
+            was_on_https: None,
+        })
+    }
+
+    /// One supervisor step (`SPEC.md` §12.8): turns the HTTPS client on or
+    /// off and returns the messages to send.
+    fn step(&mut self, endpoint: &mut Endpoint, now: Duration, unix_now: Tai64n) -> Vec<Action> {
+        let https_remote = self.client.remote_addr();
+        let Some(driven) =
+            self.sup
+                .drive(endpoint, self.peer, now, unix_now, https_remote, &mut OsRng)
+        else {
+            return Vec::new();
+        };
+        for on in driven.https_toggles {
+            self.client.set_enabled(on);
+        }
+        // A successful UDP probe moves the peer inside the endpoint.
+        let on_https = driven.peer_addr.map(|a| !a.is_udp());
+        if on_https.is_some() && on_https != self.was_on_https {
+            if let Some(addr) = driven.peer_addr {
+                info!(%addr, "tunnel transport");
+            }
+            self.was_on_https = on_https;
+        }
+        driven.actions
+    }
+}
+
+impl Drop for ClientHttps {
+    fn drop(&mut self) {
+        // Close the connection with the loop; the client task ends with it.
+        self.client.set_enabled(false);
+    }
+}
+
+/// Next message received over HTTPS; never resolves without a client.
+async fn recv_https(https: &mut Option<ClientHttps>) -> Option<(SocketAddr, Vec<u8>)> {
+    match https {
+        Some(h) => h.inbound.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Turns the once-a-second handshake state of the server into events and
+/// the status in [`Control`].
+#[derive(Debug)]
+struct StatusTracker {
+    server: Option<PeerId>,
+    had_session: bool,
+    attempts: u32,
+    reported: Option<Transport>,
+}
+
+impl StatusTracker {
+    fn new(server: Option<PeerId>) -> Self {
+        Self {
+            server,
+            had_session: false,
+            attempts: 0,
+            reported: None,
+        }
+    }
+
+    fn observe(
+        &mut self,
+        status: Option<HandshakeStatus>,
+        addr: Option<PeerAddr>,
+        wall: SystemTime,
+        control: &Control,
+    ) {
+        if self.server.is_none() {
+            return;
+        }
+        let Some(status) = status else { return };
+        let transport = addr.map(Transport::of);
+        let mut st = control.lock_status();
+        st.endpoint = addr.map(|a| a.to_string());
+
+        // A handshake finished: the first session, or a rekey or a new
+        // handshake on another transport while the old session lives on.
+        let finished = status.has_session
+            && (!self.had_session || (self.attempts > 0 && status.pending_attempts == 0));
+        if finished {
+            st.last_handshake = Some(wall);
+        }
+        st.transport = if status.has_session { transport } else { None };
+        drop(st);
+
+        if status.pending_attempts > self.attempts && status.pending_attempts >= 2 {
+            control.emit(TunnelEvent::HandshakeRetry {
+                attempt: status.pending_attempts,
+            });
+        }
+        match (self.had_session, status.has_session) {
+            (false, true) => {
+                if let Some(t) = transport {
+                    control.emit(TunnelEvent::Up { transport: t });
+                }
+                self.reported = transport;
+            }
+            (true, false) => {
+                control.emit(TunnelEvent::Connecting);
+                self.reported = None;
+            }
+            (true, true) => {
+                if let (Some(from), Some(to)) = (self.reported, transport) {
+                    if from != to {
+                        control.emit(TunnelEvent::TransportChanged { from, to });
+                    }
+                }
+                self.reported = transport.or(self.reported);
+            }
+            (false, false) => {}
+        }
+        self.had_session = status.has_session;
+        self.attempts = status.pending_attempts;
+    }
+}
+
+fn current_tai64n() -> Option<Tai64n> {
+    let dur = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    let now = Tai64n::from_unix(dur.as_secs(), dur.subsec_nanos()).ok();
+    if now.is_none() {
+        warn!("system clock unavailable");
+    }
+    now
+}
+
+#[cfg(test)]
+mod tests;

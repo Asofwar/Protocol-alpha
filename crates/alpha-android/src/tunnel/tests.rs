@@ -1,0 +1,607 @@
+use super::*;
+
+use std::net::{Ipv4Addr, SocketAddr};
+
+use serde_json::Value;
+
+use crate::profile::{public_key_of, PeerView, Profile, ProfileView};
+
+/// Test-only static keys (`CLAUDE.md` §6.11): fixed bytes, never used
+/// outside these tests.
+const DEVICE_KEY: [u8; 32] = [0x61; 32];
+const SERVER_KEY: [u8; 32] = [0x62; 32];
+
+/// Upper bound for anything a test waits for; a passing test waits far less.
+const WAIT: Duration = Duration::from_secs(15);
+
+fn parse(json: &str) -> Value {
+    serde_json::from_str(json).unwrap()
+}
+
+/// The profile the app would pass: one UDP server on loopback.
+fn client_view(port: u16, server_secret: [u8; 32]) -> ProfileView {
+    ProfileView {
+        addresses: vec!["10.77.0.2/32".parse().unwrap()],
+        dns: Vec::new(),
+        mtu: None,
+        padding: None,
+        included_apps: Vec::new(),
+        excluded_apps: Vec::new(),
+        peer: PeerView {
+            public_key: public_key_of(&server_secret).unwrap(),
+            endpoint: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port))),
+            https_endpoint: None,
+            https_path: None,
+            transport: None,
+            allowed_ips: vec!["10.77.0.0/24".parse().unwrap()],
+            keepalive: None,
+        },
+    }
+}
+
+fn client_setup(port: u16) -> TunnelSetup {
+    let profile = Profile::new(client_view(port, SERVER_KEY), &DEVICE_KEY, None).unwrap();
+    let config = profile.to_config().unwrap();
+    TunnelSetup::from_config(&config, profile.static_key(), vec![profile.psk()]).unwrap()
+}
+
+#[test]
+fn event_json_matches_the_documented_format() {
+    let cases = [
+        (TunnelEvent::Connecting, json!({ "type": "connecting" })),
+        (
+            TunnelEvent::Up {
+                transport: Transport::Udp,
+            },
+            json!({ "type": "up", "transport": "udp" }),
+        ),
+        (
+            TunnelEvent::Up {
+                transport: Transport::Https,
+            },
+            json!({ "type": "up", "transport": "https" }),
+        ),
+        (
+            TunnelEvent::TransportChanged {
+                from: Transport::Udp,
+                to: Transport::Https,
+            },
+            json!({ "type": "transport_changed", "from": "udp", "to": "https" }),
+        ),
+        (
+            TunnelEvent::HandshakeRetry { attempt: 3 },
+            json!({ "type": "handshake_retry", "attempt": 3 }),
+        ),
+        (
+            TunnelEvent::Stopped { error: None },
+            json!({ "type": "stopped", "error": null }),
+        ),
+        (
+            TunnelEvent::Stopped {
+                error: Some("TUN device failed".into()),
+            },
+            json!({ "type": "stopped", "error": "TUN device failed" }),
+        ),
+    ];
+    for (event, expected) in cases {
+        assert_eq!(parse(&event_json(&event)), expected, "{event:?}");
+    }
+}
+
+#[test]
+fn stats_json_matches_the_documented_format() {
+    assert_eq!(
+        parse(&stats_json(&TunnelStats::default())),
+        json!({
+            "rx_bytes": 0,
+            "tx_bytes": 0,
+            "last_handshake_ms": null,
+            "transport": null,
+            "endpoint": null,
+        })
+    );
+    let stats = TunnelStats {
+        rx_bytes: u64::MAX,
+        tx_bytes: 1500,
+        last_handshake: Some(UNIX_EPOCH + Duration::from_millis(1_766_188_800_123)),
+        transport: Some(Transport::Https),
+        endpoint: Some("https://192.0.2.1:443".into()),
+    };
+    assert_eq!(
+        parse(&stats_json(&stats)),
+        json!({
+            "rx_bytes": u64::MAX,
+            "tx_bytes": 1500,
+            "last_handshake_ms": 1_766_188_800_123_u64,
+            "transport": "https",
+            "endpoint": "https://192.0.2.1:443",
+        })
+    );
+}
+
+#[test]
+fn event_queue_drops_the_oldest_but_keeps_stopped() {
+    let queue = EventQueue::new();
+    let total = u32::try_from(EVENT_QUEUE_CAP).unwrap() + 10;
+    for attempt in 0..total {
+        queue.push_event(&TunnelEvent::HandshakeRetry { attempt });
+    }
+    queue.finish(Some("gone".into()));
+    // Later events and a second `stopped` are ignored.
+    queue.push_event(&TunnelEvent::Connecting);
+    queue.finish(None);
+
+    let mut got = Vec::new();
+    while let Some(event) = queue.pop(Duration::ZERO) {
+        got.push(parse(&event));
+    }
+    assert_eq!(got.len(), EVENT_QUEUE_CAP);
+    // 74 retries and `stopped` through 64 places: the first 11 are gone.
+    assert_eq!(got[0], json!({ "type": "handshake_retry", "attempt": 11 }));
+    assert_eq!(
+        got[EVENT_QUEUE_CAP - 2],
+        json!({ "type": "handshake_retry", "attempt": total - 1 })
+    );
+    assert_eq!(
+        got[EVENT_QUEUE_CAP - 1],
+        json!({ "type": "stopped", "error": "gone" })
+    );
+
+    // A finished, drained queue answers at once.
+    let start = Instant::now();
+    assert_eq!(queue.pop(WAIT), None);
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn event_queue_leaves_stopped_to_finish() {
+    let queue = EventQueue::new();
+    queue.push_event(&TunnelEvent::Stopped { error: None });
+    assert_eq!(queue.pop(Duration::ZERO), None);
+    queue.push_event(&TunnelEvent::Connecting);
+    assert_eq!(
+        queue.pop(Duration::ZERO).map(|e| parse(&e)),
+        Some(json!({ "type": "connecting" }))
+    );
+}
+
+#[test]
+fn event_queue_waits_up_to_the_timeout_and_wakes_on_push() {
+    let queue = Arc::new(EventQueue::new());
+    let start = Instant::now();
+    assert_eq!(queue.pop(Duration::from_millis(50)), None);
+    assert!(start.elapsed() >= Duration::from_millis(50));
+
+    let pusher = {
+        let queue = Arc::clone(&queue);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            queue.push_event(&TunnelEvent::Connecting);
+        })
+    };
+    let start = Instant::now();
+    assert!(queue.pop(WAIT).is_some());
+    assert!(start.elapsed() < Duration::from_secs(5));
+    pusher.join().unwrap();
+
+    // A timeout too long to add to `Instant::now()` still works.
+    queue.push_event(&TunnelEvent::Connecting);
+    assert!(queue.pop(Duration::MAX).is_some());
+}
+
+#[test]
+fn negative_unknown_handles_are_ignored() {
+    for handle in [0, -1, i64::MIN, i64::MAX] {
+        stop_tunnel(handle);
+        assert_eq!(tunnel_stats(handle), None);
+        let start = Instant::now();
+        assert_eq!(next_event(handle, WAIT), None);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+}
+
+/// A device whose first read panics, standing in for a bug in the loop.
+struct PanicTun;
+
+impl TunIo for PanicTun {
+    async fn recv(&self, _buf: &mut [u8]) -> io::Result<usize> {
+        panic!("test device fails");
+    }
+
+    async fn send(&self, packet: &[u8]) -> io::Result<usize> {
+        Ok(packet.len())
+    }
+}
+
+#[test]
+fn negative_panic_in_the_tunnel_thread_ends_with_internal_error() {
+    // Nothing listens on this port: the loop never gets that far.
+    let handle = launch(client_setup(9), || Ok(PanicTun)).unwrap();
+    let mut last = None;
+    while let Some(event) = next_event(handle, WAIT) {
+        last = Some(parse(&event));
+    }
+    assert_eq!(
+        last,
+        Some(json!({ "type": "stopped", "error": "internal error" }))
+    );
+    assert!(tunnel_stats(handle).is_some());
+    stop_tunnel(handle);
+    assert_eq!(tunnel_stats(handle), None);
+}
+
+#[test]
+fn negative_a_failing_device_leaves_nothing_behind() {
+    let err = launch(client_setup(9), || {
+        Err::<PanicTun, _>(io::Error::other("no device"))
+    })
+    .unwrap_err();
+    assert!(matches!(err, StartError::Setup(_)), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        "cannot start the tunnel: TUN descriptor: no device"
+    );
+}
+
+/// Tunnels on real descriptors: `UnixDatagram` pairs stand in for the
+/// `VpnService` descriptor (one packet per read or write, no header) and a
+/// second tunnel on loopback is the server.
+#[cfg(unix)]
+mod fd {
+    use super::*;
+
+    use std::net::UdpSocket;
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::os::unix::net::UnixDatagram;
+    use std::time::SystemTime;
+
+    use alpha_cli::config::parse_and_validate_config;
+    use alpha_core::{PresharedKey, StaticKeyPair};
+    use nix::fcntl::{fcntl, FcntlArg, OFlag};
+
+    /// Test-only keys (`CLAUDE.md` §6.11), like the ones above.
+    const OTHER_KEY: [u8; 32] = [0x63; 32];
+    const TEST_PSK: [u8; 32] = [0x64; 32];
+
+    /// The queue of a running tunnel, as a `nextEvent` call that is already
+    /// waiting holds it: it outlives `stop_tunnel`.
+    fn queue_of(handle: i64) -> Arc<EventQueue> {
+        tunnels()
+            .get(&handle)
+            .map(|t| Arc::clone(&t.events))
+            .expect("tunnel registered")
+    }
+
+    /// A socket pair: the tunnel gets one end as its TUN descriptor, the
+    /// test plays the system on the other.
+    fn tun_pair() -> (OwnedFd, UnixDatagram) {
+        let (system, tunnel) = UnixDatagram::pair().unwrap();
+        system.set_read_timeout(Some(WAIT)).unwrap();
+        (OwnedFd::from(tunnel), system)
+    }
+
+    fn free_udp_port() -> u16 {
+        UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    /// The other end of a closed descriptor refuses datagrams.
+    fn assert_closed(system: &UnixDatagram) {
+        assert!(
+            system.send(b"x").is_err(),
+            "the tunnel's descriptor is still open"
+        );
+    }
+
+    /// A minimal IPv4/UDP packet with a correct total length.
+    fn ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
+        let total = 20 + 8 + payload.len();
+        let mut p = vec![0u8; total];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&u16::try_from(total).unwrap().to_be_bytes());
+        p[8] = 64;
+        p[9] = 17;
+        p[12..16].copy_from_slice(&src.octets());
+        p[16..20].copy_from_slice(&dst.octets());
+        p[20..22].copy_from_slice(&4000u16.to_be_bytes());
+        p[22..24].copy_from_slice(&4001u16.to_be_bytes());
+        p[24..26].copy_from_slice(&u16::try_from(8 + payload.len()).unwrap().to_be_bytes());
+        p[28..].copy_from_slice(payload);
+        p
+    }
+
+    fn recv_packet(system: &UnixDatagram) -> Vec<u8> {
+        let mut buf = vec![0u8; 2048];
+        let len = system.recv(&mut buf).expect("no packet through the tunnel");
+        buf.truncate(len);
+        buf
+    }
+
+    /// A server tunnel on `127.0.0.1:port` that knows the device key.
+    fn start_server(port: u16, psk: bool) -> (i64, UnixDatagram) {
+        let psk_line = if psk { "psk_file = \"/unused\"\n" } else { "" };
+        let config = parse_and_validate_config(&format!(
+            "[interface]\nprivate_key_file = \"/unused\"\nlisten_port = {port}\n\
+             address = [\"10.77.0.1/24\"]\n\n[[peer]]\npublic_key = \"{device}\"\n\
+             {psk_line}allowed_ips = [\"10.77.0.2/32\"]\n",
+            device = public_key_of(&DEVICE_KEY).unwrap(),
+        ))
+        .unwrap();
+        let psks = vec![psk.then(|| PresharedKey::from_bytes(TEST_PSK))];
+        let setup =
+            TunnelSetup::from_config(&config, StaticKeyPair::from_secret_bytes(SERVER_KEY), psks)
+                .unwrap()
+                .with_bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+        let (fd, system) = tun_pair();
+        let handle = launch(setup, move || FdTun::new(fd)).unwrap();
+        wait_until_bound(port);
+        (handle, system)
+    }
+
+    /// Waits until the server's UDP socket exists, so the first Init is not
+    /// lost to a race (which would cost a 5 s retry). Until then the port
+    /// answers with ICMP "port unreachable", reported by the next receive;
+    /// afterwards the server drops the junk byte in silence (`SPEC.md` §6.6).
+    fn wait_until_bound(port: u16) {
+        let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
+        probe.connect(("127.0.0.1", port)).unwrap();
+        probe
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let deadline = Instant::now() + WAIT;
+        let mut buf = [0u8; 64];
+        while Instant::now() < deadline {
+            let _ = probe.send(b"x");
+            match probe.recv(&mut buf) {
+                Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => return,
+            }
+        }
+        panic!("the server never bound its port");
+    }
+
+    fn next(handle: i64) -> Value {
+        parse(&next_event(handle, WAIT).expect("no event"))
+    }
+
+    fn stats(handle: i64) -> Value {
+        parse(&tunnel_stats(handle).expect("tunnel registered"))
+    }
+
+    fn now_ms() -> u64 {
+        let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        u64::try_from(since.as_millis()).unwrap()
+    }
+
+    #[test]
+    fn fd_tun_moves_one_packet_per_call() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (fd, system) = tun_pair();
+        let tun = {
+            let _entered = rt.enter();
+            FdTun::new(fd).unwrap()
+        };
+        let flags =
+            OFlag::from_bits_retain(fcntl(tun.fd.get_ref().as_fd(), FcntlArg::F_GETFL).unwrap());
+        assert!(flags.contains(OFlag::O_NONBLOCK));
+
+        system.send(b"first packet").unwrap();
+        system.send(b"second").unwrap();
+        let mut buf = [0u8; 64];
+        rt.block_on(async {
+            let len = tun.recv(&mut buf).await.unwrap();
+            assert_eq!(&buf[..len], b"first packet");
+            let len = tun.recv(&mut buf).await.unwrap();
+            assert_eq!(&buf[..len], b"second");
+            assert_eq!(tun.send(b"down").await.unwrap(), 4);
+        });
+        assert_eq!(recv_packet(&system), b"down");
+
+        // An empty read is the end of the device, not a packet.
+        system.send(b"").unwrap();
+        let err = rt.block_on(tun.recv(&mut buf)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        drop(tun);
+        assert_closed(&system);
+    }
+
+    #[test]
+    fn packets_cross_the_tunnel_and_events_follow() {
+        for psk in [false, true] {
+            let port = free_udp_port();
+            let (server, server_system) = start_server(port, psk);
+            let (fd, client_system) = tun_pair();
+            let before = now_ms();
+            let client = start_tunnel_from_parts(
+                fd,
+                &client_view(port, SERVER_KEY).to_json().unwrap(),
+                &DEVICE_KEY,
+                psk.then_some(&TEST_PSK[..]),
+            )
+            .unwrap();
+            assert!(client > 0 && server > 0 && client != server);
+            assert_eq!(next(client), json!({ "type": "connecting" }));
+
+            let up = ipv4_packet(
+                Ipv4Addr::new(10, 77, 0, 2),
+                Ipv4Addr::new(10, 77, 0, 1),
+                b"ping",
+            );
+            client_system.send(&up).unwrap();
+            assert_eq!(recv_packet(&server_system), up);
+            let down = ipv4_packet(
+                Ipv4Addr::new(10, 77, 0, 1),
+                Ipv4Addr::new(10, 77, 0, 2),
+                b"pong!",
+            );
+            server_system.send(&down).unwrap();
+            assert_eq!(recv_packet(&client_system), down);
+            assert_eq!(next(client), json!({ "type": "up", "transport": "udp" }));
+
+            // The receive counter moves right after the packet is written.
+            let deadline = Instant::now() + WAIT;
+            while stats(client)["rx_bytes"] != json!(down.len()) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let stats = stats(client);
+            assert_eq!(stats["rx_bytes"], json!(down.len()));
+            assert_eq!(stats["tx_bytes"], json!(up.len()));
+            assert_eq!(stats["transport"], json!("udp"));
+            assert_eq!(stats["endpoint"], json!(format!("udp://127.0.0.1:{port}")));
+            let handshake = stats["last_handshake_ms"].as_u64().unwrap();
+            // The client stores the time to the second.
+            assert!(
+                before - 1000 <= handshake && handshake <= now_ms(),
+                "{stats}"
+            );
+
+            let events = queue_of(client);
+            stop_tunnel(client);
+            assert_eq!(
+                events.pop(WAIT).map(|e| parse(&e)),
+                Some(json!({ "type": "stopped", "error": null }))
+            );
+            assert_eq!(events.pop(WAIT), None);
+            assert_eq!(next_event(client, WAIT), None);
+            assert_eq!(tunnel_stats(client), None);
+            assert_closed(&client_system);
+            // Idempotent.
+            stop_tunnel(client);
+
+            stop_tunnel(server);
+            assert_closed(&server_system);
+        }
+    }
+
+    #[test]
+    fn negative_wrong_server_key_retries_and_never_comes_up() {
+        let port = free_udp_port();
+        let (server, _server_system) = start_server(port, false);
+        let (fd, client_system) = tun_pair();
+        // The server has SERVER_KEY: it cannot open the Init and stays
+        // silent (`SPEC.md` §6.6).
+        let profile = Profile::new(client_view(port, OTHER_KEY), &DEVICE_KEY, None).unwrap();
+        let client = start_tunnel(fd, &profile).unwrap();
+        assert_eq!(next(client), json!({ "type": "connecting" }));
+        let packet = ipv4_packet(
+            Ipv4Addr::new(10, 77, 0, 2),
+            Ipv4Addr::new(10, 77, 0, 1),
+            b"lost",
+        );
+        client_system.send(&packet).unwrap();
+        // REKEY_TIMEOUT is 5 s: the second Init is the first retry.
+        assert_eq!(
+            next(client),
+            json!({ "type": "handshake_retry", "attempt": 2 })
+        );
+        let stats = stats(client);
+        assert_eq!(stats["rx_bytes"], json!(0));
+        assert_eq!(stats["transport"], Value::Null);
+        assert_eq!(stats["last_handshake_ms"], Value::Null);
+
+        let events = queue_of(client);
+        stop_tunnel(client);
+        let mut rest = Vec::new();
+        while let Some(event) = events.pop(WAIT) {
+            rest.push(parse(&event));
+        }
+        let (last, before_last) = rest.split_last().unwrap();
+        assert_eq!(*last, json!({ "type": "stopped", "error": null }));
+        assert!(
+            before_last.iter().all(|e| e["type"] == "handshake_retry"),
+            "{rest:?}"
+        );
+        stop_tunnel(server);
+    }
+
+    #[test]
+    fn negative_tunnel_that_ends_on_its_own_reports_why() {
+        let (fd, system) = tun_pair();
+        let client = start_tunnel_from_parts(
+            fd,
+            &client_view(free_udp_port(), SERVER_KEY).to_json().unwrap(),
+            &DEVICE_KEY,
+            None,
+        )
+        .unwrap();
+        assert_eq!(next(client), json!({ "type": "connecting" }));
+        // What a dead TUN device reads as.
+        system.send(b"").unwrap();
+        let stopped = next(client);
+        assert_eq!(stopped["type"], "stopped");
+        let error = stopped["error"].as_str().unwrap();
+        assert!(error.contains("TUN descriptor closed"), "{error}");
+
+        // The descriptor is closed with the loop, the handle stays until
+        // `stop_tunnel`, and the event stream has ended.
+        assert_closed(&system);
+        let start = Instant::now();
+        assert_eq!(next_event(client, WAIT), None);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(tunnel_stats(client).is_some());
+        stop_tunnel(client);
+        assert_eq!(tunnel_stats(client), None);
+    }
+
+    /// One refused start: profile JSON, private key, PSK, expected message.
+    type BadStart<'a> = (&'a str, &'a [u8], Option<&'a [u8]>, &'a str);
+
+    #[test]
+    fn negative_bad_profile_or_keys_are_refused_and_close_the_fd() {
+        let view = client_view(free_udp_port(), SERVER_KEY).to_json().unwrap();
+        let own_key = client_view(1, DEVICE_KEY).to_json().unwrap();
+        let cases: [BadStart<'_>; 5] = [
+            ("{not json", &DEVICE_KEY, None, "invalid profile JSON"),
+            (
+                "{\"addresses\":[]}",
+                &DEVICE_KEY,
+                None,
+                "invalid profile JSON",
+            ),
+            (
+                &view,
+                &DEVICE_KEY[..31],
+                None,
+                "private key must be 32 bytes",
+            ),
+            (
+                &view,
+                &DEVICE_KEY,
+                Some(&TEST_PSK[..16]),
+                "PSK must be 32 bytes",
+            ),
+            (&own_key, &DEVICE_KEY, None, "own public key"),
+        ];
+        for (json, key, psk, expected) in cases {
+            let (fd, system) = tun_pair();
+            let err = start_tunnel_from_parts(fd, json, key, psk).unwrap_err();
+            assert!(matches!(err, StartError::Profile(_)), "{err:?}");
+            let msg = err.to_string();
+            assert!(msg.contains(expected), "{msg}");
+            assert_closed(&system);
+        }
+    }
+
+    #[test]
+    fn negative_descriptor_that_cannot_be_polled_is_refused() {
+        // A regular file has no readiness to wait for (epoll refuses it).
+        let dir = std::env::temp_dir().join(format!("alpha-android-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("not-a-tun");
+        let file = std::fs::File::create(&path).unwrap();
+        let profile = Profile::new(client_view(9, SERVER_KEY), &DEVICE_KEY, None).unwrap();
+        let err = start_tunnel(OwnedFd::from(file), &profile).unwrap_err();
+        assert!(matches!(err, StartError::Setup(_)), "{err:?}");
+        assert!(err.to_string().contains("TUN descriptor"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

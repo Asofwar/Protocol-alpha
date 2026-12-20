@@ -16,6 +16,11 @@
 //! in the style of wireguard-go that this replaces used about 40% more CPU
 //! per gigabyte and was slower in every paired run (`docs/benchmarks.md`).
 //!
+//! A server runs one such pipeline per core (T-14.6), each on its own TUN
+//! queue and UDP socket ([`Queue`]): the kernel keeps every flow on one TUN
+//! queue and every client address on one socket, so packets stay in order
+//! while different clients use different cores. A client runs one.
+//!
 //! The readers hold the [`Endpoint`] lock only to plan a batch (reserve
 //! counters, find the session of each datagram); AEAD runs outside the lock.
 //! State changes on receive (replay window, roaming, session promotion)
@@ -65,6 +70,18 @@ const UDP_BATCH: usize = 128;
 /// Receive buffer for one (possibly GRO-coalesced) UDP read.
 const UDP_READ_BUF: usize = 65_536;
 
+/// A UDP read at least this long (a run of coalesced datagrams) keeps its
+/// buffer for the batch instead of copying each datagram out, so a kept
+/// buffer is at least a quarter full.
+const KEEP_READ_MIN: usize = UDP_READ_BUF / 4;
+
+/// Most read buffers one UDP batch keeps, which bounds the memory a full
+/// receive FIFO can hold.
+const KEEP_READ_MAX: usize = 4;
+
+/// Spare UDP read buffers kept between the TUN writer and the UDP reader.
+const READ_BUF_POOL: usize = 64;
+
 /// Datagrams sealed for one destination, in order.
 type Sealed = Vec<(PeerAddr, Vec<u8>)>;
 
@@ -89,16 +106,34 @@ const SUPERVISOR_PERIOD: Duration = Duration::from_secs(1);
 pub(crate) struct Shared {
     endpoint: Mutex<Endpoint>,
     start: Instant,
-    udp: UdpSocket,
+    /// One TUN queue and UDP socket per pipeline; never empty.
+    queues: Vec<Queue>,
     https: Option<HttpsSide>,
-    dev: SyncDevice,
     routing: RoutingTable,
     mtu: u16,
     udp_gso: AtomicBool,
     timer: Timer,
     bufs: Arc<BufPool>,
+    read_bufs: ReadBufs,
     stopped_tx: mpsc::Sender<&'static str>,
     stopped_rx: Mutex<Option<Receiver<&'static str>>>,
+}
+
+/// The I/O of one pipeline: a TUN queue and a UDP socket (T-14.6).
+///
+/// A server opens one per core: the kernel spreads flows over the TUN
+/// queues by their hash, and datagrams over the sockets (`SO_REUSEPORT`,
+/// same port) by their source address, so the packets of one flow, and of
+/// one client, always meet the same pipeline and keep their order.
+pub(crate) struct Queue {
+    dev: SyncDevice,
+    udp: UdpSocket,
+}
+
+impl Queue {
+    pub(crate) fn new(dev: SyncDevice, udp: UdpSocket) -> Self {
+        Self { dev, udp }
+    }
 }
 
 /// Reports a pipeline thread that ended (it never should, so this is a
@@ -182,7 +217,8 @@ impl LocalBufs {
         self.cache.pop().unwrap_or_default()
     }
 
-    /// Returns a buffer that held ciphertext only.
+    /// Returns a buffer that holds no plaintext: ciphertext only, or its
+    /// plaintext already wiped (`RxBatch::recycle`).
     fn give(&mut self, mut buf: Vec<u8>) {
         buf.clear();
         self.cache.push(buf);
@@ -192,12 +228,36 @@ impl LocalBufs {
             let _ = self.shared.put.try_send(chunk);
         }
     }
+}
 
-    /// Returns a buffer that held plaintext; it is wiped first
-    /// (`CLAUDE.md` §6.4).
-    fn give_secret(&mut self, mut buf: Vec<u8>) {
-        buf.as_mut_slice().zeroize();
-        self.give(buf);
+/// UDP read buffers that hold a run of coalesced datagrams (UDP GRO) kept
+/// whole: their datagrams are opened where they lie and written to TUN
+/// from there, with no copy per datagram. They cycle between the UDP reader
+/// and the TUN writer at full length, so a reused buffer needs no zeroing
+/// before the next read.
+struct ReadBufs {
+    put: crossbeam_channel::Sender<Vec<u8>>,
+    get: crossbeam_channel::Receiver<Vec<u8>>,
+}
+
+impl ReadBufs {
+    fn new() -> Self {
+        let (put, get) = crossbeam_channel::bounded(READ_BUF_POOL);
+        Self { put, get }
+    }
+
+    /// A buffer of [`UDP_READ_BUF`] bytes, reused if one is available.
+    fn take(&self) -> Vec<u8> {
+        match self.get.try_recv() {
+            Ok(buf) if buf.len() == UDP_READ_BUF => buf,
+            _ => vec![0; UDP_READ_BUF],
+        }
+    }
+
+    /// Returns a read buffer whose plaintext was already wiped. A full pool
+    /// drops it, so memory use stays bounded.
+    fn give(&self, buf: Vec<u8>) {
+        let _ = self.put.try_send(buf);
     }
 }
 
@@ -222,23 +282,25 @@ impl Shared {
     /// the HTTPS transport, if configured (`SPEC.md` §12).
     pub(crate) fn new(
         endpoint: Endpoint,
-        udp: UdpSocket,
+        queues: Vec<Queue>,
         https: Option<HttpsSide>,
-        dev: SyncDevice,
         routing: RoutingTable,
         mtu: u16,
     ) -> std::io::Result<Self> {
+        if queues.is_empty() {
+            return Err(std::io::Error::other("no TUN queue and UDP socket"));
+        }
         let (stopped_tx, stopped_rx) = mpsc::channel();
         let bufs = Arc::new(BufPool::new());
         Ok(Self {
             bufs,
+            read_bufs: ReadBufs::new(),
             stopped_tx,
             stopped_rx: Mutex::new(Some(stopped_rx)),
             endpoint: Mutex::new(endpoint),
             start: Instant::now(),
-            udp,
+            queues,
             https,
-            dev,
             routing,
             mtu,
             udp_gso: AtomicBool::new(true),
@@ -247,6 +309,16 @@ impl Shared {
                 changed: Condvar::new(),
             },
         })
+    }
+
+    /// The I/O of pipeline `q`; out-of-range numbers get the first one,
+    /// which also carries the timer's and the HTTPS side's traffic.
+    fn io(&self, q: usize) -> &Queue {
+        match self.queues.get(q) {
+            Some(io) => io,
+            // `new` refuses an empty list.
+            None => &self.queues[0],
+        }
     }
 
     fn endpoint(&self) -> MutexGuard<'_, Endpoint> {
@@ -267,18 +339,18 @@ impl Shared {
     /// sealing. That is intended: keepalives fire only on an idle link, and
     /// the replay window (`SPEC.md` §5) accepts counters that arrive out of
     /// order.
-    fn dispatch(&self, actions: Vec<Action>, gro: &mut GROTable) {
+    fn dispatch(&self, io: &Queue, actions: Vec<Action>, gro: &mut GROTable) {
         let mut tun_out = TunQueue::default();
         for action in actions {
             match action {
-                Action::SendDatagram { addr, bytes } => self.send_one(addr, &bytes),
+                Action::SendDatagram { addr, bytes } => self.send_one(io, addr, &bytes),
                 Action::DeliverIpPacket { peer_id, bytes } => {
                     self.queue_tun(peer_id, &bytes, &mut tun_out);
                 }
                 Action::ScheduleTick { at } => self.timer.schedule(self.start + at),
             }
         }
-        self.write_tun(&mut tun_out, gro);
+        self.write_tun(io, &mut tun_out, gro);
     }
 
     /// Queues a decrypted packet for TUN if the peer may use its source
@@ -287,11 +359,11 @@ impl Shared {
         out.push(&self.routing, peer_id, packet);
     }
 
-    fn write_tun(&self, out: &mut TunQueue, gro: &mut GROTable) {
+    fn write_tun(&self, io: &Queue, out: &mut TunQueue, gro: &mut GROTable) {
         if out.packets.is_empty() {
             return;
         }
-        if let Err(err) = self
+        if let Err(err) = io
             .dev
             .send_multiple(gro, &mut out.packets, VIRTIO_NET_HDR_LEN)
         {
@@ -305,10 +377,10 @@ impl Shared {
     /// datagram, or a WebSocket message queued on the HTTPS connection
     /// (`SPEC.md` §12.5). A message that cannot be sent is dropped like a
     /// lost datagram.
-    fn send_one(&self, addr: PeerAddr, bytes: &[u8]) {
+    fn send_one(&self, io: &Queue, addr: PeerAddr, bytes: &[u8]) {
         match addr {
             PeerAddr::Udp(dst) => {
-                if let Err(err) = self.udp.send_to(bytes, dst) {
+                if let Err(err) = io.udp.send_to(bytes, dst) {
                     warn!(%addr, %err, "failed to send UDP datagram");
                 }
             }
@@ -346,11 +418,11 @@ impl Shared {
     /// Sends messages in order. Runs of equal-size UDP datagrams to one
     /// address go out with one UDP GSO `sendmsg`; HTTPS messages go one by
     /// one to their connection's queue.
-    fn send_batch(&self, queued: &[(PeerAddr, Vec<u8>)]) {
+    fn send_batch(&self, io: &Queue, queued: &[(PeerAddr, Vec<u8>)]) {
         let mut rest = queued;
         while let Some(((addr, first), _)) = rest.split_first() {
             let PeerAddr::Udp(dst) = *addr else {
-                self.send_one(*addr, first);
+                self.send_one(io, *addr, first);
                 rest = rest.get(1..).unwrap_or_default();
                 continue;
             };
@@ -362,7 +434,7 @@ impl Shared {
             let (now, later) = rest.split_at(run);
             rest = later;
             if run > 1 {
-                match send_gso(&self.udp, dst, now) {
+                match send_gso(&io.udp, dst, now) {
                     Ok(()) => continue,
                     Err(err) if gso_unsupported(&err) => {
                         warn!(%err, "UDP GSO unsupported, disabling GSO");
@@ -372,7 +444,7 @@ impl Shared {
                 }
             }
             for (addr, bytes) in now {
-                self.send_one(*addr, bytes);
+                self.send_one(io, *addr, bytes);
             }
         }
     }
@@ -428,15 +500,106 @@ impl TunQueue {
     }
 }
 
-/// One datagram of a UDP -> TUN batch, opened in place by its reader.
+/// A UDP -> TUN batch: the buffers its messages were received in, and the
+/// messages, opened in place by the reader.
+#[derive(Default)]
+struct RxBatch {
+    bufs: Vec<Vec<u8>>,
+    items: Vec<RxItem>,
+}
+
+/// One received message (datagram) of an [`RxBatch`].
 struct RxItem {
     src: PeerAddr,
-    /// The datagram as received; once opened, `bytes[ip]` is the IP packet
-    /// and the buffer holds plaintext.
-    bytes: Vec<u8>,
+    /// Index of the buffer in [`RxBatch::bufs`] that holds the message.
+    buf: usize,
+    /// The message's bytes in that buffer.
+    range: Range<usize>,
     target: Option<DataTarget>,
-    /// Counter and IP packet range when `bytes` passed AEAD with `target`.
+    /// Counter and IP packet range (in the buffer) when the message passed
+    /// AEAD with `target`; those bytes are plaintext until wiped.
     opened: Option<(u64, Range<usize>)>,
+}
+
+impl RxBatch {
+    /// Adds a message that fills a buffer of its own.
+    fn push_owned(&mut self, src: PeerAddr, bytes: Vec<u8>) {
+        self.items.push(RxItem {
+            src,
+            buf: self.bufs.len(),
+            range: 0..bytes.len(),
+            target: None,
+            opened: None,
+        });
+        self.bufs.push(bytes);
+    }
+
+    /// Adds a read buffer holding a run of coalesced datagrams, `len` bytes
+    /// cut into `segment`-sized messages (UDP GRO).
+    fn push_coalesced(&mut self, src: PeerAddr, buf: Vec<u8>, len: usize, segment: Option<usize>) {
+        let index = self.bufs.len();
+        for range in segment_ranges(len.min(buf.len()), segment) {
+            self.items.push(RxItem {
+                src,
+                buf: index,
+                range,
+                target: None,
+                opened: None,
+            });
+        }
+        self.bufs.push(buf);
+    }
+
+    /// The bytes of `item`, which belongs to this batch.
+    fn message(&self, item: &RxItem) -> &[u8] {
+        self.bufs
+            .get(item.buf)
+            .and_then(|buf| buf.get(item.range.clone()))
+            .unwrap_or_default()
+    }
+
+    /// The IP packet of an opened `item`, empty if it was not opened.
+    fn packet(&self, item: &RxItem) -> &[u8] {
+        item.opened
+            .as_ref()
+            .and_then(|(_, ip)| self.bufs.get(item.buf)?.get(ip.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Wipes the plaintext of every opened message (`CLAUDE.md` §6.4) and
+    /// hands the buffers back: read buffers to `read_bufs`, at full length,
+    /// the rest to `spare`.
+    fn recycle(mut self, read_bufs: &ReadBufs, spare: &mut LocalBufs) {
+        self.wipe_plaintext();
+        for buf in std::mem::take(&mut self.bufs) {
+            if buf.len() == UDP_READ_BUF {
+                read_bufs.give(buf);
+            } else {
+                spare.give(buf);
+            }
+        }
+    }
+
+    /// Wipes the IP packet of every opened message and forgets that it was
+    /// opened, so wiping twice costs nothing.
+    fn wipe_plaintext(&mut self) {
+        for item in &mut self.items {
+            if let Some((_, ip)) = item.opened.take() {
+                if let Some(plain) = self.bufs.get_mut(item.buf).and_then(|b| b.get_mut(ip)) {
+                    plain.zeroize();
+                }
+            }
+        }
+    }
+}
+
+/// A batch dropped without [`RxBatch::recycle`] (the TUN writer stopped,
+/// or the pipeline is shutting down) still wipes its plaintext
+/// (`CLAUDE.md` §6.4).
+impl Drop for RxBatch {
+    fn drop(&mut self) {
+        self.wipe_plaintext();
+    }
 }
 
 /// What [`tun_writer`] decided for one [`RxItem`] under the endpoint lock.
@@ -470,25 +633,31 @@ pub(crate) fn spawn(
         .take()
         .ok_or_else(|| std::io::Error::other("dataplane already started"))?;
     let stopped = shared.stopped_tx.clone();
-    if let Err(err) = setsockopt(&shared.udp, sockopt::UdpGroSegment, &true) {
-        info!(%err, "UDP GRO unavailable, reading datagrams one by one");
-    }
-
-    let (rx_fifo, rx_order) = mpsc::sync_channel::<Vec<RxItem>>(FIFO_DEPTH);
-
-    let s = Arc::clone(&shared);
-    spawn_watched("alpha-tun-rd", &stopped, move || tun_reader(&s))?;
-    if let Some(inbound) = https_inbound {
+    let mut https_inbound = https_inbound;
+    for q in 0..shared.queues.len() {
+        if let Err(err) = setsockopt(&shared.io(q).udp, sockopt::UdpGroSegment, &true) {
+            info!(%err, "UDP GRO unavailable, reading datagrams one by one");
+        }
+        let (rx_fifo, rx_order) = mpsc::sync_channel::<RxBatch>(FIFO_DEPTH);
         let s = Arc::clone(&shared);
-        let fifo = rx_fifo.clone();
-        spawn_watched("alpha-https-rd", &stopped, move || {
-            https_reader(&s, &inbound, &fifo);
+        spawn_watched("alpha-tun-rd", &stopped, move || tun_reader(&s, q))?;
+        // The HTTPS side joins the first pipeline.
+        if let Some(inbound) = https_inbound.take() {
+            let s = Arc::clone(&shared);
+            let fifo = rx_fifo.clone();
+            spawn_watched("alpha-https-rd", &stopped, move || {
+                https_reader(&s, &inbound, &fifo);
+            })?;
+        }
+        let s = Arc::clone(&shared);
+        spawn_watched("alpha-udp-rd", &stopped, move || {
+            udp_reader(&s, q, &rx_fifo)
+        })?;
+        let s = Arc::clone(&shared);
+        spawn_watched("alpha-tun-wr", &stopped, move || {
+            tun_writer(&s, q, &rx_order);
         })?;
     }
-    let s = Arc::clone(&shared);
-    spawn_watched("alpha-udp-rd", &stopped, move || udp_reader(&s, &rx_fifo))?;
-    let s = Arc::clone(&shared);
-    spawn_watched("alpha-tun-wr", &stopped, move || tun_writer(&s, &rx_order))?;
     if let (Some((peer, sup)), Some(HttpsSide::Client(client))) = (supervisor, &shared.https) {
         let s = Arc::clone(&shared);
         let client = Arc::clone(client);
@@ -525,7 +694,8 @@ const TUN_READ_OFFSET: usize = SEAL_HEADROOM;
 /// only and take the next read. A packet that is not sealed (no route, or
 /// the slow path, which copies it) stays in its buffer until the next read
 /// overwrites it, like the TUN read buffer itself.
-fn tun_reader(shared: &Shared) {
+fn tun_reader(shared: &Shared, q: usize) {
+    let io = shared.io(q);
     let read_len = tun_read_len(shared.mtu);
     let mut raw = vec![0u8; VIRTIO_NET_HDR_LEN + 65_535];
     let mut bufs = tun_read_bufs(shared.mtu, IDEAL_BATCH_SIZE);
@@ -540,7 +710,7 @@ fn tun_reader(shared: &Shared) {
         for buf in &mut bufs {
             buf.resize(read_len, 0);
         }
-        let count = match shared
+        let count = match io
             .dev
             .recv_multiple(&mut raw, &mut bufs, &mut sizes, TUN_READ_OFFSET)
         {
@@ -593,12 +763,12 @@ fn tun_reader(shared: &Shared) {
                 }
                 Err(actions) => {
                     // Keep the order of this batch: what is sealed goes first.
-                    send_and_return(shared, &mut out, &mut origin, &mut bufs);
-                    shared.dispatch(actions, &mut gro);
+                    send_and_return(shared, io, &mut out, &mut origin, &mut bufs);
+                    shared.dispatch(io, actions, &mut gro);
                 }
             }
         }
-        send_and_return(shared, &mut out, &mut origin, &mut bufs);
+        send_and_return(shared, io, &mut out, &mut origin, &mut bufs);
     }
 }
 
@@ -666,6 +836,7 @@ fn seal_run(
 /// TUN reader's read buffers.
 fn send_and_return(
     shared: &Shared,
+    io: &Queue,
     out: &mut Sealed,
     origin: &mut Vec<usize>,
     bufs: &mut [Vec<u8>],
@@ -673,7 +844,7 @@ fn send_and_return(
     if out.is_empty() {
         return;
     }
-    shared.send_batch(out);
+    shared.send_batch(io, out);
     return_bufs(out, origin, bufs);
 }
 
@@ -689,23 +860,32 @@ fn return_bufs(out: &mut Sealed, origin: &mut Vec<usize>, bufs: &mut [Vec<u8>]) 
 /// UDP -> TUN, stage 1: read datagrams (GRO-coalesced when the kernel
 /// allows), find their sessions under the lock, open them in place and
 /// pass the batch to [`tun_writer`].
-fn udp_reader(shared: &Shared, fifo: &SyncSender<Vec<RxItem>>) {
-    let mut buf = vec![0u8; UDP_READ_BUF];
+fn udp_reader(shared: &Shared, q: usize, fifo: &SyncSender<RxBatch>) {
+    let mut buf = shared.read_bufs.take();
     let mut cmsg = nix::cmsg_space!(i32);
-    let fd = shared.udp.as_raw_fd();
+    let fd = shared.io(q).udp.as_raw_fd();
     let mut spare = LocalBufs::new(&shared.bufs);
     loop {
-        let mut batch: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
+        let mut batch = RxBatch::default();
+        let mut kept = 0;
         let mut flags = MsgFlags::empty(); // first read blocks
-        while batch.len() < UDP_BATCH {
+        while batch.items.len() < UDP_BATCH && kept < KEEP_READ_MAX {
             match recv_coalesced(fd, &mut buf, &mut cmsg, flags) {
+                Ok((src, len, segment)) if len >= KEEP_READ_MIN => {
+                    // A long coalesced run stays in its buffer, and the
+                    // next read takes another one.
+                    let full = std::mem::replace(&mut buf, shared.read_bufs.take());
+                    batch.push_coalesced(PeerAddr::Udp(src), full, len, segment);
+                    kept += 1;
+                }
                 Ok((src, len, segment)) => {
-                    let data = buf.get(..len).unwrap_or(&[]);
-                    split_segments(data, segment, |d| {
+                    // A short read is copied out, so the buffer is reused.
+                    let data = buf.get(..len).unwrap_or_default();
+                    for range in segment_ranges(data.len(), segment) {
                         let mut copy = spare.take();
-                        copy.extend_from_slice(d);
-                        batch.push((src, copy));
-                    });
+                        copy.extend_from_slice(data.get(range).unwrap_or_default());
+                        batch.push_owned(PeerAddr::Udp(src), copy);
+                    }
                 }
                 Err(err) if err.kind() == ErrorKind::WouldBlock => break,
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
@@ -717,13 +897,12 @@ fn udp_reader(shared: &Shared, fifo: &SyncSender<Vec<RxItem>>) {
             }
             flags = MsgFlags::MSG_DONTWAIT;
         }
-        if batch.is_empty() {
+        if batch.items.is_empty() {
+            batch.recycle(&shared.read_bufs, &mut spare);
             continue;
         }
-        let batch = batch
-            .into_iter()
-            .map(|(src, bytes)| (PeerAddr::Udp(src), bytes));
-        if fifo.send(open_batch(shared, batch)).is_err() {
+        open_batch(shared, &mut batch);
+        if fifo.send(batch).is_err() {
             return;
         }
     }
@@ -732,19 +911,18 @@ fn udp_reader(shared: &Shared, fifo: &SyncSender<Vec<RxItem>>) {
 /// HTTPS -> TUN, stage 1: the same as [`udp_reader`] for messages that the
 /// HTTPS transport received (`SPEC.md` §12.4: each message is parsed like
 /// a UDP datagram).
-fn https_reader(shared: &Shared, inbound: &HttpsInbound, fifo: &SyncSender<Vec<RxItem>>) {
-    while let Ok(first) = inbound.recv() {
-        let mut batch = vec![first];
-        while batch.len() < UDP_BATCH {
+fn https_reader(shared: &Shared, inbound: &HttpsInbound, fifo: &SyncSender<RxBatch>) {
+    while let Ok((src, bytes)) = inbound.recv() {
+        let mut batch = RxBatch::default();
+        batch.push_owned(PeerAddr::Https(src), bytes);
+        while batch.items.len() < UDP_BATCH {
             match inbound.try_recv() {
-                Ok(next) => batch.push(next),
+                Ok((src, bytes)) => batch.push_owned(PeerAddr::Https(src), bytes),
                 Err(_) => break,
             }
         }
-        let batch = batch
-            .into_iter()
-            .map(|(src, bytes)| (PeerAddr::Https(src), bytes));
-        if fifo.send(open_batch(shared, batch)).is_err() {
+        open_batch(shared, &mut batch);
+        if fifo.send(batch).is_err() {
             return;
         }
     }
@@ -756,28 +934,51 @@ fn https_reader(shared: &Shared, inbound: &HttpsInbound, fifo: &SyncSender<Vec<R
 ///
 /// A packet whose header names a session but fails AEAD is wiped by
 /// `open_in_place` and later dropped silently (`SPEC.md` §6.6).
-fn open_batch(shared: &Shared, batch: impl Iterator<Item = (PeerAddr, Vec<u8>)>) -> Vec<RxItem> {
-    let mut items: Vec<RxItem> = {
+fn open_batch(shared: &Shared, batch: &mut RxBatch) {
+    {
         let now = shared.now();
-        let endpoint = shared.endpoint();
-        batch
-            .map(|(src, bytes)| RxItem {
-                target: endpoint.data_target(now, src, &bytes),
-                src,
-                bytes,
-                opened: None,
-            })
-            .collect()
-    };
-    for item in &mut items {
-        if let Some(target) = &item.target {
-            item.opened = target
-                .cipher
-                .open_in_place(&target.header, &mut item.bytes)
-                .ok();
-        }
+        find_targets(&shared.endpoint(), now, batch);
     }
-    items
+    open_targets(batch);
+}
+
+/// Finds the session of each message of `batch` (`Endpoint::data_target`).
+fn find_targets(endpoint: &Endpoint, now: Duration, batch: &mut RxBatch) {
+    let RxBatch { bufs, items } = batch;
+    for item in items {
+        let message = bufs
+            .get(item.buf)
+            .and_then(|buf| buf.get(item.range.clone()))
+            .unwrap_or_default();
+        item.target = endpoint.data_target(now, item.src, message);
+    }
+}
+
+/// Opens each message of `batch` that has a target where it lies in its
+/// buffer, and notes the counter and the IP packet's range in the buffer.
+fn open_targets(batch: &mut RxBatch) {
+    let RxBatch { bufs, items } = batch;
+    for item in items {
+        let Some(target) = &item.target else { continue };
+        let Some(bytes) = bufs
+            .get_mut(item.buf)
+            .and_then(|buf| buf.get_mut(item.range.clone()))
+        else {
+            continue;
+        };
+        let start = item.range.start;
+        item.opened =
+            target
+                .cipher
+                .open_in_place(&target.header, bytes)
+                .ok()
+                .map(|(counter, ip)| {
+                    (
+                        counter,
+                        start.saturating_add(ip.start)..start.saturating_add(ip.end),
+                    )
+                });
+    }
 }
 
 /// Remembers that a message from `src` was accepted by the core, if it came
@@ -793,20 +994,21 @@ fn note_valid_https(valid: &mut Vec<SocketAddr>, src: PeerAddr) {
 /// UDP -> TUN, stage 2: in arrival order, commit authenticated packets
 /// (replay window, roaming, session confirmation) and write them to TUN;
 /// everything else goes through the regular `handle_datagram` path.
-fn tun_writer(shared: &Shared, order: &Receiver<Vec<RxItem>>) {
+fn tun_writer(shared: &Shared, q: usize, order: &Receiver<RxBatch>) {
+    let io = shared.io(q);
     let mut gro = GROTable::default();
     let mut tun_out = TunQueue::default();
     let mut udp_out: Sealed = Vec::new();
     let mut spare = LocalBufs::new(&shared.bufs);
-    let mut next: Option<Vec<RxItem>> = None;
+    let mut next: Option<RxBatch> = None;
     let mut outcomes: Vec<RxOutcome> = Vec::new();
     // HTTPS connections that carried an accepted message (`SPEC.md` §12.6).
     let mut valid_https: Vec<SocketAddr> = Vec::new();
     loop {
-        let items = match next.take() {
-            Some(items) => items,
+        let batch = match next.take() {
+            Some(batch) => batch,
             None => match order.recv() {
-                Ok(items) => items,
+                Ok(batch) => batch,
                 Err(_) => return,
             },
         };
@@ -822,7 +1024,7 @@ fn tun_writer(shared: &Shared, order: &Receiver<Vec<RxItem>>) {
         {
             let mut endpoint = shared.endpoint();
             let mut committed = false;
-            for item in &items {
+            for item in &batch.items {
                 let outcome = match (&item.target, &item.opened) {
                     (Some(target), Some((counter, ip))) => {
                         // A replay inside the window fails the commit and is
@@ -844,7 +1046,7 @@ fn tun_writer(shared: &Shared, order: &Receiver<Vec<RxItem>>) {
                         now,
                         unix_now,
                         item.src,
-                        &item.bytes,
+                        batch.message(item),
                         &mut OsRng,
                     )),
                 };
@@ -856,13 +1058,11 @@ fn tun_writer(shared: &Shared, order: &Receiver<Vec<RxItem>>) {
                 }
             }
         }
-        for (mut item, outcome) in items.into_iter().zip(outcomes.drain(..)) {
+        for (item, outcome) in batch.items.iter().zip(outcomes.drain(..)) {
             match outcome {
                 RxOutcome::Deliver(peer_id) => {
                     note_valid_https(&mut valid_https, item.src);
-                    let ip = item.opened.as_ref().map_or(0..0, |(_, ip)| ip.clone());
-                    let packet = item.bytes.get(ip).unwrap_or_default();
-                    shared.queue_tun(peer_id, packet, &mut tun_out);
+                    shared.queue_tun(peer_id, batch.packet(item), &mut tun_out);
                 }
                 RxOutcome::Slow(actions) => {
                     // The core answers an invalid message with no actions at
@@ -889,13 +1089,8 @@ fn tun_writer(shared: &Shared, order: &Receiver<Vec<RxItem>>) {
                 }
                 RxOutcome::Drop => {}
             }
-            let bytes = std::mem::take(&mut item.bytes);
-            if item.opened.is_some() {
-                spare.give_secret(bytes);
-            } else {
-                spare.give(bytes);
-            }
         }
+        batch.recycle(&shared.read_bufs, &mut spare);
         // Outside the endpoint lock: the hub takes its own.
         shared.touch_https(&mut valid_https);
         // Batches already queued behind this one join the same
@@ -906,9 +1101,9 @@ fn tun_writer(shared: &Shared, order: &Receiver<Vec<RxItem>>) {
                 continue;
             }
         }
-        shared.write_tun(&mut tun_out, &mut gro);
+        shared.write_tun(io, &mut tun_out, &mut gro);
         for (addr, bytes) in udp_out.drain(..) {
-            shared.send_one(addr, &bytes);
+            shared.send_one(io, addr, &bytes);
         }
     }
 }
@@ -944,7 +1139,7 @@ fn timer_loop(shared: &Shared) {
             continue;
         };
         let actions = shared.endpoint().tick(shared.now(), unix_now, &mut OsRng);
-        shared.dispatch(actions, &mut gro);
+        shared.dispatch(shared.io(0), actions, &mut gro);
     }
 }
 
@@ -985,7 +1180,7 @@ fn transport_supervisor(shared: &Shared, client: &HttpsClient, peer: PeerId, mut
             }
             was_on_https = on_https;
         }
-        shared.dispatch(actions, &mut gro);
+        shared.dispatch(shared.io(0), actions, &mut gro);
     }
 }
 
@@ -1024,18 +1219,18 @@ fn recv_coalesced(
     Ok((src, msg.bytes, segment))
 }
 
-/// Calls `each` for every datagram of a GRO buffer: `segment`-sized
-/// pieces, the last one possibly shorter. Without GRO the buffer is one
-/// datagram. Never panics on any length (`CLAUDE.md` §6.7).
-fn split_segments(data: &[u8], segment: Option<usize>, mut each: impl FnMut(&[u8])) {
-    match segment {
-        Some(size) if size > 0 && data.len() > size => data.chunks(size).for_each(each),
-        _ => {
-            if !data.is_empty() {
-                each(data);
-            }
-        }
-    }
+/// The datagrams of a UDP read of `len` bytes: `segment`-sized pieces when
+/// the kernel coalesced several (UDP GRO, the last one may be shorter), or
+/// the whole read. An empty read yields nothing. Never panics on any
+/// length (`CLAUDE.md` §6.7).
+fn segment_ranges(len: usize, segment: Option<usize>) -> impl Iterator<Item = Range<usize>> {
+    let step = match segment {
+        Some(size) if size > 0 => size,
+        _ => len.max(1),
+    };
+    (0..len)
+        .step_by(step)
+        .map(move |start| start..start.saturating_add(step).min(len))
 }
 
 /// Sends a run of datagrams to one address with a single `sendmsg` and
@@ -1169,7 +1364,7 @@ mod tests {
         let mut buf = bufs.take();
         buf.extend_from_slice(&[0xAA; 1500]);
         let cap = buf.capacity();
-        bufs.give_secret(buf);
+        bufs.give(buf);
         let again = bufs.take();
         assert!(again.is_empty());
         assert_eq!(again.capacity(), cap);
@@ -1305,28 +1500,23 @@ mod tests {
     }
 
     #[test]
-    fn split_segments_handles_every_length() {
-        let data: Vec<u8> = (0..=250u8).collect();
-        let mut parts = Vec::new();
-        split_segments(&data, Some(100), |d| parts.push(d.to_vec()));
-        assert_eq!(parts.len(), 3);
-        assert_eq!(parts[2].len(), 51);
-        assert_eq!(parts.concat(), data);
-
-        let mut parts = Vec::new();
-        split_segments(&data, None, |d| parts.push(d.len()));
-        assert_eq!(parts, vec![251]);
+    fn segment_ranges_handle_every_length() {
+        let ranges: Vec<_> = segment_ranges(251, Some(100)).collect();
+        assert_eq!(ranges, [0..100, 100..200, 200..251]);
+        let ranges: Vec<_> = segment_ranges(200, Some(100)).collect();
+        assert_eq!(ranges, [0..100, 100..200]);
+        let ranges: Vec<_> = segment_ranges(251, None).collect();
+        assert_eq!(ranges, vec![Range { start: 0, end: 251 }]);
+        let ranges: Vec<_> = segment_ranges(usize::MAX, Some(usize::MAX - 1)).collect();
+        assert_eq!(ranges, [0..usize::MAX - 1, usize::MAX - 1..usize::MAX]);
     }
 
     #[test]
-    fn negative_split_segments_ignores_empty_and_zero_segment() {
-        let mut calls = 0;
-        split_segments(&[], Some(100), |_| calls += 1);
-        split_segments(&[], None, |_| calls += 1);
-        assert_eq!(calls, 0);
-        let mut parts = Vec::new();
-        split_segments(&[1, 2, 3], Some(0), |d| parts.push(d.to_vec()));
-        assert_eq!(parts, vec![vec![1, 2, 3]]);
+    fn negative_segment_ranges_ignore_empty_and_zero_segment() {
+        assert_eq!(segment_ranges(0, Some(100)).count(), 0);
+        assert_eq!(segment_ranges(0, None).count(), 0);
+        let ranges: Vec<_> = segment_ranges(3, Some(0)).collect();
+        assert_eq!(ranges, vec![Range { start: 0, end: 3 }]);
     }
 
     /// Loopback, no root: GSO send then GRO receive must give back the
@@ -1361,7 +1551,7 @@ mod tests {
             if !gro {
                 assert!(segment.is_none());
             }
-            split_segments(&buf[..len], segment, |d| got.push(d.to_vec()));
+            got.extend(segment_ranges(len, segment).map(|r| buf[r].to_vec()));
         }
         let expected: Vec<Vec<u8>> = sent.into_iter().map(|(_, d)| d).collect();
         assert_eq!(got, expected);
@@ -1586,5 +1776,161 @@ mod tests {
         assert!(read_packet(&bufs, 0, room + 1).is_none());
         assert!(read_packet(&bufs, 0, usize::MAX).is_none());
         assert!(read_packet(&bufs, 1, 20).is_none());
+    }
+
+    /// Seals `packets` on the client as the TUN reader does and returns
+    /// the datagrams.
+    fn sealed(client: &mut Endpoint, now: Duration, packets: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        let (mut bufs, sizes) = read_into(packets);
+        let run: Vec<(PeerId, usize)> = (0..packets.len()).map(|i| (PeerId(0), i)).collect();
+        let refs: Vec<&[u8]> = packets.iter().map(Vec::as_slice).collect();
+        let prepared =
+            planned(client.prepare_send(now, unix_at(now), PeerId(0), &refs, &mut OsRng));
+        let (mut out, mut origin) = (Vec::new(), Vec::new());
+        seal_run(prepared, &run, &mut bufs, &sizes, &mut out, &mut origin);
+        out.into_iter().map(|(_, datagram)| datagram).collect()
+    }
+
+    /// A UDP read buffer holding `datagrams` back to back, as UDP GRO
+    /// delivers them, and the read length.
+    fn coalesced(datagrams: &[Vec<u8>]) -> (Vec<u8>, usize) {
+        let mut buf = vec![0u8; UDP_READ_BUF];
+        let mut len = 0;
+        for d in datagrams {
+            buf[len..len + d.len()].copy_from_slice(d);
+            len += d.len();
+        }
+        (buf, len)
+    }
+
+    #[test]
+    fn rx_batch_opens_coalesced_datagrams_where_they_lie() {
+        let now = Duration::from_secs(5);
+        let (mut client, mut server) = established_pair(now);
+        // Equal packets pad to equal datagrams (`SPEC.md` §6.4 buckets), the
+        // last one is shorter: the shape of one UDP GRO read.
+        let packets = packets_of_len(&[500, 500, 500, 200]);
+        let datagrams = sealed(&mut client, now, &packets);
+        let segment = datagrams[0].len();
+        assert!(datagrams[..3].iter().all(|d| d.len() == segment));
+        let (read, len) = coalesced(&datagrams);
+        let mut batch = RxBatch::default();
+        batch.push_coalesced(udp(CLIENT), read, len, Some(segment));
+        // A message that is no data packet goes the slow path.
+        batch.push_owned(udp(CLIENT), vec![0x5A; 120]);
+
+        find_targets(&server, now, &mut batch);
+        open_targets(&mut batch);
+
+        assert_eq!(batch.items.len(), 5);
+        for (item, pkt) in batch.items.iter().zip(&packets) {
+            assert_eq!(item.buf, 0);
+            assert_eq!(batch.packet(item), &pkt[..]);
+            let (counter, ip) = item.opened.clone().unwrap();
+            let target = item.target.as_ref().unwrap();
+            assert!(server.commit_data(now, target, counter, item.src, ip.is_empty()));
+        }
+        let slow = &batch.items[4];
+        assert!(slow.target.is_none() && slow.opened.is_none());
+        assert_eq!(batch.message(slow), &[0x5A; 120][..]);
+        assert!(batch.packet(slow).is_empty());
+
+        // Plaintext is wiped, the read buffer goes back at full length and
+        // the owned one to the packet buffer pool.
+        let read_bufs = ReadBufs::new();
+        let pool = Arc::new(BufPool::new());
+        let mut spare = LocalBufs::new(&pool);
+        batch.recycle(&read_bufs, &mut spare);
+        let back = read_bufs.get.try_recv().unwrap();
+        assert_eq!(back.len(), UDP_READ_BUF);
+        for pkt in &packets {
+            assert!(!back.windows(pkt.len()).any(|w| w == &pkt[..]));
+        }
+        assert!(read_bufs.get.try_recv().is_err());
+        let owned = spare.take();
+        assert!(owned.is_empty() && owned.capacity() >= 120);
+    }
+
+    #[test]
+    fn negative_rx_batch_tampered_datagram_is_wiped_in_its_range_only() {
+        let now = Duration::from_secs(5);
+        let (mut client, server) = established_pair(now);
+        let packets = packets_of_len(&[300, 300]);
+        let mut datagrams = sealed(&mut client, now, &packets);
+        *datagrams[1].last_mut().unwrap() ^= 1;
+        let segment = datagrams[0].len();
+        let (read, len) = coalesced(&datagrams);
+        let mut batch = RxBatch::default();
+        batch.push_coalesced(udp(CLIENT), read, len, Some(segment));
+
+        find_targets(&server, now, &mut batch);
+        open_targets(&mut batch);
+
+        let (good, bad) = (&batch.items[0], &batch.items[1]);
+        assert_eq!(batch.packet(good), &packets[0][..]);
+        // Failed AEAD: the session was found, the bytes wiped, nothing opened
+        // (`tun_writer` drops it silently, `SPEC.md` §6.6).
+        assert!(bad.target.is_some() && bad.opened.is_none());
+        assert!(batch.message(bad).iter().all(|&b| b == 0));
+        assert!(batch.packet(bad).is_empty());
+    }
+
+    #[test]
+    fn negative_rx_batch_clamps_lengths_and_bad_indexes() {
+        let mut batch = RxBatch::default();
+        // A read length past the buffer (never returned by the kernel).
+        batch.push_coalesced(udp(CLIENT), vec![7u8; 100], 250, Some(60));
+        let ranges: Vec<_> = batch.items.iter().map(|i| i.range.clone()).collect();
+        assert_eq!(ranges, [0..60, 60..100]);
+        let stray = RxItem {
+            src: udp(CLIENT),
+            buf: 9,
+            range: 0..10,
+            target: None,
+            opened: Some((1, 0..10)),
+        };
+        assert!(batch.message(&stray).is_empty());
+        assert!(batch.packet(&stray).is_empty());
+    }
+
+    #[test]
+    fn read_bufs_reuse_only_full_length_buffers() {
+        let read_bufs = ReadBufs::new();
+        assert_eq!(read_bufs.take().len(), UDP_READ_BUF);
+        read_bufs.give(vec![1u8; 10]);
+        assert_eq!(read_bufs.take(), vec![0u8; UDP_READ_BUF]);
+        let mut full = vec![0u8; UDP_READ_BUF];
+        full[0] = 3;
+        read_bufs.give(full);
+        assert_eq!(read_bufs.take()[0], 3, "a returned read buffer is reused");
+        for _ in 0..READ_BUF_POOL + 5 {
+            read_bufs.give(vec![0u8; UDP_READ_BUF]);
+        }
+        assert_eq!(read_bufs.get.len(), READ_BUF_POOL, "the pool stays bounded");
+    }
+
+    #[test]
+    fn rx_batch_wipe_plaintext_clears_opened_packets_only() {
+        // `Drop for RxBatch` calls `wipe_plaintext`, so a batch that is
+        // dropped without `recycle` leaves no plaintext behind either.
+        let now = Duration::from_secs(5);
+        let (mut client, server) = established_pair(now);
+        let packets = packets_of_len(&[400]);
+        let datagrams = sealed(&mut client, now, &packets);
+        let mut batch = RxBatch::default();
+        batch.push_owned(udp(CLIENT), datagrams[0].clone());
+        batch.push_owned(udp(CLIENT), vec![0x5A; 64]);
+        find_targets(&server, now, &mut batch);
+        open_targets(&mut batch);
+        assert_eq!(batch.packet(&batch.items[0]), &packets[0][..]);
+
+        batch.wipe_plaintext();
+
+        assert!(batch.items[0].opened.is_none());
+        let left = &batch.bufs[0];
+        assert!(!left.windows(packets[0].len()).any(|w| w == &packets[0][..]));
+        // Bytes that were never plaintext stay as they were.
+        assert_eq!(batch.bufs[1], vec![0x5A; 64]);
+        batch.wipe_plaintext();
     }
 }

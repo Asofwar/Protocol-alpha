@@ -2,10 +2,13 @@
 
 #![forbid(unsafe_code)]
 
-mod config;
-mod keys;
 mod platform;
-mod routing;
+
+// Shared with the library (and through it with other clients, such as the
+// Android bridge); `crate::config` and friends keep working in `platform`.
+#[cfg(target_os = "linux")]
+use alpha_cli::routing;
+use alpha_cli::{config, keys};
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -13,7 +16,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use alpha_cli::diagnose;
-use alpha_cli::transport::https_client::client_tls_config;
+use alpha_cli::transport::https_client::{client_tls_config, HttpsFraming};
 use clap::{Parser, Subcommand};
 use zeroize::Zeroizing;
 
@@ -79,9 +82,14 @@ enum Command {
         /// HTTPS transport server, for example vpn.example.com:443.
         #[arg(long, value_name = "HOST:PORT")]
         https: Option<String>,
-        /// Custom secret WebSocket path (defaults to the one derived from the server key).
+        /// Custom secret path of the WebSocket and the HTTP/2 stream (defaults
+        /// to the one derived from the server key).
         #[arg(long, value_name = "PATH")]
         path: Option<String>,
+        /// Framing of the HTTPS handshake: auto, h2 or websocket (defaults to
+        /// https_framing of the peer, else auto).
+        #[arg(long, value_name = "FRAMING", value_parser = diagnose::parse_framing)]
+        https_framing: Option<HttpsFraming>,
         /// An https:// URL to download directly, for comparison.
         #[arg(long, value_name = "URL")]
         url: Option<String>,
@@ -162,22 +170,47 @@ fn run(cmd: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
             file,
             https,
             path,
+            https_framing,
             url,
             timeout_secs,
-        } => return run_diagnose(&file, https, path, url, timeout_secs),
+        } => {
+            let flags = DiagnoseFlags {
+                https,
+                path,
+                https_framing,
+                url,
+                timeout_secs,
+            };
+            return run_diagnose(&file, flags);
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
 
+/// Command-line options of `alpha diagnose` besides the config file.
+struct DiagnoseFlags {
+    /// `--https HOST:PORT`.
+    https: Option<String>,
+    /// `--path`: custom secret path.
+    path: Option<String>,
+    /// `--https-framing`: overrides `https_framing` of the peer.
+    https_framing: Option<HttpsFraming>,
+    /// `--url`: direct download for comparison.
+    url: Option<String>,
+    /// `--timeout-secs`: time limit of each step.
+    timeout_secs: u64,
+}
+
 /// `alpha diagnose` (`SPEC.md` §12.9): reads the client config, runs the
 /// steps and prints the table and the verdict. Prints no keys, PSK or path.
-fn run_diagnose(
-    file: &Path,
-    https: Option<String>,
-    path: Option<String>,
-    url: Option<String>,
-    timeout_secs: u64,
-) -> Result<ExitCode, Box<dyn std::error::Error>> {
+fn run_diagnose(file: &Path, flags: DiagnoseFlags) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let DiagnoseFlags {
+        https,
+        path,
+        https_framing,
+        url,
+        timeout_secs,
+    } = flags;
     let cfg = load_and_check_config(file)?;
     if cfg.interface.listen_port.is_some() {
         return Err(
@@ -192,9 +225,17 @@ fn run_diagnose(
         Some(s) => {
             let (host, port) =
                 diagnose::parse_host_port(&s, 443).map_err(|e| format!("--https: {e}"))?;
-            Some(diagnose::HttpsTarget { host, port, path })
+            // SPEC §12.8: test the framing the tunnel would use.
+            let framing = https_framing.unwrap_or_else(|| peer.effective_https_framing());
+            Some(diagnose::HttpsTarget {
+                host,
+                port,
+                path,
+                framing,
+            })
         }
         None if path.is_some() => return Err("--path needs --https".into()),
+        None if https_framing.is_some() => return Err("--https-framing needs --https".into()),
         None => None,
     };
     let target = diagnose::DiagnoseTarget {
@@ -219,7 +260,12 @@ fn run_diagnose(
             } else {
                 "derived"
             };
-            println!("HTTPS server: {}:{} (path {label})", h.host, h.port);
+            println!(
+                "HTTPS server: {}:{} (path {label}, framing {})",
+                h.host,
+                h.port,
+                diagnose::framing_name(h.framing)
+            );
         }
         None => println!("HTTPS server: not given (--https HOST:PORT)"),
     }
@@ -252,5 +298,45 @@ mod tests {
         init_logging();
         init_logging();
         tracing::info!("logging initialised");
+    }
+
+    fn diagnose_framing(args: &[&str]) -> Result<Option<HttpsFraming>, clap::Error> {
+        let mut argv = vec![
+            "alpha",
+            "diagnose",
+            "client.toml",
+            "--https",
+            "vpn.example.com",
+        ];
+        argv.extend_from_slice(args);
+        match Cli::try_parse_from(argv)?.command {
+            Command::Diagnose { https_framing, .. } => Ok(https_framing),
+            other => panic!("parsed as {other:?}"),
+        }
+    }
+
+    #[test]
+    fn diagnose_https_framing_flag() {
+        assert_eq!(diagnose_framing(&[]).unwrap(), None);
+        for (text, want) in [
+            ("auto", HttpsFraming::Auto),
+            ("h2", HttpsFraming::H2),
+            ("websocket", HttpsFraming::WebSocket),
+        ] {
+            assert_eq!(
+                diagnose_framing(&["--https-framing", text]).unwrap(),
+                Some(want)
+            );
+        }
+    }
+
+    #[test]
+    fn negative_diagnose_https_framing_flag_rejects_unknown_names() {
+        for bad in ["", "H2", "http2", "ws"] {
+            assert!(
+                diagnose_framing(&["--https-framing", bad]).is_err(),
+                "accepted {bad:?}"
+            );
+        }
     }
 }

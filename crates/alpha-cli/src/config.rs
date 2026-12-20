@@ -9,7 +9,8 @@ use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use alpha_cli::transport::select::TransportMode;
+use crate::transport::https_client::HttpsFraming;
+use crate::transport::select::TransportMode;
 use alpha_core::constants::{DEFAULT_TUN_MTU, KEEPALIVE_SECS, X25519_KEY_LEN};
 use alpha_core::PaddingMode;
 use ipnet::IpNet;
@@ -109,8 +110,13 @@ pub struct HttpsFileConfig {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub site_dir: Option<PathBuf>,
     /// Secret WebSocket path overriding the one derived from the server key
-    /// (`SPEC.md` §12.3). Must start with `/`.
+    /// (`SPEC.md` §12.3). Must start with `/`. The HTTP/2 tunnel stream uses
+    /// the same path.
     pub path: Option<String>,
+    /// Serve HTTP/2 besides HTTP/1.1: ALPN `h2, http/1.1`, the decoy site
+    /// and the tunnel stream over HTTP/2 (`SPEC.md` §12.2, §12.4). Defaults
+    /// to `true`; `false` offers only `http/1.1` and the WebSocket.
+    pub http2: Option<bool>,
 }
 
 impl HttpsFileConfig {
@@ -118,10 +124,21 @@ impl HttpsFileConfig {
     pub const DEFAULT_LISTEN: SocketAddr =
         SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 443);
 
+    /// Default of `http2`: on, so clients in `https_framing = "auto"` get
+    /// HTTP/2 and the server answers ALPN like a common web server.
+    pub const DEFAULT_HTTP2: bool = true;
+
     /// Returns the effective listen address.
     #[must_use]
     pub fn effective_listen(&self) -> SocketAddr {
         self.listen.unwrap_or(Self::DEFAULT_LISTEN)
+    }
+
+    /// Returns whether the server also serves HTTP/2 (`SPEC.md` §12.2).
+    /// Only the Linux server reads it.
+    #[must_use]
+    pub fn effective_http2(&self) -> bool {
+        self.http2.unwrap_or(Self::DEFAULT_HTTP2)
     }
 }
 
@@ -159,8 +176,9 @@ pub struct PeerFileConfig {
     /// `host[:port]`, where `host` is a DNS name, an IPv4 address or a
     /// bracketed IPv6 address; the port defaults to 443.
     pub https_endpoint: Option<HttpsEndpoint>,
-    /// Secret WebSocket path overriding the one derived from the server's
-    /// public key (`SPEC.md` §12.3); must match the server's `https.path`.
+    /// Secret path of the WebSocket and the HTTP/2 tunnel stream overriding
+    /// the one derived from the server's public key (`SPEC.md` §12.3); must
+    /// match the server's `https.path`.
     pub https_path: Option<String>,
     /// PEM file of extra trusted root certificates for the HTTPS transport
     /// (client only): an own CA or a test certificate. They are added to the
@@ -171,6 +189,11 @@ pub struct PeerFileConfig {
     /// `auto` when both `endpoint` and `https_endpoint` are set, to `https`
     /// when only `https_endpoint` is, and to `udp` otherwise.
     pub transport: Option<TransportMode>,
+    /// Framing inside TLS `auto | h2 | websocket` (`SPEC.md` §12.2, §12.4,
+    /// §12.8): `auto` (the default) uses HTTP/2 if the server picks ALPN
+    /// `h2` and the WebSocket otherwise, `h2` requires HTTP/2, `websocket`
+    /// offers only `http/1.1`. Needs `https_endpoint`.
+    pub https_framing: Option<HttpsFraming>,
 }
 
 /// Default TCP port of the HTTPS transport (`SPEC.md` §12.2).
@@ -259,6 +282,13 @@ impl PeerFileConfig {
         self.keepalive.unwrap_or(KEEPALIVE_SECS)
     }
 
+    /// Returns the effective framing of the HTTPS transport (`SPEC.md`
+    /// §12.8): `auto` unless `https_framing` says otherwise.
+    #[must_use]
+    pub fn effective_https_framing(&self) -> HttpsFraming {
+        self.https_framing.unwrap_or_default()
+    }
+
     /// Returns the effective transport mode (`SPEC.md` §12.8).
     #[must_use]
     pub fn effective_transport(&self) -> TransportMode {
@@ -275,7 +305,14 @@ impl PeerFileConfig {
 /// reading referenced key files.
 pub fn parse_and_validate_config(toml_str: &str) -> Result<Config, ConfigError> {
     let config: Config = toml::from_str(toml_str).map_err(|e| ConfigError::Parse(e.to_string()))?;
+    validate_config(&config)?;
+    Ok(config)
+}
 
+/// Checks the semantic rules of a parsed configuration without reading the
+/// referenced key files. Other config front ends (the Android profile,
+/// `ROADMAP.md` T-16) build a [`Config`] and run the same rules.
+pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
     if config.interface.private_key_file.as_os_str().is_empty() {
         return Err(ConfigError::Validation(
             "interface.private_key_file must not be empty".to_owned(),
@@ -369,7 +406,7 @@ pub fn parse_and_validate_config(toml_str: &str) -> Result<Config, ConfigError> 
         ));
     }
 
-    Ok(config)
+    Ok(())
 }
 
 /// Checks the HTTPS transport settings of one `[[peer]]` (`SPEC.md` §12.8).
@@ -382,15 +419,19 @@ fn validate_peer_transport(
     let uses_https = peer.https_endpoint.is_some()
         || peer.https_path.is_some()
         || peer.https_ca_file.is_some()
+        || peer.https_framing.is_some()
         || peer.transport.is_some_and(|t| t != TransportMode::Udp);
     if is_server && uses_https {
         return err(
-            "https_endpoint, https_path, https_ca_file and transport are client \
-             settings; the server uses [https]",
+            "https_endpoint, https_path, https_ca_file, https_framing and transport \
+             are client settings; the server uses [https]",
         );
     }
     if peer.https_path.is_some() && peer.https_endpoint.is_none() {
         return err("https_path needs https_endpoint");
+    }
+    if peer.https_framing.is_some() && peer.https_endpoint.is_none() {
+        return err("https_framing needs https_endpoint");
     }
     if let Some(path) = &peer.https_path {
         if !valid_ws_path(path) {
@@ -434,12 +475,12 @@ pub fn load_and_check_config(path: &Path) -> Result<Config, ConfigError> {
             let _ = read_psk_file(psk_path)?;
         }
         if let Some(ca) = &peer.https_ca_file {
-            alpha_cli::transport::https_client::client_tls_config_with_ca_file(ca)
+            crate::transport::https_client::client_tls_config_with_ca_file(ca)
                 .map_err(|e| ConfigError::Validation(format!("peer[{idx}].https_ca_file: {e}")))?;
         }
     }
     if let Some(https) = &config.https {
-        alpha_cli::transport::https::server_tls_config(&https.cert_file, &https.key_file)
+        crate::transport::https::server_tls_config(&https.cert_file, &https.key_file)
             .map_err(|e| ConfigError::Validation(format!("https: {e}")))?;
     }
 
@@ -466,6 +507,34 @@ mod tests {
         let https = cfg.https.unwrap();
         assert_eq!(https.effective_listen(), "0.0.0.0:443".parse().unwrap());
         assert!(https.site_dir.is_none() && https.path.is_none());
+        // HTTP/2 is on unless the config turns it off.
+        assert!(https.http2.is_none() && https.effective_http2());
+    }
+
+    #[test]
+    fn https_http2_setting() {
+        let files = "cert_file = \"/c.pem\"\nkey_file = \"/k.pem\"";
+        let server = "listen_port = 51820";
+        let http2 = |value: &str| {
+            https_config(server, &format!("{files}\nhttp2 = {value}"))
+                .map(|cfg| cfg.https.map(|h| h.effective_http2()))
+        };
+        assert_eq!(http2("false").unwrap(), Some(false));
+        assert_eq!(http2("true").unwrap(), Some(true));
+    }
+
+    #[test]
+    fn negative_https_http2_rejects_non_bool() {
+        let files = "cert_file = \"/c.pem\"\nkey_file = \"/k.pem\"";
+        let server = "listen_port = 51820";
+        for bad in ["\"yes\"", "\"true\"", "1", "\"h2\""] {
+            assert!(
+                https_config(server, &format!("{files}\nhttp2 = {bad}")).is_err(),
+                "accepted http2 = {bad}"
+            );
+        }
+        // Still a server-only section.
+        assert!(https_config("", &format!("{files}\nhttp2 = false")).is_err());
     }
 
     #[test]
@@ -611,6 +680,68 @@ mod tests {
     }
 
     #[test]
+    fn https_framing_defaults_to_auto() {
+        let cfg =
+            client_peer("endpoint = \"203.0.113.1:51820\"\nhttps_endpoint = \"vpn.example.com\"")
+                .unwrap();
+        assert!(cfg.peers[0].https_framing.is_none());
+        assert_eq!(cfg.peers[0].effective_https_framing(), HttpsFraming::Auto);
+        // A UDP-only peer has no HTTPS transport; the default is harmless.
+        let cfg = client_peer("endpoint = \"203.0.113.1:51820\"").unwrap();
+        assert_eq!(cfg.peers[0].effective_https_framing(), HttpsFraming::Auto);
+    }
+
+    #[test]
+    fn https_framing_explicit_values() {
+        for (text, want) in [
+            ("auto", HttpsFraming::Auto),
+            ("h2", HttpsFraming::H2),
+            ("websocket", HttpsFraming::WebSocket),
+        ] {
+            let cfg = client_peer(&format!(
+                "endpoint = \"203.0.113.1:51820\"\nhttps_endpoint = \"vpn.example.com\"\n\
+                 https_framing = \"{text}\""
+            ))
+            .unwrap();
+            assert_eq!(cfg.peers[0].https_framing, Some(want), "{text}");
+            assert_eq!(cfg.peers[0].effective_https_framing(), want, "{text}");
+        }
+        // Allowed with every transport mode that has an HTTPS address.
+        let cfg = client_peer(
+            "https_endpoint = \"vpn.example.com\"\ntransport = \"https\"\n\
+             https_framing = \"websocket\"",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.peers[0].effective_https_framing(),
+            HttpsFraming::WebSocket
+        );
+    }
+
+    #[test]
+    fn negative_https_framing_rejects_bad_settings() {
+        let https = "https_endpoint = \"vpn.example.com\"";
+        for bad in [
+            // Unknown names are parse errors; names are lowercase.
+            format!("{https}\nhttps_framing = \"http2\""),
+            format!("{https}\nhttps_framing = \"ws\""),
+            format!("{https}\nhttps_framing = \"H2\""),
+            format!("{https}\nhttps_framing = \"WebSocket\""),
+            format!("{https}\nhttps_framing = \"\""),
+            format!("{https}\nhttps_framing = true"),
+            // Only meaningful with an HTTPS address.
+            "endpoint = \"203.0.113.1:51820\"\nhttps_framing = \"h2\"".to_owned(),
+            "endpoint = \"203.0.113.1:51820\"\nhttps_framing = \"auto\"".to_owned(),
+        ] {
+            assert!(client_peer(&bad).is_err(), "accepted {bad:?}");
+        }
+        let err = client_peer("endpoint = \"203.0.113.1:51820\"\nhttps_framing = \"h2\"")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("https_framing needs https_endpoint"), "{err}");
+    }
+
+    #[test]
     fn https_ca_file_parses() {
         let cfg = client_peer(
             "endpoint = \"203.0.113.1:51820\"\nhttps_endpoint = \"vpn.example.com\"\n\
@@ -695,16 +826,17 @@ mod tests {
             "https_endpoint = \"vpn.example.com\"",
             "transport = \"https\"",
             "transport = \"auto\"",
+            "https_framing = \"h2\"",
+            "https_framing = \"websocket\"",
         ] {
             let toml = format!(
                 "[interface]\nprivate_key_file = \"/k\"\nlisten_port = 51820\n\
                  address = [\"10.77.0.1/24\"]\n\n[[peer]]\npublic_key = \"{pk}\"\n\
                  allowed_ips = [\"10.77.0.2/32\"]\n{extra}\n"
             );
-            assert!(
-                parse_and_validate_config(&toml).is_err(),
-                "accepted {extra}"
-            );
+            let err = parse_and_validate_config(&toml).unwrap_err().to_string();
+            assert!(err.contains("client settings"), "{extra}: {err}");
+            assert!(err.contains("https_framing"), "{extra}: {err}");
         }
         // transport = "udp" on the server is harmless and accepted.
         let toml = format!(
