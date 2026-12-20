@@ -9,4 +9,5 @@ pub mod diagnose;
 pub mod keys;
 pub mod profile;
 pub mod routing;
+pub mod service;
 pub mod transport;

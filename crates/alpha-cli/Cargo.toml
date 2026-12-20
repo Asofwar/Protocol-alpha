@@ -23,8 +23,10 @@ ipnet = { version = "2", features = ["serde"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
-# The JSON view of app profiles (`profile`); already in the tree.
-serde_json = "1"
+# The JSON view of app profiles (`profile`) and the JSON lines of the
+# control channel of `alpha service` (ROADMAP T-20.4); `raw_value` lets key
+# fields be borrowed from a line without copies.
+serde_json = { version = "1", features = ["raw_value"] }
 # Socket buffer sizes of the portable packet threads (`client::threads`);
 # already in the tree through tokio.
 socket2 = "0.6"
