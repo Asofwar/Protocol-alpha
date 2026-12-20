@@ -476,11 +476,17 @@ struct Watch<T: BlockingTun> {
 
 impl<T: BlockingTun> Drop for Watch<T> {
     fn drop(&mut self) {
-        if !self.shared.is_stopping() {
-            let _ = self
-                .failed
-                .send(format!("packet thread {} ended", self.name).into());
+        if self.shared.is_stopping() {
+            return;
         }
+        // A panic is a bug: say so, but never pass on its message, which
+        // is not checked for secrets like error messages are.
+        let why = if thread::panicking() {
+            format!("internal error: packet thread {} panicked", self.name)
+        } else {
+            format!("packet thread {} ended", self.name)
+        };
+        let _ = self.failed.send(why.into());
     }
 }
 
