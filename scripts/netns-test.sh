@@ -181,6 +181,20 @@ ip netns exec "$NS_SRV" "$ALPHA_BIN" up "$WORKDIR/srv.toml" --interface alpha-s 
 SRV_PID=$!
 sleep 0.5
 
+# A second server on the same listen_port must fail instead of joining the
+# SO_REUSEPORT group of the first one and taking some of its clients.
+echo "Checking that a second server on the same port is refused..."
+if timeout 5 ip netns exec "$NS_SRV" "$ALPHA_BIN" up "$WORKDIR/srv.toml" --interface alpha-s2 \
+    2>"$WORKDIR/srv2.err"; then
+    echo "error: a second server started on the same listen_port" >&2
+    exit 1
+fi
+if ! grep -q 'Address already in use' "$WORKDIR/srv2.err"; then
+    echo "error: a second server on the same listen_port did not fail to bind:" >&2
+    cat "$WORKDIR/srv2.err" >&2
+    exit 1
+fi
+
 ip netns exec "$NS_CLI" "$ALPHA_BIN" up "$WORKDIR/cli.toml" --interface alpha-c &
 CLI_PID=$!
 sleep 1.0

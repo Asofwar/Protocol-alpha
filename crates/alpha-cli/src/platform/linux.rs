@@ -194,7 +194,9 @@ fn run(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
         Some(port) => SocketAddr::from(([0, 0, 0, 0], port)),
         None => SocketAddr::from(([0, 0, 0, 0], 0)),
     };
-    let udps = bind_udp_group(bind_addr, pipeline_count(role))?;
+    let udps = bind_udp_group(bind_addr, pipeline_count(role)).map_err(|err| {
+        format!("cannot bind UDP {bind_addr}: {err} (is another server using this listen_port?)")
+    })?;
     for udp in &udps {
         tune_udp_buffers(udp);
     }
@@ -489,10 +491,17 @@ fn pipeline_count(role: EndpointRole) -> usize {
 /// kernel hands each source address's datagrams to one of them. Falls back
 /// to fewer sockets, down to one plain socket, where the option or a bind
 /// fails.
+///
+/// Fails if anything already holds the port. A plain bind is tried first
+/// for that: otherwise a second server on the same port would quietly join
+/// the group of the first one and take part of its clients.
 fn bind_udp_group(addr: SocketAddr, count: usize) -> std::io::Result<Vec<UdpSocket>> {
+    let plain = UdpSocket::bind(addr)?;
     if count <= 1 {
-        return Ok(vec![UdpSocket::bind(addr)?]);
+        return Ok(vec![plain]);
     }
+    // The port is free; give it to the group.
+    drop(plain);
     let mut group = Vec::with_capacity(count);
     while group.len() < count {
         match bind_reuseport(addr) {
@@ -663,6 +672,28 @@ mod tests {
         }
         got.sort_unstable();
         assert_eq!(got, (0..12).collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn negative_second_group_on_a_taken_port_fails() {
+        // A second server on the same listen_port must not join the group
+        // of the first one.
+        let addr = free_loopback_addr();
+        let _first = bind_udp_group(addr, 3).unwrap();
+        let err = bind_udp_group(addr, 3).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        let err = bind_udp_group(addr, 1).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+    }
+
+    #[test]
+    fn negative_group_on_a_port_held_by_another_program_fails() {
+        let addr = free_loopback_addr();
+        let _other = bind_reuseport(addr).unwrap();
+        assert_eq!(
+            bind_udp_group(addr, 3).unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
     }
 
     #[test]
