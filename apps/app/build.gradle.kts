@@ -10,6 +10,28 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+// One version for the whole project: [workspace.package] of Cargo.toml, which
+// release.yml checks against the tag and the desktop app uses too, so the app
+// cannot stay at an old version after a bump.
+val workspaceVersion: String = rootDir.resolve("../Cargo.toml").readLines()
+    .dropWhile { it.trim() != "[workspace.package]" }
+    .drop(1)
+    .takeWhile { !it.trim().startsWith("[") }
+    .firstOrNull { it.trim().startsWith("version") }
+    ?.substringAfter('"')
+    ?.substringBefore('"')
+    ?: error("no version in [workspace.package] of Cargo.toml")
+
+// Android installs an update only over a smaller versionCode, so it grows with
+// every release: MAJOR.MINOR.PATCH as MAJOR * 1_000_000 + MINOR * 1_000 + PATCH
+// (0.1.0 is 1000). A pre-release suffix such as -rc.1 is not part of the code.
+val workspaceVersionCode: Int = workspaceVersion.substringBefore('-').split('.').let { parts ->
+    require(parts.size == 3) { "version $workspaceVersion is not MAJOR.MINOR.PATCH" }
+    val (major, minor, patch) = parts.map { it.toInt() }
+    require(minor < 1000 && patch < 1000) { "version $workspaceVersion does not fit the versionCode scheme" }
+    major * 1_000_000 + minor * 1_000 + patch
+}
+
 android {
     namespace = "io.github.asofwar.protocolalpha"
     // Compose 1.13 needs the Android 37.1 APIs at compile time, as in :ui.
@@ -25,8 +47,8 @@ android {
         minSdk = 26
         // Android 17, the newest API level AGP 9.5 supports.
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = workspaceVersionCode
+        versionName = workspaceVersion
     }
 
     buildTypes {
