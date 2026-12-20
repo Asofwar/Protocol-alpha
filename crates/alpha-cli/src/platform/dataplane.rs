@@ -16,6 +16,11 @@
 //! in the style of wireguard-go that this replaces used about 40% more CPU
 //! per gigabyte and was slower in every paired run (`docs/benchmarks.md`).
 //!
+//! A server runs one such pipeline per core (T-14.6), each on its own TUN
+//! queue and UDP socket ([`Queue`]): the kernel keeps every flow on one TUN
+//! queue and every client address on one socket, so packets stay in order
+//! while different clients use different cores. A client runs one.
+//!
 //! The readers hold the [`Endpoint`] lock only to plan a batch (reserve
 //! counters, find the session of each datagram); AEAD runs outside the lock.
 //! State changes on receive (replay window, roaming, session promotion)
@@ -101,9 +106,9 @@ const SUPERVISOR_PERIOD: Duration = Duration::from_secs(1);
 pub(crate) struct Shared {
     endpoint: Mutex<Endpoint>,
     start: Instant,
-    udp: UdpSocket,
+    /// One TUN queue and UDP socket per pipeline; never empty.
+    queues: Vec<Queue>,
     https: Option<HttpsSide>,
-    dev: SyncDevice,
     routing: RoutingTable,
     mtu: u16,
     udp_gso: AtomicBool,
@@ -112,6 +117,23 @@ pub(crate) struct Shared {
     read_bufs: ReadBufs,
     stopped_tx: mpsc::Sender<&'static str>,
     stopped_rx: Mutex<Option<Receiver<&'static str>>>,
+}
+
+/// The I/O of one pipeline: a TUN queue and a UDP socket (T-14.6).
+///
+/// A server opens one per core: the kernel spreads flows over the TUN
+/// queues by their hash, and datagrams over the sockets (`SO_REUSEPORT`,
+/// same port) by their source address, so the packets of one flow, and of
+/// one client, always meet the same pipeline and keep their order.
+pub(crate) struct Queue {
+    dev: SyncDevice,
+    udp: UdpSocket,
+}
+
+impl Queue {
+    pub(crate) fn new(dev: SyncDevice, udp: UdpSocket) -> Self {
+        Self { dev, udp }
+    }
 }
 
 /// Reports a pipeline thread that ended (it never should, so this is a
@@ -260,12 +282,14 @@ impl Shared {
     /// the HTTPS transport, if configured (`SPEC.md` §12).
     pub(crate) fn new(
         endpoint: Endpoint,
-        udp: UdpSocket,
+        queues: Vec<Queue>,
         https: Option<HttpsSide>,
-        dev: SyncDevice,
         routing: RoutingTable,
         mtu: u16,
     ) -> std::io::Result<Self> {
+        if queues.is_empty() {
+            return Err(std::io::Error::other("no TUN queue and UDP socket"));
+        }
         let (stopped_tx, stopped_rx) = mpsc::channel();
         let bufs = Arc::new(BufPool::new());
         Ok(Self {
@@ -275,9 +299,8 @@ impl Shared {
             stopped_rx: Mutex::new(Some(stopped_rx)),
             endpoint: Mutex::new(endpoint),
             start: Instant::now(),
-            udp,
+            queues,
             https,
-            dev,
             routing,
             mtu,
             udp_gso: AtomicBool::new(true),
@@ -286,6 +309,16 @@ impl Shared {
                 changed: Condvar::new(),
             },
         })
+    }
+
+    /// The I/O of pipeline `q`; out-of-range numbers get the first one,
+    /// which also carries the timer's and the HTTPS side's traffic.
+    fn io(&self, q: usize) -> &Queue {
+        match self.queues.get(q) {
+            Some(io) => io,
+            // `new` refuses an empty list.
+            None => &self.queues[0],
+        }
     }
 
     fn endpoint(&self) -> MutexGuard<'_, Endpoint> {
@@ -306,18 +339,18 @@ impl Shared {
     /// sealing. That is intended: keepalives fire only on an idle link, and
     /// the replay window (`SPEC.md` §5) accepts counters that arrive out of
     /// order.
-    fn dispatch(&self, actions: Vec<Action>, gro: &mut GROTable) {
+    fn dispatch(&self, io: &Queue, actions: Vec<Action>, gro: &mut GROTable) {
         let mut tun_out = TunQueue::default();
         for action in actions {
             match action {
-                Action::SendDatagram { addr, bytes } => self.send_one(addr, &bytes),
+                Action::SendDatagram { addr, bytes } => self.send_one(io, addr, &bytes),
                 Action::DeliverIpPacket { peer_id, bytes } => {
                     self.queue_tun(peer_id, &bytes, &mut tun_out);
                 }
                 Action::ScheduleTick { at } => self.timer.schedule(self.start + at),
             }
         }
-        self.write_tun(&mut tun_out, gro);
+        self.write_tun(io, &mut tun_out, gro);
     }
 
     /// Queues a decrypted packet for TUN if the peer may use its source
@@ -326,11 +359,11 @@ impl Shared {
         out.push(&self.routing, peer_id, packet);
     }
 
-    fn write_tun(&self, out: &mut TunQueue, gro: &mut GROTable) {
+    fn write_tun(&self, io: &Queue, out: &mut TunQueue, gro: &mut GROTable) {
         if out.packets.is_empty() {
             return;
         }
-        if let Err(err) = self
+        if let Err(err) = io
             .dev
             .send_multiple(gro, &mut out.packets, VIRTIO_NET_HDR_LEN)
         {
@@ -344,10 +377,10 @@ impl Shared {
     /// datagram, or a WebSocket message queued on the HTTPS connection
     /// (`SPEC.md` §12.5). A message that cannot be sent is dropped like a
     /// lost datagram.
-    fn send_one(&self, addr: PeerAddr, bytes: &[u8]) {
+    fn send_one(&self, io: &Queue, addr: PeerAddr, bytes: &[u8]) {
         match addr {
             PeerAddr::Udp(dst) => {
-                if let Err(err) = self.udp.send_to(bytes, dst) {
+                if let Err(err) = io.udp.send_to(bytes, dst) {
                     warn!(%addr, %err, "failed to send UDP datagram");
                 }
             }
@@ -385,11 +418,11 @@ impl Shared {
     /// Sends messages in order. Runs of equal-size UDP datagrams to one
     /// address go out with one UDP GSO `sendmsg`; HTTPS messages go one by
     /// one to their connection's queue.
-    fn send_batch(&self, queued: &[(PeerAddr, Vec<u8>)]) {
+    fn send_batch(&self, io: &Queue, queued: &[(PeerAddr, Vec<u8>)]) {
         let mut rest = queued;
         while let Some(((addr, first), _)) = rest.split_first() {
             let PeerAddr::Udp(dst) = *addr else {
-                self.send_one(*addr, first);
+                self.send_one(io, *addr, first);
                 rest = rest.get(1..).unwrap_or_default();
                 continue;
             };
@@ -401,7 +434,7 @@ impl Shared {
             let (now, later) = rest.split_at(run);
             rest = later;
             if run > 1 {
-                match send_gso(&self.udp, dst, now) {
+                match send_gso(&io.udp, dst, now) {
                     Ok(()) => continue,
                     Err(err) if gso_unsupported(&err) => {
                         warn!(%err, "UDP GSO unsupported, disabling GSO");
@@ -411,7 +444,7 @@ impl Shared {
                 }
             }
             for (addr, bytes) in now {
-                self.send_one(*addr, bytes);
+                self.send_one(io, *addr, bytes);
             }
         }
     }
@@ -600,25 +633,31 @@ pub(crate) fn spawn(
         .take()
         .ok_or_else(|| std::io::Error::other("dataplane already started"))?;
     let stopped = shared.stopped_tx.clone();
-    if let Err(err) = setsockopt(&shared.udp, sockopt::UdpGroSegment, &true) {
-        info!(%err, "UDP GRO unavailable, reading datagrams one by one");
-    }
-
-    let (rx_fifo, rx_order) = mpsc::sync_channel::<RxBatch>(FIFO_DEPTH);
-
-    let s = Arc::clone(&shared);
-    spawn_watched("alpha-tun-rd", &stopped, move || tun_reader(&s))?;
-    if let Some(inbound) = https_inbound {
+    let mut https_inbound = https_inbound;
+    for q in 0..shared.queues.len() {
+        if let Err(err) = setsockopt(&shared.io(q).udp, sockopt::UdpGroSegment, &true) {
+            info!(%err, "UDP GRO unavailable, reading datagrams one by one");
+        }
+        let (rx_fifo, rx_order) = mpsc::sync_channel::<RxBatch>(FIFO_DEPTH);
         let s = Arc::clone(&shared);
-        let fifo = rx_fifo.clone();
-        spawn_watched("alpha-https-rd", &stopped, move || {
-            https_reader(&s, &inbound, &fifo);
+        spawn_watched("alpha-tun-rd", &stopped, move || tun_reader(&s, q))?;
+        // The HTTPS side joins the first pipeline.
+        if let Some(inbound) = https_inbound.take() {
+            let s = Arc::clone(&shared);
+            let fifo = rx_fifo.clone();
+            spawn_watched("alpha-https-rd", &stopped, move || {
+                https_reader(&s, &inbound, &fifo);
+            })?;
+        }
+        let s = Arc::clone(&shared);
+        spawn_watched("alpha-udp-rd", &stopped, move || {
+            udp_reader(&s, q, &rx_fifo)
+        })?;
+        let s = Arc::clone(&shared);
+        spawn_watched("alpha-tun-wr", &stopped, move || {
+            tun_writer(&s, q, &rx_order);
         })?;
     }
-    let s = Arc::clone(&shared);
-    spawn_watched("alpha-udp-rd", &stopped, move || udp_reader(&s, &rx_fifo))?;
-    let s = Arc::clone(&shared);
-    spawn_watched("alpha-tun-wr", &stopped, move || tun_writer(&s, &rx_order))?;
     if let (Some((peer, sup)), Some(HttpsSide::Client(client))) = (supervisor, &shared.https) {
         let s = Arc::clone(&shared);
         let client = Arc::clone(client);
@@ -655,7 +694,8 @@ const TUN_READ_OFFSET: usize = SEAL_HEADROOM;
 /// only and take the next read. A packet that is not sealed (no route, or
 /// the slow path, which copies it) stays in its buffer until the next read
 /// overwrites it, like the TUN read buffer itself.
-fn tun_reader(shared: &Shared) {
+fn tun_reader(shared: &Shared, q: usize) {
+    let io = shared.io(q);
     let read_len = tun_read_len(shared.mtu);
     let mut raw = vec![0u8; VIRTIO_NET_HDR_LEN + 65_535];
     let mut bufs = tun_read_bufs(shared.mtu, IDEAL_BATCH_SIZE);
@@ -670,7 +710,7 @@ fn tun_reader(shared: &Shared) {
         for buf in &mut bufs {
             buf.resize(read_len, 0);
         }
-        let count = match shared
+        let count = match io
             .dev
             .recv_multiple(&mut raw, &mut bufs, &mut sizes, TUN_READ_OFFSET)
         {
@@ -723,12 +763,12 @@ fn tun_reader(shared: &Shared) {
                 }
                 Err(actions) => {
                     // Keep the order of this batch: what is sealed goes first.
-                    send_and_return(shared, &mut out, &mut origin, &mut bufs);
-                    shared.dispatch(actions, &mut gro);
+                    send_and_return(shared, io, &mut out, &mut origin, &mut bufs);
+                    shared.dispatch(io, actions, &mut gro);
                 }
             }
         }
-        send_and_return(shared, &mut out, &mut origin, &mut bufs);
+        send_and_return(shared, io, &mut out, &mut origin, &mut bufs);
     }
 }
 
@@ -796,6 +836,7 @@ fn seal_run(
 /// TUN reader's read buffers.
 fn send_and_return(
     shared: &Shared,
+    io: &Queue,
     out: &mut Sealed,
     origin: &mut Vec<usize>,
     bufs: &mut [Vec<u8>],
@@ -803,7 +844,7 @@ fn send_and_return(
     if out.is_empty() {
         return;
     }
-    shared.send_batch(out);
+    shared.send_batch(io, out);
     return_bufs(out, origin, bufs);
 }
 
@@ -819,10 +860,10 @@ fn return_bufs(out: &mut Sealed, origin: &mut Vec<usize>, bufs: &mut [Vec<u8>]) 
 /// UDP -> TUN, stage 1: read datagrams (GRO-coalesced when the kernel
 /// allows), find their sessions under the lock, open them in place and
 /// pass the batch to [`tun_writer`].
-fn udp_reader(shared: &Shared, fifo: &SyncSender<RxBatch>) {
+fn udp_reader(shared: &Shared, q: usize, fifo: &SyncSender<RxBatch>) {
     let mut buf = shared.read_bufs.take();
     let mut cmsg = nix::cmsg_space!(i32);
-    let fd = shared.udp.as_raw_fd();
+    let fd = shared.io(q).udp.as_raw_fd();
     let mut spare = LocalBufs::new(&shared.bufs);
     loop {
         let mut batch = RxBatch::default();
@@ -953,7 +994,8 @@ fn note_valid_https(valid: &mut Vec<SocketAddr>, src: PeerAddr) {
 /// UDP -> TUN, stage 2: in arrival order, commit authenticated packets
 /// (replay window, roaming, session confirmation) and write them to TUN;
 /// everything else goes through the regular `handle_datagram` path.
-fn tun_writer(shared: &Shared, order: &Receiver<RxBatch>) {
+fn tun_writer(shared: &Shared, q: usize, order: &Receiver<RxBatch>) {
+    let io = shared.io(q);
     let mut gro = GROTable::default();
     let mut tun_out = TunQueue::default();
     let mut udp_out: Sealed = Vec::new();
@@ -1059,9 +1101,9 @@ fn tun_writer(shared: &Shared, order: &Receiver<RxBatch>) {
                 continue;
             }
         }
-        shared.write_tun(&mut tun_out, &mut gro);
+        shared.write_tun(io, &mut tun_out, &mut gro);
         for (addr, bytes) in udp_out.drain(..) {
-            shared.send_one(addr, &bytes);
+            shared.send_one(io, addr, &bytes);
         }
     }
 }
@@ -1097,7 +1139,7 @@ fn timer_loop(shared: &Shared) {
             continue;
         };
         let actions = shared.endpoint().tick(shared.now(), unix_now, &mut OsRng);
-        shared.dispatch(actions, &mut gro);
+        shared.dispatch(shared.io(0), actions, &mut gro);
     }
 }
 
@@ -1138,7 +1180,7 @@ fn transport_supervisor(shared: &Shared, client: &HttpsClient, peer: PeerId, mut
             }
             was_on_https = on_https;
         }
-        shared.dispatch(actions, &mut gro);
+        shared.dispatch(shared.io(0), actions, &mut gro);
     }
 }
 
