@@ -267,9 +267,9 @@ Arguments:
 
 Options:
       --https <HOST:PORT>
-          HTTPS transport server, for example vpn.example.com:443
+          HTTPS transport server, for example vpn.example.com:443 (defaults to https_endpoint of the peer)
       --path <PATH>
-          Custom secret path of the WebSocket and the HTTP/2 stream (defaults to the one derived from the server key)
+          Custom secret path of the WebSocket and the HTTP/2 stream (defaults to https_path of the peer, else the one derived from the server key)
       --https-framing <FRAMING>
           Framing of the HTTPS handshake: auto, h2 or websocket (defaults to https_framing of the peer, else auto)
       --url <URL>
@@ -282,19 +282,20 @@ Options:
 Проверяет путь до сервера и отвечает, что именно блокируют: адрес сервера или протокол ([SPEC.md](../SPEC.md), раздел 12.9). Туннель не поднимает, TUN и root ей не нужны, но нужен доступ на чтение к закрытым ключам клиента (X25519 и, если задан, ML-KEM) и PSK. Если у сервера в конфиге клиента есть `pq_public_key`, команда проверяет рукопожатие v0.2, как настоящий туннель.
 
 ```bash
-alpha diagnose /etc/alpha/client.toml --https vpn.example.com
+alpha diagnose /etc/alpha/client.toml                              # HTTPS-сервер из https_endpoint
+alpha diagnose /etc/alpha/client.toml --https vpn.example.com      # или другой сервер
 ```
 
 | Аргумент | Значение |
 |---|---|
 | `FILE` | конфиг **клиента** (без `listen_port`); сервером считается первая секция `[[peer]]` |
-| `--https HOST[:PORT]` | сервер HTTPS; без этого флага шаги HTTPS пропускаются. Формы: `vpn.example.com`, `vpn.example.com:8443`, `[2001:db8::1]:443`; порт по умолчанию 443 |
-| `--path PATH` | свой секретный путь, если на сервере задан `https.path`; только вместе с `--https` |
-| `--https-framing auto\|h2\|websocket` | кадрирование для рукопожатия по HTTPS; по умолчанию `https_framing` из конфига, иначе `auto`; только вместе с `--https` |
+| `--https HOST[:PORT]` | сервер HTTPS; по умолчанию `https_endpoint` из конфига, а если нет и его, шаги HTTPS пропускаются. Формы: `vpn.example.com`, `vpn.example.com:8443`, `[2001:db8::1]:443`; порт по умолчанию 443 |
+| `--path PATH` | свой секретный путь, если на сервере задан `https.path`; по умолчанию `https_path` из конфига, иначе путь, выведенный из ключа сервера; нужен сервер HTTPS (`--https` или `https_endpoint`) |
+| `--https-framing auto\|h2\|websocket` | кадрирование для рукопожатия по HTTPS; по умолчанию `https_framing` из конфига, иначе `auto`; нужен сервер HTTPS (`--https` или `https_endpoint`) |
 | `--url URL` | дополнительно скачать этот адрес `https://` напрямую и измерить скорость |
 | `--timeout-secs N` | лимит каждого шага, 1–300 секунд, по умолчанию 10 |
 
-Важно: из конфига команда берёт только ключи (в том числе `pq_private_key_file` и `pq_public_key`), PSK, `endpoint` и `https_framing`. Адрес HTTPS (`https_endpoint`), свой путь (`https_path`) и `https_ca_file` она из конфига **не** читает: адрес и путь нужно передать флагами `--https` и `--path`, а сервер с сертификатом своего УЦ команда проверить не сможет (шаг TLS завершится ошибкой проверки сертификата).
+Из конфига команда берёт то же, что туннель: ключи (в том числе `pq_private_key_file` и `pq_public_key`), PSK, `endpoint`, сервер HTTPS (`https_endpoint`), свой путь (`https_path`), кадрирование (`https_framing`) и сертификат своего УЦ (`https_ca_file`, он добавляется к публичным). Флаги `--https`, `--path` и `--https-framing` заменяют значения из конфига. Сервер HTTPS проверяется, даже если `transport = "udp"`: так видно, поможет ли переход на HTTPS. Сборки до T-23.3 брали сервер HTTPS только из `--https` и не читали `https_path` и `https_ca_file`.
 
 Рукопожатие отправляет первый Init, а через 5 секунд без ответа ещё один. При `--timeout-secs` меньше 5 успевает уйти только один Init.
 
@@ -304,7 +305,7 @@ alpha diagnose /etc/alpha/client.toml --https vpn.example.com
 
 `RESULT` бывает `ok`, `FAIL` или `skip` (шаг не запускался). Разбор каждого шага, все варианты итоговой строки и что с ними делать: [Диагностика и решение проблем](troubleshooting.md). Ключей, PSK, секретного пути и байтов пакетов команда не печатает, её вывод можно прикладывать к сообщению об ошибке.
 
-Ошибки в аргументах до запуска шагов (код 1): `alpha diagnose needs a client config (one without interface.listen_port)`, `the config has no [[peer]]`, `--path needs --https`, `--https-framing needs --https`, `--path must start with '/' and use only letters, digits and -_.~/`, `--https: invalid port`, `--https: invalid host`, `--https: put an IPv6 address in brackets: [ADDR]:PORT`. Неизвестное значение `--https-framing` или `--timeout-secs` вне 1–300 даёт ошибку разбора аргументов с кодом 2.
+Ошибки в аргументах до запуска шагов (код 1): `alpha diagnose needs a client config (one without interface.listen_port)`, `the config has no [[peer]]`, `--path needs --https or https_endpoint in the config`, `--https-framing needs --https or https_endpoint in the config`, `--path must start with '/' and use only letters, digits and -_.~/`, `--https: invalid port`, `--https: invalid host`, `--https: put an IPv6 address in brackets: [ADDR]:PORT`. Неизвестное значение `--https-framing` или `--timeout-secs` вне 1–300 даёт ошибку разбора аргументов с кодом 2.
 
 ## В работе
 

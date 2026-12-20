@@ -5,7 +5,7 @@
 ## С чего начать
 
 1. **Конфиг.** `sudo alpha check-config <файл>` на обеих сторонах. Ошибка конфига всегда видна сразу и точно ([Справочник по конфигурации](configuration.md)).
-2. **Путь до сервера.** `alpha diagnose <конфиг клиента> --https <домен>` с клиента. Команда скажет, проходит ли рукопожатие по UDP и по HTTPS и что блокируют.
+2. **Путь до сервера.** `alpha diagnose <конфиг клиента>` с клиента (если в конфиге нет `https_endpoint`, добавьте `--https <домен>`). Команда скажет, проходит ли рукопожатие по UDP и по HTTPS и что блокируют.
 3. **Журнал.** `RUST_LOG=debug` для `alpha up` на той стороне, где проблема ([Команды alpha](cli.md)).
 4. **Данные.** Если рукопожатие проходит: `ping 10.77.0.1` с клиента, затем адрес в интернете, затем имя.
 
@@ -14,14 +14,11 @@
 `alpha diagnose` проверяет путь от клиента до сервера по шагам и делает вывод, что блокируют: адрес сервера или сам протокол ([SPEC.md](../SPEC.md), раздел 12.9). Туннель она не поднимает, поэтому ей не нужны TUN и root, но нужен доступ на чтение к закрытым ключам клиента (X25519 и ML-KEM, если он задан) и PSK. Версию рукопожатия она выбирает так же, как туннель: v0.2, если у сервера в конфиге клиента есть `pq_public_key`, иначе v0.1. Вместо загрузки данных через туннель команда выполняет настоящее рукопожатие протокола по каждому транспорту. Подтверждающий пакет она не отправляет, поэтому сеанс на сервере остаётся неподтверждённым и истекает сам, а уже работающий туннель с тем же ключом не страдает.
 
 ```bash
-alpha diagnose /etc/alpha/client.toml --https vpn.example.com
+alpha diagnose /etc/alpha/client.toml
+alpha diagnose /etc/alpha/client.toml --https vpn.example.com   # если в конфиге нет https_endpoint
 ```
 
-Флаги описаны на странице [Команды alpha](cli.md). Помните о трёх особенностях:
-
-- адрес HTTPS из `https_endpoint` команда не берёт: без `--https` шаги HTTPS пропускаются;
-- свой секретный путь (`https_path`) тоже не берётся из конфига, его передают `--path`;
-- `https_ca_file` не используется, поэтому сервер с сертификатом своего УЦ не пройдёт шаг TLS.
+Флаги описаны на странице [Команды alpha](cli.md). Сервер HTTPS, свой путь, кадрирование и сертификат своего УЦ команда берёт из конфига (`https_endpoint`, `https_path`, `https_framing`, `https_ca_file`), флаги `--https`, `--path` и `--https-framing` их заменяют. Если сервера HTTPS нет ни в конфиге, ни во флаге, шаги HTTPS пропускаются.
 
 ### Вывод
 
@@ -45,18 +42,18 @@ Verdict: The server name does not resolve: check the name and DNS (DNS may be fi
 
 - `UDP endpoint:` адрес из `endpoint` или `none`, если его нет.
 - `Handshake:` версия рукопожатия: `v0.1` или `v0.2 (post-quantum, SPEC.md §4.7)`, если у первого `[[peer]]` задан `pq_public_key`.
-- `HTTPS server:` адрес из `--https`, какой путь используется (`derived`, выведенный из ключа, или `custom` из `--path`) и кадрирование; без `--https` строка `not given (--https HOST:PORT)`.
+- `HTTPS server:` адрес из `--https` или `https_endpoint`, какой путь используется (`derived`, выведенный из ключа, или `custom` из `--path` или `https_path`) и кадрирование; если сервера HTTPS нет, строка `none (no https_endpoint in the config, no --https)`.
 - `RESULT`: `ok`, `FAIL` или `skip` (шаг не запускался, причина в `DETAILS`). `TIME` это длительность шага.
 
 Код выхода 0, если удалось хотя бы одно рукопожатие, иначе 1.
 
 ### Шаги
 
-Каждый шаг ограничен `--timeout-secs` (по умолчанию 10 секунд). Шаги `dns`, `tcp connect`, `tls handshake`, `decoy GET /` и `https handshake` выполняются только с `--https`.
+Каждый шаг ограничен `--timeout-secs` (по умолчанию 10 секунд). Шаги `dns`, `tcp connect`, `tls handshake`, `decoy GET /` и `https handshake` выполняются, только если есть сервер HTTPS (`https_endpoint` или `--https`); иначе они пропускаются с причиной `no https server`.
 
 | Шаг | Что делает | Удачный `DETAILS` |
 |---|---|---|
-| `dns` | разрешает имя из `--https` | до трёх адресов: `203.0.113.10` |
+| `dns` | разрешает имя сервера HTTPS | до трёх адресов: `203.0.113.10` |
 | `tcp connect` | TCP-соединение на порт HTTPS, адреса по очереди | `203.0.113.10:443` |
 | `tls handshake` | TLS с ALPN `h2, http/1.1`, как браузер | `TLS 1.3, ALPN h2` |
 | `decoy GET /` | обычный запрос `GET /` к сайту-заглушке по HTTP/1.1 | `HTTP 200, 371 bytes` |
@@ -71,13 +68,13 @@ Verdict: The server name does not resolve: check the name and DNS (DNS may be fi
 | `dns`: `cannot resolve: …`, `no addresses`, `timed out` | имя не разрешается | проверить запись A, опечатку в имени; если в другой сети имя разрешается, DNS фильтруют: сменить резолвер |
 | `tcp connect`: `…: Connection refused (os error 111)` | на порту никто не слушает или экран отвечает отказом | запущен ли сервер, есть ли `[https]`, тот ли порт, открыт ли TCP 443 |
 | `tcp connect`: `…: timed out` | пакеты теряются по пути | межсетевой экран сервера или блокировка адреса; сравнить из другой сети |
-| `tls handshake`: `tls handshake failed: invalid peer certificate: …` | сертификат не прошёл проверку: истёк, выпущен на другое имя, нет промежуточного (`cert.pem` вместо `fullchain.pem`), свой УЦ | исправить сертификат; для своего УЦ `diagnose` не годится, проверяйте `alpha up` с `https_ca_file` |
+| `tls handshake`: `tls handshake failed: invalid peer certificate: …` | сертификат не прошёл проверку: истёк, выпущен на другое имя, нет промежуточного (`cert.pem` вместо `fullchain.pem`), выпущен своим УЦ, которого нет в `https_ca_file` | исправить сертификат; для своего УЦ указать его в `https_ca_file` |
 | `tls handshake`: `tls handshake failed: …` с обрывом соединения, `tls handshake timed out` | соединение рвут посреди TLS | частый признак блокировки по SNI или адресу; сравнить из другой сети |
 | `decoy GET /`: `request timed out`, `connection closed without a response`, `malformed HTTP response` | сайт-заглушка отвечает не так, как обычный сайт | на порту не `alpha` или его что-то подменяет; на итог не влияет, но заметно для цензора |
 | `udp handshake`: `no valid answer to 2 Init message(s)` | на два Init не пришло ни одного корректного ответа | см. [Рукопожатие не проходит](#рукопожатие-не-проходит) |
 | `udp handshake`: `port unreachable (ICMP)` | пришёл ответ ICMP «порт недоступен» (обычно видно на Windows) | на сервере никто не слушает этот UDP-порт: сервер не запущен или другой `listen_port` |
 | `udp handshake`: `no valid answer to 1 Init message(s)` | лимит шага меньше 5 секунд, повтор не успел | увеличить `--timeout-secs` |
-| `https handshake`: `WebSocket not connected (wrong path or no [https] on the server?)` или `HTTP/2 stream not connected …` | TLS проходит, но туннель на секретном пути не открылся | разные пути на сервере и клиенте (`path`, `--path`), на порту не `alpha`, ключ сервера в конфиге клиента не тот (путь выводится из него) |
+| `https handshake`: `WebSocket not connected (wrong path or no [https] on the server?)` или `HTTP/2 stream not connected …` | TLS проходит, но туннель на секретном пути не открылся | разные пути на сервере и клиенте (`path` сервера и `https_path` или `--path` клиента), на порту не `alpha`, ключ сервера в конфиге клиента не тот (путь выводится из него) |
 | `https handshake`: `the server did not pick ALPN h2 (http2 off in its [https]?)` | задано `h2`, а сервер не предлагает HTTP/2 | `http2 = true` на сервере или `https_framing = "auto"` у клиента |
 | `https handshake`: `no valid answer to 2 Init message(s), …` | туннель открыт, но сервер молчит на Init | ключи, PSK, часы: см. [Рукопожатие не проходит](#рукопожатие-не-проходит) |
 | `url download`: статус не 2xx или 3xx, ошибки DNS, TCP, TLS | обычный HTTPS к этому адресу тоже не работает | для сравнения со скоростью и доступностью сервера; на итог не влияет |
@@ -89,15 +86,15 @@ Verdict: The server name does not resolve: check the name and DNS (DNS may be fi
 | `Verdict:` | Значит | Что делать |
 |---|---|---|
 | `Both transports work.` | работают оба транспорта | если `alpha up` всё равно не работает, проблема дальше: маршруты, NAT, DNS (ниже) |
-| `The UDP transport works (HTTPS was not tested: pass --https HOST:PORT).` | UDP работает, HTTPS не проверялся | ничего, или повторить с `--https` |
+| `The UDP transport works (HTTPS was not tested: the peer has no https_endpoint; pass --https HOST:PORT).` | UDP работает, HTTPS не проверялся | ничего, или повторить с `--https` |
 | `UDP works but the HTTPS transport does not; keep transport = udp or auto, and check https_framing, the server's [https] section and port.` | UDP работает, HTTPS нет | оставить `udp` или `auto`; разобраться с `[https]` по строке `https handshake` |
 | `The HTTPS transport works (UDP was not tested: the peer has no endpoint).` | HTTPS работает, UDP не проверялся | ничего, или добавить `endpoint` |
 | `UDP looks blocked; use transport = auto or https.` | HTTPS проходит, UDP нет: режут протокол, а не адрес | `transport = "auto"` или `"https"` ([Транспорт HTTPS](https-transport.md)) |
 | `The server address or route looks blocked; changing the transport will not help.` | ни одно рукопожатие не прошло, и не прошло TCP или TLS | см. ниже: это может быть и блокировка, и просто выключенный сервер |
-| `The server name does not resolve: check the name and DNS (DNS may be filtered).` | имя из `--https` не разрешается | проверить имя и DNS |
+| `The server name does not resolve: check the name and DNS (DNS may be filtered).` | имя сервера HTTPS не разрешается | проверить имя и DNS |
 | `Server reachable, but the tunnel handshake failed: check the keys, the path, https_framing and the server's [https] section.` | TLS проходит, но рукопожатия нет | ключи, PSK, путь, часы, `https_framing` |
-| `The UDP handshake failed and HTTPS was not tested; run again with --https HOST:PORT to tell a blocked protocol from a blocked address.` | UDP не прошёл, а без HTTPS нельзя понять, режут протокол или адрес | повторить с `--https`; без настроенного `[https]` проверить сервер с другой сети |
-| `Nothing was tested: the peer has no endpoint and --https was not given.` | проверять нечего | добавить `--https` |
+| `The UDP handshake failed and HTTPS was not tested; set https_endpoint or run again with --https HOST:PORT to tell a blocked protocol from a blocked address.` | UDP не прошёл, а без HTTPS нельзя понять, режут протокол или адрес | повторить с `--https`; без настроенного `[https]` проверить сервер с другой сети |
+| `Nothing was tested: the peer has neither endpoint nor https_endpoint, and --https was not given.` | проверять нечего | добавить `--https` |
 
 Итог `The server address or route looks blocked` строится по факту «TCP или TLS не прошли». Отказ `Connection refused` в шаге `tcp connect` чаще значит, что на порту HTTPS ничего не слушает (сервер остановлен или без `[https]`), чем блокировку. Прежде чем делать вывод о блокировке, проверьте сервер из другой сети.
 
@@ -183,7 +180,7 @@ ip -s link show alpha0             # счётчики RX и TX интерфей�
 sudo tcpdump -ni eth0 udp port 51820
 ```
 
-- **Пакетов от клиента нет.** Их режут по дороге или межсетевой экран сервера. Проверьте экран сервера и запустите `alpha diagnose --https` с клиента.
+- **Пакетов от клиента нет.** Их режут по дороге или межсетевой экран сервера. Проверьте экран сервера и запустите `alpha diagnose` с клиента.
 - **Пакеты приходят, ответов нет.** Init v0.1 это один пакет длиной 1339–1400 байт, Init v0.2 это два пакета подряд по 1239–1400 байт. Сервер отклоняет Init: ключи, PSK, часы или ключи ML-KEM, пункты 2–4 и 6 выше.
 - **Ответы уходят, но клиент их не получает.** Режут обратное направление или NAT на стороне клиента. Есть и случай без всякой сети: у сервера записан неверный `pq_public_key` этого клиента. Сервер тогда отвечает на Init v0.2, но клиент не может открыть ответ и молча его отбрасывает (см. ниже).
 
@@ -273,7 +270,7 @@ ping -M do -s 1472 -c 3 203.0.113.10     # 1472 + 28 = 1500 байт, запре
 - **Режим не `auto`.** `auto` включается сам, только если есть и `endpoint`, и `https_endpoint`, а `transport` не задан или равен `"auto"`. `transport = "udp"` отключает HTTPS. Проверьте конфиг клиента.
 - **UDP отвечает.** `auto` переходит на HTTPS, только когда два Init по UDP остались без ответа. Если рукопожатия по UDP проходят, а данные потом режут или душат, `auto` останется на UDP. Ставьте `transport = "https"`.
 - **Нужно подождать.** При запуске переход занимает около 5–7 секунд, посреди сеанса с данными 20–25 секунд, в туннеле без данных около 2 минут ([Транспорт HTTPS](https-transport.md)).
-- **HTTPS-соединение не устанавливается.** С `RUST_LOG=debug` в журнале клиента видно `https transport connect failed` с причиной. Проверьте сервер командой `alpha diagnose … --https vpn.example.com`: строки `tls handshake` и `https handshake` покажут, что не так (сертификат, путь, `https_framing`).
+- **HTTPS-соединение не устанавливается.** С `RUST_LOG=debug` в журнале клиента видно `https transport connect failed` с причиной. Проверьте сервер командой `alpha diagnose <конфиг клиента>`: строки `tls handshake` и `https handshake` покажут, что не так (сертификат, путь, `https_framing`).
 - **Сменился IP сервера.** Имя `https_endpoint` разрешается один раз при запуске. Перезапустите `alpha up`.
 
 ### `alpha down` ничего не находит
@@ -298,7 +295,7 @@ ping -M do -s 1472 -c 3 203.0.113.10     # 1472 + 28 = 1500 байт, запре
 
 1. `alpha --version`, ОС и её версию, как установлен `alpha` (релиз или сборка из исходников, коммит).
 2. Вывод `alpha check-config` для конфигов обеих сторон.
-3. Вывод `alpha diagnose <конфиг клиента> --https <домен>`. В нём нет ключей, PSK и секретного пути.
+3. Вывод `alpha diagnose <конфиг клиента>` (с `--https <домен>`, если в конфиге нет `https_endpoint`). В нём нет ключей, PSK и секретного пути.
 4. Журнал `alpha up` с `RUST_LOG=debug` со стороны, где проблема, от запуска до сбоя. Ключей, PSK и содержимого пакетов в журнале нет по правилам проекта, но в нём есть IP-адреса.
 5. Конфиги **с вычищенными** чувствительными полями.
 

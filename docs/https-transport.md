@@ -240,17 +240,17 @@ stateDiagram-v2
 
 В журнале клиента (`RUST_LOG=info`) переключения видны так: `enabling HTTPS transport`, `moving tunnel to HTTPS transport`, `tunnel transport addr=https://…`, `probing UDP transport`, `tunnel works over UDP again, closing HTTPS transport`.
 
-## Проверка: `alpha diagnose --https`
+## Проверка: `alpha diagnose`
 
 `alpha diagnose` проверяет сервер HTTPS по шагам, без root и без TUN:
 
 ```bash
-alpha diagnose /etc/alpha/client.toml --https vpn.example.com
-alpha diagnose /etc/alpha/client.toml --https vpn.example.com --https-framing websocket
-alpha diagnose /etc/alpha/client.toml --https vpn.example.com --path /3f9c0a…   # ваш путь целиком
+alpha diagnose /etc/alpha/client.toml                                  # всё из конфига клиента
+alpha diagnose /etc/alpha/client.toml --https-framing websocket        # проверить WebSocket
+alpha diagnose /etc/alpha/client.toml --https vpn2.example.com         # другой сервер
 ```
 
-Для проверки HTTPS флаг `--https` обязателен: адрес HTTPS, свой путь и `https_ca_file` команда из конфига не берёт. Поэтому свой путь передают через `--path`, а сервер с сертификатом своего УЦ (не публичного) `diagnose` проверить не сможет.
+Сервер HTTPS, свой путь, кадрирование и сертификат своего УЦ команда берёт из конфига клиента (`https_endpoint`, `https_path`, `https_framing`, `https_ca_file`), как туннель. Флаги `--https`, `--path` и `--https-framing` их заменяют; `--path` передают целиком, если у другого сервера свой путь.
 
 Пример удачной проверки (числа условные):
 

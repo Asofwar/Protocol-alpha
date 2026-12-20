@@ -358,6 +358,21 @@ else
 fi
 check_https_tunnel "$WORKDIR/cli-ws.log" websocket
 
+echo "== b3. UDP dropped: alpha diagnose finds the HTTPS server in the config"
+# No --https: the HTTPS server, its CA and the framing come from the peer's
+# https_endpoint, https_ca_file and https_framing (`SPEC.md` §12.9).
+if in_cli "$ALPHA_BIN" diagnose "$WORKDIR/cli.toml" --timeout-secs 3 >"$WORKDIR/diagnose.out" 2>&1; then
+    pass "alpha diagnose exits with 0"
+else
+    fail "alpha diagnose failed: $(tail -n 3 "$WORKDIR/diagnose.out")"
+fi
+if grep -Eq '^https handshake +ok ' "$WORKDIR/diagnose.out" &&
+    grep -q '^Verdict: UDP looks blocked' "$WORKDIR/diagnose.out"; then
+    pass "diagnose: HTTPS handshake ok, verdict: UDP blocked"
+else
+    fail "diagnose output: $(cat "$WORKDIR/diagnose.out")"
+fi
+
 # ---------------------------------------------------------------------------
 echo "== c. Active probing on 443 (HTTP/1.1 and HTTP/2) and on the UDP port"
 probe() {
