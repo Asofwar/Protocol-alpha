@@ -34,15 +34,17 @@ pub struct InstallArgs {
     #[cfg(target_os = "windows")]
     #[arg(long = "allow-sid", value_name = "SID", value_parser = parse_sid)]
     pub(crate) allow_sid: Vec<alpha_cli::service::access::AllowedSid>,
-    /// Group whose members may use the service (default: `admin`).
-    #[cfg(target_os = "macos")]
+    /// Group whose members may use the service (default: `admin` on macOS;
+    /// `alpha` on Linux, created if missing, with the user who ran sudo).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[arg(long, value_name = "NAME")]
     pub(crate) group: Option<String>,
     /// Install even though a user could replace the alpha binary (outside
     /// Program Files on Windows; not owned by root or in a folder others
-    /// can change on macOS). The service runs it as SYSTEM or root, so such
-    /// a user would get those rights. Refused without this flag.
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    /// can change on Linux and macOS). The service runs it as SYSTEM or
+    /// root, so such a user would get those rights. Refused without this
+    /// flag.
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     #[arg(long)]
     pub(crate) allow_unsafe_binary: bool,
 }
@@ -106,12 +108,11 @@ impl TunnelRunner for PlatformRunner {
     }
 }
 
-/// Error of a tunnel started from the service where it cannot run yet.
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-const NO_TUNNELS: &str = "tunnels from the service run on Windows and macOS for now; \
-                          on Linux start them with `alpha up`";
+/// Error of a tunnel started from the service where it cannot run.
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+const NO_TUNNELS: &str = "tunnels from the service run on Linux, Windows and macOS only";
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn run_profile(profile: Zeroizing<Vec<u8>>, tunnel: &Arc<Control>) -> Result<(), ClientError> {
     use alpha_cli::service::runner::{load_profile, INTERFACE_NAME};
     let loaded = load_profile(&profile)?;
@@ -127,7 +128,7 @@ fn run_profile(profile: Zeroizing<Vec<u8>>, tunnel: &Arc<Control>) -> Result<(),
     .map_err(|e| ClientError::from(e.to_string()))
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 fn run_profile(profile: Zeroizing<Vec<u8>>, _tunnel: &Arc<Control>) -> Result<(), ClientError> {
     drop(profile);
     Err(NO_TUNNELS.into())
@@ -161,9 +162,6 @@ fn run_service(args: RunArgs) -> Result<(), Box<dyn Error>> {
         },
     };
     let store = ProfileStore::open(d.store_dir)?;
-    if cfg!(target_os = "linux") {
-        warn!("tunnels from the service are not supported on Linux yet; profiles are");
-    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -356,20 +354,145 @@ fn uninstall() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// `alpha service install` on Linux: a systemd unit that starts at boot
+/// and is restarted when it exits. Without `--group` the users of the
+/// service are the group `alpha`, created here if missing, with the user
+/// who ran `sudo` added to it.
+#[cfg(target_os = "linux")]
+fn install(args: InstallArgs) -> Result<(), Box<dyn Error>> {
+    use std::path::Path;
+
+    use alpha_cli::service::{defaults, system_file, systemd, unix};
+    use tracing::warn;
+
+    let exe = std::fs::canonicalize(std::env::current_exe()?)?;
+    let exe_text = exe.to_str().ok_or("the path of alpha is not UTF-8")?;
+    if unix::writable_by_others(&exe)? {
+        let why = "someone other than root could replace alpha or a folder above it, \
+                   and systemd runs it as root";
+        if !args.allow_unsafe_binary {
+            return Err(format!(
+                "{why}. Install it as root first (docs/desktop-service.md), \
+                 or pass --allow-unsafe-binary"
+            )
+            .into());
+        }
+        warn!(exe = %exe.display(), "{why}");
+    }
+    let unit = systemd::unit(exe_text, args.group.as_deref())
+        .ok_or("the path of alpha or the group has a control character")?;
+    let path = Path::new(systemd::UNIT_PATH);
+    // Before any group changes; `write_new` checks again.
+    if path.exists() {
+        return Err("the service is installed already; run `alpha service uninstall` first".into());
+    }
+    match &args.group {
+        Some(name) => {
+            unix::group_id(name)?.ok_or_else(|| format!("there is no group {name:?}"))?;
+        }
+        None => add_sudo_user_to_the_default_group(defaults::LINUX.group)?,
+    }
+    system_file::write_new(path, &unit)?;
+    let started =
+        systemctl(&systemd::reload_args()).and_then(|()| systemctl(&systemd::enable_args()));
+    if let Err(err) = started {
+        let _ = std::fs::remove_file(path);
+        let _ = systemctl(&systemd::reload_args());
+        return Err(err);
+    }
+    println!("Installed and started {}", systemd::UNIT_NAME);
+    Ok(())
+}
+
+/// Creates `group` if it does not exist and adds the user who ran `sudo`
+/// to it, so that the desktop app of that user may use the service.
+#[cfg(target_os = "linux")]
+fn add_sudo_user_to_the_default_group(group: &str) -> Result<(), Box<dyn Error>> {
+    use alpha_cli::service::unix;
+
+    if unix::group_id(group)?.is_none() {
+        run_tool("groupadd", &["--system", group])?;
+        println!("Created the group {group}");
+    }
+    match std::env::var("SUDO_USER") {
+        Ok(user) if !user.is_empty() && user != "root" => {
+            run_tool("usermod", &["--append", "--groups", group, &user])?;
+            println!(
+                "Added {user} to the group {group}: log out and in again \
+                 before the desktop app can use the service"
+            );
+        }
+        _ => println!(
+            "Add the users of the desktop app to the group {group}: \
+             sudo usermod --append --groups {group} <user>"
+        ),
+    }
+    Ok(())
+}
+
+/// `alpha service uninstall` on Linux: stops the service (SIGTERM, so the
+/// tunnel cleans up) and removes its unit. The group stays.
+#[cfg(target_os = "linux")]
+fn uninstall() -> Result<(), Box<dyn Error>> {
+    use alpha_cli::service::systemd;
+    use tracing::warn;
+
+    let stopped = systemctl(&systemd::disable_args());
+    if let Err(err) = &stopped {
+        warn!(%err, "the service may not be loaded");
+    }
+    match std::fs::remove_file(systemd::UNIT_PATH) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && stopped.is_ok() => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err("the service is not installed".into());
+        }
+        Err(err) => return Err(err.into()),
+    }
+    systemctl(&systemd::reload_args())?;
+    println!(
+        "Removed {}. The profiles stay in {}",
+        systemd::UNIT_NAME,
+        alpha_cli::service::defaults::LINUX.store_dir
+    );
+    Ok(())
+}
+
+/// Runs `systemctl args`.
+#[cfg(target_os = "linux")]
+fn systemctl(args: &[&str]) -> Result<(), Box<dyn Error>> {
+    run_tool("systemctl", args)
+}
+
+/// Runs a system tool (from the `PATH` that `sudo` resets) and fails if it
+/// does.
+#[cfg(target_os = "linux")]
+fn run_tool(tool: &str, args: &[&str]) -> Result<(), Box<dyn Error>> {
+    let status = std::process::Command::new(tool)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .map_err(|err| format!("cannot run {tool}: {err}"))?;
+    if !status.success() {
+        return Err(format!("`{tool} {}` exited with {status}", args.join(" ")).into());
+    }
+    Ok(())
+}
+
 /// `alpha service install` where it is not done by the command yet.
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 fn install(_args: InstallArgs) -> Result<(), Box<dyn Error>> {
     Err(NO_INSTALL.into())
 }
 
 /// `alpha service uninstall` where it is not done by the command yet.
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 fn uninstall() -> Result<(), Box<dyn Error>> {
     Err(NO_INSTALL.into())
 }
 
 /// Error of `install` and `uninstall` where the command does not do it.
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 const NO_INSTALL: &str = "on this system, set up the service by hand as in \
                           docs/desktop-service.md";
 
@@ -379,16 +502,17 @@ fn run_service(_args: RunArgs) -> Result<(), Box<dyn Error>> {
     Err("`alpha service` runs on Linux, macOS and Windows only".into())
 }
 
-#[cfg(all(test, not(any(target_os = "windows", target_os = "macos"))))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn negative_linux_runner_explains_the_limit() {
-        let profile = Zeroizing::new(b"anything".to_vec());
+    fn negative_bad_profile_fails_before_the_tunnel() {
+        // Parsing comes first, so this needs no root and changes nothing.
+        let profile = Zeroizing::new(b"not a profile".to_vec());
         let err = PlatformRunner
             .run(profile, &PlatformRunner.prepare())
-            .expect_err("no tunnels from the service here");
-        assert!(err.to_string().contains("Windows and macOS"), "{err}");
+            .expect_err("not a profile");
+        assert!(!err.to_string().is_empty());
     }
 }

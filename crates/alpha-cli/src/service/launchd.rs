@@ -84,55 +84,11 @@ fn xml_escape(text: &str) -> String {
     out
 }
 
-/// Writes `text` to `path` (which must not exist) with mode `0644`, as
-/// launchd requires: written to a temporary file in the same directory
-/// first and linked into place, so launchd never sees half a file, and an
-/// existing file is never replaced.
+/// Writes the property list `text` to `path`, which must not exist yet
+/// ([`super::system_file::write_new`]).
 #[cfg(unix)]
 pub fn write_plist(path: &std::path::Path, text: &str) -> std::io::Result<()> {
-    use std::io::{self, Write};
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-    if path.exists() {
-        return Err(installed_already());
-    }
-    let tmp = path.with_extension("plist.tmp");
-    // Left by an install that died before it finished.
-    match std::fs::remove_file(&tmp) {
-        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
-        _ => {}
-    }
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .open(&tmp)?;
-        // Whatever the umask: launchd and `launchctl print` read it.
-        file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        // Unlike `rename`, a hard link never replaces a file that appeared
-        // since the check above.
-        std::fs::hard_link(&tmp, path).map_err(|err| {
-            if err.kind() == io::ErrorKind::AlreadyExists {
-                installed_already()
-            } else {
-                err
-            }
-        })
-    })();
-    let _ = std::fs::remove_file(&tmp);
-    result
-}
-
-/// The error of [`write_plist`] when the property list exists.
-#[cfg(unix)]
-fn installed_already() -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "the service is installed already; run `alpha service uninstall` first",
-    )
+    super::system_file::write_new(path, text)
 }
 
 #[cfg(test)]
@@ -187,47 +143,5 @@ mod tests {
         assert!(PLIST_PATH.ends_with(&format!("{LABEL}.plist")));
         // A macOS path: check it as text, since Windows does not treat "/bin" as absolute.
         assert!(LAUNCHCTL.starts_with('/'));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn plist_file_is_world_readable_and_never_replaced() {
-        use rand_core::{OsRng, RngCore};
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = std::env::temp_dir().join(format!("alpha-launchd-{:016x}", OsRng.next_u64()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let path = dir.join("x.plist");
-        write_plist(&path, "first").expect("write");
-        let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
-        assert_eq!(mode, 0o644);
-        let err = write_plist(&path, "second").expect_err("never replaced");
-        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
-        assert_eq!(std::fs::read_to_string(&path).expect("read"), "first");
-        assert_eq!(
-            std::fs::read_dir(&dir).expect("list").count(),
-            1,
-            "no temp file"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn temporary_file_of_an_interrupted_install_is_replaced() {
-        use rand_core::{OsRng, RngCore};
-
-        let dir = std::env::temp_dir().join(format!("alpha-launchd-{:016x}", OsRng.next_u64()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let path = dir.join("x.plist");
-        std::fs::write(dir.join("x.plist.tmp"), "half written").expect("stale temp");
-        write_plist(&path, "whole").expect("write over the stale temp file");
-        assert_eq!(std::fs::read_to_string(&path).expect("read"), "whole");
-        assert_eq!(
-            std::fs::read_dir(&dir).expect("list").count(),
-            1,
-            "no temp file"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
