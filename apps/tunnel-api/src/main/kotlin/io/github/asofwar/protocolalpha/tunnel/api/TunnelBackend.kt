@@ -35,7 +35,7 @@ public data class TunnelStats(
     val lastHandshakeMs: Long?,
     /** Transport in use, or `null` when there is no session. */
     val transport: Transport?,
-    /** Current server address (`ip:port`), or `null` when there is none. */
+    /** Current server address with its transport, such as `udp://203.0.113.1:51820`, or `null`. */
     val endpoint: String?,
 ) {
     public companion object {
