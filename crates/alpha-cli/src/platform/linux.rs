@@ -32,10 +32,56 @@ use alpha_cli::transport::select::{Supervisor, TransportMode};
 /// datagrams dropped in `scripts/bench-netns.sh`) and throughput fell.
 const UDP_SOCKET_BUFFER: usize = 4 << 20;
 
+/// One route that `alpha up` adds with `ip`: its address family and the
+/// arguments after `ip route add` (destination, `via`, `dev`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Route {
+    v6: bool,
+    args: Vec<String>,
+}
+
+impl Route {
+    /// A route to `dest` through the interface `dev`.
+    fn dev(dest: IpNet, dev: &str) -> Self {
+        Self {
+            v6: matches!(dest, IpNet::V6(_)),
+            args: vec![dest.to_string(), "dev".to_owned(), dev.to_owned()],
+        }
+    }
+
+    /// A host route to `dest` through the gateway `gw` on `dev`.
+    fn via(dest: IpAddr, gw: &str, dev: &str) -> Self {
+        Self {
+            v6: dest.is_ipv6(),
+            args: vec![
+                IpNet::from(dest).to_string(),
+                "via".to_owned(),
+                gw.to_owned(),
+                "dev".to_owned(),
+                dev.to_owned(),
+            ],
+        }
+    }
+
+    /// The `ip` arguments for `verb` (`add` or `del`). The family option
+    /// goes before the object, `ip -6 route add ...`: after `route add`,
+    /// iproute2 takes `-6` for the destination and fails.
+    fn ip_args(&self, verb: &str) -> Vec<String> {
+        let mut argv = Vec::with_capacity(self.args.len() + 3);
+        if self.v6 {
+            argv.push("-6".to_owned());
+        }
+        argv.push("route".to_owned());
+        argv.push(verb.to_owned());
+        argv.extend(self.args.iter().cloned());
+        argv
+    }
+}
+
 /// Tracks routes added by this process and removes them on drop so even early
 /// errors leave the host routing table clean.
 struct InstalledRoutes {
-    routes: Vec<Vec<String>>,
+    routes: Vec<Route>,
 }
 
 impl InstalledRoutes {
@@ -43,16 +89,16 @@ impl InstalledRoutes {
         Self { routes: Vec::new() }
     }
 
-    fn add_route(&mut self, args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
-        run_ip_cmd(&["route".to_owned(), "add".to_owned()], &args)?;
-        self.routes.push(args);
+    fn add_route(&mut self, route: Route) -> Result<(), Box<dyn std::error::Error>> {
+        run_ip_cmd(&route.ip_args("add"), &[])?;
+        self.routes.push(route);
         Ok(())
     }
 
     fn cleanup(&mut self) {
-        for args in self.routes.drain(..).rev() {
-            if let Err(err) = run_ip_cmd(&["route".to_owned(), "del".to_owned()], &args) {
-                warn!(route = %args.join(" "), %err, "failed to remove route");
+        for route in self.routes.drain(..).rev() {
+            if let Err(err) = run_ip_cmd(&route.ip_args("del"), &[]) {
+                warn!(route = %route.args.join(" "), %err, "failed to remove route");
             }
         }
     }
@@ -325,74 +371,75 @@ fn install_client_routes(
     server_endpoints: &[IpAddr],
     installed: &mut InstalledRoutes,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let has_default_v4 = allowed_lists
-        .iter()
-        .flatten()
-        .any(|p| p.prefix_len() == 0 && matches!(p, IpNet::V4(_)));
-    let has_default_v6 = allowed_lists
-        .iter()
-        .flatten()
-        .any(|p| p.prefix_len() == 0 && matches!(p, IpNet::V6(_)));
-
-    if has_default_v4 {
-        let (gw, dev_name) = detect_default_gateway("-4")
-            .ok_or("full tunnel 0.0.0.0/0 requested, but no IPv4 default gateway found")?;
-        for ip in server_endpoints {
-            if let IpAddr::V4(v4) = ip {
-                installed.add_route(vec![
-                    format!("{v4}/32"),
-                    "via".to_owned(),
-                    gw.clone(),
-                    "dev".to_owned(),
-                    dev_name.clone(),
-                ])?;
-            }
-        }
-        for half in ["0.0.0.0/1", "128.0.0.0/1"] {
-            installed.add_route(vec![half.to_owned(), "dev".to_owned(), ifname.to_owned()])?;
-        }
+    let wants_default = |v6: bool| {
+        allowed_lists
+            .iter()
+            .flatten()
+            .any(|p| p.prefix_len() == 0 && matches!(p, IpNet::V6(_)) == v6)
+    };
+    let gateway_v4 = if wants_default(false) {
+        Some(
+            detect_default_gateway("-4")
+                .ok_or("full tunnel 0.0.0.0/0 requested, but no IPv4 default gateway found")?,
+        )
+    } else {
+        None
+    };
+    let gateway_v6 = if wants_default(true) {
+        Some(
+            detect_default_gateway("-6")
+                .ok_or("full tunnel ::/0 requested, but no IPv6 default gateway found")?,
+        )
+    } else {
+        None
+    };
+    for route in plan_client_routes(
+        ifname,
+        allowed_lists,
+        server_endpoints,
+        gateway_v4.as_ref(),
+        gateway_v6.as_ref(),
+    ) {
+        installed.add_route(route)?;
     }
-
-    if has_default_v6 {
-        let (gw, dev_name) = detect_default_gateway("-6")
-            .ok_or("full tunnel ::/0 requested, but no IPv6 default gateway found")?;
-        for ip in server_endpoints {
-            if let IpAddr::V6(v6) = ip {
-                installed.add_route(vec![
-                    "-6".to_owned(),
-                    format!("{v6}/128"),
-                    "via".to_owned(),
-                    gw.clone(),
-                    "dev".to_owned(),
-                    dev_name.clone(),
-                ])?;
-            }
-        }
-        for half in ["::/1", "8000::/1"] {
-            installed.add_route(vec![
-                "-6".to_owned(),
-                half.to_owned(),
-                "dev".to_owned(),
-                ifname.to_owned(),
-            ])?;
-        }
-    }
-
-    for prefix in allowed_lists.iter().flatten() {
-        if prefix.prefix_len() == 0 {
-            continue;
-        }
-        let mut args = Vec::new();
-        if matches!(prefix, IpNet::V6(_)) {
-            args.push("-6".to_owned());
-        }
-        args.push(prefix.to_string());
-        args.push("dev".to_owned());
-        args.push(ifname.to_owned());
-        installed.add_route(args)?;
-    }
-
     Ok(())
+}
+
+/// The routes of a client in the order they are added: per family with a
+/// default prefix in `allowed_ips` (and its default gateway `(via, dev)`),
+/// host routes to the server's addresses of that family outside the tunnel,
+/// then the two `/1` halves into the tunnel; after that one route into the
+/// tunnel per other allowed prefix.
+fn plan_client_routes(
+    ifname: &str,
+    allowed_lists: &[Vec<IpNet>],
+    server_endpoints: &[IpAddr],
+    gateway_v4: Option<&(String, String)>,
+    gateway_v6: Option<&(String, String)>,
+) -> Vec<Route> {
+    let mut routes = Vec::new();
+    for (v6, gateway, halves) in [
+        (false, gateway_v4, ["0.0.0.0/1", "128.0.0.0/1"]),
+        (true, gateway_v6, ["::/1", "8000::/1"]),
+    ] {
+        let Some((gw, dev)) = gateway else {
+            continue;
+        };
+        for ip in server_endpoints.iter().filter(|ip| ip.is_ipv6() == v6) {
+            routes.push(Route::via(*ip, gw, dev));
+        }
+        for half in halves {
+            if let Ok(prefix) = half.parse::<IpNet>() {
+                routes.push(Route::dev(prefix, ifname));
+            }
+        }
+    }
+    for prefix in allowed_lists.iter().flatten() {
+        if prefix.prefix_len() != 0 {
+            routes.push(Route::dev(*prefix, ifname));
+        }
+    }
+    routes
 }
 
 /// Blocks until SIGINT or SIGTERM arrives, or until a packet thread stops.
@@ -655,6 +702,97 @@ mod tests {
         assert_eq!(group.len(), 1);
         // Without SO_REUSEPORT on the first socket nobody can join its port.
         assert!(bind_reuseport(addr).is_err());
+    }
+
+    fn net(text: &str) -> IpNet {
+        text.parse().unwrap()
+    }
+
+    fn argv(words: &str) -> Vec<String> {
+        words.split(' ').map(str::to_owned).collect()
+    }
+
+    fn commands(routes: &[Route], verb: &str) -> Vec<Vec<String>> {
+        routes.iter().map(|r| r.ip_args(verb)).collect()
+    }
+
+    #[test]
+    fn ipv6_route_puts_the_family_before_the_object() {
+        // `ip route add -6 ::/1 ...` fails in iproute2 ("any valid prefix is
+        // expected rather than "-6""); `ip -6 route add ::/1 ...` works.
+        let route = Route::dev(net("::/1"), "alpha0");
+        assert_eq!(route.ip_args("add"), argv("-6 route add ::/1 dev alpha0"));
+        assert_eq!(route.ip_args("del"), argv("-6 route del ::/1 dev alpha0"));
+        let route = Route::dev(net("10.77.0.0/24"), "alpha0");
+        assert_eq!(
+            route.ip_args("add"),
+            argv("route add 10.77.0.0/24 dev alpha0")
+        );
+    }
+
+    #[test]
+    fn full_tunnel_routes_for_both_families() {
+        let gw4 = ("192.0.2.1".to_owned(), "eth0".to_owned());
+        let gw6 = ("fe80::1".to_owned(), "eth0".to_owned());
+        let routes = plan_client_routes(
+            "alpha0",
+            &[vec![net("0.0.0.0/0"), net("::/0")]],
+            &[
+                "203.0.113.10".parse().unwrap(),
+                "2001:db8::10".parse().unwrap(),
+            ],
+            Some(&gw4),
+            Some(&gw6),
+        );
+        assert_eq!(
+            commands(&routes, "add"),
+            vec![
+                argv("route add 203.0.113.10/32 via 192.0.2.1 dev eth0"),
+                argv("route add 0.0.0.0/1 dev alpha0"),
+                argv("route add 128.0.0.0/1 dev alpha0"),
+                argv("-6 route add 2001:db8::10/128 via fe80::1 dev eth0"),
+                argv("-6 route add ::/1 dev alpha0"),
+                argv("-6 route add 8000::/1 dev alpha0"),
+            ]
+        );
+    }
+
+    #[test]
+    fn split_tunnel_routes_each_prefix_with_its_family() {
+        let routes = plan_client_routes(
+            "alpha0",
+            &[vec![net("10.77.0.0/24"), net("fd77::/64")]],
+            &["203.0.113.10".parse().unwrap()],
+            None,
+            None,
+        );
+        assert_eq!(
+            commands(&routes, "add"),
+            vec![
+                argv("route add 10.77.0.0/24 dev alpha0"),
+                argv("-6 route add fd77::/64 dev alpha0"),
+            ]
+        );
+    }
+
+    #[test]
+    fn negative_family_flag_never_follows_route() {
+        let gw = ("fe80::1".to_owned(), "eth0".to_owned());
+        let routes = plan_client_routes(
+            "alpha0",
+            &[vec![net("::/0"), net("fd00::/8"), net("10.0.0.0/8")]],
+            &["2001:db8::10".parse().unwrap()],
+            None,
+            Some(&gw),
+        );
+        for verb in ["add", "del"] {
+            for cmd in commands(&routes, verb) {
+                let route_at = cmd.iter().position(|w| w == "route").unwrap();
+                assert!(cmd[route_at..].iter().all(|w| w != "-6" && w != "-4"));
+            }
+        }
+        // No IPv4 default gateway was asked for, so no IPv4 halves.
+        assert!(routes.iter().all(|r| r.args[0] != "0.0.0.0/1"));
     }
 
     #[test]
