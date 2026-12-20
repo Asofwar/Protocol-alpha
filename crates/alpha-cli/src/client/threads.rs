@@ -44,6 +44,7 @@ use super::{
 };
 use crate::routing::RoutingTable;
 use crate::transport::https_client::HttpsClient;
+use crate::udp_family;
 
 mod batch;
 
@@ -203,7 +204,8 @@ async fn run_inner<T: BlockingTun>(
         bind,
         ..
     } = setup;
-    let udp = UdpSocket::bind(bind)?;
+    let udp = udp_family::bind_udp(bind)?;
+    let udp_v6 = udp.local_addr()?.is_ipv6();
     tune_udp(&udp)?;
     let batch_sends = batch::probe(&udp);
     let gro = batch::enable_gro(&udp);
@@ -221,6 +223,7 @@ async fn run_inner<T: BlockingTun>(
         endpoint: Mutex::new(endpoint),
         routing,
         udp,
+        udp_v6,
         https: https.as_ref().map(|h| Arc::clone(&h.client)),
         tun,
         control: Arc::clone(control),
@@ -297,6 +300,10 @@ struct Shared<T> {
     endpoint: Mutex<Endpoint>,
     routing: RoutingTable,
     udp: UdpSocket,
+    /// `udp` is IPv6 (a dual-stack server socket, or a client of an IPv6
+    /// server): IPv4 destinations go in mapped form
+    /// ([`udp_family::for_socket`]).
+    udp_v6: bool,
     https: Option<Arc<HttpsClient>>,
     tun: Arc<T>,
     control: Arc<Control>,
@@ -348,7 +355,8 @@ impl<T: BlockingTun> Shared<T> {
     fn send_message(&self, addr: PeerAddr, bytes: &[u8]) {
         match addr {
             PeerAddr::Udp(dst) => {
-                if let Err(err) = self.udp.send_to(bytes, dst) {
+                let to = udp_family::for_socket(dst, self.udp_v6);
+                if let Err(err) = self.udp.send_to(bytes, to) {
                     debug!(%addr, %err, "failed to send UDP datagram");
                 }
             }
@@ -380,7 +388,8 @@ impl<T: BlockingTun> Shared<T> {
             let (run, later) = rest.split_at(batch::run_len(&lens).min(rest.len()));
             rest = later;
             if run.len() > 1 && self.batch_sends.load(Ordering::Relaxed) {
-                match batch::send_segments(&self.udp, dst, run) {
+                let to = udp_family::for_socket(dst, self.udp_v6);
+                match batch::send_segments(&self.udp, to, run) {
                     Ok(()) => continue,
                     Err(err) if batch::unsupported(&err) => {
                         info!(%err, "batched UDP sends unavailable, sending one by one");
@@ -822,6 +831,7 @@ fn udp_reader<T: BlockingTun>(s: &Shared<T>) {
     while !s.is_stopping() {
         match batch::recv_coalesced(&s.udp, &mut buf) {
             Ok((len, src, segment)) => {
+                let src = udp_family::canonical(src);
                 let Some(read) = buf.get_mut(..len) else {
                     continue;
                 };
@@ -871,6 +881,7 @@ fn udp_reader_batched<T: BlockingTun>(
         }
         match batch::recv_coalesced(&s.udp, &mut buf) {
             Ok((len, src, segment)) => {
+                let src = udp_family::canonical(src);
                 for range in batch::segments(len.min(buf.len()), segment) {
                     let Some(message) = buf.get_mut(range.clone()) else {
                         continue;

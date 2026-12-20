@@ -40,6 +40,7 @@ use std::time::{Duration, Instant};
 use alpha_cli::transport::https::HttpsHub;
 use alpha_cli::transport::https_client::HttpsClient;
 use alpha_cli::transport::select::{Driven, Supervisor};
+use alpha_cli::udp_family;
 use alpha_core::constants::AEAD_TAG_LEN;
 use alpha_core::data::SEAL_HEADROOM;
 use alpha_core::endpoint::{Action, DataTarget, Endpoint, PeerAddr, PeerId, PreparedSend};
@@ -128,11 +129,16 @@ pub(crate) struct Shared {
 pub(crate) struct Queue {
     dev: SyncDevice,
     udp: UdpSocket,
+    /// `udp` is IPv6 (the dual-stack server socket, or a client of an IPv6
+    /// server): IPv4 destinations go in mapped form
+    /// ([`udp_family::for_socket`]).
+    udp_v6: bool,
 }
 
 impl Queue {
     pub(crate) fn new(dev: SyncDevice, udp: UdpSocket) -> Self {
-        Self { dev, udp }
+        let udp_v6 = udp.local_addr().is_ok_and(|a| a.is_ipv6());
+        Self { dev, udp, udp_v6 }
     }
 }
 
@@ -380,7 +386,8 @@ impl Shared {
     fn send_one(&self, io: &Queue, addr: PeerAddr, bytes: &[u8]) {
         match addr {
             PeerAddr::Udp(dst) => {
-                if let Err(err) = io.udp.send_to(bytes, dst) {
+                let to = udp_family::for_socket(dst, io.udp_v6);
+                if let Err(err) = io.udp.send_to(bytes, to) {
                     warn!(%addr, %err, "failed to send UDP datagram");
                 }
             }
@@ -434,7 +441,7 @@ impl Shared {
             let (now, later) = rest.split_at(run);
             rest = later;
             if run > 1 {
-                match send_gso(&io.udp, dst, now) {
+                match send_gso(&io.udp, udp_family::for_socket(dst, io.udp_v6), now) {
                     Ok(()) => continue,
                     Err(err) if gso_unsupported(&err) => {
                         warn!(%err, "UDP GSO unsupported, disabling GSO");
@@ -1185,7 +1192,9 @@ fn transport_supervisor(shared: &Shared, client: &HttpsClient, peer: PeerId, mut
 }
 
 /// One `recvmsg`; returns the source, the byte count and the GRO segment
-/// size if the kernel coalesced several datagrams into the buffer.
+/// size if the kernel coalesced several datagrams into the buffer. An IPv4
+/// sender on the dual-stack server socket comes back as its IPv4 address
+/// ([`udp_family::canonical`]).
 // nix's `recvmsg` takes the control buffer as `&mut Vec<u8>`.
 #[allow(clippy::ptr_arg)]
 fn recv_coalesced(
@@ -1216,7 +1225,7 @@ fn recv_coalesced(
                 })
         })
         .ok_or_else(|| std::io::Error::other("datagram without IP source"))?;
-    Ok((src, msg.bytes, segment))
+    Ok((udp_family::canonical(src), msg.bytes, segment))
 }
 
 /// The datagrams of a UDP read of `len` bytes: `segment`-sized pieces when

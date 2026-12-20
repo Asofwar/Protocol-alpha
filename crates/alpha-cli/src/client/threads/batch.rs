@@ -477,6 +477,10 @@ mod imp {
 mod tests {
     use super::*;
 
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use crate::client::tests::ipv6_loopback_available;
+
     #[test]
     fn a_run_takes_equal_datagrams_and_a_shorter_last_one() {
         assert_eq!(run_len(&[1400, 1400, 1400, 600, 1400]), 4);
@@ -527,14 +531,27 @@ mod tests {
     /// datagrams after [`segments`]; without GRO each read is one datagram.
     #[test]
     fn coalesced_reads_give_back_the_sent_datagrams() {
-        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        coalesced_reads_on(Ipv4Addr::LOCALHOST.into());
+    }
+
+    /// The same on IPv6 sockets, which a client of an IPv6 server uses
+    /// (`ROADMAP.md` T-23.8).
+    #[test]
+    fn coalesced_reads_give_back_the_sent_datagrams_over_ipv6() {
+        if ipv6_loopback_available() {
+            coalesced_reads_on(Ipv6Addr::LOCALHOST.into());
+        }
+    }
+
+    fn coalesced_reads_on(lo: IpAddr) {
+        let rx = UdpSocket::bind((lo, 0)).unwrap();
         rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
         let gro = enable_gro(&rx);
         if cfg!(target_os = "linux") && !gro {
             panic!("no UDP GRO on Linux");
         }
-        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tx = UdpSocket::bind((lo, 0)).unwrap();
         let dst = rx.local_addr().unwrap();
         let sent: Vec<Vec<u8>> = (0u8..8)
             .map(|i| vec![i; 1000])
@@ -598,10 +615,22 @@ mod tests {
     /// where the system batches; elsewhere the call says it cannot.
     #[test]
     fn a_batched_send_arrives_as_the_original_datagrams() {
-        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        batched_send_on(Ipv4Addr::LOCALHOST.into());
+    }
+
+    /// The same on IPv6 sockets (`ROADMAP.md` T-23.8).
+    #[test]
+    fn a_batched_send_arrives_as_the_original_datagrams_over_ipv6() {
+        if ipv6_loopback_available() {
+            batched_send_on(Ipv6Addr::LOCALHOST.into());
+        }
+    }
+
+    fn batched_send_on(lo: IpAddr) {
+        let rx = UdpSocket::bind((lo, 0)).unwrap();
         rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
-        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tx = UdpSocket::bind((lo, 0)).unwrap();
         let dst = rx.local_addr().unwrap();
         let sent: Vec<Vec<u8>> = (0u8..5)
             .map(|i| vec![i; 1200])
