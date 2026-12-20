@@ -18,3 +18,10 @@ internal fun darkSystemBars(theme: ThemeMode, systemDark: Boolean): Boolean = wh
     ThemeMode.LIGHT -> false
     ThemeMode.DARK -> true
 }
+
+/**
+ * True while the screen on top works with a tunnel's keys (the editor), which
+ * the window then hides from screenshots and the recent-apps preview
+ * (`FLAG_SECURE`, ROADMAP T-20).
+ */
+internal fun showsKeys(stack: List<Screen>): Boolean = stack.lastOrNull() is Screen.TunnelEditor

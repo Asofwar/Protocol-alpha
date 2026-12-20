@@ -18,6 +18,15 @@ class ScreenRulesTest {
     }
 
     @Test
+    fun onlyTheEditorIsHiddenFromScreenshots() {
+        assertTrue(showsKeys(listOf(Screen.Tunnels, Screen.TunnelEditor(null))))
+        assertTrue(showsKeys(listOf(Screen.Tunnels, Screen.TunnelDetail("a1"), Screen.TunnelEditor("a1"))))
+        assertFalse(showsKeys(listOf(Screen.Tunnels, Screen.TunnelDetail("a1"))))
+        assertFalse(showsKeys(listOf(Screen.Tunnels)))
+        assertFalse(showsKeys(emptyList()))
+    }
+
+    @Test
     fun barIconsFollowTheAppTheme() {
         assertTrue(darkSystemBars(ThemeMode.SYSTEM, systemDark = true))
         assertFalse(darkSystemBars(ThemeMode.SYSTEM, systemDark = false))

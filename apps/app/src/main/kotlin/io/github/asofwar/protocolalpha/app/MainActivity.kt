@@ -8,6 +8,7 @@ import android.content.res.Resources
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -67,7 +68,15 @@ class MainActivity : ComponentActivity(), ActivityHost {
         setContent {
             val settings by controller.settings.collectAsState()
             val stack by controller.backStack.collectAsState()
+            val secure = showsKeys(stack)
             LaunchedEffect(settings.theme) { applySystemBars(settings.theme) }
+            LaunchedEffect(secure) {
+                if (secure) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
             BackHandler(enabled = canGoBack(stack)) { controller.back() }
             AlphaApp(controller)
         }
