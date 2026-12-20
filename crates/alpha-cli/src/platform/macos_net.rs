@@ -406,16 +406,6 @@ pub(crate) fn route_interface(text: &str) -> Option<&str> {
         .filter(|name| is_ifname(name))
 }
 
-/// Parses the PID file of a running `alpha up`. Refuses 0 and 1: `kill`
-/// would signal the whole process group or `launchd`.
-pub(crate) fn parse_pid(text: &str) -> Option<i32> {
-    let pid = text.trim();
-    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    pid.parse::<i32>().ok().filter(|&pid| pid > 1)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,25 +744,6 @@ destination: default
         }
         for name in ["", "../x", "a/b", "a b", "alpha0123456789x", "é"] {
             assert!(validate_ifname(name).is_err(), "{name}");
-        }
-    }
-
-    #[test]
-    fn pid_file_contents() {
-        assert_eq!(parse_pid("4242\n"), Some(4242));
-        assert_eq!(parse_pid("  77 "), Some(77));
-        for text in [
-            "",
-            "\n",
-            "0",
-            "1",
-            "-5",
-            "+5",
-            "12a",
-            "4242 1",
-            "99999999999",
-        ] {
-            assert_eq!(parse_pid(text), None, "{text:?}");
         }
     }
 }

@@ -1,10 +1,7 @@
 //! Linux TUN, UDP, and routing implementation using `tokio` and `tun-rs`
 //! (`ROADMAP.md` T-07).
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
@@ -19,6 +16,7 @@ use crate::keys::{
     parse_public_key_b64, read_pq_private_key_file, read_private_key_file, read_psk_file,
 };
 use crate::platform::dataplane::{self, HttpsSide, Queue};
+use crate::platform::pidfile::{self, PidFile};
 use crate::platform::{https_client_settings, pid_file_path, HTTPS_INBOUND_DEPTH};
 use crate::routing::RoutingTable;
 use alpha_cli::transport::https::{
@@ -110,29 +108,6 @@ impl Drop for InstalledRoutes {
     }
 }
 
-/// PID file guard that prevents concurrent instances and removes the file on drop.
-struct PidFileGuard {
-    path: PathBuf,
-}
-
-impl PidFileGuard {
-    fn create(path: PathBuf) -> Result<Self, Box<dyn std::error::Error>> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        writeln!(file, "{}", std::process::id())?;
-        file.sync_all()?;
-        Ok(Self { path })
-    }
-}
-
-impl Drop for PidFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
 pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     validate_ifname(ifname)?;
     run(config, ifname)
@@ -140,13 +115,8 @@ pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>
 
 pub fn down(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     validate_ifname(ifname)?;
-    let pid_path = pid_file_path(ifname);
-    let pid_text = fs::read_to_string(&pid_path)?;
-    let pid = pid_text.trim();
-    if !pid.chars().all(|c| c.is_ascii_digit()) || pid.is_empty() {
-        return Err("invalid PID file contents".into());
-    }
-    let status = Command::new("kill").args(["-TERM", pid]).status()?;
+    let pid = pidfile::running_pid(&pid_file_path(ifname))?.to_string();
+    let status = Command::new("kill").args(["-TERM", &pid]).status()?;
     if !status.success() {
         return Err(format!("failed to send SIGTERM to pid {pid}").into());
     }
@@ -266,7 +236,7 @@ fn run(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
         &["dev".to_owned(), ifname.to_owned(), "up".to_owned()],
     )?;
 
-    let _pid_guard = PidFileGuard::create(pid_file_path(ifname))?;
+    let _pid_file = PidFile::acquire(pid_file_path(ifname))?;
     let mut installed = InstalledRoutes::new();
     if role == EndpointRole::Initiator {
         install_client_routes(ifname, &allowed_lists, &server_endpoints, &mut installed)?;

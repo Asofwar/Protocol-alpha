@@ -11,9 +11,6 @@
 //! Needs root (`sudo alpha up`). DNS settings are left alone, as on Linux
 //! and Windows. See `docs/macos.md`.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
@@ -25,6 +22,7 @@ use tun_rs::DeviceBuilder;
 
 use super::macos_net::{self, DefaultRoute, Family, RouteArgs, RoutePlan};
 use super::pid_file_path;
+use super::pidfile::{self, PidFile};
 use crate::config::Config;
 
 /// `ifconfig`, by absolute path so that `PATH` cannot replace it.
@@ -71,36 +69,6 @@ impl Drop for InstalledRoutes {
     }
 }
 
-/// PID file of a running `alpha up`, for `alpha down`. Refuses a second
-/// instance with the same `--interface` and is removed on drop.
-struct PidFileGuard {
-    path: PathBuf,
-}
-
-impl PidFileGuard {
-    fn create(path: PathBuf) -> Result<Self, Box<dyn std::error::Error>> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|err| {
-                format!(
-                    "cannot create {}: {err} (is another `alpha up` with this --interface running?)",
-                    path.display()
-                )
-            })?;
-        writeln!(file, "{}", std::process::id())?;
-        file.sync_all()?;
-        Ok(Self { path })
-    }
-}
-
-impl Drop for PidFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
 /// Brings the tunnel up and runs it until SIGINT, SIGTERM (`alpha down`)
 /// or SIGHUP.
 pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -128,14 +96,7 @@ fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
 /// Sends SIGTERM to the `alpha up` that runs with this `--interface`.
 pub fn down(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
     macos_net::validate_ifname(ifname)?;
-    let path = pid_file_path(ifname);
-    let text = fs::read_to_string(&path).map_err(|err| {
-        format!(
-            "cannot read {}: {err} (is `alpha up` with this --interface running?)",
-            path.display()
-        )
-    })?;
-    let pid = macos_net::parse_pid(&text).ok_or("invalid PID file contents")?;
+    let pid = pidfile::running_pid(&pid_file_path(ifname))?;
     let status = Command::new(KILL)
         .args(["-TERM", &pid.to_string()])
         .status()?;
@@ -169,7 +130,7 @@ async fn run_async(
         stop_on_signals(control)?;
     }
 
-    let _pid_guard = PidFileGuard::create(pid_file_path(ifname))?;
+    let _pid_file = PidFile::acquire(pid_file_path(ifname))?;
 
     let mut builder = DeviceBuilder::new().mtu(mtu);
     if let Some(utun) = macos_net::requested_utun(ifname) {

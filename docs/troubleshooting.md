@@ -140,7 +140,8 @@ ip -s link show alpha0             # счётчики RX и TX интерфей�
 
 | Сообщение | Причина | Решение |
 |---|---|---|
-| `File exists (os error 17)` | остался PID-файл `/run/alpha-alpha0.pid` от аварийно завершённого процесса, или туннель с этим интерфейсом уже запущен | `pgrep -a alpha`; если процесса нет, `sudo rm /run/alpha-alpha0.pid` |
+| ``another `alpha up` with this --interface is running (pid N, …)`` | туннель с этим интерфейсом уже запущен процессом N | остановить его `sudo alpha down -i <интерфейс>` или запустить новый с другим `-i` |
+| `File exists (os error 17)` | сборка до T-23.2: остался PID-файл `/run/alpha-alpha0.pid` от аварийно завершённого процесса | обновить `alpha`; или `pgrep -a alpha`, и если процесса нет, `sudo rm /run/alpha-alpha0.pid` |
 | `` `ip route add …` exited with exit status: 2 `` и выше `RTNETLINK answers: File exists` | такой маршрут уже есть: сеть из `address` клиента совпадает с `allowed_ips`, или остался маршрут от прошлого запуска | у клиента `address` с `/32`; удалить лишний маршрут `ip route del …` |
 | `full tunnel 0.0.0.0/0 requested, but no IPv4 default gateway found` | нет маршрута по умолчанию через шлюз (`via`) | проверить `ip -4 route show default`; маршрут по умолчанию без шлюза (`default dev ppp0`) текущая версия не поддерживает |
 | `full tunnel ::/0 requested, but no IPv6 default gateway found` | `::/0` в `allowed_ips`, а шлюза IPv6 у машины нет | убрать `::/0` |
@@ -277,15 +278,15 @@ ping -M do -s 1472 -c 3 203.0.113.10     # 1472 + 28 = 1500 байт, запре
 
 ### `alpha down` ничего не находит
 
-`alpha down` на Linux ищет PID-файл `/run/alpha-<интерфейс>.pid` и шлёт этому процессу SIGTERM ([Команды alpha](cli.md)).
+`alpha down` на Linux ищет PID-файл `/run/alpha-<интерфейс>.pid` и шлёт SIGTERM процессу, который держит этот файл ([Команды alpha](cli.md)).
 
 | Сообщение | Причина | Решение |
 |---|---|---|
-| `No such file or directory (os error 2)` | туннеля с этим интерфейсом нет, или он запущен с другим `-i`, или ещё не закончил запуск | `ls /run/alpha-*.pid` и `alpha down -i <имя>`; служба `alpha@.service` из [Настройки сервера](server-setup.md) называет интерфейс `alpha-<экземпляр>`, её останавливают `systemctl stop alpha@<экземпляр>` |
-| `failed to send SIGTERM to pid N` (выше сообщение `kill`) | процесса уже нет, PID-файл остался после аварийного завершения | `sudo rm /run/alpha-alpha0.pid` |
-| `invalid PID file contents` | файл испорчен | убедиться, что `alpha` не запущен (`pgrep -a alpha`), и удалить файл |
+| ``cannot read /run/alpha-alpha0.pid: No such file or directory (os error 2) (is `alpha up` with this --interface running?)`` | туннеля с этим интерфейсом нет, или он запущен с другим `-i`, или ещё не закончил запуск | `ls /run/alpha-*.pid` и `alpha down -i <имя>`; служба `alpha@.service` из [Настройки сервера](server-setup.md) называет интерфейс `alpha-<экземпляр>`, её останавливают `systemctl stop alpha@<экземпляр>` |
+| ``… is left over from an `alpha up` that no longer runs, so nothing was stopped`` | процесс, записавший файл, завершился аварийно (`kill -9`, сбой); номер из файла мог достаться другой программе, поэтому сигнал не послан | ничего: следующий `alpha up` с этим интерфейсом перезапишет файл. Если `alpha up` запущен сборкой до T-23.2, остановите его `Ctrl+C` или `kill -TERM <pid>` |
+| `invalid PID file contents in …` | файл держит работающий процесс, но содержимое испорчено | `pgrep -a alpha` и остановить процесс `kill -TERM <pid>` |
 
-`alpha down` не проверяет, что процесс с этим номером действительно `alpha`. Если PID-файл остался после сбоя, а номер успел достаться другой программе, сигнал получит она. Перед `alpha down` после сбоя проверьте: `ps -p "$(cat /run/alpha-alpha0.pid)" -o comm=` должен показать `alpha`.
+Номер процесса `alpha down` берёт только из файла, на котором работающий `alpha up` держит блокировку. Файл, оставшийся после сбоя, никто не держит, поэтому сигнал случайно не уйдёт другой программе, получившей тот же номер.
 
 На macOS PID-файл лежит в `/var/run/alpha-<имя>.pid`, где `<имя>` это `--interface` у `alpha up` (по умолчанию `alpha0`), а не номер `utunN`. Если его нет, ошибка такая: ``cannot read /var/run/alpha-alpha0.pid: No such file or directory (os error 2) (is `alpha up` with this --interface running?)``. Что убрать вручную после аварийного завершения: [Клиент на macOS](macos.md).
 
