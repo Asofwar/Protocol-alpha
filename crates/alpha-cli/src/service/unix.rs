@@ -35,6 +35,25 @@ pub fn group_id(name: &str) -> io::Result<Option<u32>> {
     Ok(group.map(|g| g.gid.as_raw()))
 }
 
+/// True if anyone but root could change `path` or a directory above it:
+/// a file not owned by root, or writable by its group or by everyone. A
+/// service binary like that could be replaced, and the service runs it as
+/// root.
+pub fn writable_by_others(path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let path = fs::canonicalize(path)?;
+    for p in path.ancestors() {
+        let meta = fs::metadata(p)?;
+        // The sticky bit (`/tmp`) still lets others create files there, but
+        // not replace ours; a writable directory without it does.
+        let sticky_dir = meta.is_dir() && meta.mode() & 0o1000 != 0;
+        if meta.uid() != 0 || (meta.mode() & 0o022 != 0 && !(sticky_dir && p != path)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Binds the control socket at `path`. `gid` is the group allowed to
 /// connect, `None` for the service account alone. Replaces a stale socket
 /// left by a crashed service, but nothing that is not a socket and no
@@ -283,6 +302,45 @@ mod tests {
             .expect("no panic");
         assert!(!path.exists(), "socket removed");
         assert_eq!(service.state(), crate::service::protocol::State::Down);
+    }
+
+    #[test]
+    fn root_owned_system_binary_is_not_writable_by_others() {
+        // Whoever runs the test: /bin/sh and the directories above it belong
+        // to root and are not group or world writable.
+        let sh = Path::new("/bin/sh");
+        assert!(!writable_by_others(sh).expect("stat"));
+    }
+
+    #[test]
+    fn negative_world_writable_binary_is_flagged() {
+        let dir = TempDir::new();
+        let exe = dir.0.join("alpha");
+        fs::write(&exe, b"#!/bin/sh\n").expect("write");
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o757)).expect("chmod");
+        assert!(writable_by_others(&exe).expect("stat"));
+        // No longer world writable: fine only if root owns it and every
+        // directory above it is safe (`/tmp` is, thanks to its sticky bit).
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let me_root = nix::unistd::geteuid().is_root();
+        assert_eq!(
+            writable_by_others(&exe).expect("stat"),
+            !me_root || dir_writable_by_others_without_sticky(&dir.0)
+        );
+        assert!(writable_by_others(Path::new("/no/such/alpha")).is_err());
+    }
+
+    /// True if some directory above `dir` (or `dir` itself) is writable by
+    /// others without the sticky bit, or not owned by root.
+    fn dir_writable_by_others_without_sticky(dir: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        fs::canonicalize(dir)
+            .expect("canonical")
+            .ancestors()
+            .any(|p| {
+                let m = fs::metadata(p).expect("stat");
+                m.uid() != 0 || (m.mode() & 0o022 != 0 && m.mode() & 0o1000 == 0)
+            })
     }
 
     #[test]

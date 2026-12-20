@@ -34,6 +34,10 @@ pub struct InstallArgs {
     #[cfg(target_os = "windows")]
     #[arg(long = "allow-sid", value_name = "SID", value_parser = parse_sid)]
     pub(crate) allow_sid: Vec<alpha_cli::service::access::AllowedSid>,
+    /// Group whose members may use the service (default: `admin`).
+    #[cfg(target_os = "macos")]
+    #[arg(long, value_name = "NAME")]
+    pub(crate) group: Option<String>,
 }
 
 /// Options of `alpha service run`.
@@ -259,20 +263,86 @@ fn uninstall() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// `alpha service install` on macOS: a launchd daemon that starts at boot
+/// and is restarted when it exits.
+#[cfg(target_os = "macos")]
+fn install(args: InstallArgs) -> Result<(), Box<dyn Error>> {
+    use std::path::Path;
+    use std::process::Command;
+
+    use alpha_cli::service::{launchd, unix};
+    use tracing::warn;
+
+    let exe = std::fs::canonicalize(std::env::current_exe()?)?;
+    let exe_text = exe.to_str().ok_or("the path of alpha is not UTF-8")?;
+    if let Some(name) = &args.group {
+        unix::group_id(name)?.ok_or_else(|| format!("there is no group {name:?}"))?;
+    }
+    if unix::writable_by_others(&exe)? {
+        warn!(
+            exe = %exe.display(),
+            "someone other than root could replace alpha or a folder above it, \
+             and launchd runs it as root; see docs/desktop-service.md"
+        );
+    }
+    let plist = Path::new(launchd::PLIST_PATH);
+    launchd::write_plist(plist, &launchd::plist(exe_text, args.group.as_deref()))?;
+    let status = Command::new(launchd::LAUNCHCTL)
+        .args(launchd::bootstrap_args())
+        .status()?;
+    if !status.success() {
+        let _ = std::fs::remove_file(plist);
+        return Err(format!("`launchctl bootstrap` exited with {status}").into());
+    }
+    println!("Installed and started {}", launchd::LABEL);
+    Ok(())
+}
+
+/// `alpha service uninstall` on macOS: stops the daemon (SIGTERM, so the
+/// tunnel cleans up) and removes its property list.
+#[cfg(target_os = "macos")]
+fn uninstall() -> Result<(), Box<dyn Error>> {
+    use std::process::Command;
+
+    use alpha_cli::service::launchd;
+    use tracing::warn;
+
+    let status = Command::new(launchd::LAUNCHCTL)
+        .args(launchd::bootout_args())
+        .status()?;
+    if !status.success() {
+        warn!(%status, "`launchctl bootout` failed; the daemon may not be loaded");
+    }
+    match std::fs::remove_file(launchd::PLIST_PATH) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && status.success() => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err("the service is not installed".into());
+        }
+        Err(err) => return Err(err.into()),
+    }
+    println!(
+        "Removed {}. The profiles stay in {}",
+        launchd::LABEL,
+        alpha_cli::service::defaults::MACOS.store_dir
+    );
+    Ok(())
+}
+
 /// `alpha service install` where it is not done by the command yet.
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn install(_args: InstallArgs) -> Result<(), Box<dyn Error>> {
     Err(NO_INSTALL.into())
 }
 
 /// `alpha service uninstall` where it is not done by the command yet.
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn uninstall() -> Result<(), Box<dyn Error>> {
     Err(NO_INSTALL.into())
 }
 
 /// Error of `install` and `uninstall` where the command does not do it.
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 const NO_INSTALL: &str = "on this system, set up the service by hand as in \
                           docs/desktop-service.md";
 
