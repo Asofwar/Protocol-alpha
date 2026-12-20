@@ -502,3 +502,28 @@ async fn runner_may_start_a_runtime_of_its_own() {
     service.down().await.expect("down");
     assert_eq!(service.state(), State::Down, "stopped cleanly, no panic");
 }
+
+#[tokio::test]
+async fn codec_over_the_channel() {
+    let rig = Rig::new();
+    let mut client = rig.connect();
+    let pair = client.call("key_generate", Value::Null).await;
+    let private = pair["result"]["private_key_b64"].as_str().expect("key");
+    let public = client
+        .call("key_public", json!({"private_key_b64": private}))
+        .await;
+    assert_eq!(public["result"]["public_key"], pair["result"]["public_key"]);
+    let bad = client
+        .call(
+            "profile_parse",
+            json!({"profile_b64": STANDARD.encode("[interface")}),
+        )
+        .await;
+    assert!(bad["error"].as_str().is_some(), "{bad}");
+    // Nothing reached the store or the tunnel.
+    assert_eq!(
+        client.call("store_list", Value::Null).await["result"]["ids"],
+        json!([])
+    );
+    assert_eq!(rig.service.state(), State::Down);
+}

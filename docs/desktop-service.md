@@ -4,6 +4,8 @@
 
 Протокол канала: один JSON-объект на строку, методы `hello`, `status`, `subscribe`, `up`, `down`, `store_list`, `store_get`, `store_put`, `store_delete`. Описание и форматы лежат в `crates/alpha-cli/src/service/protocol.rs`. Профиль в `up` и `store_put` имеет тот же формат, что на Android ([android.md](android.md)): конфиг клиента с ключами `private_key` и `psk` прямо в файле.
 
+У настольного приложения нет своего ядра на Rust, поэтому ключи и профили для него тоже делает служба. Методы `key_generate`, `key_public`, `pq_key_generate`, `pq_key_public`, `profile_parse` и `profile_build` повторяют вызовы моста Android (`crates/alpha-android/src/jni_api.rs`): новая пара ключей X25519 или ML-KEM-768, открытый ключ по закрытому, разбор и проверка профиля по правилам `alpha check-config` и запись профиля в TOML. Ключи идут в base64 и после разбора лежат в обнуляемых буферах, сообщения об ошибках называют поле и не содержат ключей. Эти методы ничего не хранят и не трогают туннель.
+
 ## Модель безопасности
 
 ### Кто может подключиться

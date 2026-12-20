@@ -10,6 +10,9 @@
 //! trusts every client that reaches it; it still treats each line as
 //! untrusted input and never panics on it.
 //!
+//! The service also answers the key and profile calls of the desktop GUI
+//! ([`codec`]), which has no Rust core of its own (`ROADMAP.md` T-20.5).
+//!
 //! The protocol is one JSON object per line ([`protocol`]). Key material
 //! travels base64-encoded, so the JSON parser can borrow it from the line
 //! without copies, and every buffer that held it is zeroized
@@ -18,6 +21,7 @@
 // Built on Windows and in tests everywhere: pure rules, no system calls.
 #[cfg(any(windows, test))]
 pub mod access;
+pub mod codec;
 pub mod defaults;
 #[cfg(any(target_os = "macos", test))]
 pub mod launchd;
