@@ -3,7 +3,8 @@
 // :tunnel-api   plain Kotlin/JVM: the tunnel interface the UI talks to
 // :tunnel       Android library: VpnService and the Rust core over JNI (T-16.4)
 // :autotunnel   plain Kotlin/JVM: auto-tunneling rules shared by the apps (T-20)
-// UI modules (:ui, :app, :desktop) come with the rest of T-20.
+// :ui           Compose Multiplatform: screens shared by Android and desktop (T-20)
+// The apps themselves (:app for Android, :desktop) come with the rest of T-20.
 
 pluginManagement {
     repositories {
@@ -26,3 +27,4 @@ rootProject.name = "protocol-alpha-apps"
 include(":tunnel-api")
 include(":tunnel")
 include(":autotunnel")
+include(":ui")
