@@ -1,0 +1,301 @@
+@file:OptIn(ExperimentalCoroutinesApi::class)
+
+package io.github.asofwar.protocolalpha.ui
+
+import io.github.asofwar.protocolalpha.tunnel.api.TunnelState
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runTest
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class AppControllerTest {
+    private class Rig(scope: TestScope, traits: PlatformTraits = FakePlatform.ANDROID) {
+        val codec = FakeCodec()
+        val backend = FakeBackend()
+        val platform = FakePlatform(traits)
+        val store = InMemoryTunnelStore()
+        val settings = JsonSettingsStore(null)
+        val controller = AppController(scope, store, backend, codec, settings, platform)
+        val messages = mutableListOf<String>()
+
+        init {
+            // Unconfined: the collector subscribes now and records each message as it is
+            // emitted, without waiting for the scheduler to run background work.
+            scope.backgroundScope.launch(UnconfinedTestDispatcher(scope.testScheduler)) {
+                controller.messages.toList(messages)
+            }
+        }
+    }
+
+    @Test
+    fun importFromClipboardGivesUniqueNames() = runTest {
+        val rig = Rig(this)
+        rig.platform.clipboard = rig.codec.sampleText()
+        rig.controller.importFromClipboard()
+        rig.controller.importFromClipboard()
+        advanceUntilIdle()
+        assertEquals(listOf("Туннель", "Туннель 2"), rig.controller.tunnels.value.map { it.name })
+        assertEquals("203.0.113.10:51820", rig.controller.tunnels.value.first().server)
+        assertEquals(listOf(Strings.MSG_IMPORTED, Strings.MSG_IMPORTED), rig.messages)
+    }
+
+    @Test
+    fun importFileUsesFileName() = runTest {
+        val rig = Rig(this)
+        rig.platform.pickedFile = PickedFile("home-server.toml", rig.codec.sampleText())
+        rig.controller.importFromFile()
+        advanceUntilIdle()
+        assertEquals("home-server", rig.controller.tunnels.value.single().name)
+    }
+
+    @Test
+    fun badProfileIsReportedNotStored() = runTest {
+        val rig = Rig(this)
+        rig.platform.clipboard = "this is not a profile"
+        rig.controller.importFromClipboard()
+        advanceUntilIdle()
+        assertTrue(rig.controller.tunnels.value.isEmpty())
+        assertTrue(rig.messages.single().startsWith(Strings.MSG_BAD_PROFILE))
+    }
+
+    @Test
+    fun emptyClipboard() = runTest {
+        val rig = Rig(this)
+        rig.controller.importFromClipboard()
+        advanceUntilIdle()
+        assertEquals(listOf(Strings.MSG_CLIPBOARD_EMPTY), rig.messages)
+    }
+
+    @Test
+    fun toggleStartsStopsAndTellsAutoTunneling() = runTest {
+        val rig = Rig(this)
+        val entry = assertNotNull(rig.controller.importProfile(rig.codec.sampleText(), "Дом"))
+        rig.controller.setTunnelEnabled(entry.id, true)
+        advanceUntilIdle()
+        assertEquals(TunnelState.Up("Дом", rig.backend.transport), rig.controller.tunnelState.value)
+        assertEquals(entry.id, rig.controller.settings.value.lastTunnelId)
+        rig.controller.setTunnelEnabled(entry.id, false)
+        advanceUntilIdle()
+        assertEquals(TunnelState.Down, rig.controller.tunnelState.value)
+        assertEquals(listOf<String?>(entry.id, null), rig.platform.manualToggles)
+    }
+
+    @Test
+    fun refusedVpnPermissionDoesNotStart() = runTest {
+        val rig = Rig(this)
+        val entry = assertNotNull(rig.controller.importProfile(rig.codec.sampleText(), "Дом"))
+        rig.platform.vpnAllowed = false
+        rig.controller.setTunnelEnabled(entry.id, true)
+        advanceUntilIdle()
+        assertEquals(TunnelState.Down, rig.controller.tunnelState.value)
+        assertTrue(rig.backend.started.isEmpty())
+        assertEquals(Strings.MSG_VPN_DENIED, rig.messages.last())
+    }
+
+    @Test
+    fun deletingRunningTunnelStopsItAndForgetsReferences() = runTest {
+        val rig = Rig(this)
+        val entry = assertNotNull(rig.controller.importProfile(rig.codec.sampleText(), "Дом"))
+        rig.controller.setTunnelEnabled(entry.id, true)
+        rig.controller.updateAutoTunnel { it.copy(enabled = true, defaultTunnel = entry.id, mobileTunnel = entry.id) }
+        advanceUntilIdle()
+        rig.controller.open(Screen.TunnelDetail(entry.id))
+        rig.controller.deleteTunnel(entry.id)
+        advanceUntilIdle()
+        assertEquals(TunnelState.Down, rig.controller.tunnelState.value)
+        assertTrue(rig.controller.tunnels.value.isEmpty())
+        val prefs = rig.controller.settings.value.autoTunnel
+        assertNull(prefs.defaultTunnel)
+        assertNull(prefs.mobileTunnel)
+        assertNull(rig.controller.settings.value.lastTunnelId)
+        assertEquals(listOf<Screen>(Screen.Tunnels), rig.controller.backStack.value)
+        assertEquals(prefs, rig.platform.lastSettings?.autoTunnel)
+    }
+
+    @Test
+    fun newTunnelInEditor() = runTest {
+        val rig = Rig(this)
+        rig.controller.open(Screen.TunnelEditor(null))
+        val session = assertNotNull(rig.controller.openEditor(null))
+        val draft = session.initial.copy(
+            addresses = "10.77.0.5/32",
+            serverKey = "S3rv3rPubl1cK3yBase64AAAAAAAAAAAAAAAAAAAAAAA=",
+            endpoint = "198.51.100.7:51820",
+        )
+        assertTrue(rig.controller.saveEditor(session, draft))
+        val entry = rig.controller.tunnels.value.single()
+        assertEquals("Туннель", entry.name)
+        assertEquals(Screen.TunnelDetail(entry.id), rig.controller.backStack.value.last())
+        val view = assertNotNull(rig.controller.describe(entry.id))
+        assertEquals(session.publicKey.value, view.publicKey)
+        assertEquals(listOf("0.0.0.0/0", "::/0"), view.allowedIps)
+        session.close()
+    }
+
+    @Test
+    fun editorRejectsMissingServerAndBadNumbers() = runTest {
+        val rig = Rig(this)
+        val session = assertNotNull(rig.controller.openEditor(null))
+        assertFalse(rig.controller.saveEditor(session, session.initial.copy(addresses = "10.77.0.5/32")))
+        assertFalse(
+            rig.controller.saveEditor(
+                session,
+                session.initial.copy(addresses = "10.77.0.5/32", serverKey = "k", endpoint = "1.2.3.4:5", mtu = "big"),
+            ),
+        )
+        advanceUntilIdle()
+        assertTrue(rig.controller.tunnels.value.isEmpty())
+        assertEquals("${Strings.MSG_BAD_PROFILE}: ${Strings.MTU}", rig.messages.last())
+    }
+
+    @Test
+    fun editingRunningTunnelRestartsIt() = runTest {
+        val rig = Rig(this)
+        val entry = assertNotNull(rig.controller.importProfile(rig.codec.sampleText(), "Дом"))
+        rig.controller.setTunnelEnabled(entry.id, true)
+        advanceUntilIdle()
+        val session = assertNotNull(rig.controller.openEditor(entry.id))
+        assertTrue(rig.controller.saveEditor(session, session.initial.copy(name = "Дача")))
+        assertEquals(listOf("Дом", "Дача"), rig.backend.started)
+        assertEquals("Дача", rig.controller.tunnels.value.single().name)
+    }
+
+    @Test
+    fun regeneratedKeysChangePublicKey() = runTest {
+        val rig = Rig(this)
+        val session = assertNotNull(rig.controller.openEditor(null))
+        val before = session.publicKey.value
+        session.regenerateKeys()
+        assertTrue(before != session.publicKey.value)
+    }
+
+    @Test
+    fun splitTunnelAppsAreSaved() = runTest {
+        val rig = Rig(this)
+        val entry = assertNotNull(rig.controller.importProfile(rig.codec.sampleText(), "Дом"))
+        assertTrue(rig.controller.setApps(entry.id, emptyList(), listOf("com.example.bank")))
+        assertEquals(listOf("com.example.bank"), rig.controller.describe(entry.id)?.excludedApps)
+    }
+
+    @Test
+    fun exportWritesProfileText() = runTest {
+        val rig = Rig(this)
+        val entry = assertNotNull(rig.controller.importProfile(rig.codec.sampleText(), "Дом"))
+        rig.controller.exportTunnel(entry.id)
+        advanceUntilIdle()
+        val (name, text) = assertNotNull(rig.platform.savedFile)
+        assertEquals("Дом.toml", name)
+        assertTrue(text.contains("public_key"))
+    }
+
+    @Test
+    fun navigation() = runTest {
+        val rig = Rig(this)
+        val c = rig.controller
+        assertFalse(c.back())
+        c.selectTab(Screen.Settings)
+        assertTrue(c.back())
+        assertEquals(listOf<Screen>(Screen.Tunnels), c.backStack.value)
+        c.open(Screen.TunnelDetail("x"))
+        c.open(Screen.TunnelEditor("x"))
+        assertTrue(c.back())
+        assertEquals(Screen.TunnelDetail("x"), c.backStack.value.last())
+    }
+
+    @Test
+    fun wifiEntriesFeedAutoTunnelRules() = runTest {
+        val rig = Rig(this)
+        val entry = assertNotNull(rig.controller.importProfile(rig.codec.sampleText(), "Работа"))
+        rig.controller.setWifiEntries(entry.id, listOf("Office*"))
+        advanceUntilIdle()
+        val rules = rig.controller.tunnels.value.toRules()
+        assertEquals(listOf("Office*"), rules.single().wifiEntries)
+    }
+}
+
+class StorageTest {
+    @Test
+    fun fileStoreKeepsKeysSealedAndReloads() = runTest {
+        val codec = FakeCodec()
+        val blobs = MemoryBlobStorage()
+        val store = FileTunnelStore(blobs, XorCipher(), codec)
+        val profile = codec.parseProfile("Дом", codec.sampleText())
+        val keyHex = profile.privateKey.joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+        val entry = store.create(profile)
+        profile.wipe()
+
+        val sealed = assertNotNull(blobs.files["${entry.id}.profile"]).decodeToString()
+        assertFalse(sealed.contains(keyHex), "private key must not be stored in the clear")
+        assertFalse(blobs.files.getValue("tunnels.json").decodeToString().contains(keyHex))
+
+        val reopened = FileTunnelStore(blobs, XorCipher(), codec)
+        assertEquals(listOf(entry), reopened.tunnels.value)
+        val loaded = reopened.load(entry.id)
+        assertEquals(keyHex, loaded.privateKey.joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') })
+        loaded.wipe()
+        assertContentEquals(ByteArray(32), loaded.privateKey)
+    }
+
+    @Test
+    fun fileStoreRejectsDuplicateNamesAndDeletes() = runTest {
+        val codec = FakeCodec()
+        val blobs = MemoryBlobStorage()
+        val store = FileTunnelStore(blobs, XorCipher(), codec)
+        val a = store.create(codec.parseProfile("A", codec.sampleText()))
+        val b = store.create(codec.parseProfile("B", codec.sampleText()))
+        assertIs<StoreError.DuplicateName>(runCatching { store.create(codec.parseProfile("A", codec.sampleText())) }.exceptionOrNull())
+        assertIs<StoreError.DuplicateName>(runCatching { store.update(b.id, codec.parseProfile("A", codec.sampleText())) }.exceptionOrNull())
+        store.delete(a.id)
+        assertEquals(listOf("B"), store.tunnels.value.map { it.name })
+        assertNull(blobs.files["${a.id}.profile"])
+    }
+
+    @Test
+    fun settingsSurviveRestart() = runTest {
+        val blobs = MemoryBlobStorage()
+        val first = JsonSettingsStore(blobs)
+        first.update { it.copy(theme = ThemeMode.DARK, autoTunnel = it.autoTunnel.copy(enabled = true, trustedWifi = listOf("Home"))) }
+        val second = JsonSettingsStore(blobs)
+        assertEquals(ThemeMode.DARK, second.settings.value.theme)
+        assertEquals(listOf("Home"), second.settings.value.autoTunnel.trustedWifi)
+    }
+
+    @Test
+    fun brokenSettingsFileFallsBackToDefaults() {
+        val blobs = MemoryBlobStorage()
+        blobs.write("settings.json", "{not json".encodeToByteArray())
+        assertEquals(AppSettings(), JsonSettingsStore(blobs).settings.value)
+    }
+
+    @Test
+    fun prefsMapToEngineSettings() {
+        val prefs = AutoTunnelPrefs(enabled = true, wifiStopDelaySeconds = 3, defaultTunnel = "a", wifiTunnel = "a")
+        val settings = prefs.toSettings()
+        assertEquals(3_000L, settings.wifiStopDelayMillis)
+        assertEquals("a", settings.defaultTunnel)
+        val forgotten = prefs.forget("a")
+        assertNull(forgotten.defaultTunnel)
+        assertNull(forgotten.wifiTunnel)
+    }
+
+    @Test
+    fun formatting() {
+        assertEquals("512 Б", formatBytes(512))
+        assertEquals("1,5 КБ", formatBytes(1536))
+        assertEquals("46,0 МБ", formatBytes(48_234_496))
+        assertEquals("30 с назад", formatAgo(1_000L, 31_000L))
+        assertEquals("2 мин назад", formatAgo(0L, 150_000L))
+        assertEquals(Strings.NEVER, formatAgo(null, 0L))
+    }
+}
