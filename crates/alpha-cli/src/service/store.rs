@@ -80,6 +80,7 @@ impl ProfileStore {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         }
+        remove_stale_temporaries(&dir);
         Ok(Self {
             dir,
             write_lock: Mutex::new(()),
@@ -169,6 +170,34 @@ impl ProfileStore {
         }
         Ok(self.dir.join(format!("{id}{SUFFIX}")))
     }
+}
+
+/// Removes the temporary files of writes that a crash cut short
+/// (`.<id>.<16 hex digits>.tmp`); they may hold part of a profile. Nothing
+/// else in the directory is touched, and errors are ignored: the store works
+/// without this cleanup.
+fn remove_stale_temporaries(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if is_temporary_name(name) && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// True for the name `put` gives its temporary file.
+fn is_temporary_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.').and_then(|n| n.strip_suffix(".tmp")) else {
+        return false;
+    };
+    let Some((id, random)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    valid_id(id) && random.len() == 16 && random.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// An id names a file inside the store and nothing else: no separators, no
@@ -312,6 +341,24 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .count();
         assert_eq!(leftovers, 1, "only the planted temporary file");
+    }
+
+    #[test]
+    fn open_removes_temporaries_of_interrupted_writes_only() {
+        let (dir, store) = temp_store();
+        store.put("real", b"x").expect("put");
+        let stale = store.dir().join(".real.0123456789abcdef.tmp");
+        std::fs::write(&stale, b"part of a profile").expect("write");
+        for keep in [".real.0000.tmp", "notes.tmp", ".x.0123456789abcdeg.tmp"] {
+            std::fs::write(store.dir().join(keep), b"x").expect("write");
+        }
+        drop(store);
+        let store = ProfileStore::open(dir.path().join("profiles")).expect("reopen");
+        assert!(!stale.exists(), "stale temporary file left");
+        for keep in [".real.0000.tmp", "notes.tmp", ".x.0123456789abcdeg.tmp"] {
+            assert!(store.dir().join(keep).exists(), "{keep} was removed");
+        }
+        assert_eq!(store.get("real").expect("get").as_slice(), b"x");
     }
 
     #[test]

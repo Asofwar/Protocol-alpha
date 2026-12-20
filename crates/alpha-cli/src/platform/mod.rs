@@ -14,6 +14,8 @@ mod macos_net;
 mod pidfile;
 #[cfg(target_os = "windows")]
 mod windows;
+// Pure helpers of the Windows client, built everywhere like `macos_net`.
+mod windows_net;
 
 use crate::config::Config;
 
@@ -41,25 +43,30 @@ pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>
     }
 }
 
-/// Runs the tunnel of `config` on `ifname` until `control` is stopped, for a
-/// caller that stops it and reads its counters itself instead of waiting for
-/// a signal: the desktop service (`ROADMAP.md` T-20). Windows and macOS,
-/// where the client runs the portable loop (`alpha_cli::client`).
+/// Runs a tunnel until `control` is stopped, for a caller that stops it and
+/// reads its counters itself instead of waiting for a signal: the desktop
+/// service (`ROADMAP.md` T-20.4). `setup` comes with its keys (from a
+/// profile, not from key files); `config` gives the addresses and routes.
+/// On Windows the adapter gets exactly the DNS servers `dns`; on macOS they
+/// are not applied yet. Windows and macOS, where the client runs the
+/// portable loop (`alpha_cli::client`).
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-// Called by the desktop service (T-20); `alpha up` uses `up`.
-#[allow(dead_code)]
+// Windows serves the desktop service once its named pipe is in place.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub fn run(
-    config: Config,
+    config: &Config,
+    setup: alpha_cli::client::TunnelSetup,
+    dns: &[std::net::IpAddr],
     ifname: &str,
     control: std::sync::Arc<alpha_cli::client::Control>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "windows")]
     {
-        windows::run(config, ifname, control)
+        windows::run(config, setup, dns, ifname, control)
     }
     #[cfg(target_os = "macos")]
     {
-        macos::run(config, ifname, control)
+        macos::run(config, setup, dns, ifname, control)
     }
 }
 

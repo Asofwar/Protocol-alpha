@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod platform;
+mod service_cmd;
 
 // Shared with the library (and through it with other clients, such as the
 // Android bridge); `crate::config` and friends keep working in `platform`.
@@ -148,6 +149,12 @@ enum Command {
               value_parser = clap::value_parser!(u64).range(1..=300))]
         timeout_secs: u64,
     },
+    /// The background service of the desktop app: keeps the profiles and
+    /// runs the tunnel the app asks for (docs/desktop-service.md).
+    Service {
+        #[command(subcommand)]
+        command: service_cmd::ServiceCommand,
+    },
 }
 
 fn main() -> ExitCode {
@@ -252,6 +259,10 @@ fn run(cmd: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 timeout_secs,
             };
             return run_diagnose(&file, flags);
+        }
+        Command::Service { command } => {
+            init_logging();
+            service_cmd::run(command)?;
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -529,6 +540,28 @@ https_path = "/custom/path""#,
                 Some(want)
             );
         }
+    }
+
+    #[test]
+    fn service_run_parses() {
+        let cli = Cli::try_parse_from(["alpha", "service", "run"]).expect("parse");
+        assert!(matches!(cli.command, Command::Service { .. }));
+        assert!(Cli::try_parse_from(["alpha", "service"]).is_err());
+        assert!(Cli::try_parse_from(["alpha", "service", "run", "--unknown"]).is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn service_run_takes_a_group() {
+        let cli =
+            Cli::try_parse_from(["alpha", "service", "run", "--group", "staff"]).expect("parse");
+        let Command::Service {
+            command: service_cmd::ServiceCommand::Run(args),
+        } = cli.command
+        else {
+            panic!("parsed as {:?}", cli.command);
+        };
+        assert_eq!(args.group.as_deref(), Some("staff"));
     }
 
     #[test]

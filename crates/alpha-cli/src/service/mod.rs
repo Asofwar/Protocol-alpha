@@ -14,10 +14,13 @@
 //! without copies, and every buffer that held it is zeroized
 //! (`CLAUDE.md` §6.4).
 
+pub mod defaults;
 pub mod protocol;
+pub mod runner;
 mod server;
 pub mod store;
-#[cfg(unix)]
+// Linux and macOS only: the Android app runs its tunnel in-process.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod unix;
 
 pub use server::{serve_connection, Service, Tunnel, TunnelRunner, MAX_CLIENTS, STOP_TIMEOUT};

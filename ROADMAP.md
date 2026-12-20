@@ -352,10 +352,9 @@ keepalive = 25
   - `[T-20.3c]` Импорт и экспорт профиля QR-кодом.
 - `[T-20.4]` Служба `alpha service` и локальный канал управления в `alpha-cli`, после T-15.1. Тесты протокола канала и проверки прав доступа. Делится на PR:
   - `[T-20.4a]` Ядро службы: протокол канала (JSON по строке), служба с одним туннелем и подпиской на состояние, хранилище профилей, Unix-сокет, fuzz-цель разбора запросов.
-  - `[T-20.4b]` Команда `alpha service run`: профиль с ключами внутри (`alpha_cli::profile`) запускается через `platform::run` на Windows и macOS, DNS профиля на Windows, описание в `docs/desktop-service.md`. На Linux служба пока хранит профили, но туннель не запускает.
-  - `[T-20.4c]` Windows: named pipe с DACL только для SYSTEM, администраторов и заданных пользователей, защищённый каталог профилей в `%ProgramData%`.
-  - `[T-20.4d]` Windows: работа под диспетчером служб, `alpha service install` и `uninstall`.
-  - `[T-20.4e]` macOS: установка службы в launchd.
+  - `[T-20.4b]` Команда `alpha service run`: профиль с ключами внутри (`alpha_cli::profile`) запускается через `platform::run` на Windows и macOS, DNS профиля на Windows. На Linux служба пока хранит профили, но туннель не запускает.
+  - `[T-20.4c]` Windows: named pipe с DACL только для SYSTEM, администраторов и заданных пользователей, защищённый каталог профилей в `%ProgramData%`, работа под диспетчером служб, `alpha service install` и `uninstall`.
+  - `[T-20.4e]` macOS: установка службы в launchd; описание службы в `docs/desktop-service.md`.
   - `[T-20.4f]` Linux: запуск туннеля из службы и unit systemd.
 - `[T-20.5]` Настольное приложение `:desktop` для Windows, macOS и Linux, установщики в CI релизов. Меняет `.github/`, сливает владелец.
 

@@ -56,7 +56,12 @@ tun-rs = { version = "2", features = ["async", "interruptible"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 crossbeam-channel = "0.5"
-nix = { version = "0.30", default-features = false, features = ["net", "socket", "uio"] }
+nix = { version = "0.30", default-features = false, features = ["net", "socket", "uio", "user"] }
+
+# `user`: the group of the control socket of `alpha service` (ROADMAP
+# T-20.4) by name, through `getgrnam_r`. The same nix as on Linux.
+[target.'cfg(target_os = "macos")'.dependencies]
+nix = { version = "0.30", default-features = false, features = ["user"] }
 
 # `sendmsg` with `UDP_SEGMENT` (UDP GSO) in the loop on OS threads: nix has
 # that control message on Linux only, not on Android. The raw system call

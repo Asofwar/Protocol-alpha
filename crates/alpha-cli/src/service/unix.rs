@@ -7,6 +7,7 @@
 //! connect. Without a group both are private to the service account.
 
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::Path;
@@ -15,20 +16,32 @@ use std::sync::Arc;
 use tokio::net::UnixListener;
 use tracing::{info, warn};
 
+use super::defaults;
 use super::server::{serve_connection, Service, TunnelRunner};
 
 /// Default socket path on Linux.
-pub const DEFAULT_SOCKET_LINUX: &str = "/run/alpha/control.sock";
+pub const DEFAULT_SOCKET_LINUX: &str = defaults::LINUX.socket;
 
 /// Default socket path on macOS.
-pub const DEFAULT_SOCKET_MACOS: &str = "/var/run/alpha/control.sock";
+pub const DEFAULT_SOCKET_MACOS: &str = defaults::MACOS.socket;
 
-/// Default name of the group whose members may use the service.
-pub const DEFAULT_GROUP: &str = "alpha";
+/// Default name of the group whose members may use the service on Linux;
+/// on macOS it is [`defaults::MACOS`]`.group` (`admin`).
+pub const DEFAULT_GROUP: &str = defaults::LINUX.group;
+
+/// Id of the group `name`, `None` if there is no such group.
+pub fn group_id(name: &str) -> io::Result<Option<u32>> {
+    let group = nix::unistd::Group::from_name(name).map_err(io::Error::from)?;
+    Ok(group.map(|g| g.gid.as_raw()))
+}
 
 /// Binds the control socket at `path`. `gid` is the group allowed to
 /// connect, `None` for the service account alone. Replaces a stale socket
-/// left by a crashed service, but nothing that is not a socket.
+/// left by a crashed service, but nothing that is not a socket and no
+/// socket another service still listens on.
+///
+/// The directory of `path` gets the modes above, so it must be a directory
+/// of the service alone, never a shared one like `/tmp`.
 pub fn bind(path: &Path, gid: Option<u32>) -> io::Result<UnixListener> {
     let dir = path
         .parent()
@@ -50,7 +63,15 @@ pub fn bind(path: &Path, gid: Option<u32>) -> io::Result<UnixListener> {
     fs::set_permissions(dir, fs::Permissions::from_mode(dir_mode))?;
 
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() => fs::remove_file(path)?,
+        Ok(meta) if meta.file_type().is_socket() => {
+            if std::os::unix::net::UnixStream::connect(path).is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "another service is listening on the control socket",
+                ));
+            }
+            fs::remove_file(path)?;
+        }
         Ok(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -87,6 +108,37 @@ pub async fn run<R: TunnelRunner>(service: Arc<Service<R>>, listener: UnixListen
             }
         }
     }
+}
+
+/// Serves clients on `listener` (bound at `path`) until `stop` completes,
+/// then stops the tunnel and removes the socket.
+pub async fn serve_until<R, F>(
+    service: Arc<Service<R>>,
+    listener: UnixListener,
+    path: &Path,
+    stop: F,
+) where
+    R: TunnelRunner,
+    F: Future<Output = ()>,
+{
+    let accept = tokio::spawn(run(Arc::clone(&service), listener));
+    stop.await;
+    accept.abort();
+    // No new clients from here on; then the tunnel goes down.
+    let _ = fs::remove_file(path);
+    service.shutdown().await;
+}
+
+/// Waits for SIGINT (Ctrl+C) or SIGTERM (`systemctl stop`, `launchctl`).
+pub async fn termination() -> io::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut sigint = signal(SignalKind::interrupt())?;
+    let mut sigterm = signal(SignalKind::terminate())?;
+    tokio::select! {
+        _ = sigint.recv() => info!("received SIGINT, shutting down"),
+        _ = sigterm.recv() => info!("received SIGTERM, shutting down"),
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -192,6 +244,62 @@ mod tests {
         // The socket file stays after the listener is gone, as after a crash.
         assert!(path.exists());
         let _listener = bind(&path, None).expect("second bind");
+    }
+
+    #[tokio::test]
+    async fn negative_live_socket_is_not_replaced() {
+        let dir = TempDir::new();
+        let path = dir.0.join("control.sock");
+        let _first = bind(&path, None).expect("first bind");
+        let err = bind(&path, None).expect_err("a second service must not take over");
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+    }
+
+    #[tokio::test]
+    async fn serve_until_stops_the_tunnel_and_removes_the_socket() {
+        let dir = TempDir::new();
+        let path = dir.0.join("control.sock");
+        let listener = bind(&path, None).expect("bind");
+        let store = ProfileStore::open(dir.0.join("profiles")).expect("store");
+        let service = Service::new(NoTunnels, store);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let served = tokio::spawn({
+            let service = Arc::clone(&service);
+            let path = path.clone();
+            async move {
+                serve_until(service, listener, &path, async {
+                    let _ = stop_rx.await;
+                })
+                .await;
+            }
+        });
+        // A client is served while the service runs.
+        let stream = UnixStream::connect(&path).await.expect("connect");
+        drop(stream);
+        stop_tx.send(()).expect("stop");
+        tokio::time::timeout(Duration::from_secs(5), served)
+            .await
+            .expect("stopped in time")
+            .expect("no panic");
+        assert!(!path.exists(), "socket removed");
+        assert_eq!(service.state(), crate::service::protocol::State::Down);
+    }
+
+    #[test]
+    fn group_lookup() {
+        // Group 0 exists on every Unix (`root` on Linux, `wheel` on macOS).
+        let name = nix::unistd::Group::from_gid(nix::unistd::Gid::from_raw(0))
+            .expect("lookup")
+            .expect("group 0")
+            .name;
+        assert_eq!(group_id(&name).expect("lookup"), Some(0));
+    }
+
+    #[test]
+    fn negative_missing_group_is_none() {
+        for name in ["alpha-no-such-group-7f3e", "", "bad\0name"] {
+            assert_eq!(group_id(name).expect("lookup"), None, "{name:?}");
+        }
     }
 
     #[tokio::test]

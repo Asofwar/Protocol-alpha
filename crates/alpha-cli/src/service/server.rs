@@ -153,7 +153,12 @@ impl<R: TunnelRunner> Service<R> {
 
     /// Current counters, zeros without a running tunnel.
     pub async fn stats(&self) -> Stats {
-        let slot = self.slot.lock().await;
+        // `up` and `down` hold the slot while a tunnel stops, up to the stop
+        // timeout; a status request must not wait for that. No tunnel is up
+        // during such a change, so the counters are zero.
+        let Ok(slot) = self.slot.try_lock() else {
+            return Stats::default();
+        };
         match slot.as_ref() {
             Some(active) if !active.task.is_finished() => Stats::from(&active.tunnel.stats()),
             _ => Stats::default(),

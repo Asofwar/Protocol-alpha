@@ -9,8 +9,10 @@
 //! choices and the parsing live in `macos_net.rs`, tested on every OS.
 //!
 //! Needs root (`sudo alpha up`). DNS settings are left alone, as on Linux
-//! and Windows. See `docs/macos.md`.
+//! and Windows; the desktop service does not set them yet either. See
+//! `docs/macos.md`.
 
+use std::net::IpAddr;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
@@ -72,19 +74,30 @@ impl Drop for InstalledRoutes {
 /// Brings the tunnel up and runs it until SIGINT, SIGTERM (`alpha down`)
 /// or SIGHUP.
 pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
+    // Keys, peers and the HTTPS server name (resolved once, before the
+    // routes exist) for the portable loop. Nothing on the host has changed
+    // yet, so a signal may still end the process here.
+    let setup = TunnelSetup::load(&config).map_err(|e| e as Box<dyn std::error::Error>)?;
     let control = Control::new();
-    runtime()?.block_on(run_async(config, ifname, &control, true))
+    runtime()?.block_on(run_async(&config, setup, ifname, &control, true))
 }
 
-/// Brings the tunnel up and runs it until `control` is stopped; the caller
-/// reads its counters and events through `control` (the desktop service,
-/// `ROADMAP.md` T-20). Signals are left to the caller.
+/// Brings the tunnel of `setup` up and runs it until `control` is stopped;
+/// the caller reads its counters and events through `control` (the desktop
+/// service, `ROADMAP.md` T-20.4). Signals are left to the caller, and no
+/// PID file is written: `alpha down` does not reach this tunnel. The DNS
+/// servers are not applied yet.
 pub fn run(
-    config: Config,
+    config: &Config,
+    setup: TunnelSetup,
+    dns: &[IpAddr],
     ifname: &str,
     control: Arc<Control>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    runtime()?.block_on(run_async(config, ifname, &control, false))
+    if !dns.is_empty() {
+        warn!("the DNS servers of the profile are not applied on macOS yet");
+    }
+    runtime()?.block_on(run_async(config, setup, ifname, &control, false))
 }
 
 fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -107,30 +120,29 @@ pub fn down(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Sets the tunnel up, runs the client loop until `control` stops it and
-/// undoes the setup. With `on_signals`, SIGINT, SIGTERM and SIGHUP stop it.
+/// undoes the setup. `standalone` (`alpha up`): SIGINT, SIGTERM and SIGHUP
+/// stop it, and a PID file lets `alpha down` find it.
 async fn run_async(
-    config: Config,
+    config: &Config,
+    setup: TunnelSetup,
     ifname: &str,
     control: &Arc<Control>,
-    on_signals: bool,
+    standalone: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     macos_net::validate_ifname(ifname)?;
     if config.https.is_some() {
         return Err("the HTTPS transport server ([https]) runs on Linux only".into());
     }
-    // Keys, peers and the HTTPS server name (resolved once, before the
-    // routes exist) for the portable loop. Nothing on the host has changed
-    // yet, so a signal may still end the process here.
-    let setup = TunnelSetup::load(&config).map_err(|e| e as Box<dyn std::error::Error>)?;
     let mtu = setup.mtu();
 
     // From here on a signal only asks the loop to stop, and the guards
     // below undo what was done.
-    if on_signals {
+    let _pid_guard = if standalone {
         stop_on_signals(control)?;
-    }
-
-    let _pid_guard = PidFile::acquire(pid_file_path(ifname))?;
+        Some(PidFile::acquire(pid_file_path(ifname))?)
+    } else {
+        None
+    };
 
     let mut builder = DeviceBuilder::new().mtu(mtu);
     if let Some(utun) = macos_net::requested_utun(ifname) {
