@@ -39,6 +39,7 @@
 | T-18 | Постквантовая аутентификация (SPEC 0.2) | T-13 | `SPEC.md`, `crates/alpha-core/src/{handshake,handshake_v2,kem,assembly,obfs,constants}.rs`, `crates/alpha-core/src/endpoint/*`, `crates/alpha-cli/src/{keys,config,client,diagnose,main}.rs`, `crates/alpha-cli/src/platform/linux.rs`, `scripts/netns-test.sh`, `fuzz/*` | done |
 | T-20 | GUI-клиент в духе WG Tunnel (Android и компьютеры) | T-15, T-16 | `apps/{autotunnel,ui,app,desktop}/*`, `apps/settings.gradle.kts`, `apps/gradle/libs.versions.toml`, `crates/alpha-cli/src/service*`, `docs/gui.md` | in progress |
 | T-21 | Общий профиль приложений и постквантовые ключи в нём | T-16, T-18 | `crates/alpha-cli/src/profile*`, `crates/alpha-android/*`, `apps/tunnel-api/*`, `apps/tunnel/*`, `fuzz/fuzz_targets/app_profile.rs`, `docs/android.md` | done |
+| T-22 | Документация, вики, README и лицензия | T-11 | `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `LICENSE-*`, `docs/*` (кроме `android.md`, `benchmarks.md`, `macos.md`) | done (PR #72) |
 
 ## Задачи
 
@@ -356,6 +357,15 @@ keepalive = 25
 - `[T-21.2]` Ключи ML-KEM в профиле, JSON-виде и JNI (`generatePqPrivateKey`, `pqPublicKeyOf`, зерно в `parseProfile`, `toToml`, `startTunnel`), запуск через `TunnelSetup::from_config_with_pq`, поля в `:tunnel-api` и `:tunnel`, тесты и `docs/android.md`.
 
 **Проверка:** тесты профиля (круговой путь с ключами ML-KEM, ключ сервера без своего зерна, неверные длины), туннель на петле с рукопожатием v0.2, fuzz-цель профиля, тесты JVM модуля `:tunnel`.
+
+### T-22. Документация, вики, README и лицензия
+
+Решение владельца от 20.12.2026 (тред проекта): полная документация для пользователей и разработчиков, исправленный README и лицензия. Протокол и код не меняются.
+
+- Вики это каталог `docs/` с оглавлением `docs/README.md`: вкладка Wiki в репозитории выключена, а страницы в `docs/` меняются тем же PR, что и код, и не расходятся с `main`.
+- Страницы: обзор, быстрый старт, установка, сервер, клиенты Linux и Windows, транспорт HTTPS, диагностика, справочники конфигурации и команд, устройство протокола, безопасность, устройство кода, разработка, частые вопросы, словарь терминов.
+- `README.md` стал короткой входной страницей со ссылками на `docs/`. Лицензия MIT или Apache-2.0 на выбор (выбор владельца 20.12.2026): `LICENSE-MIT`, `LICENSE-APACHE`. Добавлены `SECURITY.md` (закрытые сообщения об уязвимостях) и `CONTRIBUTING.md`.
+- Правило на будущее: PR, который меняет поведение программы, правит описывающие его страницы `docs/` в том же PR.
 
 ## После версии 0.1
 

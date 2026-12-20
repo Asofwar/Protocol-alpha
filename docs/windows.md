@@ -1,75 +1,278 @@
-# Установка и запуск клиента Protocol Alpha на Windows
+# Клиент на Windows
 
-## 1. Установка `wintun.dll`
+Как установить и запускать клиент Protocol Alpha на Windows: `wintun.dll`, ключи и права на них, конфиг, транспорт HTTPS, запуск и остановка, маршруты, DNS, автозапуск и удаление. Страница для пользователя Windows, у которого уже есть настроенный сервер ([Настройка сервера](server-setup.md)).
 
-Windows-клиент использует драйвер **Wintun** (через `tun-rs`).
+## Что поддерживается
 
-1. Скачайте официальный архив Wintun с https://www.wintun.net/.
-2. Распакуйте `bin/amd64/wintun.dll` (для x86_64) рядом с `alpha.exe` (либо в `C:\Windows\System32\`).
-3. Проверьте цифровую подпись файла (подписан WireGuard LLC).
+- Windows 10 и 11, x86_64.
+- Только клиент. Сервер на Windows не поддерживается: с секцией `[https]` в конфиге `alpha up` сразу завершается ошибкой `the HTTPS transport server ([https]) runs on Linux only`, а UDP-сервер на Windows не проверялся.
+- Транспорт `udp`, `https` и `auto` с автоматическим переходом между ними, как на Linux.
+- Постквантовые ключи ML-KEM (рукопожатие v0.2): `pq_private_key_file` и `pq_public_key` клиент на Windows читает и применяет так же, как на Linux (см. «Постквантовые ключи» ниже).
+- Туннель держит запущенный в консоли процесс `alpha.exe`. Службы Windows пока нет: служба `alpha service` и графический клиент в работе ([ROADMAP](../ROADMAP.md), T-20). Как запускать туннель при загрузке уже сейчас, описано в разделе «Автозапуск».
 
-## 2. Генерация ключей
+Интерфейс TUN на Windows создаёт драйвер **Wintun** (тот же, что у WireGuard), программа работает с ним через crate `tun-rs`. Пакеты обрабатывает переносимый цикл `alpha_cli::client` на потоках ОС ([ROADMAP](../ROADMAP.md), T-14.7): чтение из TUN с шифрованием и приём UDP и HTTPS с расшифровкой идут в отдельных потоках, кольцо Wintun 8 МиБ. От конвейера Linux он отличается тем, что обрабатывает по пакету на системный вызов, без пачек. На самом Windows скорость пока не измерялась, замеры этого цикла на Linux есть в [Производительности](benchmarks.md), раздел T-14.7.
 
-Откройте PowerShell:
+## Установка
+
+Все команды на этой странице выполняются в PowerShell, **запущенном от имени администратора**.
+
+### 1. Папка программы и права на неё
+
+Создайте папку и оставьте доступ к ней только администраторам и системе:
 
 ```powershell
-mkdir C:\alpha
-.\alpha.exe genkey --output C:\alpha\client.key
-Get-Content C:\alpha\client.key | .\alpha.exe pubkey | Set-Content C:\alpha\client.pub
+New-Item -ItemType Directory C:\alpha
+icacls C:\alpha /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F"
 ```
 
-> На Windows убедитесь, что права NTFS на `C:\alpha\client.key` ограничены только вашим пользователем/администратором (`icacls`).
+- `/inheritance:r` убирает права, унаследованные от `C:\`. По умолчанию папка в корне диска доступна на запись всем вошедшим пользователям.
+- `*S-1-5-32-544` это группа «Администраторы», `*S-1-5-18` это «СИСТЕМА». Идентификаторы SID вместо имён работают на Windows с любым языком.
+- `(OI)(CI)` передаёт эти права файлам и папкам, которые появятся внутри.
 
-## 3. Конфигурация клиента
+Права важны дважды. Закрытый ключ и PSK не должен прочитать обычный пользователь или программа, работающая от его имени: на Windows `alpha genkey` не выставляет права сам, файл получает права папки. А `alpha.exe` и `wintun.dll` не должен подменить никто, кроме администратора, ведь их запускают с правами администратора или системы.
+
+### 2. `alpha.exe`
+
+Готовых сборок пока нет (см. [Установка](install.md)). Соберите `alpha.exe` из исходников на Windows и скопируйте `target\release\alpha.exe` в `C:\alpha`. Когда появятся релизы, достаточно будет скачать архив `alpha-vX.Y.Z-x86_64-pc-windows-msvc.zip`, сверить его сумму из `SHA256SUMS` и скопировать из него `alpha.exe`.
+
+### 3. `wintun.dll`
+
+1. Скачайте архив Wintun с официального сайта <https://www.wintun.net/>.
+2. Скопируйте из него `wintun\bin\amd64\wintun.dll` в `C:\alpha`, рядом с `alpha.exe`. Подойдёт и `C:\Windows\System32`, но отдельная папка программы проще в обслуживании.
+3. Проверьте цифровую подпись файла: в свойствах файла, вкладка «Цифровые подписи», должна быть подпись WireGuard LLC.
+
+В релизный архив `alpha` библиотека `wintun.dll` не входит.
+
+Если файлы были перемещены в `C:\alpha`, а не скопированы, они могли сохранить старые права. Сбросьте их на права папки:
+
+```powershell
+icacls C:\alpha\* /reset
+```
+
+Проверка: `icacls C:\alpha\alpha.exe` должна показать только «Администраторы» и «СИСТЕМА» с пометкой `(I)` (унаследовано).
+
+## Ключи
+
+```powershell
+cd C:\alpha
+.\alpha.exe genkey --output C:\alpha\client.key
+Get-Content C:\alpha\client.key | .\alpha.exe pubkey | Set-Content C:\alpha\client.pub
+Get-Content C:\alpha\client.pub
+```
+
+Открытый ключ из `client.pub` отдайте администратору сервера. Если сервер использует PSK, администратор передаст вам строку PSK. Сохраните её так, чтобы она не попала в историю команд PowerShell:
+
+```powershell
+Read-Host "PSK" | Set-Content C:\alpha\client.psk
+```
+
+Ключи записывайте только через `--output` или `Set-Content`. Перенаправление `>` в Windows PowerShell 5.1 пишет файл в UTF-16, и `alpha` не сможет его прочитать.
+
+### Постквантовые ключи
+
+Если сервер переводит вас на рукопожатие v0.2 ([SPEC.md](../SPEC.md), раздел 4.7), создайте ещё ключ ML-KEM-768:
+
+```powershell
+.\alpha.exe genpqkey --output C:\alpha\client.pqkey
+Get-Content C:\alpha\client.pqkey | .\alpha.exe pqpubkey | Set-Content C:\alpha\client.pqpub
+```
+
+Открытый ключ ML-KEM из `client.pqpub` (строка около 1580 символов) отдайте администратору сервера, а от него получите открытый ключ ML-KEM сервера. В конфиг добавляются две строки (см. пример ниже). Включать их нужно вместе с сервером: если ключ ML-KEM задан только на одной стороне, рукопожатие молча не проходит. Порядок перехода: [Настройка сервера](server-setup.md), раздел «Постквантовые ключи (v0.2)».
+
+## Конфигурация
 
 Пример `C:\alpha\client.toml`:
 
 ```toml
 [interface]
-private_key_file = "C:\\alpha\\client.key"
+private_key_file = 'C:\alpha\client.key'
 address = ["10.77.0.2/32"]
-mtu = 1380
-padding = "bucket"
+# mtu = 1380                    # по умолчанию 1380
+# padding = "bucket"            # none | bucket | random, по умолчанию bucket
+# pq_private_key_file = 'C:\alpha\client.pqkey'   # только с постквантовыми ключами
 
 [[peer]]
-public_key = "<server_pub_base64>"
-psk_file = "C:\\alpha\\client.psk"
-allowed_ips = ["0.0.0.0/0"]
+public_key = "<открытый ключ сервера>"
+# pq_public_key = "<открытый ключ ML-KEM сервера>"   # только с постквантовыми ключами
+psk_file = 'C:\alpha\client.psk'
+allowed_ips = ["0.0.0.0/0"]     # весь IPv4-трафик через туннель
 endpoint = "203.0.113.10:51820"
-keepalive = 25
+# keepalive = 25                # по умолчанию 25 секунд
 ```
 
-### HTTPS-транспорт
+- Пути в одинарных кавычках это «буквальные» строки TOML: обратная косая черта в них не требует удвоения. В двойных кавычках путь пишется так: `"C:\\alpha\\client.key"`.
+- `endpoint` это IPv4-адрес и порт сервера. Доменное имя не принимается, а IPv6-адрес не заработает: UDP-сокет клиента открыт только для IPv4.
+- `listen_port` у клиента не пишется: по нему программа отличает сервер от клиента.
+- Только сеть VPN вместо полного туннеля: `allowed_ips = ["10.77.0.0/24"]`. Подробнее о выборе `allowed_ips` и keepalive: [Клиент на Linux](linux-client.md), разделы «Полный и раздельный туннель» и «Keepalive», там всё так же.
 
-Если UDP в сети режут, клиент может работать через настоящий HTTPS (TLS 1.3 + WebSocket, SPEC §12). Сервер HTTPS работает на Linux, клиент на Windows поддерживает те же настройки, что и на Linux:
+Проверка конфига и ключей:
+
+```powershell
+.\alpha.exe check-config C:\alpha\client.toml
+```
+
+Ответ `config OK (1 peer(s), 0 post-quantum, mtu=1380, padding=Bucket(128))` значит, что конфиг и ключи в порядке. С постквантовыми ключами там будет `1 post-quantum`. Все ключи конфига: [Справочник по конфигурации](configuration.md).
+
+### Транспорт HTTPS
+
+Если в сети режут UDP, клиент может ходить к серверу через настоящий HTTPS (TLS 1.3, внутри поток HTTP/2 или WebSocket, [SPEC.md](../SPEC.md), раздел 12). Сервер HTTPS работает только на Linux, а клиент на Windows поддерживает все те же настройки, что и на Linux:
 
 ```toml
 [[peer]]
 # ...
 endpoint = "203.0.113.10:51820"
 https_endpoint = "vpn.example.com"     # порт по умолчанию 443
-# transport = "auto"                   # по умолчанию при endpoint + https_endpoint
-# https_ca_file = "C:\\alpha\\ca.pem"   # свой УЦ, если сертификат не публичный
+# transport = "auto"                   # udp | https | auto
+# https_framing = "auto"               # auto | h2 | websocket
+# https_path = "/my-secret-path"       # только если на сервере задан https.path
+# https_ca_file = 'C:\alpha\ca.pem'    # только для своего УЦ или тестового сертификата
 ```
 
-В режиме `auto` клиент начинает с UDP, после двух неотвеченных рукопожатий переходит на HTTPS и раз в 5 минут проверяет, не заработал ли UDP снова. `transport = "https"` использует только HTTPS. Имя `https_endpoint` разрешается один раз при запуске, и маршрут до этих адресов идёт мимо туннеля.
+- `transport = "auto"` (по умолчанию, когда заданы и `endpoint`, и `https_endpoint`): клиент начинает с UDP, после двух рукопожатий без ответа переходит на HTTPS и раз в 5 минут проверяет, не заработал ли UDP снова. `transport = "https"` (по умолчанию, когда задан только `https_endpoint`) работает только по HTTPS, `transport = "udp"` только по UDP.
+- `https_framing = "auto"` (по умолчанию) работает по HTTP/2, если сервер его предлагает, иначе по WebSocket. `"h2"` требует HTTP/2, `"websocket"` предлагает серверу только HTTP/1.1 и подходит для сетей, где HTTP/2 работает плохо.
+- Имя из `https_endpoint` разрешается один раз при запуске, и маршрут до полученных адресов идёт мимо туннеля. Если IP-адрес сервера сменился, перезапустите клиента.
 
-Проверка конфига:
+Подробности и настройка сервера: [Транспорт HTTPS](https-transport.md).
+
+## Запуск и остановка
+
+В PowerShell от имени администратора:
 
 ```powershell
-.\alpha.exe check-config C:\alpha\client.toml
+cd C:\alpha
+.\alpha.exe up C:\alpha\client.toml
 ```
 
-## 4. Запуск и остановка
+Программа создаёт адаптер Wintun `alpha0`, назначает адрес, ставит маршруты и работает, пока её не остановят. Другое имя адаптера задаёт `--interface` (или `-i`): от 1 до 15 символов, латинские буквы, цифры, `-` и `_`.
 
-Запустите PowerShell **от имени администратора**:
+**Остановка: Ctrl+C в этом окне.** Программа закончит работу цикла и удалит свои маршруты. Не закрывайте окно крестиком и не завершайте процесс через Диспетчер задач: тогда программа не успеет убрать маршруты.
+
+`alpha down` на Windows не работает: команда отвечает ``on Windows, stop the running `alpha up` process with Ctrl+C`` и ничего не останавливает. На Linux она находит процесс по PID-файлу, на Windows такого механизма пока нет.
+
+Если процесс всё же был завершён принудительно, проверьте и удалите оставшиеся маршруты:
 
 ```powershell
-.\alpha.exe up C:\alpha\client.toml --interface alpha0
+route PRINT 203.0.113.10
+route DELETE 203.0.113.10
 ```
 
-Для остановки и очистки маршрутов нажмите `Ctrl+C`.
+Если в системе остался адаптер `alpha0`, удалите и его маршруты: `netsh interface ipv4 delete route 0.0.0.0/1 alpha0` и `netsh interface ipv4 delete route 128.0.0.0/1 alpha0`.
 
-## 5. Сборка и тестирование в CI
+## Как ставятся маршруты
 
-Для проверки сборки и unit-тестов на Windows в `.github/workflows/ci.yml` рекомендуется добавить задачу на `windows-latest` (`cargo clippy --workspace --all-targets -- -D warnings` и `cargo test --workspace`).
+Программа настраивает адрес и маршруты командами `netsh` и `route`. Для конфига выше это равносильно:
+
+```powershell
+netsh interface ipv4 add address name=alpha0 address=10.77.0.2 mask=255.255.255.255
+route ADD 203.0.113.10 MASK 255.255.255.255 192.168.1.1      # до сервера мимо туннеля
+netsh interface ipv4 add route 0.0.0.0/1 alpha0
+netsh interface ipv4 add route 128.0.0.0/1 alpha0
+```
+
+- **Маршрут по умолчанию не меняется.** Вместо `0.0.0.0/0` ставятся две половины `/1`: они точнее и перекрывают его, а локальная сеть остаётся доступной напрямую.
+- **Маршрут до сервера мимо туннеля.** Шлюз (`192.168.1.1` в примере) программа берёт из вывода `route PRINT 0.0.0.0`: первый маршрут `0.0.0.0 0.0.0.0 <шлюз>`. Если его нет, полный туннель не запустится с ошибкой `full tunnel 0.0.0.0/0 requested, but no IPv4 default gateway found`. Такой же маршрут ставится для каждого адреса `https_endpoint`.
+- **IPv6.** С `::/0` в `allowed_ips` программа находит IPv6-маршрут по умолчанию в выводе `netsh interface ipv6 show route` и запоминает его шлюз и номер физического интерфейса. Маршрут до IPv6-адреса сервера ставится явно через этот интерфейс: `netsh interface ipv6 add route prefix=<адрес>/128 interface=<номер> nexthop=<шлюз>`. Это важно, потому что IPv6-шлюз обычно адрес вида `fe80::1`, который имеет смысл только на своём интерфейсе. Затем в туннель идут `::/1` и `8000::/1` (`netsh interface ipv6 add route ::/1 alpha0`). Маршрут по умолчанию без шлюза (только с именем интерфейса) не подходит; если другого нет, `alpha up` завершится ошибкой `full tunnel ::/0 requested, but no IPv6 default gateway found`. Поэтому в сети без IPv6 не пишите `::/0`, даже если сервер доступен по IPv4.
+- **Остальные префиксы** из `allowed_ips` добавляются как `netsh interface ipv4 add route <префикс> alpha0` (или `ipv6` для IPv6).
+
+Работает ли `::/0` на Windows: по коду да. Ошибки клиента на Linux (`ip route add -6`, см. [Клиент на Linux](linux-client.md), раздел «IPv6») здесь нет, команды `netsh` для IPv6 составлены правильно, а разбор вывода `netsh` и обходной маршрут проверены unit-тестами. Сквозного теста с настоящим Wintun в CI нет, ни для IPv4, ни для IPv6 (см. «Сборка и проверка в CI»), и проверка IPv6 на живой системе нигде не описана, так что считайте IPv6 на Windows непроверенным. Кроме того:
+
+- IPv6-адрес из `address` назначается командой `netsh interface ipv6 add address interface=alpha0 address=<адрес>`: длину префикса из конфига программа в `netsh` не передаёт.
+- Внешний UDP-сокет работает только по IPv4, поэтому IPv6 возможен только внутри туннеля, а `endpoint` остаётся IPv4-адресом.
+- На сервере для IPv6 нужна своя настройка: [Настройка сервера](server-setup.md), раздел «IPv6 внутри туннеля».
+
+При остановке по Ctrl+C маршруты удаляются в обратном порядке. Если сеть сменилась (другой Wi-Fi), обходной маршрут продолжает указывать на старый шлюз: перезапустите клиента.
+
+Проверить маршруты во время работы: `route PRINT` или `Get-NetRoute -InterfaceAlias alpha0`.
+
+## DNS
+
+`alpha` **не меняет настройки DNS**. При полном туннеле Windows продолжает спрашивать прежние DNS-серверы; если это роутер в локальной сети, запросы идут к нему напрямую, мимо туннеля.
+
+Проще всего указать на физическом адаптере публичные DNS-серверы. При полном туннеле запросы к ним пойдут через сервер VPN:
+
+```powershell
+Get-NetAdapter                                                # имя адаптера, например "Wi-Fi"
+Set-DnsClientServerAddress -InterfaceAlias "Wi-Fi" -ServerAddresses 1.1.1.1,9.9.9.9
+# вернуть DNS от DHCP:
+Set-DnsClientServerAddress -InterfaceAlias "Wi-Fi" -ResetServerAddresses
+```
+
+Если сеть раздаёт IPv6, у адаптера могут остаться IPv6-адреса DNS-серверов, и IPv6-трафик без `::/0` в `allowed_ips` пойдёт мимо туннеля. Если в туннеле нет IPv6, проще отключить IPv6 на этом адаптере: `Disable-NetAdapterBinding -Name "Wi-Fi" -ComponentID ms_tcpip6` (вернуть: `Enable-NetAdapterBinding` с теми же параметрами).
+
+## Журнал
+
+`alpha up` пишет журнал в окно консоли (stderr). Подробность задаёт переменная `RUST_LOG`, по умолчанию `info`:
+
+```powershell
+$env:RUST_LOG = "info,alpha_cli=debug"
+.\alpha.exe up C:\alpha\client.toml
+```
+
+На уровне `info` видно, что открыт UDP-сокет и поднят адаптер (`Windows wintun interface is up`), с постквантовыми ключами строка `post-quantum handshake v0.2 enabled`, а при HTTPS ещё запуск клиента HTTPS и смена транспорта (`tunnel transport`). С `alpha_cli=debug` журнал показывает и события туннеля: `Connecting`, `Up` с транспортом, `HandshakeRetry` с номером попытки, `TransportChanged`. Просто `RUST_LOG=debug` тоже работает, но добавит много строк из библиотек. Ключи, PSK и содержимое пакетов в журнал не попадают.
+
+## Диагностика
+
+Если туннель не работает, `alpha diagnose` проверит путь до сервера без запуска туннеля и без Wintun:
+
+```powershell
+.\alpha.exe diagnose C:\alpha\client.toml
+.\alpha.exe diagnose C:\alpha\client.toml --https vpn.example.com:443
+```
+
+Команда пробует рукопожатие с сервером по UDP и, с `--https`, по HTTPS, печатает таблицу шагов и вывод: блокируют ли протокол, сам сервер или не совпадают ключи. Ключи (в том числе ML-KEM) и `https_framing` она берёт из конфига, а сервер HTTPS только из флага `--https`: `https_endpoint` из конфига она не читает. Строка `Handshake:` показывает версию рукопожатия, `v0.1` или `v0.2 (post-quantum, SPEC.md §4.7)`. Код выхода 0, если хотя бы одно рукопожатие удалось. Права администратора ей нужны только потому, что ключи лежат в закрытой папке. Флаги `--https-framing`, `--path`, `--url`, `--timeout-secs`: [Команды `alpha`](cli.md); разбор выводов: [Решение проблем](troubleshooting.md).
+
+## Автозапуск
+
+Пока службы Windows нет, туннель при загрузке запускает Планировщик заданий от имени системы. В PowerShell от имени администратора:
+
+```powershell
+$action    = New-ScheduledTaskAction -Execute "C:\alpha\alpha.exe" -Argument 'up C:\alpha\client.toml' -WorkingDirectory "C:\alpha"
+$trigger   = New-ScheduledTaskTrigger -AtStartup
+$trigger.Delay = "PT30S"
+$settings  = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+$principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+Register-ScheduledTask -TaskName "Protocol Alpha" -Action $action -Trigger $trigger -Settings $settings -Principal $principal
+```
+
+- Задержка 30 секунд даёт сети подняться: без маршрута по умолчанию полный туннель не запустится.
+- `-ExecutionTimeLimit ([TimeSpan]::Zero)` снимает ограничение времени работы задачи. По умолчанию Планировщик останавливает задачу через 72 часа.
+- Ключи `-AllowStartIfOnBatteries` и `-DontStopIfGoingOnBatteries` нужны ноутбукам: по умолчанию задача не стартует и останавливается при работе от батареи.
+- Задача работает от имени «СИСТЕМА», у которой есть доступ к `C:\alpha` по правам из раздела «Установка».
+
+Управление:
+
+```powershell
+Start-ScheduledTask -TaskName "Protocol Alpha"     # запустить сейчас
+Stop-ScheduledTask -TaskName "Protocol Alpha"      # остановить
+Get-ScheduledTaskInfo -TaskName "Protocol Alpha"   # LastTaskResult: код выхода
+```
+
+Ограничения этого способа: окна консоли нет, поэтому журнал не виден (для отладки запускайте `alpha up` вручную), а `Stop-ScheduledTask` завершает процесс принудительно, без уборки маршрутов (см. «Запуск и остановка»). Это временное решение до службы `alpha service` ([ROADMAP](../ROADMAP.md), T-20).
+
+## Удаление
+
+В PowerShell от имени администратора:
+
+```powershell
+Stop-ScheduledTask -TaskName "Protocol Alpha"
+Unregister-ScheduledTask -TaskName "Protocol Alpha" -Confirm:$false
+route DELETE 203.0.113.10        # если остался маршрут до сервера
+Remove-Item -Recurse -Force C:\alpha
+```
+
+Перед удалением папки сохраните ключи, если они ещё понадобятся. Если вы клали `wintun.dll` в `C:\Windows\System32`, удалите его оттуда, только если им не пользуется другая программа (например WireGuard). DNS, изменённый по разделу «DNS», верните командой `Set-DnsClientServerAddress … -ResetServerAddresses`.
+
+## Сборка и проверка в CI
+
+CI на каждый PR собирает проект на `windows-latest` и запускает там `cargo clippy --workspace --all-targets -- -D warnings` и `cargo test --workspace` (job `windows` в `.github/workflows/ci.yml`). Сквозного теста с настоящим Wintun в CI нет: для него нужны драйвер и права администратора, поэтому работу адаптера и маршрутов на Windows проверяют вручную. Сборка из исходников на Windows описана в [Установке](install.md).
+
+## См. также
+
+- [Установка](install.md)
+- [Быстрый старт](quickstart.md)
+- [Клиент на Linux](linux-client.md)
+- [macOS](macos.md)
+- [Транспорт HTTPS](https-transport.md)
+- [Справочник по конфигурации](configuration.md)
+- [Команды `alpha`](cli.md)
+- [Решение проблем](troubleshooting.md)
