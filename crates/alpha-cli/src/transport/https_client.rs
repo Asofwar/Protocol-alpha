@@ -880,22 +880,20 @@ async fn run_h2_session(
                 Some(Ok(frame)) => {
                     // Trailers carry nothing for the tunnel.
                     let Ok(data) = frame.into_data() else { continue };
-                    let mut reader_gone = false;
-                    let delivered = decoder.push_and_drain(&data, |record| {
-                        match inbound.try_send((remote, record.to_vec())) {
-                            Ok(()) | Err(TrySendError::Full(_)) => true,
-                            Err(TrySendError::Disconnected(_)) => {
-                                reader_gone = true;
-                                false
-                            }
-                        }
+                    let delivered = decoder.drain_chunk(&data, |record| {
+                        !matches!(
+                            inbound.try_send((remote, record.to_vec())),
+                            Err(TrySendError::Disconnected(_))
+                        )
                     });
                     match delivered {
-                        Ok(_) if reader_gone => {
+                        Ok(Some(_)) => {
+                            // Release the DATA frame before waiting for peer shutdown.
+                            drop(data);
                             close_h2(tunnel).await;
                             return SessionEnd::Shutdown;
                         }
-                        Ok(_) => {}
+                        Ok(None) => {}
                         Err(e) => {
                             // SPEC §12.4.2: a bad record ends the connection.
                             tracing::debug!(error = %e, "https http/2 bad record, reconnecting");

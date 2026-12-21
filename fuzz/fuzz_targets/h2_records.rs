@@ -28,7 +28,12 @@ fuzz_target!(|data: &[u8]| {
     cuts.sort_unstable();
     cuts.push(stream.len());
 
+    // push + next_record is the oracle for streaming delivery, including
+    // one early stop selected by the input (n == 0 means no stop).
     let mut dec = RecordDecoder::new();
+    let mut streaming = RecordDecoder::new();
+    let mut count = 0;
+    let mut stopped = false;
     let mut reencoded = BytesMut::new();
     let mut failed = None;
     let mut start = 0;
@@ -38,18 +43,29 @@ fuzz_target!(|data: &[u8]| {
         };
         start = end;
         dec.push(chunk);
+        let mut input = chunk;
         loop {
-            match dec.next_record() {
-                Ok(Some(record)) => {
-                    assert!(!record.is_empty() && record.len() <= MAX_RECORD);
-                    assert!(encode_record(&record, &mut reencoded));
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    failed = Some(e);
-                    break 'chunks;
-                }
+            let result = streaming.push_and_drain(input, |record| {
+                assert!(!record.is_empty() && record.len() <= MAX_RECORD);
+                assert!(encode_record(&record, &mut reencoded));
+                assert_eq!(dec.next_record(), Ok(Some(record)));
+                count += 1;
+                count != n
+            });
+            if result == Ok(false) {
+                assert!(!stopped && count == n);
+                stopped = true;
+                assert_eq!(streaming.buffered(), dec.buffered());
+                input = &[];
+                continue;
             }
+            assert_eq!(result, dec.next_record().map(|extra| extra.is_none()));
+            assert_eq!(streaming.buffered(), dec.buffered());
+            if let Err(e) = result {
+                failed = Some(e);
+                break 'chunks;
+            }
+            break;
         }
     }
 
@@ -72,6 +88,8 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             assert_eq!(dec.next_record(), Err(e));
+            assert_eq!(streaming.push_and_drain(&[0, 1, 42], |_| false), Err(e));
+            assert_eq!(streaming.buffered(), 0);
             assert_eq!(dec.buffered(), 0);
         }
     }

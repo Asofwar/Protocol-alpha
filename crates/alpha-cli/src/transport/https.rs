@@ -999,15 +999,15 @@ async fn run_h2_tunnel(
                 Some(Ok(frame)) => {
                     // Trailers carry nothing for the tunnel.
                     let Ok(data) = frame.into_data() else { continue };
-                    let delivered = decoder.push_and_drain(&data, |record| {
+                    let delivered = decoder.drain_chunk(&data, |record| {
                         !matches!(
                             inbound.try_send((remote, record.to_vec())),
                             Err(TrySendError::Disconnected(_))
                         )
                     });
                     match delivered {
-                        Ok(true) => {}
-                        Ok(false) => break,
+                        Ok(None) => {}
+                        Ok(Some(_)) => break,
                         Err(e) => {
                             // SPEC §12.4.2: a bad record closes the
                             // connection without an answer.

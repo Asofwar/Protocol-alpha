@@ -128,13 +128,27 @@ impl RecordDecoder {
     ///
     /// [`RecordError`] for a length prefix of 0 or above [`MAX_RECORD`].
     pub fn next_record(&mut self) -> Result<Option<Bytes>, RecordError> {
+        let Some(size) = self.record_size(&[])? else {
+            return Ok(None);
+        };
+        if self.buf.len() < size {
+            return Ok(None);
+        }
+        self.buf.advance(RECORD_HEADER_LEN);
+        Ok(Some(self.buf.split_to(size - RECORD_HEADER_LEN).freeze()))
+    }
+
+    /// Validates the next length, even when the header straddles two frames.
+    /// The returned size includes the header (`SPEC.md` §12.4.2).
+    fn record_size(&mut self, chunk: &[u8]) -> Result<Option<usize>, RecordError> {
         if let Some(e) = self.failed {
             return Err(e);
         }
-        let Some(&[hi, lo]) = self.buf.get(..RECORD_HEADER_LEN) else {
-            return Ok(None);
+        let header = match (&self.buf[..], chunk) {
+            ([], [hi, lo, ..]) | ([hi], [lo, ..]) | ([hi, lo, ..], _) => [*hi, *lo],
+            _ => return Ok(None),
         };
-        let len = usize::from(u16::from_be_bytes([hi, lo]));
+        let len = usize::from(u16::from_be_bytes(header));
         let error = match len {
             0 => Some(RecordError::Empty),
             n if n > MAX_RECORD => Some(RecordError::TooLong(n)),
@@ -146,11 +160,7 @@ impl RecordDecoder {
             return Err(e);
         }
         // `len` is at most MAX_RECORD here, so the sum cannot overflow.
-        if self.buf.len() < RECORD_HEADER_LEN + len {
-            return Ok(None);
-        }
-        self.buf.advance(RECORD_HEADER_LEN);
-        Ok(Some(self.buf.split_to(len).freeze()))
+        Ok(Some(RECORD_HEADER_LEN + len))
     }
 
     /// Appends `chunk` and hands every complete record to `deliver`, in
@@ -168,13 +178,53 @@ impl RecordDecoder {
         chunk: &[u8],
         mut deliver: impl FnMut(Bytes) -> bool,
     ) -> Result<bool, RecordError> {
-        self.push(chunk);
-        while let Some(record) = self.next_record()? {
-            if !deliver(record) {
-                return Ok(false);
+        match self.drain_chunk(chunk, |record| deliver(Bytes::copy_from_slice(record)))? {
+            None => Ok(true),
+            Some(rest) => {
+                // A public caller can resume with next_record() after a stop.
+                self.push(rest);
+                Ok(false)
             }
         }
-        Ok(true)
+    }
+
+    /// Borrows whole records directly from DATA. Only a record split across
+    /// frames needs scratch space. On stop, return the unread input to the
+    /// caller: both tunnel readers close the stream and can discard it.
+    pub(super) fn drain_chunk<'a>(
+        &mut self,
+        mut chunk: &'a [u8],
+        mut deliver: impl FnMut(&[u8]) -> bool,
+    ) -> Result<Option<&'a [u8]>, RecordError> {
+        while let Some(size) = self.record_size(chunk)? {
+            // A prior push() or stop may have buffered several whole records.
+            let needed = size.saturating_sub(self.buf.len());
+            let Some((head, rest)) = chunk.split_at_checked(needed) else {
+                break;
+            };
+            let frame = if self.buf.is_empty() {
+                head
+            } else {
+                self.buf.extend_from_slice(head);
+                &self.buf[..]
+            };
+            // size includes the header. The checked split supplies exactly
+            // the missing bytes if the buffer did not already hold them all.
+            let more = deliver(&frame[RECORD_HEADER_LEN..size]);
+            if !self.buf.is_empty() {
+                if self.buf.len() == size {
+                    self.buf.clear();
+                } else {
+                    self.buf.advance(size);
+                }
+            }
+            if !more {
+                return Ok(Some(rest));
+            }
+            chunk = rest;
+        }
+        self.buf.extend_from_slice(chunk);
+        Ok(None)
     }
 
     /// Bytes buffered but not yet returned as a record.
@@ -375,6 +425,83 @@ mod tests {
         let batch = encode_batch(&[], || queue.pop_front());
         assert_eq!(&batch[..], &[0, 2, b'o', b'k']);
         assert!(encode_batch(&[], || None).is_empty());
+    }
+
+    #[test]
+    fn drain_chunk_borrows_whole_records_after_a_split_and_buffers_only_the_tail() {
+        let full = [9; MAX_RECORD];
+        let wire = encode_all(&[b"abc", &full, &full, b"tail"]);
+        let mut dec = RecordDecoder::new();
+        assert_eq!(dec.drain_chunk(&wire[..1], |_| false), Ok(None));
+        let cut = wire.len() - 2;
+        let mut at = 0;
+        let result = dec.drain_chunk(&wire[1..cut], |record| {
+            if at == 0 {
+                assert_eq!(record, b"abc");
+            } else {
+                assert_eq!(record, &full);
+                assert_eq!(record.as_ptr(), wire[at + RECORD_HEADER_LEN..].as_ptr());
+            }
+            at += RECORD_HEADER_LEN + record.len();
+            true
+        });
+        assert_eq!(result, Ok(None));
+        assert_eq!(dec.buffered(), cut - at);
+        assert!(dec.buf.capacity() < MAX_RECORD);
+        dec.push(&wire[cut..]);
+        assert_eq!(drain(&mut dec), vec![b"tail".to_vec()]);
+    }
+
+    #[test]
+    fn drain_chunk_stops_without_copying_or_parsing_the_rest() {
+        let mut wire = encode_all(&[b"x"]);
+        wire.resize(BATCH_LIMIT, 0);
+        let mut dec = RecordDecoder::new();
+        let rest = dec.drain_chunk(&wire, |_| false).unwrap().unwrap();
+        assert_eq!(rest.as_ptr(), wire[3..].as_ptr());
+        assert_eq!(rest.len(), wire.len() - 3);
+        assert_eq!(dec.buf.capacity(), 0);
+
+        // The public API allows mixing push and push_and_drain and keeps
+        // the unconsumed part, including an invalid header after the stop.
+        dec.push(&wire[..20]);
+        assert_eq!(dec.push_and_drain(&wire[20..], |_| false), Ok(false));
+        assert_eq!(dec.buffered(), wire.len() - 3);
+        assert_eq!(dec.next_record(), Err(RecordError::Empty));
+    }
+
+    #[test]
+    fn drain_matches_push_and_next_across_splits_and_stops() {
+        let mut wire = encode_all(&[b"a", b"hello", b"world"]);
+        for tail in [&[0, 0][..], &[0xff, 0xff], &[0, 6, 1], &[0], &[]] {
+            wire.extend_from_slice(tail);
+            for split in 0..=wire.len() {
+                for stop_at in 0..=3 {
+                    let mut decoder = RecordDecoder::new();
+                    let mut reference = RecordDecoder::new();
+                    let mut count = 0;
+                    for chunk in [&wire[..split], &wire[split..], &[], &[0, 1, 42]] {
+                        reference.push(chunk);
+                        let mut stopped = false;
+                        let result = decoder.push_and_drain(chunk, |record| {
+                            assert!(!stopped);
+                            assert_eq!(reference.next_record(), Ok(Some(record)));
+                            count += 1;
+                            stopped = count == stop_at;
+                            !stopped
+                        });
+                        if stopped {
+                            assert_eq!(result, Ok(false));
+                        } else {
+                            assert_eq!(result, reference.next_record().map(|next| next.is_none()));
+                        }
+                        assert_eq!(decoder.buffered(), reference.buffered());
+                    }
+                    assert_eq!(decoder.next_record(), reference.next_record());
+                }
+            }
+            wire.truncate(wire.len() - tail.len());
+        }
     }
 
     #[test]
