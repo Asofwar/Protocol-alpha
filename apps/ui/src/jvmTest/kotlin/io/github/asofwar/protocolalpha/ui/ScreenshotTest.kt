@@ -8,6 +8,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsOff
@@ -162,6 +164,15 @@ class ScreenshotTest {
     }
 
     @Test
+    fun unavailableAppsOnPhone() {
+        val rig = Rig()
+        val entry = rig.add("Офис", "203.0.113.10:51820")
+        runBlocking { rig.controller.setApps(entry.id, listOf("gone.app"), emptyList()) }
+        rig.controller.open(Screen.SplitTunnel(entry.id))
+        shoot("missing-apps", rig, widthDp = 360, heightDp = 850)
+    }
+
+    @Test
     fun desktopWindow() {
         val rig = Rig(FakePlatform.DESKTOP)
         rig.withThreeTunnels()
@@ -275,6 +286,42 @@ class ScreenshotTest {
         waitForIdle()
         val view = runBlocking { rig.controller.describe(entry.id) }
         assertEquals(listOf("org.mozilla.firefox", "org.telegram.messenger"), view?.includedApps)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun unavailablePackagesAreVisibleAndRemovable() = runComposeUiTest {
+        val rig = Rig()
+        val entry = rig.add("Офис", "203.0.113.10:51820")
+        runBlocking { rig.controller.setApps(entry.id, listOf("gone.app"), emptyList()) }
+        rig.controller.open(Screen.SplitTunnel(entry.id))
+        setContent { AlphaApp(rig.controller) }
+        onNodeWithTag("save-apps").assertIsNotEnabled()
+        onNodeWithText(Strings.SPLIT_UNAVAILABLE).assertExists()
+        onNodeWithTag("app-org.mozilla.firefox").performScrollTo().performClick()
+        onNodeWithTag("only-selected").performScrollTo().performClick()
+        onNodeWithTag("app-org.telegram.messenger").assertDoesNotExist()
+        onNodeWithTag("app-gone.app").performScrollTo().performClick()
+        onNodeWithTag("app-gone.app").assertDoesNotExist()
+        onNodeWithTag("save-apps").assertIsEnabled().performClick()
+        waitForIdle()
+        val view = runBlocking { rig.controller.describe(entry.id) }
+        assertEquals(listOf("org.mozilla.firefox"), view?.includedApps)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun emptySelectionCannotSilentlyRouteAllApps() = runComposeUiTest {
+        val rig = Rig()
+        val entry = rig.add("Дом", "203.0.113.10:51820")
+        rig.controller.open(Screen.SplitTunnel(entry.id))
+        setContent { AlphaApp(rig.controller) }
+        onNodeWithText(Strings.APPS_ONLY).performClick()
+        onNodeWithTag("save-apps").assertIsNotEnabled()
+        onNodeWithText(Strings.APPS_EXCEPT).performClick()
+        onNodeWithTag("save-apps").assertIsNotEnabled()
+        onNodeWithText(Strings.APPS_ALL).performClick()
+        onNodeWithTag("save-apps").assertIsEnabled()
     }
 
     @OptIn(ExperimentalTestApi::class)

@@ -305,6 +305,7 @@ keepalive = 25
 - `[T-16.1]` Скелет Gradle-проекта `apps/` (wrapper, `settings.gradle.kts`, каталог версий) и модуль `:tunnel-api` с тестами. Сборка `apps/` в CI появляется в T-20.1, T-16.4 добавляет в неё сборку `.so`.
 - `[T-16.2]` Crate `alpha-android`: JNI для ключей и профиля (`generatePrivateKey`, `publicKeyOf`, `parseProfile`, `toToml`) и для туннеля на `alpha_cli::client` (`startTunnel(fd, profile)`, `stopTunnel`, `tunnelStats`, `nextEvent`), тесты на хосте, fuzz-цель разбора профиля, формат профиля и контракт JNI в `docs/android.md`.
 - `[T-16.3]` Вошёл в T-16.2: запуск туннеля из JNI сделан там же. Номер не используется, чтобы T-16.4 сохранил свой.
+- В настройках Android видны недоступные приложения из профиля. Для выборочной маршрутизации требуется хотя бы одно доступное приложение. Проверить перенос профиля на другой телефон перед выпуском.
 - `[T-16.4]` Модуль `:tunnel` (Android library: `AlphaVpnService`, реализация `TunnelBackend`), сборка `.so` и модуля в CI. Меняет `.github/`, сливает владелец.
 
 ### T-17. HTTPS-транспорт и автопереход на Windows
