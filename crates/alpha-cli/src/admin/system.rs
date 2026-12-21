@@ -37,6 +37,9 @@ mod node;
 mod observation;
 #[path = "observer.rs"]
 mod observer;
+#[cfg(all(test, feature = "panel-passkeys-tests"))]
+#[path = "passkeys.rs"]
+mod passkeys;
 #[path = "policy.rs"]
 mod policy;
 #[path = "recovery.rs"]

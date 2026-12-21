@@ -18,6 +18,9 @@ path = "src/admin/main.rs"
 [features]
 # The OpenWrt package runs alpha under netifd and exposes a restricted rpcd API.
 openwrt = []
+# WebAuthn is isolated from the default CLI, OpenWrt and mobile builds.
+panel-passkeys = ["dep:webauthn-rs"]
+panel-passkeys-tests = ["panel-passkeys", "dep:webauthn-authenticator-rs"]
 
 [dependencies]
 alpha-core = { path = "../alpha-core" }
@@ -68,6 +71,8 @@ tun-rs = { version = "2", features = ["async"] }
 tun-rs = { version = "2", features = ["async", "interruptible"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+webauthn-rs = { version = "=0.6.3", default-features = false, optional = true }
+webauthn-authenticator-rs = { version = "=0.6.3", default-features = false, features = ["softpasskey"], optional = true }
 totp-rs = { version = "6", default-features = false, features = ["alloc", "serde", "zeroize"] }
 crossbeam-channel = "0.5"
 nix = { version = "0.30", default-features = false, features = ["net", "socket", "uio", "user", "fs"] }

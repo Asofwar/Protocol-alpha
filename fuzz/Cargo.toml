@@ -18,6 +18,10 @@ http = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+base64 = "0.22"
+webauthn-rs-proto = "=0.6.3"
+
 [target.'cfg(unix)'.dependencies]
 alpha-android = { path = "../crates/alpha-android" }
 
@@ -153,6 +157,13 @@ bench = false
 [[bin]]
 name = "cascade_report"
 path = "fuzz_targets/cascade_report.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "panel_passkey"
+path = "fuzz_targets/panel_passkey.rs"
 test = false
 doc = false
 bench = false
