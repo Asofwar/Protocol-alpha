@@ -42,6 +42,10 @@ const JSON: &str = "application/json";
 #[path = "web/access.rs"]
 mod access;
 
+#[cfg(feature = "panel-passkeys")]
+#[path = "web/key_request.rs"]
+mod key_request;
+
 struct State {
     admin: Zeroizing<String>,
     metrics: Zeroizing<String>,
@@ -364,6 +368,28 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
             }
             Action::Metrics {}
         }
+        #[cfg(feature = "panel-passkeys")]
+        (&Method::GET, "/methods" | "/passkeys") => return app.keys(h, path, None),
+        #[cfg(feature = "panel-passkeys")]
+        (&Method::POST, "/passkeys" | "/passkeys/finish" | "/passkeys/signin") => {
+            if app.domain.is_empty() || value(h, "content-type").split(';').next() != Some(JSON) {
+                return invalid();
+            }
+            let limit = if path == "/passkeys" {
+                request::LIMIT
+            } else {
+                key_request::PROOF_LIMIT
+            };
+            let Ok(Ok(body)) = timeout(
+                Duration::from_secs(5),
+                Limited::new(stream, limit).collect(),
+            )
+            .await
+            else {
+                return fail(StatusCode::PAYLOAD_TOO_LARGE, "invalid");
+            };
+            return app.keys(h, path, Some(&body.to_bytes()));
+        }
         (&Method::GET, "/security") => return app.security(h, None),
         (&Method::GET, "/sessions") => return app.sessions(h, None),
         (&Method::GET, "/api") if app.authorize(h, false) => Action::Snapshot {},
@@ -496,16 +522,17 @@ pub(super) async fn serve() -> Result<()> {
     if !dir.is_absolute() || !dir.is_dir() {
         return Err("invalid panel state directory".into());
     }
-    require_absent(&dir.join("passkeys.json"))?;
     let cred = std::env::var_os("CREDENTIALS_DIRECTORY").ok_or("systemd credentials required")?;
     let read = |name: &str| fs::read_to_string(Path::new(&cred).join(name));
+    let domain = read("domain")?;
+    let access = access::Access::open(&dir, &domain)?;
     let app = Arc::new(State {
         admin: Zeroizing::new(read("admin")?),
         metrics: Zeroizing::new(read("metrics")?),
-        domain: read("domain")?,
+        domain,
         delivery: Mutex::default(),
         codes: Mutex::default(),
-        access: Mutex::new(access::Access::open(&dir)?),
+        access: Mutex::new(access),
     });
     if app.admin.len() != 43 || app.metrics.len() != 43 || !node::valid_domain(&app.domain) {
         return Err("invalid credentials".into());
@@ -549,7 +576,7 @@ mod tests {
             domain: domain.into(),
             delivery: Mutex::default(),
             codes: Mutex::default(),
-            access: Mutex::new(access::Access::open(dir).unwrap()),
+            access: Mutex::new(access::Access::open(dir, domain).unwrap()),
         }
     }
 

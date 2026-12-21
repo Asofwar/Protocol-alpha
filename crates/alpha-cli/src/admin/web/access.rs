@@ -36,9 +36,15 @@ struct Public<'a> {
 #[path = "factors.rs"]
 mod factors;
 
+#[cfg(feature = "panel-passkeys")]
+#[path = "keys.rs"]
+mod keys;
+
 pub(super) struct Access {
     sessions: VecDeque<Session>,
     totp: super::super::totp::Totp,
+    #[cfg(feature = "panel-passkeys")]
+    keys: Option<super::super::passkeys::Passkeys>,
     failures: VecDeque<Instant>,
 }
 
@@ -174,7 +180,7 @@ mod tests {
     #[test]
     fn distinct_handles_never_sign_in_or_target_the_current_session() {
         let dir = crate::system::tests::Temp::new();
-        let mut a = Access::open(&dir.0).unwrap();
+        let mut a = Access::open(&dir.0, "").unwrap();
         let first = a.create("iPhone private-ua");
         let second = a.create("Linux Android");
         let list = a.list(&second);
@@ -198,7 +204,7 @@ mod tests {
     #[test]
     fn activity_does_not_extend_expiry_and_sign_out_others_preserves_only_self() {
         let dir = crate::system::tests::Temp::new();
-        let mut a = Access::open(&dir.0).unwrap();
+        let mut a = Access::open(&dir.0, "").unwrap();
         let old = a.create("");
         for _ in 0..CAP {
             let _ = a.create("");
