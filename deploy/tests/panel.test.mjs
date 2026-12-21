@@ -1,6 +1,18 @@
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { activity, active, matching, escape, initials, size, total, csv } from "../../crates/alpha-cli/src/admin/web/model.mjs";
+
+test("each panel control has a unique target, distinct from SVG symbols", () => {
+  const html = readFileSync(new URL("../../crates/alpha-cli/src/admin/web/index.html",import.meta.url),"utf8");
+  const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(result => result[1]);
+  const duplicates = ids.filter((id, index) => ids.indexOf(id) !== index);
+  assert.deepEqual(duplicates,[]);
+  const buttons = new Set([...html.matchAll(/<button\b[^>]*\bid="([^"]+)"/g)].map(result => result[1]));
+  for (const id of ["logout","logout-mobile"]) assert.ok(buttons.has(id),id);
+  const symbols = new Set([...html.matchAll(/<symbol id="([^"]+)"/g)].map(result => result[1]));
+  for (const ref of html.matchAll(/<use href="#([^"]+)"/g)) assert.ok(symbols.has(ref[1]),ref[1]);
+});
 
 const client = {id:1, name:"Анна • ноутбук", enabled:true, ip:"10.84.0.2",ipv6:"fd61::2",
   traffic:{received:2700,sent:500,last:960}};

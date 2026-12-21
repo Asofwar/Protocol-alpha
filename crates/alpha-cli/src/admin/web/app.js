@@ -204,7 +204,7 @@ function list() {
   const enabled = all.filter(c => c.enabled).length;
   const live = all.filter(c => active(c,state.at)).length;
   const summary = "С доступом " + enabled + " из " + all.length +
-    (verified && state.ok ? " · За минуту активны " + live : "");
+    (verified && state.ok ? " · Активных за минуту — " + live : "");
   if ($("summary").textContent !== summary) $("summary").textContent = summary;
   $("summary").hidden = !all.length;
 }
