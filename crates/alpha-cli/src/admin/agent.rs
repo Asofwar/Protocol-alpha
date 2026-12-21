@@ -25,7 +25,7 @@ use super::{
     metrics::Meter,
     node::{self, Node, Public},
     now, read_json,
-    request::{self, Request, Term},
+    request::{self, Request, Route, Term},
     save_json, Result, SOCKET, USERS,
 };
 
@@ -40,6 +40,8 @@ pub(super) struct Client {
     pub(super) enabled: bool,
     pub(super) created: u64,
     pub(super) issued: u64,
+    #[serde(default)]
+    pub(super) route: Route,
     #[serde(default)]
     pub(super) group: String,
     #[serde(default)]
@@ -77,6 +79,18 @@ struct Registry {
 }
 
 impl Registry {
+    fn has_paths(&self) -> bool {
+        self.clients.iter().any(|c| c.route != Route::Default)
+    }
+
+    fn valid_paths(&self, dir: &Path, node: &Node) -> bool {
+        if self.has_paths() && node.role != node::Role::Entry {
+            return false;
+        }
+        !self.clients.iter().any(|c| c.route == Route::Reserve)
+            || dir.join("reserve/port").is_file()
+    }
+
     fn has_terms(&self) -> bool {
         self.clients
             .iter()
@@ -157,6 +171,9 @@ fn config_text(dir: &Path, node: &Node, registry: &Registry) -> Result<String> {
     );
     // Older releases compare the generated profile with the saved one on
     // rollback. Do not let them silently ignore an active subscription.
+    if registry.has_paths() {
+        body.push_str("# client-path-v1\n");
+    }
     if registry.has_terms() {
         body.push_str("# client-terms-v1\n");
     }
@@ -182,6 +199,9 @@ pub(super) fn initialize(dir: &Path, node: &Node) -> Result<()> {
 
 pub(super) fn check_registry(dir: &Path, node: &Node) -> Result<()> {
     let state: Registry = read_json(&dir.join(REGISTRY))?;
+    if !state.valid_paths(dir, node) {
+        return Err("unavailable client route".into());
+    }
     let mut slots = std::collections::HashSet::new();
     let mut ids = std::collections::HashSet::new();
     for c in &state.clients {
@@ -255,6 +275,7 @@ fn apply(
                 slot,
                 keys,
                 enabled: true,
+                route: Route::Default,
                 created: timestamp,
                 expires_at: deadline(term, None, timestamp)?,
                 expired: false,
@@ -263,6 +284,19 @@ fn apply(
             });
             change.profile = Some(profile);
             change.id = revision;
+        }
+        Request::ClientPath {
+            revision: rev,
+            id,
+            route,
+        } => {
+            valid(rev)?;
+            if node.role != node::Role::Entry {
+                return Err("invalid");
+            }
+            let client = clients.iter_mut().find(|c| c.id == id).ok_or("conflict")?;
+            client.route = route;
+            change.id = id;
         }
         Request::Terms {
             revision: rev,
@@ -278,7 +312,7 @@ fn apply(
                 client.expires_at = deadline(term, client.expires_at, now())?;
                 client.expired = false;
             }
-            restart = was_active != client.active();
+            restart = was_active != client.active() || term != Term::Keep;
             change.id = id;
         }
         Request::Rename {
@@ -343,9 +377,16 @@ fn commit(
         return Err("conflict");
     }
     let (changed, restart) = apply(node, &mut candidate, cmd)?;
+    if !candidate.valid_paths(dir, node) {
+        return Err("invalid");
+    }
     config_text(dir, node, &candidate).map_err(|_| "invalid")?;
     save_json(&path, &candidate).map_err(|_| "storage")?;
-    if (restart || previous.has_terms() != candidate.has_terms()) && reload().is_err() {
+    if (restart
+        || previous.has_terms() != candidate.has_terms()
+        || previous.has_paths() != candidate.has_paths())
+        && reload().is_err()
+    {
         save_json(&path, previous).map_err(|_| "rollback")?;
         reload().map_err(|_| "rollback")?;
         return Err("reload");
@@ -362,7 +403,12 @@ fn reload_clients(dir: &Path) -> Result<()> {
     if answer != [1] {
         return Err("client reload failed".into());
     }
-    Ok(())
+    let node = read_json(&dir.join("node.json"))?;
+    let registry: Registry = read_json(&dir.join(REGISTRY))?;
+    if !registry.valid_paths(dir, &node) {
+        return Err("unavailable client route".into());
+    }
+    super::policy::sync(&node, &registry.clients)
 }
 
 fn handle(
@@ -498,6 +544,7 @@ pub(super) fn serve(dir: &Path) -> Result<()> {
     // A crash after committing clients.json but before the acknowledgement
     // must not leave revoked clients online until the next change.
     reload_clients(dir)?;
+    let mut refreshed = std::time::Instant::now();
     let mut meter = Meter::resume(dir, Path::new("/run/alpha-network"))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -522,6 +569,10 @@ pub(super) fn serve(dir: &Path) -> Result<()> {
         if let Err(err) = enforce_terms(dir, &mut state, now(), || reload_clients(dir)) {
             let _ = checked(Command::new("systemctl").args(["stop", SERVICE]));
             return Err(err);
+        }
+        if refreshed.elapsed() >= Duration::from_secs(3600) {
+            super::policy::sync(&node, &state.clients)?;
+            refreshed = std::time::Instant::now();
         }
         if exit.is_finished() {
             return meter.finish(dir, &node, &state.clients);
@@ -562,6 +613,64 @@ mod tests {
             term: Term::Unlimited,
             name: "Телефон".into(),
         }
+    }
+
+    #[test]
+    fn path_follows_the_client_not_an_address_or_stale_tab() {
+        let (tmp, mut node, mut state) = fixture();
+        apply(&node, &mut state, add()).unwrap();
+        let path = |route| Request::ClientPath {
+            revision: 1,
+            id: 1,
+            route,
+        };
+        assert_eq!(
+            apply(&node, &mut state, path(Route::Local)).err(),
+            Some("invalid")
+        );
+        node.role = Role::Entry;
+        save_json(&tmp.0.join(REGISTRY), &state).unwrap();
+        assert_eq!(
+            commit(&tmp.0, &node, &state, path(Route::Reserve), || Ok(())).err(),
+            Some("invalid")
+        );
+        let key = state.clients[0].keys.key.clone();
+        let (mut state, change) =
+            commit(&tmp.0, &node, &state, path(Route::Primary), || Ok(())).unwrap();
+        assert!(change.profile.is_none());
+        assert_eq!(state.clients[0].keys.key, key);
+        assert_eq!(
+            apply(&node, &mut state, path(Route::Local)).err(),
+            Some("conflict")
+        );
+        assert!(config_text(&tmp.0, &node, &state)
+            .unwrap()
+            .contains("# client-path-v1"));
+        let c = &mut state.clients[0];
+        c.expires_at = Some(85);
+        c.name = "bad { directive }".into();
+        let rules = super::super::policy::rules(&node, &state.clients, 70);
+        assert!(rules.contains("allow4 { 10.84.0.2 timeout 15s }"));
+        assert!(rules.contains(&format!("main6 {{ {} }}", node.ipv6(2))));
+        assert!(!rules.contains("directive"));
+        assert!(!super::super::policy::rules(&node, &state.clients, 85).contains("add element"));
+        apply(&node, &mut state, Request::Delete { revision: 2, id: 1 }).unwrap();
+        apply(
+            &node,
+            &mut state,
+            Request::Create {
+                revision: 3,
+                name: "B".into(),
+                term: Term::Unlimited,
+                group: String::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(state.clients[0].slot, 2);
+        assert_eq!(state.clients[0].route, Route::Default);
+        assert!(!config_text(&tmp.0, &node, &state)
+            .unwrap()
+            .contains("# client-path"));
     }
 
     #[test]

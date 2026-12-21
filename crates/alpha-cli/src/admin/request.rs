@@ -17,6 +17,21 @@ pub enum Choice {
     Auto,
 }
 
+/// Override only non-direct destinations on a configured entry.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Route {
+    /// Follow the gateway, including automatic changes.
+    #[default]
+    Default,
+    /// Require the ordinary downstream tunnel.
+    Primary,
+    /// Require the independent backup tunnel.
+    Reserve,
+    /// Use this gateway for all permitted destinations.
+    Local,
+}
+
 /// Subscription changes are relative to the server clock or a later deadline.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -71,6 +86,12 @@ pub enum Request {
         group: String,
         #[serde(default)]
         term: Term,
+    },
+    /// Pin one profile to a route configured on this entry.
+    ClientPath {
+        revision: u64,
+        id: u64,
+        route: Route,
     },
     /// Change a group and subscription without rotating the peer keys.
     Terms {
@@ -190,6 +211,21 @@ pub fn parse(input: &[u8]) -> Option<Request> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_require_a_fixed_exit_name() {
+        let request =
+            |route| format!(r#"{{"action":"client_path","revision":1,"id":2,"route":"{route}"}}"#);
+        for route in ["default", "primary", "local", "reserve"] {
+            assert!(matches!(
+                parse(request(route).as_bytes()),
+                Some(Request::ClientPath { id: 2, .. })
+            ));
+        }
+        for route in ["", "pa-users", "auto", "10.0.0.1", "wan"] {
+            assert!(parse(request(route).as_bytes()).is_none());
+        }
+    }
 
     #[test]
     fn history_requires_one_numeric_client_id() {
