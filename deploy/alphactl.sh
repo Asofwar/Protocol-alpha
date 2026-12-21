@@ -11,7 +11,7 @@ case ${1:-status} in
     status|doctor|login|metrics-key|restore|update|rollback) ;;
     *)
         exec 7>/run/lock/alpha-console.lock
-        if [[ $1 == remove ]]; then flock -n 7; else flock -sn 7; fi || fail 'Узел уже обновляется.'
+        if [[ $1 == remove || $1 == reset-access ]]; then flock -n 7; else flock -sn 7; fi || fail 'Узел уже обновляется.'
         ;;
 esac
 read -r role pool _ previous _ <"$conf/network"
@@ -37,6 +37,128 @@ panel() {
         echo 'Затем откройте http://127.0.0.1:8787/'
     fi
 }
+
+# DynamicUser may expose /var/lib/private/alpha-web via the systemd link.
+# Never resolve a caller-controlled path or assume the service has a fixed UID.
+access_state() {
+    local base=/var/lib public private dir file target owner
+    public=$base/alpha-web
+    private=$base/private/alpha-web
+    [[ ! -L $base && ! -L $base/private && ! -L $private ]] || return 1
+    if [[ -e $base/private ]]; then
+        [[ -d $base/private && $(stat -c %u:%a "$base/private") == "$EUID:700" ]] || return 1
+    fi
+    dir=$private
+    if [[ -L $public ]]; then
+        target=$(readlink -- "$public") || return 1
+        [[ $target == private/alpha-web || $target == "$private" ]] || return 1
+    elif [[ -e $public ]]; then
+        [[ ! -e $private ]] || return 1
+        dir=$public
+    fi
+    if [[ -e $dir ]]; then
+        [[ -d $dir && $(stat -c %a "$dir") == 700 ]] || return 1
+    fi
+    for file in "$dir"/{totp,passkeys}.json "$conf"/{admin,metrics}.token; do
+        [[ ! -L $file ]] || return 1
+        if [[ -e $file ]]; then
+            owner=$EUID
+            if [[ $file == "$dir/"* ]]; then owner=$(stat -c %u "$dir") || return 1; fi
+            [[ -f $file && $(stat -c %u:%h:%a "$file") =~ ^$owner:1:[46]00$ ]] || return 1
+        fi
+    done
+    printf %s "$dir"
+}
+
+start_panel() {
+    local -a headers=()
+    if [[ -s $conf/domain ]]; then
+        headers=(-H "Host: $(<"$conf/domain")" -H 'X-Forwarded-Proto: https')
+    fi
+    # A broken factor file may have exhausted the service restart limit.
+    systemctl reset-failed alpha-web.service 2>/dev/null || :
+    systemctl start alpha-web.service &&
+        curl -qfs --noproxy '*' --connect-timeout 2 --max-time 5 --retry 5 --retry-delay 1 \
+            --retry-connrefused "${headers[@]}" http://127.0.0.1:8787/ >/dev/null &&
+        systemctl is-active --quiet alpha-web.service
+}
+
+undo_reset() {
+    if $starting; then systemctl stop alpha-web.service || return 1; fi
+    if $rotating; then
+        [[ $(access_state) == "$state" ]] || return 1
+        for name in totp.json passkeys.json; do
+            [[ -f $work/$name ]] || continue
+            [[ ! -e $state/$name ]] || return 1
+            chown --reference="$state" "$work/$name" || return 1
+            mv -T "$work/$name" "$state/$name" || return 1
+        done
+        for name in admin.token metrics.token; do
+            if [[ -f $work/$name ]]; then
+                mv -fT "$work/$name" "$conf/$name" || return 1
+            else
+                rm -f -- "$conf/$name" || return 1
+            fi
+        done
+    fi
+    start_panel
+}
+
+finish_reset() {
+    local rc=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+    if $stopped; then
+        if ! undo_reset; then
+            echo "Проверьте alpha-web и файлы в $conf, $state и $work. Сброс не завершён." >&2
+            exit 2
+        fi
+        echo 'Сброс отменён. Панель снова работает с прежними настройками входа.' >&2
+        rc=1
+    fi
+    rm -f -- "$work"/{totp.json,passkeys.json,admin.token,metrics.token}
+    rmdir -- "$work"
+    exit "$rc"
+}
+
+reset_access() (
+    [[ ! -L $conf && $(stat -c %u:%a "$conf") == "$EUID:700" ]] || fail 'Проверьте каталог настроек панели.'
+    state=$(access_state) || fail 'Проверьте права и ссылки в каталоге данных входа.'
+    work=$(mktemp -d "$conf/.access.XXXXXXXXXX")
+    declare -A previous_ids=()
+    rotating=false
+    starting=false
+    stopped=true
+    trap finish_reset EXIT
+    trap 'exit 1' HUP INT TERM
+    systemctl stop alpha-web.service || fail 'Не удалось остановить панель.'
+    [[ $(access_state) == "$state" ]] || fail 'Данные входа изменились во время остановки.'
+    # The two token files are replaced one at a time. Keep both until the
+    # panel has bound its listener and accepted a local request.
+    for name in admin.token metrics.token; do
+        if [[ -f $conf/$name ]]; then
+            previous_ids[$name]=$(stat -c %i "$conf/$name")
+            cp -p -- "$conf/$name" "$work/"
+        fi
+    done
+    rotating=true
+    "$lib/alpha-admin" reset-tokens >/dev/null 2>&1 || fail 'Не удалось сменить ключи доступа.'
+    for name in admin.token metrics.token; do
+        # alpha-admin uses atomic rename. Both files must be fresh before
+        # removing a factor, including when an older binary returned success.
+        [[ ! -L $conf/$name && -f $conf/$name &&
+           $(stat -c %u:%a:%h:%s "$conf/$name") == "$EUID:600:1:43" &&
+           $(stat -c %i "$conf/$name") != "${previous_ids[$name]:-}" ]] ||
+            fail 'Проверьте новые ключи доступа.'
+    done
+    for name in totp.json passkeys.json; do
+        if [[ -f $state/$name ]]; then mv -T "$state/$name" "$work/$name"; fi
+    done
+    starting=true
+    start_panel || fail 'Не удалось запустить панель после смены ключей.'
+    stopped=false
+)
+
 routes() (
     local source=$1 dir
     [[ $role == entry ]] || fail "Прямые маршруты настраивают на входе в каскад."
@@ -166,6 +288,13 @@ case "${1:-status}" in
         [[ -e $conf/metrics.token ]] || fail "На этом узле нет метрик."
         printf 'Ключ Prometheus для /metrics\n%s\n' "$(<"$conf/metrics.token")"
         ;;
+    reset-access)
+        [[ $# == 1 ]] || fail 'Команда reset-access не принимает параметры.'
+        [[ ! -L $conf/domain && -f $conf/domain ]] || fail 'На этом узле нет панели.'
+        confirm 'Все сеансы завершатся. Панель удалит настройки одноразовых кодов и ключи доступа, заменит ключ администратора и ключ метрик.'
+        reset_access
+        echo 'Получите новые ключи через sudo alphactl login и sudo alphactl metrics-key. Заново настройте защиту входа.'
+        ;;
     reset-tokens)
         [[ -e $conf/domain ]] || fail "На этом узле нет панели."
         confirm "Все сеансы завершатся. Оба ключа доступа к панели и метрикам изменятся."
@@ -234,5 +363,5 @@ case "${1:-status}" in
         rm -f /usr/local/sbin/alphactl
         echo "Управляемые службы удалены."
         ;;
-    *) fail 'Команды — status, doctor, speedtest, exit, transport, probe, login, metrics-key, reset-tokens, invite, forget-invite, routes, backup, verify, restore, update, rollback, backup-recipient, remove.' ;;
+    *) fail 'Команды — status, doctor, speedtest, exit, transport, probe, login, metrics-key, reset-tokens, reset-access, invite, forget-invite, routes, backup, verify, restore, update, rollback, backup-recipient, remove.' ;;
 esac
