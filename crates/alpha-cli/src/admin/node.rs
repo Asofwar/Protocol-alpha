@@ -152,6 +152,15 @@ fn valid_pool(pool: Ipv4Net) -> bool {
         && !pool.addr().octets().starts_with(&[10, 253])
 }
 
+pub(super) fn take_invite(dir: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    let path = dir.join("next.invite");
+    let data = bounded(fs::File::open(&path)?, MAX_INVITE + 1)?;
+    read_invitation(data.as_slice())?;
+    fs::remove_file(path)?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(data)
+}
+
 fn read_invitation(input: impl Read) -> Result<Invitation> {
     let raw = bounded(input, MAX_INVITE + 2)?;
     let code = std::str::from_utf8(&raw)?
@@ -566,6 +575,23 @@ pub(super) fn sample(role: Role) -> Options {
 mod tests {
     use super::super::tests::Temp;
     use super::*;
+
+    #[test]
+    fn consume_only_a_valid_invitation_once() {
+        let entry = Temp::new();
+        let invite = create(&entry.0, sample(Role::Entry), &[][..])
+            .unwrap()
+            .unwrap();
+        let path = entry.0.join("next.invite");
+        atomic(&path, b"invalid").unwrap();
+        assert!(take_invite(&entry.0).is_err());
+        assert!(path.exists());
+        atomic(&path, invite.as_bytes()).unwrap();
+        let received = take_invite(&entry.0).unwrap();
+        assert!(received.as_slice() == invite.as_bytes());
+        assert!(!path.exists());
+        assert!(take_invite(&entry.0).is_err());
+    }
 
     #[test]
     fn invites_only_install_narrow_return_routes() {

@@ -48,6 +48,7 @@ struct State {
     admin: Zeroizing<String>,
     metrics: Zeroizing<String>,
     domain: String,
+    delivery: Mutex<super::delivery::Delivery>,
     sessions: Mutex<VecDeque<Session>>,
 }
 
@@ -214,6 +215,11 @@ async fn rpc(action: Action) -> Result<Reply> {
         ));
     }
     match action {
+        Action::TakeInvite {} => Ok(respond(
+            StatusCode::OK,
+            "text/plain; charset=utf-8",
+            Bytes::from_owner(bytes),
+        )),
         Action::Metrics {} => Ok(respond(
             StatusCode::OK,
             "text/plain; version=0.0.4; charset=utf-8",
@@ -287,14 +293,31 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
         }
         (&Method::GET, "/api") if app.authorize(h, false) => Action::Snapshot {},
         (&Method::GET, "/api") => return auth(),
-        (&Method::POST, "/login" | "/api" | "/logout") => {
+        (&Method::POST, "/login" | "/api" | "/logout" | "/issue" | "/cancel" | "/join") => {
             let login = path == "/login";
-            let kind = if login { "text/plain" } else { JSON };
+            let join = path == "/join";
+            let kind = if login || join { "text/plain" } else { JSON };
             if value(h, "content-type").split(';').next() != Some(kind) {
                 return invalid();
             }
-            if !login && !app.authorize(h, path == "/logout") {
+            if !login && !join && !app.authorize(h, path == "/logout") {
                 return auth();
+            }
+            if path == "/issue" || path == "/cancel" {
+                let Ok(mut delivery) = app.delivery.lock() else {
+                    return fail(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+                };
+                if path == "/cancel" {
+                    delivery.cancel();
+                    return respond(StatusCode::OK, JSON, "{}");
+                }
+                let token = delivery.issue(Instant::now());
+                let result = Zeroizing::new(format!(
+                    "{{\"code\":\"{}\",\"ttl\":{}}}",
+                    token.as_str(),
+                    super::delivery::LIFETIME.as_secs()
+                ));
+                return respond(StatusCode::OK, JSON, Bytes::from_owner(result));
             }
             if path == "/logout" {
                 return app.set_cookie("", 0);
@@ -311,9 +334,23 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
             if login {
                 return app.sign_in(std::str::from_utf8(&bytes).unwrap_or_default());
             }
-            match request::parse(&bytes) {
-                None | Some(Action::Snapshot {} | Action::Metrics {}) => return invalid(),
-                Some(cmd) => cmd,
+            if join {
+                if !app
+                    .delivery
+                    .lock()
+                    .is_ok_and(|mut v| v.claim(&bytes, Instant::now()))
+                {
+                    return auth();
+                }
+                Action::TakeInvite {}
+            } else {
+                match request::parse(&bytes) {
+                    None
+                    | Some(Action::Snapshot {} | Action::Metrics {} | Action::TakeInvite {}) => {
+                        return invalid()
+                    }
+                    Some(cmd) => cmd,
+                }
             }
         }
         _ => return fail(StatusCode::NOT_FOUND, "unknown"),
@@ -331,6 +368,7 @@ pub(super) async fn serve() -> Result<()> {
         admin: Zeroizing::new(read("admin")?),
         metrics: Zeroizing::new(read("metrics")?),
         domain: read("domain")?,
+        delivery: Mutex::default(),
         sessions: Mutex::default(),
     });
     if app.admin.len() != 43 || app.metrics.len() != 43 || !node::valid_domain(&app.domain) {
@@ -369,6 +407,7 @@ mod tests {
             admin: random_token(),
             metrics: random_token(),
             domain: domain.into(),
+            delivery: Mutex::default(),
             sessions: Mutex::default(),
         }
     }

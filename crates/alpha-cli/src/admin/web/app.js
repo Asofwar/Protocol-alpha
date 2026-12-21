@@ -7,6 +7,7 @@ const sheet = $("sheet");
 const icon = (name, css = "") => `<svg aria-hidden="true" class="${css}"><use href="#${name}"/></svg>`;
 const pages = {clients:"Клиенты",path:"Сеть",usage:"Трафик",host:"Сервер"};
 const messages = {
+  invite:"Приглашение уже использовано или удалено. Проверьте состояние узла.",
   login:"Проверьте ключ. Получить его можно на сервере командой sudo alphactl login.",
   conflict:"Список клиентов изменился. Закройте окно и проверьте данные ещё раз.",
   origin:"Откройте адрес панели из команды sudo alphactl login.",
@@ -27,6 +28,7 @@ let updating = false;
 let generation = 0;
 let issued = null;
 let selected = null;
+let codeTimer;
 let toastTimer;
 let verified = true;
 
@@ -50,7 +52,7 @@ async function copy(text, button) {
     button.disabled = true;
     setTimeout(() => { button.innerHTML = original; button.disabled = false; },1800);
   } catch {
-    if (sheet.open) message($("sheet-error"),"Браузер не разрешил копирование. Скачайте файл профиля.");
+    if (sheet.open) message($("sheet-error"),"Браузер не разрешил копирование. Скопируйте текст вручную.");
     else toast("Выделите команду и скопируйте вручную.");
   }
 }
@@ -63,6 +65,8 @@ function save(name, text, type) {
 }
 
 function clearSheet() {
+  delete sheet.dataset.nodeCode;
+  clearTimeout(codeTimer);
   delete sheet.dataset.hop;
   issued = selected = null;
   $("sheet-inner").replaceChildren();
@@ -319,6 +323,12 @@ function render() {
   $("count").textContent = state.clients.length;
   $("connection").className = problems.length ? "off" : "ok";
   $("health").textContent = problems.length ? "Есть проблемы" : "Сервер доступен";
+  $("invite-node").hidden = page !== "path" || !state.invite_available || !!state.reachable;
+  $("invite-node").disabled = !verified;
+  if (sheet.dataset.nodeCode && (!state.invite_available || state.reachable)) {
+    sheet.close();
+    toast("Приглашение больше не действует");
+  }
   $("add").disabled = !verified;
   $("export").disabled = !state.clients.length || !verified || !state.ok;
   if (page === "clients") list();
@@ -486,6 +496,51 @@ async function submit(form) {
     if (state) await refresh();
   }
 }
+function invitation() {
+  if (!state?.invite_available || state.reachable || !verified) return;
+  const address = state.domain || "127.0.0.1:8787";
+  const run = /^[0-9a-f]{40}$/.test(state.version)
+    ? `curl -fsSL https://raw.githubusercontent.com/Asofwar/Protocol-alpha/${state.version}/deploy/install.sh | sudo bash -s -- ${state.version}`
+    : "sudo bash bundle/setup.sh";
+  const command = run + " --role exit --join " + address;
+  const tunnel = state.domain ? "" :
+    '<p>Если у панели нет домена, сначала откройте на новом сервере SSH-туннель к этому серверу. Подставьте логин и адрес.</p><code>ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 user@server</code>';
+  openSheet("Подключить выход",`<div class="join-steps">${tunnel}
+    <p>На новом сервере запустите установку. Дождитесь запроса кода.</p>
+    <code>${esc(command)}</code>
+    <button class="soft" data-copy="${esc(command)}">${icon("copy")}Скопировать команду</button>
+    <p>Код действует 10 минут и подходит для одного подключения. Новый код отменит предыдущий.</p>
+    <div id="delivery"><button class="primary wide" id="issue-code">Получить код</button></div></div>`);
+  $("issue-code").onclick = async () => {
+    const box = $("delivery");
+    $("issue-code").disabled = true;
+    try {
+      const answer = await request("/issue",{});
+      if (!answer || !box.isConnected) return;
+      sheet.dataset.nodeCode = "yes";
+      box.innerHTML = `<code>${esc(answer.code)}</code>
+        <button class="primary wide" data-copy="${esc(answer.code)}">${icon("copy")}Скопировать код</button>
+        <button class="plain red wide" id="cancel-code">Отозвать код</button>`;
+      box.querySelector("button").focus();
+      codeTimer = setTimeout(() => {
+        if (box.isConnected) box.textContent = "Срок действия кода истёк. Получите новый.";
+      },answer.ttl * 1000);
+      $("cancel-code").onclick = async () => {
+        try {
+          const result = await request("/cancel",{});
+          if (result && box.isConnected) {sheet.close();toast("Код отозван");}
+        } catch (error) { if (box.isConnected) message($("sheet-error"),error.message); }
+      };
+    } catch (error) {
+      if (box.isConnected) {
+        $("issue-code").disabled = false;
+        message($("sheet-error"),error.message);
+      }
+    }
+  };
+}
+$("invite-node").onclick = invitation;
+
 function create() {
   if (!state || !verified) return;
   selected = {revision:state.revision};
@@ -574,7 +629,7 @@ window.addEventListener("resize",() => {
   if (state && page === "usage") graph(state.history.filter(p => state.at - p.at <= 300));
 });
 window.addEventListener("pagehide",() => {
-  if (issued) {sheet.close();clearSheet();}
+  if (issued || sheet.dataset.nodeCode) {sheet.close();clearSheet();}
   $("token").value = "";
 });
 document.addEventListener("visibilitychange",() => {

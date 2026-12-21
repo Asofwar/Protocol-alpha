@@ -268,6 +268,14 @@ impl Meter {
             at: now(),
             since: self.start,
             ok: self.ok,
+            invite_available: node.next.is_some()
+                && std::path::Path::new(super::ROOT)
+                    .join("next.invite")
+                    .is_file(),
+            version: std::fs::read_to_string(std::path::Path::new(super::ROOT).join("version"))
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
             role: node.role,
             endpoint: node.endpoint,
             domain: &node.domain,
@@ -293,6 +301,8 @@ pub(super) struct Snapshot<'a> {
     at: u64,
     since: u64,
     ok: bool,
+    invite_available: bool,
+    version: String,
     role: super::node::Role,
     endpoint: Option<std::net::SocketAddr>,
     domain: &'a str,
