@@ -80,7 +80,14 @@ enum Mode {
     /// Render a checked tunnel configuration from the committed registry.
     Render,
     /// Inspect an isolated copy before it can replace the working configuration.
-    CheckArchive { path: std::path::PathBuf },
+    CheckArchive {
+        path: std::path::PathBuf,
+        #[arg(long)]
+        tokens: bool,
+    },
+    /// Swap two managed directory trees as one Linux filesystem operation.
+    #[cfg(target_env = "gnu")]
+    SwapArchive { path: std::path::PathBuf },
     /// Validate and normalize an IPv4/IPv6 prefix list for the entry node.
     Prefixes {
         /// Prepare empty sets for a full cascade.
@@ -117,8 +124,22 @@ pub(super) fn run() -> Result<()> {
         Mode::Web => unreachable!(),
         Mode::ResetTokens => tokens(dir),
         Mode::Render => agent::restore(dir),
-        Mode::CheckArchive { path } => recovery::check(&path)
-            .map_err(|_| "Архив не прошёл проверку конфигурации и ключей.".into()),
+        #[cfg(target_env = "gnu")]
+        Mode::SwapArchive { path } => recovery::swap(dir, &path),
+        Mode::CheckArchive {
+            path,
+            tokens: rotate,
+        } => {
+            recovery::check(&path)
+                .map_err(|_| "Архив не прошёл проверку конфигурации и ключей.")?;
+            if rotate {
+                if path.join("admin.token").exists() || path.join("metrics.token").exists() {
+                    return Err("Ключи уже существуют.".into());
+                }
+                tokens(&path)?;
+            }
+            Ok(())
+        }
         Mode::Prefixes { empty } => {
             let list = if empty {
                 node::sets(&[], &[])

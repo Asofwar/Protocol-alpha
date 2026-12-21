@@ -252,7 +252,7 @@ provision() {
     mkdir -m 700 "$conf"
     started=true
     install -d -m 755 "$lib"
-    install -m 755 "$bundle"/{alpha,alpha-admin,network.sh,transport.sh,archive.sh} "$lib/"
+    install -m 755 "$bundle"/{alpha,alpha-admin,network.sh,transport.sh,archive.sh,restore.sh} "$lib/"
     install -m 755 "$bundle/alphactl.sh" "$ctl"
     printf '%s' "$invite" | "$lib/alpha-admin" "${args[@]}" >"$temp/invite"
     unset invite

@@ -7,6 +7,13 @@ conf=/etc/alpha-console
 lib=/usr/local/lib/alpha-console
 fail() { echo "$*" >&2; exit 1; }
 ((EUID==0)) || fail 'Запустите через sudo.'
+case ${1:-status} in
+    status|doctor|login|metrics-key|restore) ;;
+    *)
+        exec 7>/run/lock/alpha-console.lock
+        if [[ $1 == remove ]]; then flock -n 7; else flock -sn 7; fi || fail 'Узел уже обновляется.'
+        ;;
+esac
 read -r role pool _ previous _ <"$conf/network"
 mapfile -t services <"$conf/services"
 
@@ -156,6 +163,11 @@ case "${1:-status}" in
         rm -f "$file"
         ;;
     routes) routes "${2:-}" ;;
+    restore)
+        [[ ${2:-} == /* && $# -le 3 ]] || fail 'Укажите полный путь к архиву и при необходимости путь к ключу.'
+        confirm 'На время восстановления соединения прервутся. Доступ получат все клиенты, активные на дату копии, даже если их позже отключили. Ключи входа и метрик изменятся.'
+        systemd-run --quiet --wait --pipe --collect --unit=alpha-restore "$lib/restore.sh" "$2" "${3:-}"
+        ;;
     verify)
         [[ -n ${2:-} ]] || fail 'Укажите полный путь к архиву.'
         "$lib/archive.sh" verify "$2" "${3:-}"
@@ -173,5 +185,5 @@ case "${1:-status}" in
         rm -f /usr/local/sbin/alphactl
         echo "Управляемые службы удалены."
         ;;
-    *) fail 'Команды — status, doctor, exit, transport, probe, login, metrics-key, reset-tokens, invite, forget-invite, routes, backup, verify, backup-recipient, remove.' ;;
+    *) fail 'Команды — status, doctor, exit, transport, probe, login, metrics-key, reset-tokens, invite, forget-invite, routes, backup, verify, restore, backup-recipient, remove.' ;;
 esac
