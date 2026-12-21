@@ -36,7 +36,10 @@ final class Invitation: Identifiable {
         }
     }
 
-    // Consume before awaiting the network. A second tap must not issue a second claim.
+    enum Failure: Error { case expired, response }
+    typealias Download = @MainActor (URLRequest) async throws -> ProfileBytes
+
+    // Move the token into the request before suspension. A second tap cannot claim it.
     @MainActor
     func request() throws -> URLRequest {
         let origin = "https://" + domain
@@ -46,10 +49,16 @@ final class Invitation: Identifiable {
         request.httpShouldHandleCookies = false
         request.setValue(origin, forHTTPHeaderField: "Origin")
         request.setValue("text/plain", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/toml", forHTTPHeaderField: "Accept")
         request.httpBody = token
+        discard()
+        return request
+    }
+
+    @MainActor
+    func discard() {
         token.resetBytes(in: token.indices)
         token.removeAll(keepingCapacity: false)
-        return request
     }
 
     static func accepts(_ response: HTTPURLResponse, for url: URL?) -> Bool {
@@ -58,7 +67,31 @@ final class Invitation: Identifiable {
     }
 
     /// Call only after the user has confirmed this exact domain.
-    func receive() async throws -> ProfileBytes {
+    @MainActor
+    func receive(using download: Download = Invitation.download) async throws -> ProfileBytes {
+        var request = try request()
+        defer {
+            let length = request.httpBody?.count ?? 0
+            request.httpBody?.resetBytes(in: 0..<length)
+            request.httpBody = nil
+        }
+        do {
+            return try await download(request)
+        } catch let error as URLError {
+            // No HTTP response yet. Retry is explicit: a lost response does
+            // not guarantee that the server has not redeemed the ticket.
+            switch error.code {
+            case .notConnectedToInternet, .cannotFindHost, .cannotConnectToHost,
+                 .dnsLookupFailed, .timedOut, .networkConnectionLost, .dataNotAllowed:
+                token = request.httpBody ?? Data()
+                throw error
+            default:
+                throw Failure.response
+            }
+        }
+    }
+
+    static func download(_ request: URLRequest) async throws -> ProfileBytes {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.httpCookieStorage = nil
@@ -68,17 +101,19 @@ final class Invitation: Identifiable {
         config.timeoutIntervalForResource = 25
         let session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
+        let (bytes, response) = try await session.bytes(for: request)
+        return try await read(response, for: request, bytes: bytes)
+    }
+
+    static func read<Bytes: AsyncSequence>(_ response: URLResponse, for request: URLRequest,
+                                           bytes: Bytes) async throws -> ProfileBytes where Bytes.Element == UInt8 {
+        guard let http = response as? HTTPURLResponse, http.url == request.url else { throw Failure.response }
+        if http.statusCode == 410 { throw Failure.expired }
+        guard accepts(http, for: request.url) else { throw Failure.response }
+        // A 200 response consumes the invitation even if the stream is
+        // interrupted or the profile is malformed. Never retry this claim.
         var body = Data()
         do {
-            var request = try await request()
-            defer {
-                let length = request.httpBody?.count ?? 0
-                request.httpBody?.resetBytes(in: 0..<length)
-                request.httpBody = nil
-            }
-            let (bytes, response) = try await session.bytes(for: request)
-            guard let http = response as? HTTPURLResponse, Self.accepts(http, for: request.url)
-            else { throw AlphaError.invitation }
             for try await byte in bytes {
                 guard body.count < ProfileBytes.limit else { throw AlphaError.invitation }
                 body.append(byte)
@@ -86,7 +121,7 @@ final class Invitation: Identifiable {
             return try ProfileBytes(body)
         } catch {
             body.resetBytes(in: body.indices)
-            throw AlphaError.invitation
+            throw Failure.response
         }
     }
 }
