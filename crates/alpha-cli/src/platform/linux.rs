@@ -439,9 +439,13 @@ fn start_https(
         site_dir: https.site_dir.clone(),
         // SPEC §12.2: ALPN `h2, http/1.1` when on, `http/1.1` when off.
         http2: https.effective_http2(),
+        tcp_bbr: https.tcp_bbr,
     };
+    // On a single core, handing work between two HTTPS workers competes
+    // with the packet threads. Keep the existing two-worker cap elsewhere.
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(2));
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(workers)
         .thread_name("alpha-https")
         .enable_all()
         .build()?;

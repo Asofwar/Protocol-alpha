@@ -36,7 +36,8 @@ function formFields(proto, props = {}) {
 	const fields = {}, peers = {};
 	function option(bucket, type, name) {
 		return bucket[name] = {
-			...type, option: name, depends() {}, value() {},
+			...type, option: name, conditions: [], value() {},
+			depends(condition) { this.conditions.push(condition); },
 			subsection: { option: (...args) => option(peers, ...args) }
 		};
 	}
@@ -66,6 +67,13 @@ test('form rejects malformed keys and TLS filenames before applying', () => {
 	assert.notEqual(fields.pq_public_key.validate('test', 'B'.repeat(42)), true);
 	assert.notEqual(fields.cert_file.validate('test', '../etc/shadow'), true);
 	assert.equal(fields.cert_file.validate('test', 'server.pem'), true);
+});
+
+test('TCP BBR is opt-in and only visible for an HTTPS server', () => {
+	const { proto } = protocol();
+	const { fields } = formFields(proto);
+	assert.equal(fields.tcp_bbr.default, '0');
+	assert.deepEqual(fields.tcp_bbr.conditions, [ { role: 'server', tls: '1' } ]);
 });
 
 test('the form infers HTTPS and automatic mode for interfaces saved without transport', () => {

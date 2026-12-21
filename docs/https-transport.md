@@ -97,6 +97,7 @@ key_file = "/etc/letsencrypt/live/alpha.example.com/privkey.pem"
 # site_dir = "/var/www/decoy"
 # path = "/static-a8f3"
 # http2 = true
+# tcp_bbr = false
 
 [[peer]]
 public_key = "<открытый ключ клиента>"
@@ -115,6 +116,8 @@ journalctl -u alpha@server | grep 'HTTPS transport listening'
 `check-config` уже на этом шаге читает сертификат и ключ и проверяет, что они подходят друг к другу. Все ключи секции и сообщения об ошибках: [Справочник по конфигурации](configuration.md).
 
 Порт 443 привилегированный (меньше 1024), и процессу нужна возможность `CAP_NET_BIND_SERVICE`. Под root без ограничений она есть. Если служба запущена с ограниченным `CapabilityBoundingSet` (как в юните из [Настройки сервера](server-setup.md)), добавьте `CAP_NET_BIND_SERVICE` и в `CapabilityBoundingSet`, и в `AmbientCapabilities`, иначе `alpha up` завершится ошибкой `Permission denied`.
+
+На Linux можно проверить, ускорит ли BBR передачу от сервера к клиенту. Добавьте `tcp_bbr = true` в `[https]`, перезапустите сервер и сравните скорость и задержку под нагрузкой. На активном соединении `ss -nti 'sport = :443'` покажет выбранный алгоритм. Если у вас другой порт, замените `443` в команде. Параметр действует на все соединения этого HTTPS-сервера, включая обычные запросы к сайту. Перед возвратом на версию Alpha без этой настройки удалите строку из конфигурации.
 
 ### 5. Если порт 443 уже занят веб-сервером
 

@@ -145,6 +145,10 @@ pub struct HttpsFileConfig {
     /// and the tunnel stream over HTTP/2 (`SPEC.md` §12.2, §12.4). Defaults
     /// to `true`; `false` offers only `http/1.1` and the WebSocket.
     pub http2: Option<bool>,
+    /// Request BBR on the Linux HTTPS listener only. Keep the system
+    /// default when omitted or when the kernel does not support it.
+    #[serde(default)]
+    pub tcp_bbr: bool,
 }
 
 impl HttpsFileConfig {
@@ -677,6 +681,21 @@ mod tests {
         assert!(https.site_dir.is_none() && https.path.is_none());
         // HTTP/2 is on unless the config turns it off.
         assert!(https.http2.is_none() && https.effective_http2());
+        assert!(!https.tcp_bbr);
+    }
+
+    #[test]
+    fn https_tcp_bbr_is_an_opt_in_server_flag() {
+        let files = "cert_file = \"/c.pem\"\nkey_file = \"/k.pem\"";
+        let server = "listen_port = 51820";
+        let parse = |value: &str| {
+            https_config(server, &format!("{files}\ntcp_bbr = {value}"))
+                .map(|cfg| cfg.https.unwrap().tcp_bbr)
+        };
+        assert!(parse("true").unwrap());
+        assert!(!parse("false").unwrap());
+        assert!(parse("1").is_err());
+        assert!(https_config("", &format!("{files}\ntcp_bbr = true")).is_err());
     }
 
     #[test]

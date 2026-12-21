@@ -339,6 +339,9 @@ return network.registerProtocol('alpha', {
 		o = advanced(form.Flag, 'http2', _('Allow HTTP/2'));
 		o.default = '1';
 		o.depends({ role: 'server', tls: '1' });
+		o = advanced(form.Flag, 'tcp_bbr', _('Use BBR for HTTPS'), _('If BBR is unavailable, the server keeps the system TCP settings.'));
+		o.default = '0';
+		o.depends({ role: 'server', tls: '1' });
 		o = advanced(form.ListValue, 'https_framing', _('HTTPS framing'));
 		o.value('auto', _('Automatic'));
 		o.value('h2', 'HTTP/2');

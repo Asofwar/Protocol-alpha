@@ -112,6 +112,9 @@ msgstr "Импортировать профиль клиента"
 msgid "Interface action failed. Check the system log."
 msgstr "Не удалось изменить состояние интерфейса. Проверьте системный журнал."
 
+msgid "If BBR is unavailable, the server keeps the system TCP settings."
+msgstr "Если BBR недоступен, сервер сохранит системные настройки TCP."
+
 msgid "Keepalive interval (seconds)"
 msgstr "Интервал keepalive, с"
 
@@ -255,6 +258,9 @@ msgstr "Время работы"
 
 msgid "Use 0.0.0.0/0 for all IPv4 traffic and ::/0 for all IPv6 traffic."
 msgstr "Для всего трафика IPv4 укажите 0.0.0.0/0, для IPv6 добавьте ::/0."
+
+msgid "Use BBR for HTTPS"
+msgstr "Использовать BBR для HTTPS"
 
 msgid "Use both ML-KEM keys to enable handshake v0.2."
 msgstr "Для рукопожатия v0.2 задайте оба ключа ML-KEM."

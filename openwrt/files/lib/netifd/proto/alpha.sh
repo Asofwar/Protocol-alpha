@@ -20,7 +20,7 @@ proto_alpha_init_config() {
 	for opt in listen_port keepalive mtu; do
 		proto_config_add_int "$opt"
 	done
-	for opt in route_allowed_ips tls http2; do
+	for opt in route_allowed_ips tls http2 tcp_bbr; do
 		proto_config_add_boolean "$opt"
 	done
 	proto_config_add_array 'addresses:list(string)'

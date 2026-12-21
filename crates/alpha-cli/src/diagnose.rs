@@ -1732,6 +1732,7 @@ mod tests {
             ws_path: ws_path(&server_pub),
             site_dir: None,
             http2,
+            tcp_bbr: false,
         };
         let (tx, rx) = sync_channel::<(SocketAddr, Vec<u8>)>(64);
         let hub = start_server(settings, tx).await.unwrap();

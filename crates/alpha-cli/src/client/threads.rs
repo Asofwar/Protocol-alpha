@@ -221,6 +221,7 @@ async fn run_inner<T: BlockingTun>(
         None => (None, None),
     };
     let shared = Arc::new(Shared {
+        single_peer: endpoint.peer_count() == 1,
         endpoint: Mutex::new(endpoint),
         routing,
         udp,
@@ -299,6 +300,7 @@ async fn run_inner<T: BlockingTun>(
 /// What the packet threads and the tokio task share.
 struct Shared<T> {
     endpoint: Mutex<Endpoint>,
+    single_peer: bool,
     routing: RoutingTable,
     udp: UdpSocket,
     /// `udp` is IPv6 (a dual-stack server socket, or a client of an IPv6
@@ -815,6 +817,14 @@ fn seal_and_send<T: BlockingTun>(
     match addr {
         PeerAddr::Udp(dst) if sealed.len() > 1 && s.batch_sends.load(Ordering::Relaxed) => {
             s.send_batched(dst, &sealed);
+        }
+        PeerAddr::Https(remote) if s.single_peer => {
+            let sent = s.https.as_ref().map_or(0, |client| {
+                client.send_tun_batch(remote, sealed.iter().copied())
+            });
+            if sent < sealed.len() {
+                debug!(%addr, dropped = sealed.len() - sent, "HTTPS send queue full or closed");
+            }
         }
         _ => {
             for message in sealed {

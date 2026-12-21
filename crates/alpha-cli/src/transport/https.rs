@@ -251,6 +251,8 @@ pub struct HttpsServerSettings {
     /// `http/1.1` and the WebSocket only. Its ALPN list replaces the one in
     /// `tls`.
     pub http2: bool,
+    /// Try BBR on this listener (Linux only). A missing module is non-fatal.
+    pub tcp_bbr: bool,
 }
 
 /// Timers of one server, split out so tests can shorten them.
@@ -357,6 +359,17 @@ impl HttpsHub {
         }
     }
 
+    /// Sends one sealed batch from a dedicated, single-peer TUN reader.
+    /// May briefly block that thread for queue space. Returns the number queued.
+    pub fn send_tun_batch<'a>(
+        &self,
+        remote: SocketAddr,
+        packets: impl ExactSizeIterator<Item = &'a [u8]>,
+    ) -> usize {
+        let tx = self.lock().get(&remote).map(|entry| entry.tx.clone());
+        tx.map_or(0, |tx| super::send_tun_batch(&tx, packets))
+    }
+
     /// Address the server is listening on.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
@@ -423,6 +436,14 @@ pub(crate) async fn start_server_with_timeouts(
     timeouts: Timeouts,
 ) -> std::io::Result<Arc<HttpsHub>> {
     let listener = TcpListener::bind(settings.listen).await?;
+    // Linux passes the listener's congestion control to accepted sockets.
+    // Set it once, leaving other listeners and the host default alone.
+    #[cfg(target_os = "linux")]
+    if settings.tcp_bbr {
+        if let Err(error) = socket2::SockRef::from(&listener).set_tcp_congestion(b"bbr") {
+            tracing::warn!(%error, "TCP BBR unavailable for HTTPS, keeping the system default");
+        }
+    }
     let hub = Arc::new(HttpsHub::new(listener.local_addr()?));
     let mut tls = (*settings.tls).clone();
     tls.alpn_protocols = server_alpn(settings.http2);
@@ -1163,6 +1184,7 @@ mod tests {
             ws_path: ws_path.clone(),
             site_dir,
             http2,
+            tcp_bbr: false,
         };
         let hub = start_server_with_timeouts(settings, tx, timeouts)
             .await
@@ -1431,8 +1453,14 @@ mod tests {
         let hub = HttpsHub::new("127.0.0.1:1".parse().unwrap());
         let remote: SocketAddr = "127.0.0.1:2".parse().unwrap();
         assert!(!hub.send(remote, b"x"));
+        let packets = [b"first".as_slice(), b"second"];
+        assert_eq!(hub.send_tun_batch(remote, packets.into_iter()), 0);
 
         let (id, mut rx, _) = hub.register(remote);
+        assert_eq!(hub.send_tun_batch(remote, packets.into_iter()), 2);
+        for packet in packets {
+            assert_eq!(rx.try_recv().unwrap(), packet);
+        }
         for _ in 0..WS_SEND_QUEUE {
             assert!(hub.send(remote, b"m"));
         }

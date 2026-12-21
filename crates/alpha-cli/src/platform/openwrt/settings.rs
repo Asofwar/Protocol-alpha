@@ -182,6 +182,7 @@ pub(super) fn from_uci(
             site_dir: None,
             path: secret_path(vault, data)?,
             http2: Some(flag(data, "http2", true)?),
+            tcp_bbr: flag(data, "tcp_bbr", false)?,
         })
     } else {
         None
