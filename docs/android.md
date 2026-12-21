@@ -209,6 +209,20 @@ cargo ndk -t arm64-v8a -t x86_64 -o apps/tunnel/build/rustJniLibs build --releas
 
 На хосте Linux crate собирается и тестируется обычным `cargo test -p alpha-android` (на macOS он собирается, но тест `negative_close_wakes_a_waiting_read_and_a_waiting_write` падает: заполненный сокет `UnixDatagram` там ведёт себя не так, как в ядре Linux, на котором работает Android): тесты поднимают клиент и сервер на петле, в том числе с рукопожатием v0.2 и с отказом сервера от v0.1 для постквантового устройства, вместо дескриптора TUN используется пара `UnixDatagram` (по пакету на чтение и запись, без заголовка, как у `VpnService`). Разбор и проверка профиля лежат в `alpha_cli::profile` (`crates/alpha-cli/src/profile.rs`), их же использует служба `alpha service` для компьютеров (T-20); `alpha-android` реэкспортирует модуль как `alpha_android::profile`. Fuzz-цель разборщиков профиля: `fuzz/fuzz_targets/app_profile.rs`.
 
+### Проверка JNI на компьютере
+
+В Linux с JDK 21 и Android SDK из корня репозитория можно проверить вызов `checkExit` без телефона и подключения к сети. Тест загружает настоящий класс из AAR и библиотеку для Linux. Неизвестный номер туннеля или неподдерживаемое семейство адресов должны вернуть `null`.
+
+```bash
+set -e
+cargo build -p alpha-android
+(cd apps && ./gradlew :tunnel:assembleDebug)
+bridge=$(mktemp --suffix=.jar)
+trap 'rm -f -- "$bridge"' EXIT
+unzip -p apps/tunnel/build/outputs/aar/tunnel-debug.aar classes.jar >"$bridge"
+java -Xcheck:jni -Djava.library.path=target/debug --class-path "$bridge" scripts/android/CheckExit.java
+```
+
 ## 6. Модуль `:tunnel` для приложения
 
 `apps/tunnel` это Android library поверх этого crate. Интерфейс для GUI (T-20) лежит в `:tunnel-api`, `:tunnel` его реализует:

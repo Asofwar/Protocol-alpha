@@ -415,6 +415,25 @@ pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_
         .resolve::<ThrowToJava>()
 }
 
+#[cfg(unix)]
+fn exit_v6(family: jint) -> Option<bool> {
+    match family {
+        4 => Some(false),
+        6 => Some(true),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn exit_rejects_unknown_families_without_falling_back() {
+    assert_eq!(exit_v6(4), Some(false));
+    assert_eq!(exit_v6(6), Some(true));
+    for family in [i32::MIN, -1, 0, 12, i32::MAX] {
+        assert_eq!(exit_v6(family), None);
+    }
+}
+
 /// `NativeBridge.checkExit(handle: Long, family: Int): String?` runs an explicit
 /// exit check on a worker, never on the event or control thread. No IP fallback.
 #[cfg(unix)]
@@ -429,10 +448,8 @@ pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_
 ) -> JString<'local> {
     unowned
         .with_env(|env| -> Result<_, BridgeError> {
-            let v6 = match family {
-                4 => false,
-                6 => true,
-                _ => return Ok(JString::default()),
+            let Some(v6) = exit_v6(family) else {
+                return Ok(JString::default());
             };
             match tunnel::check_exit(handle, v6) {
                 Some(json) => Ok(JString::from_str(env, json)?),
