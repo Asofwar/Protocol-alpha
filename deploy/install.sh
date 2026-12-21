@@ -64,10 +64,11 @@ main() {
         return 1
     fi
     if [[ ! ${1:-} =~ ^[a-f0-9]{40}$ ]]; then echo "Укажите полный SHA коммита." >&2; return 1; fi
-    if [[ ${2:-} == --update ]]; then
+    if [[ ${2:-} == --update || ${2:-} == --migrate ]]; then
         local lib=/usr/local/lib/alpha-console rev=$1
-        if [[ $# != 2 || ! -x $lib/upgrade.sh || ! -s /etc/alpha-console/version ]]; then
-            echo 'Нужна действующая установка с командой update.' >&2
+        if [[ $# != 2 || ! -s /etc/alpha-console/version ||
+            ( $2 == --update && ! -x $lib/upgrade.sh ) || ( $2 == --migrate && -e $lib/upgrade.sh ) ]]; then
+            echo 'Проверьте установку. Для первой версии используйте --migrate, для последующих версий --update.' >&2
             return 1
         fi
         if [[ $(</etc/alpha-console/version) == "$rev" ]]; then
@@ -84,6 +85,10 @@ main() {
         staging=$(mktemp -d /root/alpha-update.XXXXXXXXXX)
         cp -R -- "$work/bundle/." "$staging/"
         [[ $(<"$staging/version") == "$rev" ]] || { echo 'Версия пакета не совпадает с запросом.' >&2; return 1; }
+        if [[ $2 == --migrate ]]; then
+            "$staging/migrate.sh"
+            return
+        fi
         "$lib/upgrade.sh" update "$staging" "$current"
         return
     fi
