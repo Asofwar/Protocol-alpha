@@ -151,6 +151,32 @@ export function switchResult(state, job, time) {
   return {done:false, message:segment+". Проверяем связь по "+mode+"…"};
 }
 
+// The request names a segment, never a hostname or a URL.
+export function speedTarget(state, index) {
+  const route = state?.network;
+  if (!route?.length) return null;
+  if (index === 9 && state.reserve && state.exits?.reserve_connected)
+    return {hop:index, title:label(state,route[0])+" → "+label(state,{index}), transport:"TCP", allow:true};
+  if (!Number.isInteger(index) || index < 0 || index >= 8 || !route[index+1] ||
+      !route.slice(0,index+1).every((hop,i) => hop.next?.reached && (!i || hop.managed))) return null;
+  return {hop:index,title:label(state,route[index])+" → "+label(state,route[index+1]),
+    transport:route[index].next.tcp ? "TCP" : "UDP", allow:!route[index+1].managed};
+}
+
+export function speedView(report,target) {
+  if (!target || report?.hop !== target.hop) return null;
+  const samples = [report.up,report.down];
+  if (samples.some(s => !Number.isInteger(s?.bytes) || s.bytes <= 0 || s.bytes > 64*1024**2 ||
+      s.bytes%32768 || !Number.isInteger(s.us) || s.us < 1 || s.us > 15000000)) return null;
+  const rate = s => s.bytes*8000000/s.us;
+  return '<p>'+esc(target.title)+' · '+esc(target.transport)+'</p><div class="group speed-result">' +
+    samples.map((s,i) => '<div class="line"><div class="rate">'+
+      '<span class="'+(i ? 'rx' : 'tx')+'">'+symbol(i ? "down" : "up")+(i ? "Обратно" : "К соседу")+
+      '</span><strong>'+bits(rate(s))+'</strong></div><small>'+number.format(s.bytes/1024**2)+
+      ' МиБ<br>за '+number.format(s.us/1000000)+' с</small></div>').join("") +
+      '</div><p class="foot">Результат одного TCP-потока внутри туннеля. Повторить проверку можно через минуту.</p>';
+}
+
 export function hopDetails(state, index, values) {
   const spare = index === 9 && state.reserve;
   const hop = spare ? {index:9,at:state.exits?.at,internet:state.exits?.reserve_exit} : state.network?.[index];
@@ -176,7 +202,9 @@ export function hopDetails(state, index, values) {
     '<p class="foot">Для диагностики на сервере выполните <code>sudo alphactl doctor</code>.</p>';
   const control = canSwitch(state,index)
     ? '<button class="wide soft" id="change-link" data-transport="'+(link.tcp ? "udp" : "tcp")+'">Перейти на '+(link.tcp ? "UDP" : "TCP")+'</button>' : "";
-  return [label(state,hop),html+control+'<button class="plain wide" id="name-node">Изменить название</button>'];
+  const speed = speedTarget(state,index)
+    ? '<button class="wide soft" id="speed-test">'+symbol("traffic")+'Измерить скорость</button>' : "";
+  return [label(state,hop),html+speed+control+'<button class="plain wide" id="name-node">Изменить название</button>'];
 }
 
 // One notification per sustained transition, including recovery. A

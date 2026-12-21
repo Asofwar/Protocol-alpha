@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {exitRows, pathChange, selectAllowed, canSwitch, switchResult, bits, commandFor, pendingLink, checkRoute, routeMap, exits, hopDetails, changes} from "../../crates/alpha-cli/src/admin/web/topology.mjs";
+import {speedTarget, speedView, exitRows, pathChange, selectAllowed, canSwitch, switchResult, bits, commandFor, pendingLink, checkRoute, routeMap, exits, hopDetails, changes} from "../../crates/alpha-cli/src/admin/web/topology.mjs";
 
 const node = {index:0, at:99, next:{tcp:true,reached:true,rtt_us:2300,attempts:10,missed:1,tx_bps:1200000,rx_bps:null}};
 const exit = {index:1,at:93,next:null,internet:{check6:true,ipv6:"2001:db8::80",at:87}};
@@ -109,4 +109,34 @@ test("local node names, resource samples and the separate backup card", () => {
   assert.match(card,/Занято памяти","33 %/);
   assert.match(hopDetails(view,9,JSON.stringify)[1],/Изменить название/);
   assert.equal(hopDetails(state,9,JSON.stringify),null);
+});
+test("measure only connected legs reachable via authorized relays", () => {
+  assert.equal(speedTarget(state,0).transport,"TCP");
+  assert.equal(speedTarget(state,0).allow,true);
+  assert.ok(hopDetails(state,0,JSON.stringify)[1].includes("Измерить скорость"));
+  for (const n of [1,-1,8,9,null]) assert.equal(speedTarget(state,n),null);
+  const relay = {...node,index:1,next:{tcp:false,reached:true}};
+  const series = {...state,network:[node,relay,{...exit,index:2,managed:true}]};
+  assert.equal(speedTarget(series,1),null);
+  relay.managed = true;
+  assert.equal(speedTarget(series,1).transport,"UDP");
+  assert.equal(speedTarget(series,1).allow,false);
+  relay.next.reached = false;
+  assert.equal(speedTarget(series,1),null);
+  assert.equal(speedTarget({...state,reserve:true},9),null);
+  assert.equal(speedTarget({...state,reserve:true,exits:{reserve_connected:true}},9).hop,9);
+});
+
+test("confirmed goodput uses bits per second and rejects stale or incomplete samples", () => {
+  const target = speedTarget({...state,labels:["<entry>","Выход"]},0);
+  const data = {hop:0,up:{bytes:1048576,us:1000000},down:{bytes:2097152,us:1000000}};
+  const html = speedView(data,target);
+  assert.match(html,/8,39\sМбит\/с/);
+  assert.match(html,/16,78\sМбит\/с/);
+  assert.match(html,/&lt;entry&gt;/);
+  for (const bad of [null, {...data,hop:1}, {...data,down:null},
+      {...data,up:{bytes:65536,us:0}},{...data,up:{bytes:1,us:1}},
+      {...data,down:{bytes:128*1024**2,us:20000}}]) {
+    assert.equal(speedView(bad,target),null);
+  }
 });
