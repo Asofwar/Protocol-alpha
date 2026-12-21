@@ -415,6 +415,33 @@ pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_
         .resolve::<ThrowToJava>()
 }
 
+/// `NativeBridge.checkExit(handle: Long, family: Int): String?` runs an explicit
+/// exit check on a worker, never on the event or control thread. No IP fallback.
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_checkExit<
+    'local,
+>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    family: jint,
+) -> JString<'local> {
+    unowned
+        .with_env(|env| -> Result<_, BridgeError> {
+            let v6 = match family {
+                4 => false,
+                6 => true,
+                _ => return Ok(JString::default()),
+            };
+            match tunnel::check_exit(handle, v6) {
+                Some(json) => Ok(JString::from_str(env, json)?),
+                None => Ok(JString::default()),
+            }
+        })
+        .resolve::<ThrowToJava>()
+}
+
 /// `NativeBridge.nextEvent(handle: Long, timeoutMs: Long): String?`: waits
 /// up to `timeoutMs` for the next event and returns it as JSON
 /// (`docs/android.md`); `null` on timeout, for an unknown handle and after

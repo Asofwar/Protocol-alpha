@@ -37,6 +37,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import io.github.asofwar.protocolalpha.tunnel.api.ExitChecker
 import io.github.asofwar.protocolalpha.tunnel.api.Padding
 import io.github.asofwar.protocolalpha.tunnel.api.TransportMode
 import io.github.asofwar.protocolalpha.tunnel.api.TunnelState
@@ -105,6 +106,12 @@ fun TunnelDetailScreen(controller: AppController, id: String) {
                 )
                 ProfileStatus(controller, entry.name, id, state)
                 val profile = view
+                val checker = controller.backend as? ExitChecker
+                if (profile != null && checker != null && state is TunnelState.Up && state.tunnelName == entry.name) {
+                    androidx.compose.runtime.key(id, state) {
+                        ExitSection(entry.name, profile, checker)
+                    }
+                }
                 if (profile != null) ProfileSections(controller, id, profile, entry.wifiEntries)
             }
         }

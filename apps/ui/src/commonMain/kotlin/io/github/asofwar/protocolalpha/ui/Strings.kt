@@ -25,6 +25,13 @@ object Strings {
 
     // Detail
     const val SECTION_STATUS = "Состояние"
+    const val EXIT_TITLE = "Выход в интернет"
+    const val EXIT_HINT = "При проверке Cloudflare увидит внешний IP туннеля. Страна определяется по IP. Другие сайты могут использовать другой маршрут."
+    const val EXIT_CHECK = "Проверить"
+    const val EXIT_WAIT = "Проверяем…"
+    const val EXIT_TCP = "Подключение к Cloudflare по TCP"
+    const val EXIT_MS = "мс"
+    fun exitUnavailable(family: String): String = "Не удалось проверить выход по $family. Проверьте маршрут в профиле и повторите попытку."
     const val SECTION_INTERFACE = "Интерфейс"
     const val SECTION_SERVER = "Сервер"
     const val SECTION_AUTO = "Автовключение"

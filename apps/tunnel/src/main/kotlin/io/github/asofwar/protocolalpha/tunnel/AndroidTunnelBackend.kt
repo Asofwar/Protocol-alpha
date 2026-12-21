@@ -3,10 +3,14 @@ package io.github.asofwar.protocolalpha.tunnel
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
+import io.github.asofwar.protocolalpha.tunnel.api.ExitChecker
+import io.github.asofwar.protocolalpha.tunnel.api.ExitInfo
 import io.github.asofwar.protocolalpha.tunnel.api.TunnelBackend
 import io.github.asofwar.protocolalpha.tunnel.api.TunnelProfile
 import io.github.asofwar.protocolalpha.tunnel.api.TunnelState
 import io.github.asofwar.protocolalpha.tunnel.api.TunnelStats
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
@@ -18,7 +22,7 @@ import kotlinx.coroutines.flow.asStateFlow
  * The user must have allowed the VPN first: launch [consentIntent] when it
  * is not `null`.
  */
-public class AndroidTunnelBackend(context: Context) : TunnelBackend {
+public class AndroidTunnelBackend(context: Context) : TunnelBackend, ExitChecker {
     private val context: Context = context.applicationContext
 
     override val state: StateFlow<TunnelState> = TunnelRuntime.state.asStateFlow()
@@ -56,6 +60,17 @@ public class AndroidTunnelBackend(context: Context) : TunnelBackend {
 
     override suspend fun stop() {
         TunnelRuntime.stop()
+    }
+
+    override suspend fun checkExit(name: String, ipv6: Boolean): ExitInfo? = withContext(Dispatchers.IO) {
+        // Use the IO pool: a stop or switch must not wait behind this check.
+        ExitJson.check(name, ipv6, { TunnelRuntime.handle }, { (state.value as? TunnelState.Up)?.name }) { id, family ->
+            try {
+                NativeBridge.checkExit(id, family)
+            } catch (_: RuntimeException) {
+                null
+            }
+        }
     }
 
     override fun stats(): TunnelStats {
