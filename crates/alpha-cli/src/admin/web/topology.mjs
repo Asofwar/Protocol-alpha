@@ -94,6 +94,28 @@ export function exits(state, values) {
   return primary + "<h2>Прямой выход</h2>" + values([["Сетей",state.direct],...local]);
 }
 
+// Each intermediate node must have explicitly delegated control. A
+// reachable observer on its own is never permission to change a link.
+export function canSwitch(state,index) {
+  const nodes = state.network || [];
+  return Number.isInteger(index) && index >= 0 && index < 8 &&
+    nodes.length > index+1 && nodes.slice(1,index+2).every((hop,k) =>
+      hop.managed && nodes[k].next?.reached);
+}
+
+export function switchResult(state, job, time) {
+  const link = state.network?.[job.hop]?.next;
+  const segment = "Участок "+(job.hop+1)+" → "+(job.hop+2);
+  const mode = job.tcp ? "TCP" : "UDP";
+  if (link?.reached && link.tcp === job.tcp && state.network[job.hop+1])
+    return {done:true, message:segment+" работает по "+mode+"."};
+  if (time >= job.until) {
+    const note = link?.reached ? "Сейчас используется "+(link.tcp ? "TCP" : "UDP")+"." : "Проверьте связь с узлом.";
+    return {done:true, message:segment+". Переход на "+mode+" не подтверждён. "+note};
+  }
+  return {done:false, message:segment+". Проверяем связь по "+mode+"…"};
+}
+
 export function hopDetails(state, index, values) {
   const hop = state.network?.[index];
   if (!hop) return null;
@@ -109,7 +131,9 @@ export function hopDetails(state, index, values) {
   const ips = checks(hop.internet);
   const html = values(info) + (ips.length ? "<h2>Внешний адрес узла</h2>"+values(ips) : "") +
     '<p class="foot">Для диагностики на сервере выполните <code>sudo alphactl doctor</code>.</p>';
-  return [label(hop),html];
+  const control = canSwitch(state,index)
+    ? '<button class="wide soft" id="change-link" data-transport="'+(link.tcp ? "udp" : "tcp")+'">Перейти на '+(link.tcp ? "UDP" : "TCP")+'</button>' : "";
+  return [label(hop),html+control];
 }
 
 // One notification per sustained transition, including recovery. A

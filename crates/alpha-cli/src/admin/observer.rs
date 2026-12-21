@@ -277,6 +277,7 @@ pub(super) fn serve() -> Result<()> {
                 peers.insert(
                     0,
                     Hop {
+                        managed: index > 0 && Path::new("/run/alpha-links/managed").is_file(),
                         available: Path::new("/run/alpha-links/available").is_file(),
                         index,
                         at: now(),

@@ -11,6 +11,8 @@ const MAX_HOP: u8 = 8;
 #[serde(deny_unknown_fields)]
 pub struct Hop {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub available: bool,
     pub index: u8,
     pub at: u64,
@@ -90,6 +92,7 @@ mod tests {
     fn report() -> Vec<Hop> {
         vec![
             Hop {
+                managed: false,
                 available: false,
                 index: 1,
                 at: 100,
@@ -105,6 +108,7 @@ mod tests {
                 internet: None,
             },
             Hop {
+                managed: false,
                 available: false,
                 index: 2,
                 at: 98,

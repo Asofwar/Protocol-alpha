@@ -76,6 +76,35 @@ pub(super) fn collect(
     Ok(reply)
 }
 
+// A queued request is not a successful switch. The panel waits for the
+// observer on the affected server to publish the committed transport.
+pub(super) fn switch(node: &node::Node, here: u8, target: u8, tcp: bool) -> Result<()> {
+    if !request::valid_target(here, target) || node.next.is_none() {
+        return Err("invalid link".into());
+    }
+    if here != target {
+        if forward(here, if tcp { 6 } else { 7 }, target)?.as_slice() != [1] {
+            return Err("not scheduled".into());
+        }
+        return Ok(());
+    }
+    let route = observer::local(here).ok_or("missing route")?;
+    if !route.get(1).is_some_and(|peer| peer.managed)
+        || !route
+            .first()
+            .and_then(|hop| hop.next.as_ref())
+            .is_some_and(|link| link.reached && link.tcp != tcp)
+    {
+        return Err("link unavailable or already changed".into());
+    }
+    let unit = if tcp {
+        "alpha-transport@down-tcp.service"
+    } else {
+        "alpha-transport@down-udp.service"
+    };
+    super::checked(Command::new("systemctl").args(["start", "--no-block", unit]))
+}
+
 fn answer(dir: &Path, node: &node::Node, here: u8, mut stream: TcpStream) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -86,6 +115,10 @@ fn answer(dir: &Path, node: &node::Node, here: u8, mut stream: TcpStream) -> Res
     }
     match request::decode_link(here, &frame[..2]).ok_or("invalid operation")? {
         LinkOp::Take(target) => stream.write_all(&collect(dir, node, here, target)?)?,
+        LinkOp::Switch { target, tcp } => {
+            switch(node, here, target, tcp)?;
+            stream.write_all(&[1])?;
+        }
         LinkOp::Prepare { tcp } => {
             let (profile, unit) = if tcp {
                 ("pa-up-tcp.toml", "alpha-transport@up-tcp.service")
@@ -171,6 +204,9 @@ pub(super) fn serve(dir: &Path) -> Result<()> {
     sock.set_reuse_address(true)?;
     sock.bind(&SocketAddr::from(([10, 253, here, 2], PORT)).into())?;
     sock.listen(4)?;
+    if dir.join("pa-up-tcp.toml").is_file() && dir.join("pa-up-udp.toml").is_file() {
+        fs::write("/run/alpha-links/managed", b"")?;
+    }
     if dir.join("next.invite").is_file() {
         fs::write("/run/alpha-links/available", b"")?;
     }

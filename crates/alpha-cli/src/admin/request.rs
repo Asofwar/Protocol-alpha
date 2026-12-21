@@ -15,6 +15,8 @@ pub enum Request {
     Metrics {},
     /// Internal RPC after a delivery code is checked by the web service.
     TakeInvite { hop: u8 },
+    /// Switch the outgoing link of the selected node.
+    Transport { hop: u8, tcp: bool },
     /// Allocate an address and issue new keys.
     Create { revision: u64, name: String },
     /// Change the descriptive label only.
@@ -45,6 +47,8 @@ pub fn valid_target(here: u8, target: u8) -> bool {
 pub enum LinkOp {
     /// Fetch a one-time invitation, forwarding toward the target if needed.
     Take(u8),
+    /// Ask a downstream controller to start its own two-party switch.
+    Switch { target: u8, tcp: bool },
     /// Try the other transport on the directly attached upstream only.
     Prepare { tcp: bool },
     /// Commit only once the new tunnel itself carries this request.
@@ -58,6 +62,10 @@ pub fn decode_link(here: u8, frame: &[u8]) -> Option<LinkOp> {
     }
     match frame {
         [1, target] if valid_target(here, *target) => Some(LinkOp::Take(*target)),
+        [code @ 6..=7, target] if valid_target(here, *target) => Some(LinkOp::Switch {
+            target: *target,
+            tcp: *code == 6,
+        }),
         [code @ 2..=3, target] if *target == here => Some(LinkOp::Prepare { tcp: *code == 2 }),
         [code @ 4..=5, target] if *target == here => Some(LinkOp::Confirm { tcp: *code == 4 }),
         _ => None,
@@ -79,6 +87,9 @@ pub fn parse(input: &[u8]) -> Option<Request> {
         return None;
     }
     let mut cmd = serde_json::from_slice(input).ok()?;
+    if matches!(cmd, Request::Transport { hop: 8.., .. }) {
+        return None;
+    }
     if let Request::Create { name, .. } | Request::Rename { name, .. } = &mut cmd {
         if name.chars().any(|c| {
             c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
@@ -99,6 +110,22 @@ mod tests {
 
     #[test]
     fn cannot_turn_around_or_request_arbitrary_frames() {
+        assert_eq!(
+            decode_link(1, &[6, 7]),
+            Some(LinkOp::Switch {
+                target: 7,
+                tcp: true
+            })
+        );
+        assert!(decode_link(2, &[6, 1]).is_none());
+        assert!(decode_link(2, &[7, 8]).is_none());
+        for bad in [
+            br#"{"action":"transport","hop":8,"tcp":true}"#.as_slice(),
+            br#"{"action":"transport","hop":0,"tcp":true,"endpoint":"127.0.0.1"}"#,
+            br#"{"action":"transport","hop":1,"tcp":1}"#,
+        ] {
+            assert!(parse(bad).is_none());
+        }
         assert_eq!(decode_link(1, &[1, 7]), Some(LinkOp::Take(7)));
         for here in 1..=8 {
             assert_eq!(
@@ -115,7 +142,7 @@ mod tests {
             }
         }
         assert!(decode_link(9, &[2, 9]).is_none());
-        for bad in [&[][..], &[1], &[1, 1], &[1, 8], &[6, 2], &[1, 2, 0]] {
+        for bad in [&[][..], &[1], &[1, 1], &[1, 8], &[8, 2], &[1, 2, 0]] {
             assert!(decode_link(2, bad).is_none());
         }
         assert!(decode_link(0, &[1, 7]).is_none());

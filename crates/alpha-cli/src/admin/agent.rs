@@ -265,6 +265,10 @@ fn handle(
     cmd: Request,
 ) -> Outcome<Zeroizing<Vec<u8>>> {
     let result = match cmd {
+        Request::Transport { hop, tcp } => {
+            super::links::switch(node, 0, hop, tcp).map_err(|_| "transport")?;
+            serde_json::to_vec(&serde_json::json!({"queued":true}))
+        }
         Request::TakeInvite { hop } => {
             return super::links::collect(dir, node, 0, hop).map_err(|_| "invite")
         }

@@ -1,12 +1,13 @@
 import {active, activity, matching, escape as esc, initials, size, total, date, csv} from "./model.mjs";
 
-import {commandFor, pendingLink, checkRoute, routeMap, exits, hopDetails, changes} from "./topology.mjs";
+import {canSwitch, switchResult, commandFor, pendingLink, checkRoute, routeMap, exits, hopDetails, changes} from "./topology.mjs";
 
 const $ = id => document.getElementById(id);
 const sheet = $("sheet");
 const icon = (name, css = "") => `<svg aria-hidden="true" class="${css}"><use href="#${name}"/></svg>`;
 const pages = {clients:"Клиенты",path:"Сеть",usage:"Трафик",host:"Сервер"};
 const messages = {
+  transport:"Состояние участка изменилось. Обновите схему и проверьте доступ к узлам.",
   invite:"Приглашение уже использовано или удалено. Проверьте состояние узла.",
   login:"Проверьте ключ. Получить его можно на сервере командой sudo alphactl login.",
   conflict:"Список клиентов изменился. Закройте окно и проверьте данные ещё раз.",
@@ -30,6 +31,7 @@ let issued = null;
 let selected = null;
 let codeTimer;
 let toastTimer;
+let transportJob = null;
 let verified = true;
 
 function message(el,text) {
@@ -75,6 +77,8 @@ function clearSheet() {
 }
 
 function locked(reason = "") {
+  transportJob = null;
+  message($("transport-state"),"");
   generation++;
   alerts = false;
   transition = changes();
@@ -131,6 +135,11 @@ async function refresh() {
     verified = true;
     $("boot").hidden = $("gate").hidden = true;
     $("shell").hidden = false;
+    if (transportJob) {
+      const progress = switchResult(state,transportJob,Date.now());
+      if (progress.done) { transportJob = null; toast(progress.message); }
+      message($("transport-state"),progress.message);
+    }
     observe(checkRoute(next));
     if (opening) navigate("clients",false);
     else render();
@@ -266,6 +275,41 @@ function observe(issue) {
   }
 }
 
+function chooseLink(target) {
+  const hop = Number(sheet.dataset.hop);
+  if (!verified || transportJob || !canSwitch(state,hop)) return;
+  delete sheet.dataset.hop;
+  const tcp = target === "tcp";
+  const label = tcp ? "TCP" : "UDP";
+  openSheet("Перейти на "+label+"?",`
+    <p>Между узлами ${hop+1} и ${hop+2} ненадолго прервётся связь. Если новый канал не заработает, узлы вернутся на прежний транспорт.</p>
+    <button class="wide primary" id="apply-transport">Перейти на ${label}</button>
+    <button class="wide plain" id="cancel">Отмена</button>`);
+  $("apply-transport").onclick = async () => {
+    if (pending || transportJob) return;
+    if (!verified || !canSwitch(state,hop) || state.network[hop].next.tcp === tcp) {
+      message($("sheet-error"),messages.transport);
+      return;
+    }
+    const scope = ++generation;
+    pending = true;
+    for (const b of sheet.querySelectorAll("button")) b.disabled = true;
+    try {
+      const reply = await request("/api",{action:"transport",hop,tcp});
+      if (!reply?.queued || generation !== scope) return;
+      transportJob = {hop,tcp,until:Date.now()+45000};
+      message($("transport-state"),switchResult(state,transportJob,Date.now()).message);
+      sheet.close();
+    } catch (e) {
+      message($("sheet-error"),e.message);
+    } finally {
+      pending = false;
+      for (const b of sheet.querySelectorAll("button")) b.disabled = false;
+      refresh();
+    }
+  };
+}
+
 function network() {
   const target = $("stations");
   // Keep controls attached while rates change, including during a long press.
@@ -285,8 +329,11 @@ function network() {
   if (sheet.open && sheet.dataset.hop != null) {
     const [title, html] = hopDetails(state,Number(sheet.dataset.hop),values) ||
       ["Узел недоступен",'<p>Нет свежего отчёта об этом узле.</p>'];
+    const restore = document.activeElement?.id === "change-link";
     $("sheet-title").textContent = title;
     $("sheet-inner").innerHTML = html;
+    if ($("change-link")) $("change-link").disabled = !!transportJob || !verified;
+    if (restore) ($("change-link") || $("close-sheet")).focus({preventScroll:true});
   }
   $("egress").innerHTML = exits(state,values);
   const permission = window.Notification?.permission;
@@ -623,9 +670,14 @@ document.addEventListener("click",event => {
   const key = button.dataset;
   if (key.copy) { copy(key.copy,button); return; }
   if (!state) return;
+  if (key.transport) { chooseLink(key.transport); return; }
   if (key.hop != null) {
     const info = hopDetails(state,Number(key.hop),values);
-    if (info) {sheet.dataset.hop = key.hop; openSheet(...info);}
+    if (info) {
+      sheet.dataset.hop = key.hop;
+      openSheet(...info);
+      if ($("change-link")) $("change-link").disabled = !!transportJob || !verified;
+    }
     return;
   }
   if (key.page) navigate(key.page);

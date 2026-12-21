@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {bits, commandFor, pendingLink, checkRoute, routeMap, exits, hopDetails, changes} from "../../crates/alpha-cli/src/admin/web/topology.mjs";
+import {canSwitch, switchResult, bits, commandFor, pendingLink, checkRoute, routeMap, exits, hopDetails, changes} from "../../crates/alpha-cli/src/admin/web/topology.mjs";
 
 const node = {index:0, at:99, next:{tcp:true,reached:true,rtt_us:2300,attempts:10,missed:1,tx_bps:1200000,rx_bps:null}};
 const exit = {index:1,at:93,next:null,internet:{check6:true,ipv6:"2001:db8::80",at:87}};
@@ -47,4 +47,24 @@ test("a code belongs to the pending leg and the command contains only checked wo
   for (const addr of ["","999.2.1.2:8443","1.2.3.4:80","1.2.3.4:65536","[::1]:8443; id","1.1.1.1:8443'"]) {
     assert.equal(commandFor(waiting,"relay",addr),"");
   }
+});
+test("transport control requires consent along the entire path", () => {
+  const middle = {...node,index:1,managed:true};
+  const route = {...state,network:[node,middle,{...exit,index:2,managed:true}]};
+  assert.equal(canSwitch(state,0),false);
+  assert.equal(canSwitch(route,0),true);
+  assert.equal(canSwitch(route,1),true);
+  assert.equal(canSwitch(route,2),false);
+  assert.equal(canSwitch(route,-1),false);
+  assert.match(hopDetails(route,1,JSON.stringify)[1],/Перейти на UDP/);
+  assert.doesNotMatch(hopDetails(state,0,JSON.stringify)[1],/Перейти/);
+  const job = {hop:1,tcp:false,until:500};
+  assert.equal(switchResult(route,job,400).done,false);
+  assert.match(switchResult(route,job,500).message,/не подтверждён/);
+  middle.next = {...node.next,tcp:false,reached:false};
+  assert.equal(switchResult(route,job,450).done,false);
+  middle.next.reached = true;
+  assert.match(switchResult(route,job,470).message,/работает по UDP/);
+  middle.managed = false;
+  assert.equal(canSwitch(route,1),false);
 });
