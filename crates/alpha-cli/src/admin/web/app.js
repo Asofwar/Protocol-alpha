@@ -1,3 +1,4 @@
+import {installPanel, instructions} from "./install.mjs";
 import {clientLink} from "./invite.mjs";
 import {fieldsFor, limitSummary, limitView} from "./limits.mjs";
 import {active, activity, exhausted, matching, groups, termNote, escape as esc, initials, size, total, date, csv} from "./model.mjs";
@@ -871,6 +872,9 @@ $("empty-action").onclick = () => {
 };
 $("groups").onchange = list;
 $("query").oninput = list;
+installPanel(window,$("install-panel"),() => {
+  if (state && page === "host" && !sheet.open) openSheet("Установить панель",instructions(!state.domain));
+});
 $("logout").onclick = $("logout-mobile").onclick = signOut;
 $("close-sheet").onclick = () => { if (!pending) sheet.close(); };
 sheet.addEventListener("cancel",event => { if (pending) event.preventDefault(); });

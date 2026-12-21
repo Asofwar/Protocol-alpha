@@ -1,0 +1,17 @@
+{
+  "id": "/",
+  "name": "Панель Protocol Alpha",
+  "short_name": "Alpha",
+  "description": "Клиенты, трафик и состояние узлов Protocol Alpha",
+  "lang": "ru",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#f2f2f7",
+  "background_color": "#f2f2f7",
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}
