@@ -53,6 +53,18 @@ class ProfileInvitationTest {
     }
 
     @Test
+    fun acceptsTomlParametersButRejectsLookalikes() {
+        val wire = Wire(200, "Application/TOML ; charset=utf-8", "profile")
+        assertIs<ProfileFile.Result.Text>(valid().receive { wire })
+        assertTrue(wire.closed)
+        for (type in listOf("application/tomlx", "text/html; application/toml", "")) {
+            val wrong = Wire(200, type, "profile")
+            assertFails { valid().receive { wrong } }
+            assertTrue(wrong.closed)
+        }
+    }
+
+    @Test
     fun cannotReplaceTheDestinationDuringConfirmation() {
         val inbox = InvitationInbox()
         val first = valid()

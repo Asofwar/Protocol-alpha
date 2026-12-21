@@ -36,7 +36,9 @@ internal class ProfileInvitation private constructor(
                 connection.setRequestProperty("Origin", origin)
                 connection.setRequestProperty("Content-Type", "text/plain")
                 connection.outputStream.use { it.write(bytes) }
-                check(connection.responseCode == 200 && connection.contentType == "application/toml")
+                check(connection.responseCode == 200)
+                val type = connection.contentType?.substringBefore(';')?.trim()
+                check(type.equals("application/toml", ignoreCase = true))
                 return connection.inputStream.use { ProfileFile.read(it) }
             } finally {
                 connection.disconnect()
