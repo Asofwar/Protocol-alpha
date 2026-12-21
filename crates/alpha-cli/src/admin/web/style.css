@@ -216,6 +216,25 @@ dialog[open] { animation:open-sheet .32s var(--curve); }
 body:has(dialog[open]) { overflow:hidden; }
 .sheet-body { padding:23px 23px 25px; }
 .sheet-head { margin-bottom:21px; }
+.daily { margin-top:16px; padding:19px; }
+.daily>span,.daily-summary span { font-size:.88rem; font-weight:530; }
+.daily>span { color:var(--muted); }
+.daily strong { display:block; letter-spacing:-.02em; font-variant-numeric:tabular-nums; margin-top:3px; }
+.daily>strong { font-size:2.05rem; }
+.daily-chart { display:block; width:100%; height:auto; margin-top:15px; color:var(--line); }
+.daily-chart .gridline { fill:none; stroke:var(--line); stroke-width:1px; stroke-dasharray:3 4; }
+.daily-chart rect { fill:currentColor; stroke:none; }
+.daily-summary { display:grid; grid-template-columns:1fr 1fr; gap:6px; margin-top:15px; }
+.daily-summary strong { font-size:1.16rem; }
+.daily-list { margin-top:12px; overflow:clip; }
+.daily-actions { display:flex; justify-content:space-between; margin-top:8px; gap:8px; }
+.daily-actions .plain { padding-inline:5px; min-height:44px; font-size:.95rem; }
+.daily-list table { border-spacing:0; width:100%; font-size:.87rem; font-variant-numeric:tabular-nums; }
+.daily-list th,.daily-list td { padding:12px 9px; text-align:right; font-weight:460; border-bottom:1px solid var(--line); }
+.daily-list tr th:first-child { text-align:left; padding-left:16px; }
+.daily-list tr>:last-child { padding-right:16px; }
+.daily-list thead th { background:var(--panel); color:var(--muted); font-size:.8rem; position:sticky; top:0; }
+.daily-list tbody tr:last-child>* { border:0; }
 #sheet-inner .group+h2 { font-size:1.06rem; margin:22px 6px 10px; }
 .sheet-head h2 { font-size:1.375rem; overflow-wrap:anywhere; }
 #sheet-inner .field { background:var(--panel); }

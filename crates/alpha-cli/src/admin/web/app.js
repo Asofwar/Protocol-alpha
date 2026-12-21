@@ -2,6 +2,8 @@ import {active, activity, matching, groups, termNote, escape as esc, initials, s
 
 import {exitNames, selectAllowed, exitRows, pathChange, canSwitch, switchResult, commandFor, pendingLink, checkRoute, routeMap, exits, hopDetails, changes} from "./topology.mjs";
 
+import {summarize, dailyCsv, historyView} from "./history.mjs";
+
 const $ = id => document.getElementById(id);
 const sheet = $("sheet");
 const icon = (name, css = "") => `<svg aria-hidden="true" class="${css}"><use href="#${name}"/></svg>`;
@@ -73,6 +75,7 @@ function clearSheet() {
   delete sheet.dataset.nodeCode;
   clearTimeout(codeTimer);
   delete sheet.dataset.hop;
+  dailyReport = null;
   issued = selected = null;
   $("sheet-inner").replaceChildren();
   $("sheet-title").textContent = "";
@@ -556,11 +559,45 @@ function details(c) {
     ["Отправлено",size(c.traffic?.sent || 0)]
   ];
   openSheet(c.name,values(rows) + '<div class="group">' +
+    button("history","История трафика","traffic") +
     button("rename","Переименовать","edit") +
     button("terms",c.expired ? "Продлить доступ" : "Группа и срок доступа","clock") +
     (c.expired ? "" : button("access",c.enabled ? "Приостановить доступ" : "Возобновить доступ",c.enabled ? "pause" : "check")) +
     button("reissue","Выдать новый профиль","key") +
     button("delete","Удалить клиента","trash",true) + "</div>");
+}
+
+let dailyReport = null;
+function showPeriod(period) {
+  if (!dailyReport || !selected || !$("daily-report")) return;
+  for (const item of sheet.querySelectorAll("[data-period]")) {
+    item.setAttribute("aria-pressed",String(Number(item.dataset.period) === period));
+  }
+  const current = selected;
+  $("daily-report").innerHTML = historyView(dailyReport,period,current.created);
+  if ($("daily-export")) $("daily-export").onclick = () => {
+    save("alpha-"+current.id+"-"+period+"d.csv",dailyCsv(summarize(dailyReport,period,current.created).rows),"text/csv;charset=utf-8");
+  };
+}
+
+async function historyPage(c) {
+  dailyReport = null;
+  openSheet(c.name,'<p class="foot" role="status">Загружаю историю…</p>');
+  try {
+    const result = await request("/api",{action:"history",id:c.id});
+    if (!result || !sheet.open || selected !== c) return;
+    dailyReport = result;
+    openSheet(c.name,`<div class="segments" role="group" aria-label="Период">
+      <button data-period="1">Сегодня</button><button data-period="7">7 дней</button>
+      <button data-period="30">30 дней</button></div>
+      <div id="daily-report"></div>`);
+    showPeriod(7);
+  } catch (error) {
+    if (sheet.open && selected === c) {
+      $("sheet-inner").replaceChildren();
+      message($("sheet-error"),error.message);
+    }
+  }
 }
 
 function termFields(c,create) {
@@ -581,6 +618,7 @@ function termFields(c,create) {
 const reconnect = "Соединения других клиентов сохранятся.";
 function edit(action) {
   const c = selected;
+  if (action === "history") { historyPage(c); return; }
   const name = esc(c?.name || "");
   if (action === "terms") {
     const note = c.suspended ? "Профиль останется на паузе. После продления разрешите доступ отдельно." :
@@ -799,6 +837,13 @@ document.addEventListener("click",event => {
   if (key.copy) { copy(key.copy,button); return; }
   if (!state) return;
   if (button.id === "name-node") { editNode(); return; }
+  if (button.id === "daily-back") {
+    const latest = state.clients.find(item => item.id === selected?.id);
+    if (latest) details(latest);
+    else sheet.close();
+    return;
+  }
+  if (key.period) { showPeriod(Number(key.period)); return; }
   if (key.route) { chooseExit(key.route); return; }
   if (key.transport) { chooseLink(key.transport); return; }
   if (key.hop != null) {
