@@ -14,6 +14,10 @@ fuzz_target!(|data: &[u8]| {
             }
         }
     }
+    if let Some(speed) = observation::measurement(data,1) {
+        assert_eq!(speed.hop,1);
+        assert!(observation::measurement(&serde_json::to_vec(&speed).unwrap(),1).is_some());
+    }
     let _ = observation::parse(data, observation::RESERVE, 100);
     if let Some(report) = observation::parse(data, 1, 100) {
         let wire = serde_json::to_vec(&report).unwrap();

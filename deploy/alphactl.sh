@@ -97,25 +97,29 @@ case "${1:-status}" in
         if [[ -e $conf/domain ]]; then panel; fi
         ;;
     speedtest)
-        (( $# <= 2 )) || fail 'Укажите primary, reserve или allow.'
+        (( $# <= 2 )) || fail 'Укажите номер участка от 1 до 8, primary, reserve или allow.'
         case "${2:-primary}" in
             allow)
                 ((previous > 0)) || fail 'У этого узла нет предыдущего соседа.'
                 touch /run/alpha-speedtest.allow
                 echo 'Предыдущий узел может начать замер в течение двух минут.'
                 ;;
-            primary|reserve)
+            primary|reserve|[1-8])
                 flags=()
                 if [[ ${2:-} == reserve ]]; then
                     [[ -s $conf/reserve/pa-down.toml ]] || fail 'Резервный выход не настроен.'
                     flags+=(--reserve)
                 else
                     [[ -s $conf/pa-down.toml ]] || fail 'К этому узлу не подключён следующий сервер.'
+                    if [[ ${2:-} =~ ^[1-8]$ ]]; then
+                        [[ $role == entry ]] || fail 'Выбрать номер участка можно только на входе.'
+                        flags+=(--segment "$2")
+                    fi
                 fi
                 "$lib/alpha-admin" speedtest "${flags[@]}" ||
                     fail 'Проверьте связь и версию узлов. На соседнем узле без управления выполните sudo alphactl speedtest allow. Между замерами нужна минута.'
                 ;;
-            *) fail 'Укажите primary, reserve или allow.' ;;
+            *) fail 'Укажите номер участка от 1 до 8, primary, reserve или allow.' ;;
         esac
         ;;
     doctor)

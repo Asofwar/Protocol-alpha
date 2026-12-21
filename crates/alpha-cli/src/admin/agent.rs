@@ -646,11 +646,16 @@ fn connection(
     state: &mut Registry,
     meter: &mut Meter,
     mut conn: UnixStream,
+    job: &mut super::measure::Job,
 ) -> Result<()> {
     conn.set_read_timeout(Some(Duration::from_secs(2)))?;
     conn.set_write_timeout(Some(Duration::from_secs(3)))?;
     let bytes = bounded(&conn, request::LIMIT)?;
-    let result = request::parse(&bytes)
+    let cmd = request::parse(&bytes);
+    if let Some(Request::Speedtest { hop }) = cmd {
+        return job.start(dir, 0, hop, conn);
+    }
+    let result = cmd
         .ok_or("invalid")
         .and_then(|cmd| handle(dir, node, state, meter, cmd));
     match result {
@@ -709,6 +714,7 @@ pub(super) fn serve(dir: &Path) -> Result<()> {
     if path.try_exists()? {
         fs::remove_file(path)?;
     }
+    let mut job = super::measure::Job::default();
     let listener = UnixListener::bind(path)?;
     fs::set_permissions(path, Permissions::from_mode(0o660))?;
     listener.set_nonblocking(true)?;
@@ -730,7 +736,7 @@ pub(super) fn serve(dir: &Path) -> Result<()> {
         }
         match listener.accept() {
             Ok((conn, _)) => {
-                if connection(dir, &node, &mut state, &mut meter, conn).is_err() {
+                if connection(dir, &node, &mut state, &mut meter, conn, &mut job).is_err() {
                     eprintln!("admin RPC interrupted");
                 }
             }

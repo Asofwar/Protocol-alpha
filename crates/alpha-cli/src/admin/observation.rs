@@ -15,6 +15,42 @@ pub fn complete(total: usize, last: u8) -> Option<usize> {
     (last == 0xff && bytes > 0 && bytes <= LIMIT && bytes.is_multiple_of(BLOCK)).then_some(bytes)
 }
 
+/// Confirmed application bytes and elapsed microseconds.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Throughput {
+    pub bytes: usize,
+    pub us: u64,
+}
+
+/// A report is always associated with the requested segment.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Measurement {
+    pub hop: u8,
+    pub up: Throughput,
+    pub down: Throughput,
+}
+
+/// Relays can send measurements, never arbitrary JSON to the browser.
+pub fn measurement(bytes: &[u8], target: u8) -> Option<Measurement> {
+    if bytes.len() > 256 || (target >= 8 && target != RESERVE) {
+        return None;
+    }
+    let v: Measurement = serde_json::from_slice(bytes).ok()?;
+    if v.hop != target
+        || [&v.up, &v.down].iter().any(|s| {
+            s.bytes == 0
+                || s.bytes > LIMIT
+                || !s.bytes.is_multiple_of(BLOCK)
+                || !(1..=15_000_000).contains(&s.us)
+        })
+    {
+        return None;
+    }
+    Some(v)
+}
+
 pub const MAX: usize = 8192;
 /// Reserved transit subnet for a separate, single-hop exit.
 pub const RESERVE: u8 = 9;
