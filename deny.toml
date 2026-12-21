@@ -75,6 +75,9 @@ expression = "MIT OR Apache-2.0"
 license-files = []
 
 [bans]
+# serde_with lists chrono as optional. Cargo.lock records it even with the
+# feature off. Do not allow it to enter the build graph on any target.
+deny = [{ name = "chrono", reason = "Unmaintained (RUSTSEC-2026-0543). Keep serde_with's chrono feature off." }]
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true

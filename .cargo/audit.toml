@@ -2,4 +2,10 @@
 [advisories]
 # See the reason in deny.toml: AVX-512 backend of curve25519-dalek is
 # nightly-only, and x25519 x-only multiplication is unaffected.
-ignore = ["RUSTSEC-2026-0620"]
+ignore = [
+    "RUSTSEC-2026-0620",
+    # cargo-audit reads the entire lockfile, including the unused chrono
+    # option of serde_with. cargo-deny bans *every* version in a real build,
+    # with all workspace features enabled. Drop when absent from Cargo.lock.
+    "RUSTSEC-2026-0543",
+]
