@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::super::key_request::{change, proof, Change};
-use super::{eq, fail, respond, value, Access, Reply, State, JSON, SESSION};
+use super::{eq, fail, respond, value, Access, Event, Reply, State, JSON, SESSION};
 
 fn unavailable() -> Reply {
     fail(StatusCode::SERVICE_UNAVAILABLE, "security")
@@ -65,44 +65,47 @@ impl State {
             return access.key_list(false);
         };
 
-        if path == "/passkeys" {
+        let event = if path == "/passkeys" {
             let Some(command) = change(body) else {
                 return invalid();
             };
-            let (key, code) = match command {
+            let (key, code, event) = match command {
                 Change::Login {} => {
                     let Some(keys) = access.keys.as_mut() else {
                         return unavailable();
                     };
                     return keys.start_login().map_or_else(|_| rejected(), send);
                 }
-                Change::Add { key, code, .. } | Change::Remove { key, code, .. } => (key, code),
+                Change::Add { key, code, .. } => (key, code, Event::BeginPasskey),
+                Change::Remove { key, code, .. } => (key, code, Event::RemovePasskey),
             };
             if !access.touch(session) {
                 return login();
             }
             if !eq(key, &self.admin) {
-                return fail(StatusCode::FORBIDDEN, "verify");
+                return event.mark(fail(StatusCode::FORBIDDEN, "verify"));
             }
             if let Some(reply) = access.verify(code) {
-                return reply;
+                return event.mark(reply);
             }
             let Some(keys) = access.keys.as_mut() else {
                 return unavailable();
             };
             match command {
                 Change::Add { name, .. } => {
-                    return keys
-                        .start_registration(session, &name)
-                        .map_or_else(|_| fail(StatusCode::CONFLICT, "key_name"), send);
+                    return event.mark(
+                        keys.start_registration(session, &name)
+                            .map_or_else(|_| fail(StatusCode::CONFLICT, "key_name"), send),
+                    );
                 }
                 Change::Remove { id, .. } => {
                     if keys.remove(id).is_err() {
-                        return rejected();
+                        return event.mark(rejected());
                     }
                 }
                 Change::Login {} => return invalid(),
             }
+            event
         } else {
             let Some(answer) = proof(body) else {
                 return invalid();
@@ -113,14 +116,19 @@ impl State {
                     return unavailable();
                 };
                 if keys.finish_login(answer.ticket, raw).is_err() {
-                    return rejected();
+                    return Event::LoginPasskey.mark(rejected());
                 }
+                let event = if access.totp.enabled() {
+                    Event::LoginPasskeyTotp
+                } else {
+                    Event::LoginPasskey
+                };
                 // A user-verified passkey replaces the token, never a configured TOTP.
                 if let Some(reply) = access.verify(answer.code) {
-                    return reply;
+                    return event.mark(reply);
                 }
                 let cookie = access.create(value(headers, "user-agent"));
-                return self.set_cookie(&cookie, SESSION);
+                return event.mark(self.set_cookie(&cookie, SESSION));
             }
             if !access.touch(session) {
                 return login();
@@ -132,11 +140,12 @@ impl State {
                 .finish_registration(session, answer.ticket, raw)
                 .is_err()
             {
-                return rejected();
+                return Event::AddPasskey.mark(rejected());
             }
-        }
+            Event::AddPasskey
+        };
         access.revoke(session, "others");
-        access.key_list(false)
+        event.mark(access.key_list(false))
     }
 }
 

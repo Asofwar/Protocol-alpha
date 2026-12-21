@@ -15,7 +15,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
-    body::Incoming, header, http::HeaderValue, server::conn::http1, service::service_fn, HeaderMap,
+    body::Body, header, http::HeaderValue, server::conn::http1, service::service_fn, HeaderMap,
     Method, Request, Response, StatusCode,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -39,12 +39,11 @@ type Reply = Response<Full<Bytes>>;
 const SESSION: u64 = 8 * 60 * 60;
 const JSON: &str = "application/json";
 
-#[cfg(test)]
-#[path = "web/audit.rs"]
-mod audit;
-
 #[path = "web/access.rs"]
 mod access;
+#[path = "web/audit.rs"]
+mod audit;
+use audit::{Audit, Event};
 
 #[cfg(feature = "panel-passkeys")]
 #[path = "web/key_request.rs"]
@@ -57,6 +56,7 @@ struct State {
     codes: Mutex<super::delivery::Codes>,
     delivery: Mutex<super::delivery::Delivery>,
     access: Mutex<access::Access>,
+    audit: Arc<tokio::sync::Mutex<Audit>>,
 }
 
 fn eq(a: &str, b: &str) -> bool {
@@ -255,7 +255,10 @@ async fn rpc(action: Action, app: &State) -> Result<Reply> {
     }
 }
 
-async fn route(req: Request<Incoming>, app: &State) -> Reply {
+async fn route<B: Body<Data = Bytes>>(req: Request<B>, app: &State) -> Reply
+where
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let (head, stream) = req.into_parts();
     let h = &head.headers;
     let write = head.method == Method::POST;
@@ -406,6 +409,12 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
             };
             return app.keys(h, path, Some(&body.to_bytes()));
         }
+        (&Method::GET, "/audit") => {
+            if !app.authorize(h, false) {
+                return auth();
+            }
+            return app.audit_report(h).await;
+        }
         (&Method::GET, "/security") => return app.security(h, None),
         (&Method::GET, "/sessions") => return app.sessions(h, None),
         (&Method::GET, "/api") if app.authorize(h, false) => Action::Snapshot {},
@@ -434,7 +443,7 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
                 if !app.authorize(h, true) {
                     return auth();
                 }
-                return app.set_cookie("", 0);
+                return Event::Logout.mark(app.set_cookie("", 0));
             }
             let Ok(Ok(body)) = timeout(
                 Duration::from_secs(5),
@@ -449,13 +458,23 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
                 let Some(change) = request::security(&bytes) else {
                     return invalid();
                 };
-                return app.security(h, Some(change));
+                let event = match change {
+                    request::Security::Begin { .. } => Event::BeginTotp,
+                    request::Security::Confirm { .. } => Event::EnableTotp,
+                    request::Security::Disable { .. } => Event::DisableTotp,
+                };
+                return event.mark(app.security(h, Some(change)));
             }
             if path == "/sessions" {
                 let Some(target) = request::session_target(&bytes) else {
                     return invalid();
                 };
-                return app.sessions(h, Some(target));
+                let event = if target == "others" {
+                    Event::RevokeOthers
+                } else {
+                    Event::Revoke
+                };
+                return event.mark(app.sessions(h, Some(target)));
             }
             if !login && !join && !claim && !app.authorize(h, false) {
                 return auth();
@@ -466,7 +485,7 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
                 };
                 if cancel {
                     delivery.cancel();
-                    return respond(StatusCode::OK, JSON, "{}");
+                    return Event::CancelServer.mark(respond(StatusCode::OK, JSON, "{}"));
                 }
                 let Some(hop) = request::delivery_hop(&bytes) else {
                     return invalid();
@@ -477,7 +496,11 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
                     token.as_str(),
                     super::delivery::LIFETIME.as_secs()
                 ));
-                return respond(StatusCode::OK, JSON, Bytes::from_owner(result));
+                return Event::IssueServer(hop).mark(respond(
+                    StatusCode::OK,
+                    JSON,
+                    Bytes::from_owner(result),
+                ));
             }
             if login {
                 return app.sign_in(h, std::str::from_utf8(&bytes).unwrap_or_default());
@@ -518,9 +541,14 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
         }
         _ => return fail(StatusCode::NOT_FOUND, "unknown"),
     };
-    match timeout(Duration::from_secs(45), rpc(action, app)).await {
+    let event = Event::request(&action);
+    let reply = match timeout(Duration::from_secs(45), rpc(action, app)).await {
         Ok(Ok(reply)) => reply,
         _ => fail(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+    };
+    match event {
+        Some(event) => event.mark(reply),
+        None => reply,
     }
 }
 
@@ -549,6 +577,7 @@ pub(super) async fn serve() -> Result<()> {
         delivery: Mutex::default(),
         codes: Mutex::default(),
         access: Mutex::new(access),
+        audit: Arc::new(tokio::sync::Mutex::new(Audit::open(&dir))),
     });
     if app.admin.len() != 43 || app.metrics.len() != 43 || !node::valid_domain(&app.domain) {
         return Err("invalid credentials".into());
@@ -563,7 +592,7 @@ pub(super) async fn serve() -> Result<()> {
             let _permit = permit;
             let service = service_fn(move |req| {
                 let app = app.clone();
-                async move { Ok::<_, Infallible>(route(req, &app).await) }
+                async move { Ok::<_, Infallible>(app.audit_reply(route(req, &app).await).await) }
             });
             let mut http = http1::Builder::new();
             http.max_buf_size(16384)
@@ -593,6 +622,7 @@ mod tests {
             delivery: Mutex::default(),
             codes: Mutex::default(),
             access: Mutex::new(access::Access::open(dir, domain).unwrap()),
+            audit: Arc::new(tokio::sync::Mutex::new(Audit::open(dir))),
         }
     }
 

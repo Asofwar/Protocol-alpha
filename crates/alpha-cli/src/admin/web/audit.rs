@@ -8,12 +8,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use hyper::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use super::{
     super::{bounded, now, save_json},
+    fail,
     request::Choice,
-    Action, Result,
+    respond, Action, Reply, Result, State, JSON,
 };
 
 const LIMIT: usize = 200;
@@ -66,6 +68,27 @@ pub(super) enum Event {
 }
 
 impl Event {
+    /// Attach only an internal marker. The HTTP layer records it after handler locks drop.
+    pub(super) fn mark(self, mut reply: Reply) -> Reply {
+        if reply.status() != StatusCode::UNAUTHORIZED || matches!(self, Self::LoginToken) {
+            reply.extensions_mut().insert(self);
+        }
+        reply
+    }
+
+    fn outcome(self, status: StatusCode) -> Outcome {
+        if status.is_client_error() {
+            Outcome::Denied
+        } else if status.is_success()
+            && !matches!(self, Self::TransportTcp(_) | Self::TransportUdp(_))
+        {
+            Outcome::Ok
+        } else {
+            // A queued transport switch or a lost RPC reply cannot confirm the final state.
+            Outcome::Unknown
+        }
+    }
+
     /// Discard names, grants, request bodies and all read-only activity.
     pub(super) fn request(action: &Action) -> Option<Self> {
         Some(match *action {
@@ -210,6 +233,33 @@ impl Audit {
     }
 }
 
+impl State {
+    /// Never hold a session or key lock during persistence. Serialize generations
+    /// before dispatching blocking I/O, so even concurrent writers stay ordered.
+    pub(super) async fn audit_reply(&self, mut reply: Reply) -> Reply {
+        if let Some(event) = reply.extensions_mut().remove::<Event>() {
+            let mut audit = self.audit.clone().lock_owned().await;
+            if audit.record(event, event.outcome(reply.status())) {
+                let _ = tokio::task::spawn_blocking(move || audit.flush()).await;
+            }
+        }
+        reply
+    }
+
+    /// Recheck access after waiting behind any slow write. The owner may have
+    /// revoked this session while the snapshot was pending.
+    pub(super) async fn audit_report(&self, headers: &HeaderMap) -> Reply {
+        let data = serde_json::to_vec(&self.audit.lock().await.list());
+        if !self.authorize(headers, false) {
+            return fail(StatusCode::UNAUTHORIZED, "login");
+        }
+        match data {
+            Ok(data) => respond(StatusCode::OK, JSON, data),
+            Err(_) => fail(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        }
+    }
+}
+
 fn load(path: &Path) -> Result<VecDeque<Entry>> {
     let private = |m: &fs::Metadata| {
         m.mode() & 0o077 == 0 && m.uid() == nix::unistd::Uid::effective().as_raw()
@@ -239,3 +289,7 @@ fn load(path: &Path) -> Result<VecDeque<Entry>> {
 #[cfg(test)]
 #[path = "audit/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "audit/http.rs"]
+mod http;
