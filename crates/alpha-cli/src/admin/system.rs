@@ -33,6 +33,8 @@ mod node;
 mod observation;
 #[path = "observer.rs"]
 mod observer;
+#[path = "policy.rs"]
+mod policy;
 #[path = "recovery.rs"]
 mod recovery;
 #[path = "request.rs"]

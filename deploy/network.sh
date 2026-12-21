@@ -53,6 +53,14 @@ rules() {
     cat <<NFT
 table inet pa_console {
     $(cat "$conf/direct.nft")
+    set allow4 { type ipv4_addr; flags timeout; }
+    set allow6 { type ipv6_addr; flags timeout; }
+    set main4 { type ipv4_addr; }
+    set main6 { type ipv6_addr; }
+    set spare4 { type ipv4_addr; }
+    set spare6 { type ipv6_addr; }
+    set local4 { type ipv4_addr; }
+    set local6 { type ipv6_addr; }
     chain link_filter {
 NFT
     if ((blocked_udp)); then echo "        udp dport $blocked_udp drop"; fi
@@ -94,6 +102,12 @@ NFT
         iifname "$incoming" meta mark set meta mark & 0x9fffffff
         iifname "$incoming" ip daddr @direct4 return
         iifname "$incoming" ip6 daddr @direct6 return
+        iifname "pa-users" ip saddr @local4 return
+        iifname "pa-users" ip6 saddr @local6 return
+        iifname "pa-users" ip saddr @main4 meta mark set meta mark | $mark return
+        iifname "pa-users" ip6 saddr @main6 meta mark set meta mark | $mark return
+        iifname "pa-users" ip saddr @spare4 meta mark set meta mark | $spare_mark return
+        iifname "pa-users" ip6 saddr @spare6 meta mark set meta mark | $spare_mark return
         iifname "$incoming" jump route_exit
     }
 NFT
@@ -101,6 +115,10 @@ NFT
     cat <<NFT
     chain forward {
         type filter hook forward priority -5; policy accept;
+        iifname "pa-users" ip saddr != @allow4 drop
+        iifname "pa-users" ip6 saddr != @allow6 drop
+        oifname "pa-users" ip daddr != @allow4 drop
+        oifname "pa-users" ip6 daddr != @allow6 drop
         iifname "$incoming" ip saddr != $pool drop
         iifname "$incoming" ip6 saddr != $subnet6 drop
         iifname "$incoming" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } drop
@@ -113,10 +131,12 @@ NFT
         fi
         cat <<NFT
         iifname "$incoming" oifname "pa-down" accept
+        iifname "pa-users" oifname "$wan4" ip saddr @local4 accept
         iifname "$incoming" oifname "$wan4" ip daddr @direct4 accept
         iifname "pa-down" oifname "$incoming" ct state established,related accept
 NFT
         if [[ -n $wan6 ]]; then
+            echo "        iifname \"pa-users\" oifname \"$wan6\" ip6 saddr @local6 accept"
             echo "        iifname \"$incoming\" oifname \"$wan6\" ip6 daddr @direct6 accept"
         fi
     else
