@@ -6,7 +6,8 @@
 //! the datagrams (`UDP_SEGMENT`, UDP GSO), Windows does the same with
 //! `UDP_SEND_MSG_SIZE` (USO). The datagrams on the wire are exactly the ones
 //! that one send per datagram would give. Elsewhere, or once the system
-//! refused, every datagram goes out on its own.
+//! refused, the portable loop sends datagrams individually. The Linux
+//! pipeline can still use `sendmmsg` for independent datagrams.
 //!
 //! On Linux and Android the UDP reader also lets the kernel join datagrams
 //! of one sender into one read (`UDP_GRO`) and cuts them apart again by the
@@ -20,6 +21,14 @@ use std::ops::Range;
 /// Most datagrams in one batched send: Linux accepts 64
 /// (`UDP_MAX_SEGMENTS`), Windows more.
 pub const MAX_SEGMENTS: usize = 64;
+
+/// Limit stack space for sendmmsg headers and iovecs on small routers
+/// (2.5 KiB on Linux with 64-bit pointers).
+#[cfg(target_os = "linux")]
+pub const MAX_MESSAGES: usize = 32;
+
+#[cfg(target_os = "linux")]
+pub use imp::send_messages;
 
 /// Most bytes in one batched send: one IPv4 datagram minus the IP and UDP
 /// headers.
@@ -209,6 +218,46 @@ mod imp {
                 return Err(err);
             }
         }
+    }
+
+    /// Send up to [`super::MAX_MESSAGES`] independent UDP datagrams to one
+    /// destination. Linux reports the accepted prefix even when a later
+    /// datagram fails. An error (including EINTR) means none were accepted.
+    #[cfg(target_os = "linux")]
+    pub fn send_messages<'a>(
+        udp: &UdpSocket,
+        dst: SocketAddr,
+        datagrams: impl Iterator<Item = &'a [u8]>,
+    ) -> io::Result<usize> {
+        let addr = socket2::SockAddr::from(dst);
+        let mut iov = [libc::iovec {
+            iov_base: ptr::null_mut(),
+            iov_len: 0,
+        }; super::MAX_MESSAGES];
+        // SAFETY: zero is valid for all fields of mmsghdr, including
+        // msghdr's null pointers and empty control buffer on musl.
+        let mut messages: [libc::mmsghdr; super::MAX_MESSAGES] = unsafe { std::mem::zeroed() };
+        let mut count = 0;
+        for ((msg, slot), bytes) in messages.iter_mut().zip(&mut iov).zip(datagrams) {
+            slot.iov_base = bytes.as_ptr().cast_mut().cast();
+            slot.iov_len = bytes.len();
+            msg.msg_hdr.msg_name = addr.as_ptr().cast_mut().cast();
+            msg.msg_hdr.msg_namelen = addr.len();
+            msg.msg_hdr.msg_iov = slot;
+            msg.msg_hdr.msg_iovlen = 1;
+            count += 1;
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        // SAFETY: count is bounded by both arrays. Each header has its
+        // own live iovec. The shared destination and datagram slices stay
+        // readable until return. Only the message lengths are written.
+        let sent = unsafe { libc::sendmmsg(udp.as_raw_fd(), messages.as_mut_ptr(), count, 0) };
+        if sent < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(sent as usize)
     }
 
     /// `EIO` (the device cannot checksum or segment), `EINVAL` (segment
