@@ -33,6 +33,8 @@ mod node;
 mod observation;
 #[path = "observer.rs"]
 mod observer;
+#[path = "recovery.rs"]
+mod recovery;
 #[path = "request.rs"]
 mod request;
 #[path = "web.rs"]
@@ -77,6 +79,8 @@ enum Mode {
     ResetTokens,
     /// Render a checked tunnel configuration from the committed registry.
     Render,
+    /// Inspect an isolated copy before it can replace the working configuration.
+    CheckArchive { path: std::path::PathBuf },
     /// Validate and normalize an IPv4/IPv6 prefix list for the entry node.
     Prefixes {
         /// Prepare empty sets for a full cascade.
@@ -113,6 +117,8 @@ pub(super) fn run() -> Result<()> {
         Mode::Web => unreachable!(),
         Mode::ResetTokens => tokens(dir),
         Mode::Render => agent::restore(dir),
+        Mode::CheckArchive { path } => recovery::check(&path)
+            .map_err(|_| "Архив не прошёл проверку конфигурации и ключей.".into()),
         Mode::Prefixes { empty } => {
             let list = if empty {
                 node::sets(&[], &[])

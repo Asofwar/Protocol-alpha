@@ -42,6 +42,12 @@ recipient() {
     check_recipient "$public"
 }
 
+admin=/usr/local/lib/alpha-console/alpha-admin
+allowed=(node.json network version services clients.json labels.json domain Caddyfile \
+        direct.nft probe exit delegated upstream.pem link-ca.pem link.pem link.key \
+        pa-up{,-tcp,-udp}.toml pa-{up,down,users}.{key,pq} pa-{users,down}.toml \
+        reserve/{port,link-ca.pem,link.pem,link.key,pa-down.toml,pa-down.key,pa-down.pq})
+
 seal() {
     local public file name
     local -a members=()
@@ -50,10 +56,7 @@ seal() {
     [[ -d $out && ! -L $out ]] || fail "Проверьте каталог $out."
     # Exclude temporary writes, tokens that are rotated on restore and
     # invitation copies which may already have been redeemed by a peer.
-    for name in node.json network version services clients.json labels.json domain Caddyfile \
-        direct.nft probe exit delegated upstream.pem link-ca.pem link.pem link.key \
-        pa-up{,-tcp,-udp}.toml pa-{up,down,users}.{key,pq} pa-{users,down}.toml \
-        reserve/{port,link-ca.pem,link.pem,link.key,pa-down.toml,pa-down.key,pa-down.pq}; do
+    for name in "${allowed[@]}"; do
         if [[ ! -e $conf/$name && ! -L $conf/$name ]]; then continue; fi
         [[ -f $conf/$name && ! -L $conf/$name && ! -L $conf/reserve && $(stat -c '%u:%h' "$conf/$name") == "$EUID:1" ]] ||
             fail "Необычный тип файла или владелец у $name."
@@ -74,7 +77,55 @@ seal() {
     echo "$file"
 }
 
+# Inspect a fully decrypted archive in a private /run directory. Ask tar
+# only for stdout bytes of literal names from our list. Never extract paths,
+# permissions, owners or links supplied by an archive.
+unpack() {
+    local src=$1 identity=$2 dest=$3 attr size name item
+    local -a files=()
+    local -A seen=()
+    export LC_ALL=C
+    [[ $src == /* && -f $src && ! -L $src && $(stat -c %u "$src") == "$EUID" ]] || fail 'Укажите полный путь к своему файлу архива.'
+    [[ $(stat -c %a "$src") =~ ^[46]00$ ]] || fail 'Закройте доступ к архиву для других пользователей.'
+    [[ $identity == /* && -f $identity && ! -L $identity && $(stat -c %u:%a "$identity") =~ ^$EUID:[46]00$ ]] || fail 'Проверьте путь к ключу, владельца и права доступа.'
+    [[ -d $dest && ! -L $dest && -z $(ls -A "$dest") ]] || fail 'Нужен пустой каталог проверки.'
+    if grep -qEv '^(#.*|AGE-SECRET-KEY-1[A-Z0-9]+|)$' "$identity"; then fail 'Нужен обычный ключ age-keygen.'; fi
+    # At most 64 MiB uncompressed. No output of a failed decrypt is trusted.
+    (ulimit -f 65536; age -d -i "$identity" "$src" | gzip -dc >"$work/archive.tar") ||
+        fail 'Не удалось открыть архив. Проверьте ключ, размер и целостность файла.'
+    (ulimit -f 64; tar --quoting-style=escape --numeric-owner -tvf "$work/archive.tar" >"$work/manifest")
+    while read -r attr _ size _ _ name; do
+        [[ $attr == -* && $size =~ ^[0-9]{1,8}$ && $name =~ ^alpha-console/(reserve/)?[a-zA-Z0-9.-]+$ ]] ||
+            fail 'Неверный тип или имя файла в архиве.'
+        item=${name#alpha-console/}
+        [[ " ${allowed[*]} " == *" $item "* && -z ${seen[$item]:-} ]] || fail 'Неизвестный или повторный файл в архиве.'
+        ((10#$size<=16777216)) || fail 'Слишком большой файл в архиве.'
+        seen[$item]=1
+        files+=("$item")
+    done <"$work/manifest"
+    mkdir -m 700 "$dest/reserve"
+    for item in "${files[@]}"; do
+        (ulimit -f 16384; tar --no-wildcards --no-recursion -xOf "$work/archive.tar" -- "alpha-console/$item" >"$dest/$item")
+        [[ $(stat -c %h "$dest/$item") == 1 ]] || fail 'Неверный файл в архиве.'
+    done
+    if [[ ! -e $dest/reserve/port ]]; then rmdir "$dest/reserve"; fi
+    "$admin" check-archive "$dest"
+}
+
+inspect() {
+    work=$(mktemp -d /run/alpha-inspect.XXXXXXXXXX)
+    trap 'if [[ $work == /run/alpha-inspect.?????????? && ! -L $work ]]; then rm -rf --one-file-system -- "$work"; fi' EXIT
+    local dest=${4:-$work/copy}
+    if [[ $1 == verify ]]; then
+        dest="$work/copy"
+        mkdir -m 700 "$dest"
+    fi
+    unpack "$2" "${3:-$key}" "$dest"
+    echo "Проверены файлы узла $(cut -d' ' -f1 "$dest/network"), версия $(cut -c1-12 "$dest/version")."
+}
+
 case "${1:-}" in
+    verify|stage) inspect "$@" ;;
     seal) seal ;;
     recipient)
         case "${2:-}" in

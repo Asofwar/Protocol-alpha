@@ -33,7 +33,7 @@ impl Role {
     pub(super) fn users(self) -> bool {
         matches!(self, Self::Server | Self::Entry)
     }
-    fn downstream(self) -> bool {
+    pub(super) fn downstream(self) -> bool {
         matches!(self, Self::Entry | Self::Relay)
     }
 }
@@ -106,7 +106,7 @@ impl Node {
             u16::from(slot),
         )
     }
-    fn subnet6(&self) -> String {
+    pub(super) fn subnet6(&self) -> String {
         format!("{}/80", self.ipv6(0))
     }
 }
@@ -125,7 +125,7 @@ struct Invitation {
     ca: Option<String>,
 }
 
-fn endpoint_ok(addr: SocketAddr) -> bool {
+pub(super) fn endpoint_ok(addr: SocketAddr) -> bool {
     let ip = addr.ip();
     addr.port() >= 1024
         && !ip.is_unspecified()
@@ -153,7 +153,7 @@ pub(super) fn valid_domain(name: &str) -> bool {
             }))
 }
 
-fn valid_pool(pool: Ipv4Net) -> bool {
+pub(super) fn valid_pool(pool: Ipv4Net) -> bool {
     pool.addr() == pool.network()
         && pool.prefix_len() == 24
         && pool.addr().is_private()
