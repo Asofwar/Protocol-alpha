@@ -11,36 +11,13 @@ fail() { echo "$*" >&2; exit 1; }
 ((EUID==0)) || fail 'Запустите через sudo.'
 exec 9>/run/lock/alpha-console.lock
 flock -n 9 || fail 'Узел уже обновляется.'
-mapfile -t services <"$conf/services"
+# shellcheck source=deploy/runtime.sh
+source "$lib/runtime.sh"
 original=$(stat -c %d:%i "$conf")
 work=$(mktemp -d /etc/.alpha-restore.XXXXXXXXXX)
 copy=$work/copy
 stopping=false
 
-stop() {
-    local i
-    for ((i=${#services[@]}-1; i>=0; i--)); do
-        systemctl stop "${services[i]}.service" || return 1
-    done
-}
-start() {
-    local svc
-    local -a headers=()
-    for svc in "${services[@]}"; do
-        systemctl start "$svc.service" || return 1
-    done
-    if [[ -f $conf/domain ]]; then
-        if [[ -s $conf/domain ]]; then
-            headers=(-H "Host: $(<"$conf/domain")" -H 'X-Forwarded-Proto: https')
-        fi
-        curl -qfsS --noproxy '*' --connect-timeout 2 --max-time 5 --retry 5 --retry-delay 1 \
-            --retry-connrefused "${headers[@]}" http://127.0.0.1:8787/ >/dev/null || return 1
-        [[ -S /run/alpha-console/control.sock ]] || return 1
-    fi
-    for svc in "${services[@]}"; do
-        systemctl is-active --quiet "$svc.service" || return 1
-    done
-}
 rollback() {
     if [[ $(stat -c %d:%i "$conf") != "$original" ]]; then
         stop || return 1

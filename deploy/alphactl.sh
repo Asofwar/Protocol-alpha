@@ -8,7 +8,7 @@ lib=/usr/local/lib/alpha-console
 fail() { echo "$*" >&2; exit 1; }
 ((EUID==0)) || fail 'Запустите через sudo.'
 case ${1:-status} in
-    status|doctor|login|metrics-key|restore) ;;
+    status|doctor|login|metrics-key|restore|update|rollback) ;;
     *)
         exec 7>/run/lock/alpha-console.lock
         if [[ $1 == remove ]]; then flock -n 7; else flock -sn 7; fi || fail 'Узел уже обновляется.'
@@ -163,6 +163,12 @@ case "${1:-status}" in
         rm -f "$file"
         ;;
     routes) routes "${2:-}" ;;
+    update|rollback)
+        [[ ( $1 == rollback && $# == 1 ) || ( $1 == update && $# == 2 && $2 == /* ) ]] ||
+            fail 'Укажите полный путь к доверенному пакету или выполните rollback без параметров.'
+        confirm 'Сохранить копию и сменить версию Alpha? При обновлении туннеля связь ненадолго прервётся.'
+        systemd-run --quiet --wait --pipe --collect --unit=alpha-upgrade "$lib/upgrade.sh" "$@"
+        ;;
     restore)
         [[ ${2:-} == /* && $# -le 3 ]] || fail 'Укажите полный путь к архиву и при необходимости путь к ключу.'
         confirm 'На время восстановления соединения прервутся. Доступ получат все клиенты, активные на дату копии, даже если их позже отключили. Ключи входа и метрик изменятся.'
@@ -175,6 +181,7 @@ case "${1:-status}" in
     backup-recipient) "$lib/archive.sh" recipient "${2:-}" ;;
     backup) backup ;;
     remove)
+        [[ ! -e /var/lib/alpha-releases/pending ]] || fail 'Прервано обновление. Выполните sudo alphactl rollback.'
         confirm "Остановить и удалить управляемые службы и конфигурацию этого узла? Резервная копия останется в /var/backups."
         backup
         for ((i=${#services[@]}-1;i>=0;i--)); do systemctl disable --now "${services[i]}.service"; done
@@ -182,8 +189,11 @@ case "${1:-status}" in
         systemctl daemon-reload
         if [[ -e $conf/domain ]]; then groupdel alpha-console; fi
         rm -rf --one-file-system "$conf" "$lib"
+        if [[ -d /var/lib/alpha-releases && ! -L /var/lib/alpha-releases && -f /var/lib/alpha-releases/previous/SHA256SUMS ]]; then
+            rm -rf --one-file-system -- /var/lib/alpha-releases/previous
+        fi
         rm -f /usr/local/sbin/alphactl
         echo "Управляемые службы удалены."
         ;;
-    *) fail 'Команды — status, doctor, exit, transport, probe, login, metrics-key, reset-tokens, invite, forget-invite, routes, backup, verify, restore, backup-recipient, remove.' ;;
+    *) fail 'Команды — status, doctor, exit, transport, probe, login, metrics-key, reset-tokens, invite, forget-invite, routes, backup, verify, restore, update, rollback, backup-recipient, remove.' ;;
 esac
