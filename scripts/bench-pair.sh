@@ -33,7 +33,11 @@
 #                 (default udp; wg/awg always use UDP)
 #   UNDERLAY=6  IPv6 between peers, still IPv4 for the inner TCP stream
 #   DELAY_MS=N  add N milliseconds of one-way delay at each end with netem
-#   RTT=1       measure idle and loaded RTT on the first client
+#   TCP_MAX_MIB  maximum TCP receive/send buffers in each test namespace
+#                (0 leaves both unchanged; otherwise 8..128 MiB)
+#   ROTATE=1    shift the first build by one each round (default 0)
+#   RTT=1       measure idle and loaded RTT with ping on the first client
+#   RTT=mono    use Python monotonic time and a Linux ICMP datagram socket
 #   IPERF_ARGS   extra iperf3 client flags, e.g. "-P 4", "-R" (server to
 #                clients) or "-C cubic"
 set -euo pipefail
@@ -56,9 +60,17 @@ VERIFY_MB="${VERIFY_MB:-0}"
 WG_GO_BIN="${WG_GO_BIN:-wireguard-go}"
 AWG_BIN="${AWG_BIN:-awg}"
 AWG_GO_BIN="${AWG_GO_BIN:-amneziawg-go}"
+TCP_MAX_MIB="${TCP_MAX_MIB-0}"
+ROTATE="${ROTATE-0}"
+if ! [[ $TCP_MAX_MIB =~ ^(0|[1-9][0-9]{0,2})$ && $ROTATE =~ ^[01]$ ]] ||
+    ((TCP_MAX_MIB != 0 && (TCP_MAX_MIB < 8 || TCP_MAX_MIB > 128))); then
+    echo "error: TCP_MAX_MIB must be 0 or 8..128, ROTATE 0 or 1" >&2
+    exit 1
+fi
 ALPHA_TRANSPORT="${ALPHA_TRANSPORT:-udp}"
-if ! [[ $ALPHA_TRANSPORT =~ ^(udp|tcp)$ && ${RTT:-0} =~ ^[01]$ && $VERIFY_MB =~ ^(0|[1-9][0-9]{0,4})$ ]]; then
-    echo 'error: ALPHA_TRANSPORT must be udp or tcp, RTT 0 or 1, VERIFY_MB 0..99999' >&2
+RTT="${RTT:-0}"
+if ! [[ $ALPHA_TRANSPORT =~ ^(udp|tcp)$ && $RTT =~ ^(0|1|mono)$ && $VERIFY_MB =~ ^(0|[1-9][0-9]{0,4})$ ]]; then
+    echo 'error: ALPHA_TRANSPORT must be udp or tcp, RTT 0, 1 or mono, VERIFY_MB 0..99999' >&2
     exit 1
 fi
 if [[ $ALPHA_TRANSPORT == tcp ]]; then
@@ -157,15 +169,42 @@ cleanup() {
 }
 trap cleanup EXIT
 
-ip netns add "$NS_SRV"
-CREATED_NS+=("$NS_SRV")
-ip -n "$NS_SRV" link set lo up
+# Only touch TCP settings after creating and entering a fresh namespace.
+# Linux uses these same controls for IPv4 and IPv6 TCP sockets.
+create_ns() {
+    ip netns add "$1" || return 1
+    CREATED_NS+=("$1")
+    ip netns exec "$1" python3 -I - "$1" "$TCP_MAX_MIB" "$$" <<'PY' || return 1
+from pathlib import Path
+import sys
+
+ns, mib, parent = sys.argv[1:]
+if Path("/proc/self/ns/net").samefile(f"/proc/{parent}/ns/net"):
+    sys.exit(f"error: failed to enter {ns}")
+limit = int(mib) << 20
+limits = []
+for name in ("tcp_rmem", "tcp_wmem"):
+    path = Path("/proc/sys/net/ipv4") / name
+    low, default, high = map(int, path.read_text().split())
+    if limit:
+        if limit < max(low, default):
+            sys.exit(f"error: TCP_MAX_MIB too small for {ns} {name}")
+        path.write_text(f"{low} {default} {limit}\n")
+        actual = list(map(int, path.read_text().split()))
+        if actual != [low, default, limit]:
+            sys.exit(f"error: unexpected {ns} {name} values: {actual}")
+        high = actual[2]
+    limits.append(f"{name}={high}")
+print(f"{ns} TCP maxima (bytes):", *limits)
+PY
+    ip -n "$1" link set lo up
+}
+
+create_ns "$NS_SRV"
 for i in $(seq 1 "$CLIENTS"); do
     ns="$(cli_ns "$i")"
     net="$(cli_underlay "$i")"
-    ip netns add "$ns"
-    CREATED_NS+=("$ns")
-    ip -n "$ns" link set lo up
+    create_ns "$ns"
     ip link add "veth-ps$i" type veth peer name "veth-pc$i"
     ip link set "veth-ps$i" netns "$NS_SRV"
     ip link set "veth-pc$i" netns "$ns"
@@ -390,10 +429,101 @@ idle_ticks() {
     awk '/^cpu / { printf "%.0f %.0f\n", $5, $2+$3+$4+$5+$6+$7+$8+$9; exit }' /proc/stat
 }
 
+# Linux ping sockets use a kernel-assigned echo ID and checksum. No raw
+# sockets or wall-clock timestamps. The 56-byte payload matches ping's size.
+latency_mono() {
+    ip netns exec "$(cli_ns 1)" "${TS_CLI[@]}" python3 -I - "$1" "$2" "$$" <<'PY'
+import os, select, socket, struct, sys, time
+from pathlib import Path
+
+dst, count, parent = sys.argv[1:]
+if (dst not in ("10.77.0.1", "10.78.0.1") or not count.isascii() or
+        not count.isdecimal() or len(count) > 5 or not 1 <= int(count) <= 99990):
+    sys.exit("error: invalid RTT target or probe count")
+count = int(count)
+ns = Path("/proc/self/ns/net")
+if ns.samefile(f"/proc/{parent}/ns/net") or not ns.samefile("/run/netns/pair-c1"):
+    sys.exit("error: RTT probe outside first client namespace")
+
+def ping_socket():
+    return socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP)
+
+try:
+    sock = ping_socket()
+except PermissionError:
+    # A fresh namespace can disable ping sockets even for root. Grant only
+    # the current group access, and restore the range before sending.
+    groups = Path("/proc/sys/net/ipv4/ping_group_range")
+    old = groups.read_text()
+    gid = os.getegid()
+    groups.write_text(f"{gid} {gid}\n")
+    try:
+        sock = ping_socket()
+    finally:
+        groups.write_text(old)
+    if groups.read_text() != old:
+        sys.exit("error: could not restore ping_group_range")
+
+sock.connect((dst, 0))
+sock.setblocking(False)
+ident = sock.getsockname()[1]
+header = struct.Struct("!BBHHH")
+step, timeout = 100_000_000, 3_000_000_000
+sent, pending = 0, {}
+due = time.monotonic_ns()
+while sent < count or pending:
+    now = time.monotonic_ns()
+    if sent < count and now >= due:
+        if now - due >= step:
+            sys.exit("error: missed RTT probe interval")
+        sent += 1
+        seq = sent & 0xffff
+        payload = os.urandom(56)  # Also disambiguates sequence wrap.
+        request = header.pack(8, 0, 0, ident, seq) + payload
+        pending[seq] = time.monotonic_ns(), payload
+        if sock.send(request) != len(request):
+            sys.exit("error: short ICMP send")
+        due += step
+        continue
+
+    deadlines = [due] if sent < count else []
+    for seq, (start, _) in list(pending.items()):
+        if now >= start + timeout:
+            del pending[seq]
+        else:
+            deadlines.append(start + timeout)
+    if not deadlines:
+        break
+    if not select.select([sock], [], [], (min(deadlines) - now) / 1e9)[0]:
+        continue
+    try:
+        reply, source = sock.recvfrom(65)
+    except BlockingIOError:
+        continue
+    received = time.monotonic_ns()
+    if len(reply) != 64 or source[0] != dst:
+        continue
+    kind, code, _, echo_id, seq = header.unpack_from(reply)
+    if (kind, code, echo_id) != (0, 0, ident) or seq not in pending:
+        continue
+    start, payload = pending[seq]
+    if reply[8:] != payload or received >= start + timeout:
+        continue
+    if received < start:
+        sys.exit("error: negative monotonic RTT")
+    del pending[seq]
+    print(f"time={(received - start) / 1e6:.6f} ms")
+PY
+}
+
 # The first client samples the same inner IP as iperf, once before and
 # once during the run. A missing echo counts as loss, never as zero RTT.
 latency() {
     local dst=$1 count=$2
+    if [[ $RTT == mono ]]; then
+        latency_mono "$dst" "$count"
+        return
+    fi
     local rc=0
     LC_ALL=C ip netns exec "$(cli_ns 1)" "${TS_CLI[@]}" ping -n -i 0.1 -W 3 -c "$count" "$dst" \
         2>"$WORKDIR/ping.err" || rc=$?
@@ -418,14 +548,14 @@ percentiles() {
 measure() {
     local round="$1" label="$2" dst="$3" c0 c1 s0 s1 i0 i1 t0 t1 i ipids=()
     local probe="" count=$((10 * SECS))
-    if [[ ${RTT:-} == 1 ]]; then
+    if [[ $RTT != 0 ]]; then
         latency "$dst" 10 >"$WORKDIR/idle"
     fi
     c0="$(cpu_ticks "${TUNNEL_PIDS[@]}")"
     s0="$(ctx_switches "${TUNNEL_PIDS[@]}")"
     read -r i0 t0 < <(idle_ticks)
     if [[ -n "${THREADS:-}" ]]; then thread_stats > "$WORKDIR/sched0"; fi
-    if [[ ${RTT:-} == 1 ]]; then
+    if [[ $RTT != 0 ]]; then
         latency "$dst" "$count" >"$WORKDIR/loaded" &
         probe=$!
     fi
@@ -530,7 +660,9 @@ if [[ "$VERIFY_MB" -gt 0 ]]; then
 fi
 
 for round in $(seq 1 "$ROUNDS"); do
-    for i in "${!LABELS[@]}"; do
+    offset=$((ROTATE * (round - 1)))
+    for pos in "${!LABELS[@]}"; do
+        i=$(((pos + offset) % ${#LABELS[@]}))
         start_case "$i"
         measure "$round" "${LABELS[$i]}" "$destination"
         stop_tunnel
@@ -539,7 +671,7 @@ for round in $(seq 1 "$ROUNDS"); do
 done
 
 if [[ -n "$first_alpha" ]]; then echo "Alpha transport: $ALPHA_TRANSPORT (wg/awg always UDP)"; fi
-echo "IPv$UNDERLAY underlay, ${DELAY_MS} ms added per direction, MTU $MTU"
+echo "IPv$UNDERLAY underlay, ${DELAY_MS} ms added per direction, MTU $MTU, ROTATE=$ROTATE, RTT=$RTT"
 echo "summary over $ROUNDS rounds of ${SECS} s, $CLIENTS client(s)${PIN:+, pinned}${IPERF_ARGS:+, iperf3 $IPERF_ARGS}:"
 python3 -I - "$WORKDIR/results" <<'PY'
 import re, statistics, sys
