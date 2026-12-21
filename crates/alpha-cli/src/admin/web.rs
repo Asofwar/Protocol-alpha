@@ -315,6 +315,12 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
                 include_str!("web/manifest.webmanifest"),
             )
         }
+        (&Method::GET, "/security.mjs") => {
+            return asset(
+                "text/javascript; charset=utf-8",
+                include_str!("web/security.mjs"),
+            )
+        }
         (&Method::GET, "/access.mjs") => {
             return asset(
                 "text/javascript; charset=utf-8",

@@ -442,3 +442,14 @@ body:has(dialog[open]) { overflow:hidden; }
 .install-panel svg { width:17px; margin-left:auto; color:var(--muted); }
 .install-help h3 { margin:0 0 5px; font-size:1.05rem; }
 .install-help .foot { margin:0; }
+
+.signin .code-field { margin-top:12px; }
+.factor-status { display:flex; flex-wrap:wrap; justify-content:space-between; gap:6px 14px; background:var(--panel); padding:15px; border-radius:16px; margin-bottom:16px; }
+.factor-status span { color:var(--muted); }
+.factor-status .live { color:var(--good); }
+#sheet-inner .factor .field+label, .factor .field+.wide { margin-top:18px; }
+.factor .digits { font-size:1.18rem; letter-spacing:.26em; font-variant-numeric:tabular-nums; }
+#sheet-inner .factor .qr { width:min(100%,236px); }
+.factor details { margin:13px 0 20px; border-radius:14px; background:var(--panel); padding:0 14px; }
+.factor summary { padding-block:13px; color:var(--accent); cursor:pointer; }
+.factor code { display:block; padding-bottom:14px; user-select:all; overflow-wrap:anywhere; font-size:.96rem; }
