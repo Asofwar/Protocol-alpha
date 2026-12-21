@@ -65,6 +65,14 @@ fn value<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
 }
 
 impl State {
+    // Only the static, unauthenticated landing page can be opened from a
+    // cross-site messenger. It cannot issue a profile with a GET request.
+    fn invite_page(&self, headers: &HeaderMap) -> bool {
+        !self.domain.is_empty()
+            && value(headers, "host").eq_ignore_ascii_case(&self.domain)
+            && value(headers, "x-forwarded-proto") == "https"
+    }
+
     fn trusted(&self, h: &HeaderMap, write: bool) -> bool {
         let host = value(h, "host");
         let origin = value(h, "origin");
@@ -287,6 +295,17 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
     let h = req.headers();
     let write = req.method() == Method::POST;
     let path = req.uri().path();
+    if req.method() == Method::GET
+        && path == "/invite"
+        && req.uri().query().is_none()
+        && app.invite_page(h)
+    {
+        return respond(
+            StatusCode::OK,
+            "text/html; charset=utf-8",
+            include_str!("web/invite.html"),
+        );
+    }
     if !app.trusted(h, write) || req.uri().query().is_some() {
         return fail(StatusCode::FORBIDDEN, "origin");
     }
@@ -304,6 +323,12 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
             return asset(
                 "text/javascript; charset=utf-8",
                 include_str!("web/topology.mjs"),
+            )
+        }
+        (&Method::GET, "/invite.mjs") => {
+            return asset(
+                "text/javascript; charset=utf-8",
+                include_str!("web/invite.mjs"),
             )
         }
         (&Method::GET, "/limits.mjs") => {
@@ -525,6 +550,20 @@ mod tests {
         assert!(!prod.trusted(&headers, true));
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
         assert!(prod.trusted(&headers, true));
+    }
+
+    #[test]
+    fn messenger_may_open_only_the_public_tls_page() {
+        let h = &mut HeaderMap::new();
+        h.insert("host", HeaderValue::from_static("alpha.example"));
+        h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        let app = fixture("alpha.example");
+        assert!(!app.invite_page(h));
+        h.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert!(app.invite_page(h));
+        assert!(!app.trusted(h, false) && !app.trusted(h, true));
+        assert!(!fixture("").invite_page(h));
+        assert!(!fixture("other.example").invite_page(h));
     }
 
     #[test]
