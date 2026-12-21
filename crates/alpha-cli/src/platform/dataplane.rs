@@ -27,7 +27,7 @@
 //! happen in the TUN writer under the lock, in arrival order and after AEAD
 //! succeeded (`CLAUDE.md` §6.9).
 
-use std::io::{ErrorKind, IoSlice, IoSliceMut};
+use std::io::{ErrorKind, IoSliceMut};
 use std::net::{SocketAddr, UdpSocket};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
@@ -37,6 +37,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use alpha_cli::client::udp_batch;
 use alpha_cli::transport::https::HttpsHub;
 use alpha_cli::transport::https_client::HttpsClient;
 use alpha_cli::transport::select::{Driven, Supervisor};
@@ -47,8 +48,7 @@ use alpha_core::data::SEAL_HEADROOM;
 use alpha_core::endpoint::{Action, DataTarget, Endpoint, PeerAddr, PeerId, PreparedSend};
 use alpha_core::Tai64n;
 use nix::sys::socket::{
-    recvmsg, sendmsg, setsockopt, sockopt, ControlMessage, ControlMessageOwned, MsgFlags,
-    SockaddrStorage,
+    recvmsg, setsockopt, sockopt, ControlMessageOwned, MsgFlags, SockaddrStorage,
 };
 use rand_core::OsRng;
 use tracing::{debug, error, info, warn};
@@ -56,12 +56,6 @@ use tun_rs::{GROTable, SyncDevice, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN};
 use zeroize::Zeroize;
 
 use crate::routing::RoutingTable;
-
-/// Most datagrams the kernel accepts in one UDP GSO send (`UDP_MAX_SEGMENTS`).
-pub(crate) const GSO_MAX_SEGMENTS: usize = 64;
-
-/// Largest UDP GSO payload: one IPv4 datagram minus IP and UDP headers.
-pub(crate) const GSO_MAX_BYTES: usize = 65_507;
 
 /// Batches that may wait in the receive FIFO before the UDP reader blocks.
 const FIFO_DEPTH: usize = 256;
@@ -297,6 +291,8 @@ impl Shared {
         if queues.is_empty() {
             return Err(std::io::Error::other("no TUN queue and UDP socket"));
         }
+        // Old kernels may ignore UDP_SEGMENT and concatenate the packets.
+        let udp_gso = queues.iter().all(|io| udp_batch::probe(&io.udp));
         let (stopped_tx, stopped_rx) = mpsc::channel();
         let bufs = Arc::new(BufPool::new());
         Ok(Self {
@@ -310,7 +306,7 @@ impl Shared {
             https,
             routing,
             mtu,
-            udp_gso: AtomicBool::new(true),
+            udp_gso: AtomicBool::new(udp_gso),
             timer: Timer {
                 deadline: Mutex::new(None),
                 changed: Condvar::new(),
@@ -465,7 +461,7 @@ impl Shared {
     /// the TUN reader reserves queue space for a burst at a time.
     fn send_batch(&self, io: &Queue, queued: &[(PeerAddr, Vec<u8>)], writer: &mut TunWriter) {
         let mut rest = queued;
-        while let Some(((addr, first), _)) = rest.split_first() {
+        while let Some((addr, _)) = rest.first() {
             let dst = match *addr {
                 PeerAddr::Udp(dst) => dst,
                 PeerAddr::Https(remote) => {
@@ -486,17 +482,13 @@ impl Shared {
                     continue;
                 }
             };
-            let run = if self.udp_gso.load(Ordering::Relaxed) {
-                gso_run_len(rest, dst, first.len())
-            } else {
-                1
-            };
+            let run = gso_run_len(rest, dst, self.udp_gso.load(Ordering::Relaxed));
             let (now, later) = rest.split_at(run);
             rest = later;
             if run > 1 {
                 match send_gso(&io.udp, udp_family::for_socket(dst, io.udp_v6), now) {
                     Ok(()) => continue,
-                    Err(err) if gso_unsupported(&err) => {
+                    Err(err) if udp_batch::unsupported(&err) => {
                         warn!(%err, "UDP GSO unsupported, disabling GSO");
                         self.udp_gso.store(false, Ordering::Relaxed);
                     }
@@ -767,8 +759,10 @@ fn tun_reader(shared: &Shared, q: usize) {
     // Sealed datagrams and the buffer index each came from.
     let mut out: Sealed = Vec::with_capacity(IDEAL_BATCH_SIZE);
     let mut origin: Vec<usize> = Vec::with_capacity(IDEAL_BATCH_SIZE);
+    // Only buffers used in the previous read could have been truncated.
+    let mut used = bufs.len();
     loop {
-        for buf in &mut bufs {
+        for buf in bufs.iter_mut().take(used) {
             buf.resize(read_len, 0);
         }
         let count = match io
@@ -782,6 +776,7 @@ fn tun_reader(shared: &Shared, q: usize) {
                 continue;
             }
         };
+        used = count;
         let Some(unix_now) = unix_now() else {
             warn!("system clock unavailable");
             continue;
@@ -807,13 +802,24 @@ fn tun_reader(shared: &Shared, q: usize) {
             let (run, later) = rest.split_at(run_len);
             rest = later;
             let planned = {
-                let packets: Vec<&[u8]> = run
-                    .iter()
-                    .filter_map(|&(_, i)| read_packet(&bufs, i, *sizes.get(i)?))
-                    .collect();
+                let mut refs = [&[][..]; IDEAL_BATCH_SIZE];
+                let Some(packets) = refs.get_mut(..run.len()) else {
+                    continue;
+                };
+                let complete = packets.iter_mut().zip(run).all(|(slot, &(_, i))| {
+                    let Some(packet) = sizes.get(i).and_then(|&len| read_packet(&bufs, i, len))
+                    else {
+                        return false;
+                    };
+                    *slot = packet;
+                    true
+                });
+                if !complete {
+                    continue;
+                }
                 let now = shared.now();
                 let mut endpoint = shared.endpoint();
-                let planned = endpoint.prepare_send(now, unix_now, peer_id, &packets, &mut OsRng);
+                let planned = endpoint.prepare_send(now, unix_now, peer_id, packets, &mut OsRng);
                 if planned.is_ok() {
                     if let Some(at) = endpoint.timer_deadline(now) {
                         shared.timer.schedule(shared.start + at);
@@ -1308,66 +1314,26 @@ pub(crate) fn send_gso(
     addr: SocketAddr,
     run: &[(PeerAddr, Vec<u8>)],
 ) -> std::io::Result<()> {
-    let Some((_, first)) = run.first() else {
-        return Ok(());
-    };
-    let segment = u16::try_from(first.len()).map_err(|_| ErrorKind::InvalidInput)?;
-    // One iovec per datagram: the kernel gathers them, no copy here.
-    let iov: Vec<IoSlice<'_>> = run.iter().map(|(_, bytes)| IoSlice::new(bytes)).collect();
-    let dest = SockaddrStorage::from(addr);
-    let cmsg = [ControlMessage::UdpGsoSegments(&segment)];
-    loop {
-        match sendmsg(udp.as_raw_fd(), &iov, &cmsg, MsgFlags::empty(), Some(&dest)) {
-            Ok(_) => return Ok(()),
-            Err(nix::errno::Errno::EINTR) => continue,
-            Err(err) => return Err(err.into()),
-        }
+    let mut refs = [&[][..]; udp_batch::MAX_SEGMENTS];
+    let packets = refs.get_mut(..run.len()).ok_or(ErrorKind::InvalidInput)?;
+    for (packet, (_, bytes)) in packets.iter_mut().zip(run) {
+        *packet = bytes;
     }
+    udp_batch::send_segments(udp, addr, packets)
 }
 
-/// Errors after which UDP GSO will not start working, so it is switched off:
-/// `EIO` (device cannot checksum/segment), `EINVAL` (rejected segment size),
-/// `ENOPROTOOPT`/`EOPNOTSUPP` (kernel without `UDP_SEGMENT`).
-pub(crate) fn gso_unsupported(err: &std::io::Error) -> bool {
-    use nix::errno::Errno;
-
-    err.raw_os_error().is_some_and(|code| {
-        [
-            Errno::EIO,
-            Errno::EINVAL,
-            Errno::ENOPROTOOPT,
-            Errno::EOPNOTSUPP,
-        ]
-        .iter()
-        .any(|e| *e as i32 == code)
-    })
-}
-
-/// Length of the leading run of `queue` that one UDP GSO send can carry:
-/// same destination, every datagram `segment` bytes long except that the
-/// last may be shorter, at most [`GSO_MAX_SEGMENTS`] datagrams and
-/// [`GSO_MAX_BYTES`] in total. Always at least 1 for a non-empty queue.
-pub(crate) fn gso_run_len(
-    queue: &[(PeerAddr, Vec<u8>)],
-    addr: SocketAddr,
-    segment: usize,
-) -> usize {
-    let mut total = 0usize;
-    let mut run = 0usize;
-    for (dst, bytes) in queue.iter().take(GSO_MAX_SEGMENTS) {
-        if *dst != PeerAddr::Udp(addr) || bytes.len() > segment || bytes.is_empty() {
-            break;
-        }
-        total += bytes.len();
-        if total > GSO_MAX_BYTES {
-            break;
-        }
-        run += 1;
-        if bytes.len() < segment {
-            break; // a short datagram can only be the last segment
-        }
+/// Length of a sendable prefix. Never combine peers or transports.
+fn gso_run_len(queue: &[(PeerAddr, Vec<u8>)], addr: SocketAddr, enabled: bool) -> usize {
+    if !enabled || queue.is_empty() {
+        return queue.len().min(1);
     }
-    run.max(1)
+    udp_batch::run_len(
+        queue
+            .iter()
+            .take_while(|(dst, _)| *dst == PeerAddr::Udp(addr))
+            .map(|(_, packet)| packet.len()),
+    )
+    .max(1)
 }
 
 #[cfg(test)]
@@ -1511,19 +1477,39 @@ mod tests {
     const B: &str = "198.51.100.2:51820";
 
     #[test]
+    fn negative_batching_disabled_never_joins_packets() {
+        let q = dgrams(&[(A, 1400), (A, 1400), (A, 700)]);
+        let dst = A.parse().unwrap();
+        assert_eq!(gso_run_len(&q, dst, false), 1);
+        assert_eq!(gso_run_len(&q, dst, true), 3);
+        assert_eq!(gso_run_len(&[], dst, true), 0);
+    }
+
+    #[test]
+    fn negative_gso_rejects_too_many_datagrams_before_sending() {
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dst = tx.local_addr().unwrap();
+        let q = dgrams(&[(A, 1); 65]);
+        assert_eq!(
+            send_gso(&tx, dst, &q).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
     fn gso_run_takes_equal_datagrams_and_a_short_tail() {
         let q = dgrams(&[(A, 1400), (A, 1400), (A, 1400), (A, 700), (A, 1400)]);
-        assert_eq!(gso_run_len(&q, A.parse().unwrap(), 1400), 4);
+        assert_eq!(gso_run_len(&q, A.parse().unwrap(), true), 4);
     }
 
     #[test]
     fn negative_gso_run_stops_at_other_peer_or_longer_datagram() {
         let q = dgrams(&[(A, 1400), (B, 1400), (A, 1400)]);
-        assert_eq!(gso_run_len(&q, A.parse().unwrap(), 1400), 1);
+        assert_eq!(gso_run_len(&q, A.parse().unwrap(), true), 1);
         let q = dgrams(&[(A, 700), (A, 1400)]);
-        assert_eq!(gso_run_len(&q, A.parse().unwrap(), 700), 1);
+        assert_eq!(gso_run_len(&q, A.parse().unwrap(), true), 1);
         let q = dgrams(&[(A, 100), (A, 0)]);
-        assert_eq!(gso_run_len(&q, A.parse().unwrap(), 100), 1);
+        assert_eq!(gso_run_len(&q, A.parse().unwrap(), true), 1);
     }
 
     #[test]
@@ -1532,17 +1518,20 @@ mod tests {
         // (`SPEC.md` §12.5) and must not be glued into a UDP GSO run.
         let mut q = dgrams(&[(A, 1400), (A, 1400)]);
         q.insert(1, (PeerAddr::Https(A.parse().unwrap()), vec![0xAA; 1400]));
-        assert_eq!(gso_run_len(&q, A.parse().unwrap(), 1400), 1);
+        assert_eq!(gso_run_len(&q, A.parse().unwrap(), true), 1);
     }
 
     #[test]
     fn gso_run_respects_kernel_limits() {
         let q = dgrams(&[(A, 100); 100]);
-        assert_eq!(gso_run_len(&q, A.parse().unwrap(), 100), GSO_MAX_SEGMENTS);
+        assert_eq!(
+            gso_run_len(&q, A.parse().unwrap(), true),
+            udp_batch::MAX_SEGMENTS
+        );
         let q = dgrams(&[(A, 1450); 64]);
-        let run = gso_run_len(&q, A.parse().unwrap(), 1450);
-        assert_eq!(run, GSO_MAX_BYTES / 1450);
-        assert!(run * 1450 <= GSO_MAX_BYTES);
+        let run = gso_run_len(&q, A.parse().unwrap(), true);
+        assert_eq!(run, udp_batch::MAX_BYTES / 1450);
+        assert!(run * 1450 <= udp_batch::MAX_BYTES);
     }
 
     #[test]
@@ -1554,16 +1543,16 @@ mod tests {
             nix::libc::ENOPROTOOPT,
             nix::libc::EOPNOTSUPP,
         ] {
-            assert!(gso_unsupported(&Error::from_raw_os_error(code)));
+            assert!(udp_batch::unsupported(&Error::from_raw_os_error(code)));
         }
         for code in [
             nix::libc::ENOBUFS,
             nix::libc::EAGAIN,
             nix::libc::ECONNREFUSED,
         ] {
-            assert!(!gso_unsupported(&Error::from_raw_os_error(code)));
+            assert!(!udp_batch::unsupported(&Error::from_raw_os_error(code)));
         }
-        assert!(!gso_unsupported(&Error::other("not an OS error")));
+        assert!(!udp_batch::unsupported(&Error::other("not an OS error")));
     }
 
     #[test]
@@ -1598,12 +1587,15 @@ mod tests {
         let to = PeerAddr::Udp(dst);
         let mut sent: Vec<(PeerAddr, Vec<u8>)> = (0..5u8).map(|i| (to, vec![i; 1200])).collect();
         sent.push((to, vec![0xEE; 300]));
-        assert_eq!(gso_run_len(&sent, dst, 1200), sent.len());
+        assert_eq!(gso_run_len(&sent, dst, true), sent.len());
 
+        if !udp_batch::probe(&tx) {
+            return;
+        }
         match send_gso(&tx, dst, &sent) {
             Ok(()) => {}
             // Kernels without UDP_SEGMENT: nothing to check here.
-            Err(err) if gso_unsupported(&err) => return,
+            Err(err) if udp_batch::unsupported(&err) => return,
             Err(err) => panic!("GSO send failed: {err}"),
         }
 

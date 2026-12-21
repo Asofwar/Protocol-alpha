@@ -19,16 +19,16 @@ use std::ops::Range;
 
 /// Most datagrams in one batched send: Linux accepts 64
 /// (`UDP_MAX_SEGMENTS`), Windows more.
-pub(super) const MAX_SEGMENTS: usize = 64;
+pub const MAX_SEGMENTS: usize = 64;
 
 /// Most bytes in one batched send: one IPv4 datagram minus the IP and UDP
 /// headers.
-pub(super) const MAX_BYTES: usize = 65_507;
+pub const MAX_BYTES: usize = 65_507;
 
 /// True if the system can batch sends on `udp`. Asked once, before the
 /// first batch: a system without the feature might ignore the segment size
 /// and send the whole buffer as one large datagram.
-pub(super) fn probe(udp: &UdpSocket) -> bool {
+pub fn probe(udp: &UdpSocket) -> bool {
     imp::probe(udp)
 }
 
@@ -36,7 +36,7 @@ pub(super) fn probe(udp: &UdpSocket) -> bool {
 /// all `lens[0]` bytes long except that the last may be shorter, at most
 /// [`MAX_SEGMENTS`] and [`MAX_BYTES`] in total. At least 1 for a non-empty
 /// list (one datagram is always sendable on its own).
-pub(super) fn run_len(lens: impl IntoIterator<Item = usize>) -> usize {
+pub fn run_len(lens: impl IntoIterator<Item = usize>) -> usize {
     let mut lens = lens.into_iter().take(MAX_SEGMENTS);
     let Some(segment) = lens.next() else {
         return 0;
@@ -64,11 +64,7 @@ pub(super) fn run_len(lens: impl IntoIterator<Item = usize>) -> usize {
 
 /// Sends `datagrams` (as [`run_len`] allows) to `dst` in one system call.
 /// Fails with [`io::ErrorKind::Unsupported`] where batching does not exist.
-pub(super) fn send_segments(
-    udp: &UdpSocket,
-    dst: SocketAddr,
-    datagrams: &[&[u8]],
-) -> io::Result<()> {
+pub fn send_segments(udp: &UdpSocket, dst: SocketAddr, datagrams: &[&[u8]]) -> io::Result<()> {
     let Some(first) = datagrams.first() else {
         return Ok(());
     };
@@ -115,7 +111,7 @@ pub(super) fn segments(len: usize, segment: Option<usize>) -> impl Iterator<Item
 /// stops. Some of them can also come once (Linux refuses a segment larger
 /// than the route's MTU with `EINVAL`): batches then stay off, which costs
 /// speed but never correctness.
-pub(super) fn unsupported(err: &io::Error) -> bool {
+pub fn unsupported(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::Unsupported || imp::unsupported(err)
 }
 

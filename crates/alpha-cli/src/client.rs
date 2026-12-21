@@ -923,6 +923,11 @@ fn current_tai64n() -> Option<Tai64n> {
 mod threads;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use threads::InterruptibleTun;
+// The Linux binary and portable clients must agree on UDP offload limits
+// and fallbacks. Only expose this implementation detail to the Linux build.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use threads::batch as udp_batch;
 pub use threads::{run_threaded, BlockingTun};
 
 #[cfg(test)]
