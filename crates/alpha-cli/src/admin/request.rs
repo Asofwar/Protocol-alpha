@@ -5,6 +5,18 @@ use serde::{Deserialize, Serialize};
 /// Limit each command before attempting JSON decoding.
 pub const LIMIT: usize = 1024;
 
+/// Operator policy for a preconfigured pair of exits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Choice {
+    /// Stay on the normal chain.
+    Primary,
+    /// Pin the independent backup server.
+    Reserve,
+    /// Respect the controller's failure and recovery windows.
+    Auto,
+}
+
 /// Mutations carry the generation the operator saw to prevent stale edits.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields, tag = "action", rename_all = "snake_case")]
@@ -15,6 +27,8 @@ pub enum Request {
     Metrics {},
     /// Internal RPC after a delivery code is checked by the web service.
     TakeInvite { hop: u8 },
+    /// Change the default path if the displayed mode is still current.
+    SelectExit { mode: Choice, expected: Choice },
     /// Switch the outgoing link of the selected node.
     Transport { hop: u8, tcp: bool },
     /// Allocate an address and issue new keys.
@@ -76,6 +90,7 @@ pub fn decode_link(here: u8, frame: &[u8]) -> Option<LinkOp> {
 pub fn delivery_hop(input: &[u8]) -> Option<u8> {
     match input {
         b"{}" => Some(0),
+        b"9" => Some(9),
         [n @ b'0'..=b'7'] => Some(n - b'0'),
         _ => None,
     }
@@ -146,6 +161,10 @@ mod tests {
             assert!(decode_link(2, bad).is_none());
         }
         assert!(decode_link(0, &[1, 7]).is_none());
+        assert_eq!(delivery_hop(b"9"), Some(9));
+        assert!(parse(br#"{"action":"select_exit","mode":"auto","expected":"primary"}"#).is_some());
+        assert!(parse(br#"{"action":"select_exit","mode":"all","expected":"primary"}"#).is_none());
+        assert!(parse(br#"{"action":"select_exit","mode":"auto"}"#).is_none());
         assert_eq!(delivery_hop(b"{}"), Some(0));
         assert_eq!(delivery_hop(b"2"), Some(2));
         for bad in [b"8".as_slice(), b"00", b"-1", b"", b"1\n"] {

@@ -234,9 +234,16 @@ impl Meter {
         clients: &'a [Client],
         revision: u64,
     ) -> Snapshot<'a> {
-        let interfaces: Vec<_> = [super::USERS, "pa-down"]
+        let root = std::path::Path::new(super::ROOT);
+        let reserve = root.join("reserve/port").is_file();
+        let exits = super::failover::status();
+        let interfaces: Vec<_> = [super::USERS, "pa-down", "pa-spare"]
             .into_iter()
-            .filter(|name| *name == super::USERS || node.next.is_some())
+            .filter(|name| match *name {
+                "pa-spare" => reserve,
+                "pa-down" => node.next.is_some(),
+                _ => true,
+            })
             .map(|name| Interface {
                 name,
                 up: std::path::Path::new("/sys/class/net").join(name).exists(),
@@ -268,6 +275,10 @@ impl Meter {
             at: now(),
             since: self.start,
             ok: self.ok,
+            reserve,
+            reserve_available: exits.as_ref().is_some_and(|s| !s.reserve_connected)
+                && root.join("reserve/next.invite").is_file(),
+            exits,
             invite_available: node.next.is_some()
                 && std::path::Path::new(super::ROOT)
                     .join("next.invite")
@@ -310,6 +321,9 @@ pub(super) struct Snapshot<'a> {
     at: u64,
     since: u64,
     ok: bool,
+    reserve: bool,
+    reserve_available: bool,
+    exits: Option<super::failover::Status>,
     invite_available: bool,
     version: String,
     role: super::node::Role,
@@ -362,6 +376,23 @@ impl Snapshot<'_> {
             "# TYPE alpha_clients gauge\nalpha_clients {}",
             self.clients.len()
         );
+        if let Some(e) = &self.exits {
+            for (key, on) in [
+                ("primary_up", e.primary_ok),
+                ("reserve_up", e.reserve_ok),
+                (
+                    "reserve_active",
+                    e.active == super::request::Choice::Reserve,
+                ),
+                ("automatic_exit", e.mode == super::request::Choice::Auto),
+            ] {
+                let _ = writeln!(
+                    text,
+                    "# TYPE alpha_{key} gauge\nalpha_{key} {}",
+                    u8::from(on)
+                );
+            }
+        }
         if let Some(up) = self.reachable {
             let _ = writeln!(
                 text,

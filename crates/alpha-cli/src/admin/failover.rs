@@ -19,12 +19,17 @@ use super::{
 const RUN: &str = "/run/alpha-network";
 const STATUS: &str = "paths.json";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum Choice {
-    Primary,
-    Reserve,
-    Auto,
+pub(super) use super::request::Choice;
+impl std::str::FromStr for Choice {
+    type Err = &'static str;
+    fn from_str(s: &str) -> std::result::Result<Choice, Self::Err> {
+        match s {
+            "primary" => Ok(Self::Primary),
+            "reserve" => Ok(Self::Reserve),
+            "auto" => Ok(Self::Auto),
+            _ => Err("invalid path preference"),
+        }
+    }
 }
 
 impl Choice {
@@ -43,12 +48,7 @@ impl Choice {
         }
     }
     fn read(path: &Path) -> Result<Self> {
-        match fs::read_to_string(path)?.trim() {
-            "primary" => Ok(Self::Primary),
-            "reserve" => Ok(Self::Reserve),
-            "auto" => Ok(Self::Auto),
-            _ => Err("invalid path preference".into()),
-        }
+        Ok(fs::read_to_string(path)?.trim().parse()?)
     }
 }
 
@@ -59,6 +59,7 @@ pub(super) struct Status {
     pub(super) mode: Choice,
     pub(super) active: Choice,
     pub(super) primary_ok: bool,
+    pub(super) reserve_connected: bool,
     pub(super) reserve_ok: bool,
     pub(super) reserve_exit: Option<Internet>,
 }
@@ -147,7 +148,7 @@ fn apply(to: Choice) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn choose(dir: &Path, mode: Choice) -> Result<()> {
+pub(super) fn choose(dir: &Path, mode: Choice, expected: Option<Choice>) -> Result<()> {
     if !dir.join("reserve/port").is_file() {
         return Err("Резервный выход не настроен.".into());
     }
@@ -160,6 +161,9 @@ pub(super) fn choose(dir: &Path, mode: Choice) -> Result<()> {
         return Err("Выбранный путь недоступен. Маршрут не изменился.".into());
     }
     let old = preference(dir)?;
+    if expected.is_some_and(|v| v != old) {
+        return Err("Режим уже изменился.".into());
+    }
     let current = active(run)?;
     let path = dir.join("exit");
     atomic(&path, mode.text().as_bytes())?;
@@ -184,6 +188,7 @@ pub(super) fn watch(dir: &Path) -> Result<()> {
         let main = observer::local(0).unwrap_or_default();
         let spare = observer::downstream(RESERVE).unwrap_or_default();
         let primary_ok = main.len() > 1 && healthy(&main);
+        let reserve_connected = !spare.is_empty();
         let reserve_ok = healthy(&spare);
         let reserve_exit = spare.into_iter().next().and_then(|peer| peer.internet);
         {
@@ -206,6 +211,7 @@ pub(super) fn watch(dir: &Path) -> Result<()> {
                     mode,
                     active: selected,
                     primary_ok,
+                    reserve_connected,
                     reserve_ok,
                     reserve_exit,
                 },

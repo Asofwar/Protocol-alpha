@@ -104,6 +104,16 @@
         <p class="foot">Выберите узел, чтобы увидеть задержку, потери и скорость передачи.</p>
       </div>
       <div>
+        <div id="path-choice" hidden>
+          <h2>Выбор выхода</h2>
+          <div class="segments" role="group" aria-label="Выбор выхода">
+            <button data-route="auto">Авто</button>
+            <button data-route="primary">Основной</button>
+            <button data-route="reserve">Резерв</button>
+          </div>
+          <div id="path-status" aria-live="polite"></div>
+          <button id="add-reserve" class="wide soft" hidden>Подключить резерв</button>
+        </div>
         <h2>Выход в интернет</h2>
         <div id="egress"></div>
         <h2>Уведомления</h2>

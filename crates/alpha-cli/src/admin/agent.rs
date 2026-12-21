@@ -265,6 +265,18 @@ fn handle(
     cmd: Request,
 ) -> Outcome<Zeroizing<Vec<u8>>> {
     let result = match cmd {
+        Request::SelectExit { mode, expected } => {
+            super::failover::choose(dir, mode, Some(expected)).map_err(|_| "exit")?;
+            serde_json::to_vec(&serde_json::json!({"applied":true}))
+        }
+        Request::TakeInvite {
+            hop: super::observation::RESERVE,
+        } => {
+            if !super::failover::status().is_some_and(|s| !s.reserve_connected) {
+                return Err("invite");
+            }
+            return node::take_invite(&dir.join("reserve")).map_err(|_| "invite");
+        }
         Request::Transport { hop, tcp } => {
             super::links::switch(node, 0, hop, tcp).map_err(|_| "transport")?;
             serde_json::to_vec(&serde_json::json!({"queued":true}))

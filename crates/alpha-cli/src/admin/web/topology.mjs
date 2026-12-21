@@ -13,7 +13,29 @@ export function bits(value) {
 const delay = link => link.rtt_us == null ? "Нет замера" : number.format(link.rtt_us/1000) + "\u00a0мс";
 const loss = link => link.attempts ? number.format(100*link.missed/link.attempts) + "\u00a0%" : "—";
 
+export const exitNames = {auto:"Автоматический выбор",primary:"Основной маршрут",reserve:"Резервный выход"};
+export function selectAllowed(state,choice) {
+  const exits = state?.exits;
+  return !!exits && choice !== exits.mode && (choice === "auto" ||
+    choice === "primary" && exits.primary_ok || choice === "reserve" && exits.reserve_ok);
+}
+
+export function exitRows(state) {
+  const e = state.exits;
+  if (!e) return [["Проверка путей","Нет данных",false]];
+  const row = (mode,name,ok) => [name,ok ? (mode === e.active ? "Используется" : "Доступен") :
+    (mode === "reserve" && state.reserve_available ? "Не подключён" : "Недоступен"),ok];
+  return [row("primary","Основной",e.primary_ok),row("reserve","Резерв",e.reserve_ok)];
+}
+
+export function pathChange(previous,current) {
+  if (!previous || !current || previous.active === current.active) return "";
+  return current.active === "reserve" ? "Клиенты переведены на резервный выход." : "Клиенты вернулись на основной маршрут.";
+}
+
 export function checkRoute(state) {
+  if (state.reserve && !state.exits) return "Нет данных о выборе выхода. Проверьте службу alpha-exit.";
+  if (state.exits?.active === "reserve" && !state.exits.reserve_ok) return "Резервный выход недоступен.";
   const route = state.network;
   if (!route?.length) return "Нет свежего отчёта о сети.";
   for (const hop of route) {
@@ -57,6 +79,10 @@ export function routeMap(state) {
     const hint = hop.index ? "Узел на связи" : state.domain || state.endpoint;
     html += point(link ? "server" : "network",label(hop),hint,hop.index,link ? "transit" : "finish");
     if (!hop.index && state.direct) html += `<div class="fork">Прямой выход · ${state.direct} ${subnets.select(state.direct)==="one" ? "сеть" : subnets.select(state.direct)==="few" ? "сети" : "сетей"}</div>`;
+    if (!hop.index && state.reserve) {
+      const status = state.exits?.active === "reserve" ? "выбран" : state.exits?.reserve_ok ? "готов" : "нет связи";
+      html += '<div class="fork">Резервный выход · '+status+'</div>';
+    }
     if (!link) continue;
     const status = link.reached ? delay(link) : "Нет ответа";
     html += `<div class="track hop-link${link.reached ? "" : " broken"}">
@@ -81,16 +107,18 @@ function checks(probe) {
 }
 
 export function exits(state, values) {
-  const last = state.network?.at(-1);
+  if (state.reserve && !state.exits) return '<div class="group line">Нет свежих данных о маршруте</div>';
+  const reserve = state.exits?.active === "reserve";
+  const last = reserve ? (state.exits.reserve_connected && {index:9,internet:state.exits.reserve_exit}) : state.network?.at(-1);
   if (!last || last.next) {
     return '<div class="group line">Нет данных с выхода</div><p class="foot">Проверьте связь между узлами.</p>';
   }
   const rows = checks(last.internet);
   const primary = last.internet && rows.length ? values(rows) +
-    `<p class="foot">Узел ${last.index+1} · проверено ${Math.max(0,state.at-last.internet.at)} с назад.</p>` :
+    `<p class="foot">${reserve ? "Резервный выход" : "Узел "+(last.index+1)} · проверено ${Math.max(0,state.at-last.internet.at)} с назад.</p>` :
     '<div class="group line">Адрес не проверялся</div><p class="foot">Чтобы проверить IPv6, выполните на выходном сервере <code>sudo alphactl probe v6</code>. Для IPv4 укажите <code>v4</code>.</p>';
   if (!state.direct || !last.index) return primary;
-  const local = checks(state.network[0].internet);
+  const local = checks(state.network?.[0]?.internet);
   return primary + "<h2>Прямой выход</h2>" + values([["Сетей",state.direct],...local]);
 }
 
@@ -148,21 +176,22 @@ export function changes() {
     return issue || "Связь восстановлена";
   };
 }
-export function pendingLink(state) {
+export function pendingLink(state,reserve = false) {
+  if (reserve) return state?.reserve_available ? 9 : null;
   const tail = state?.network?.at(-1);
   if (!tail?.next || tail.index >= 8 || tail.next.reached) return null;
   return (tail.index === 0 ? state.invite_available : tail.available) ? tail.index : null;
 }
 
-export function commandFor(state, role, address = "", link = "https") {
-  const index = pendingLink(state);
+export function commandFor(state, role, address = "", link = "https", reserve = false) {
+  const index = pendingLink(state,reserve);
   if (index === null || !["exit","relay"].includes(role) ||
       !["https","udp"].includes(link) || (state.domain && !/^[a-z0-9.-]+$/.test(state.domain))) return "";
   const panel = state.domain || "127.0.0.1:8787";
   const run = /^[0-9a-f]{40}$/.test(state.version)
     ? `curl -fsSL https://raw.githubusercontent.com/Asofwar/Protocol-alpha/${state.version}/deploy/install.sh | sudo bash -s -- ${state.version}`
     : "sudo bash bundle/setup.sh";
-  let command = `${run} --role ${role} --join ${panel} --managed yes`;
+  let command = `${run} --role ${role} --join ${panel}` + (reserve ? "" : " --managed yes");
   if (role === "relay") {
     if (index >= 7 || !/^(?:\[[0-9A-Fa-f:]+\]|(?:\d{1,3}\.){3}\d{1,3}):[1-9]\d{3,4}$/.test(address)) return "";
     try {
