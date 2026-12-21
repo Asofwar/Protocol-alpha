@@ -677,7 +677,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the OpenSSL CLI on the provisioner"]
     fn reserve_is_a_separate_tls_exit_and_never_an_extra_hop() {
         let entry = Temp::new();
         let mut opts = sample(Role::Entry);
@@ -752,7 +751,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the OpenSSL CLI on the provisioner"]
     fn initial_udp_keeps_the_pinned_tcp_profile_but_blocks_its_port() {
         let entry = Temp::new();
         let exit = Temp::new();
@@ -776,7 +774,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the OpenSSL CLI on the provisioner"]
     fn https_link_over_ipv6() {
         let entry = Temp::new();
         let exit = Temp::new();
