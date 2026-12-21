@@ -131,6 +131,7 @@ case "${1:-status}" in
         ;;
     forget-invite)
         confirm "Копия приглашения будет удалена. Действующее соединение сохранится."
+        rm -f /run/alpha-links/available
         rm -f "$conf/next.invite"
         ;;
     routes) routes "${2:-}" ;;
@@ -139,7 +140,7 @@ case "${1:-status}" in
         confirm "Остановить и удалить управляемые службы и конфигурацию этого узла? Резервная копия останется в /var/backups."
         backup
         for ((i=${#services[@]}-1;i>=0;i--)); do systemctl disable --now "${services[i]}.service"; done
-        rm -f /etc/systemd/system/alpha-{agent,web,tls,network,managed@,observer,echo}.service
+        rm -f /etc/systemd/system/alpha-{agent,web,tls,network,managed@,observer,echo,links}.service
         systemctl daemon-reload
         if [[ -e $conf/domain ]]; then groupdel alpha-console; fi
         rm -rf --one-file-system "$conf" "$lib"

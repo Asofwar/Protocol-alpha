@@ -17,6 +17,7 @@ pool=10.84.0.0/24
 dns=1.1.1.1
 link=https
 invite=
+managed=no
 join=
 code_file=
 direct=
@@ -96,6 +97,7 @@ options() {
             --next) next=$2 ;;
             --link) link=$2 ;;
             --direct) direct=$2 ;;
+            --managed) managed=$2 ;;
             --join) join=$2 ;;
             --code-file) code_file=$2 ;;
             --invite-file)
@@ -167,6 +169,8 @@ check() {
         f=${f##*/}
         if [[ -e $units/$f || -L $units/$f ]] || systemctl cat "$f" &>/dev/null; then fail "Уже есть служба $f."; fi
     done
+    [[ $managed == no || ( $managed == yes && ( $role == exit || $role == relay ) ) ]] ||
+        fail "Управление с предыдущего узла можно включить на выходе или промежуточном сервере."
     [[ -z $code_file || -n $join ]] || fail "Для кода укажите --join."
     if [[ -n $join ]]; then
         [[ ( $role == relay || $role == exit ) && -z $invite ]] || fail "Код нужен только для нового узла без файла приглашения."
@@ -263,6 +267,10 @@ provision() {
         install -m 755 "$temp/pkg/usr/bin/caddy" "$lib/caddy"
         "$lib/caddy" validate --config "$conf/Caddyfile" --adapter caddyfile >/dev/null
         services+=(alpha-tls)
+    fi
+    if [[ $managed == yes ]]; then
+        touch "$conf/delegated"
+        services+=(alpha-links)
     fi
     services+=(alpha-observer)
     for f in "$bundle"/units/*.service; do

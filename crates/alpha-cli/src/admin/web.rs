@@ -215,7 +215,7 @@ async fn rpc(action: Action) -> Result<Reply> {
         ));
     }
     match action {
-        Action::TakeInvite {} => Ok(respond(
+        Action::TakeInvite { .. } => Ok(respond(
             StatusCode::OK,
             "text/plain; charset=utf-8",
             Bytes::from_owner(bytes),
@@ -303,22 +303,7 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
             if !login && !join && !app.authorize(h, path == "/logout") {
                 return auth();
             }
-            if path == "/issue" || path == "/cancel" {
-                let Ok(mut delivery) = app.delivery.lock() else {
-                    return fail(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
-                };
-                if path == "/cancel" {
-                    delivery.cancel();
-                    return respond(StatusCode::OK, JSON, "{}");
-                }
-                let token = delivery.issue(Instant::now());
-                let result = Zeroizing::new(format!(
-                    "{{\"code\":\"{}\",\"ttl\":{}}}",
-                    token.as_str(),
-                    super::delivery::LIFETIME.as_secs()
-                ));
-                return respond(StatusCode::OK, JSON, Bytes::from_owner(result));
-            }
+            let (issue, cancel) = (path == "/issue", path == "/cancel");
             if path == "/logout" {
                 return app.set_cookie("", 0);
             }
@@ -331,22 +316,42 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
                 return fail(StatusCode::PAYLOAD_TOO_LARGE, "invalid");
             };
             let bytes = body.to_bytes();
+            if issue || cancel {
+                let Ok(mut delivery) = app.delivery.lock() else {
+                    return fail(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+                };
+                if cancel {
+                    delivery.cancel();
+                    return respond(StatusCode::OK, JSON, "{}");
+                }
+                let Some(hop) = request::delivery_hop(&bytes) else {
+                    return invalid();
+                };
+                let token = delivery.issue(Instant::now(), hop);
+                let result = Zeroizing::new(format!(
+                    "{{\"code\":\"{}\",\"ttl\":{}}}",
+                    token.as_str(),
+                    super::delivery::LIFETIME.as_secs()
+                ));
+                return respond(StatusCode::OK, JSON, Bytes::from_owner(result));
+            }
             if login {
                 return app.sign_in(std::str::from_utf8(&bytes).unwrap_or_default());
             }
             if join {
-                if !app
+                let Some(hop) = app
                     .delivery
                     .lock()
-                    .is_ok_and(|mut v| v.claim(&bytes, Instant::now()))
-                {
+                    .ok()
+                    .and_then(|mut v| v.claim(&bytes, Instant::now()))
+                else {
                     return auth();
-                }
-                Action::TakeInvite {}
+                };
+                Action::TakeInvite { hop }
             } else {
                 match request::parse(&bytes) {
                     None
-                    | Some(Action::Snapshot {} | Action::Metrics {} | Action::TakeInvite {}) => {
+                    | Some(Action::Snapshot {} | Action::Metrics {} | Action::TakeInvite { .. }) => {
                         return invalid()
                     }
                     Some(cmd) => cmd,

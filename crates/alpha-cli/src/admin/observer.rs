@@ -34,7 +34,7 @@ pub(super) fn local(first: u8) -> Option<Vec<Hop>> {
     parse(&bounded(stream, MAX).ok()?, first, now())
 }
 
-fn socket(device: &[u8]) -> Result<Socket> {
+pub(super) fn socket(device: &[u8]) -> Result<Socket> {
     let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
     socket.bind_device(Some(device))?;
     Ok(socket)
@@ -82,7 +82,10 @@ fn listen(index: u8, cache: Cache) -> Result<()> {
         match listener.accept() {
             Ok((mut socket, peer)) if peer.ip() == Ipv4Addr::new(10, 253, index, 1) => {
                 socket.set_write_timeout(Some(Duration::from_millis(200)))?;
-                let bytes = cache.read().unwrap().clone();
+                let bytes = cache
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 let _ = socket.write_all(&bytes);
             }
             Ok(_) => (),
@@ -235,7 +238,8 @@ pub(super) fn serve() -> Result<()> {
         let tx = result.clone();
         thread::spawn(move || loop {
             let sample = check(&config);
-            *tx.write().unwrap() = sample;
+            *tx.write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = sample;
             thread::sleep(Duration::from_secs(30));
         });
     }
@@ -259,24 +263,35 @@ pub(super) fn serve() -> Result<()> {
                 } else {
                     (None, Vec::new())
                 };
-                let internet = result.read().unwrap().clone().filter(|v| v.valid(now()));
+                let internet = result
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                    .filter(|v| v.valid(now()));
                 peers.insert(
                     0,
                     Hop {
+                        available: Path::new("/run/alpha-links/available").is_file(),
                         index,
                         at: now(),
                         next,
                         internet,
                     },
                 );
-                *dest.write().unwrap() = serde_json::to_vec(&peers).unwrap_or_default();
+                *dest
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    serde_json::to_vec(&peers).unwrap_or_default();
                 thread::sleep(Duration::from_secs(4));
             }
         });
         loop {
             let (socket, _) = socket.accept().await?;
             if socket.peer_cred()?.uid() == 0 {
-                let bytes = cache.read().unwrap().clone();
+                let bytes = cache
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 // A local reader must never stall sample publication.
                 if socket.writable().await.is_ok() {
                     let _ = socket.try_write(&bytes);

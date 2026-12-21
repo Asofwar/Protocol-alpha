@@ -14,7 +14,7 @@ pub enum Request {
     /// Read only the numeric monitoring series.
     Metrics {},
     /// Internal RPC after a delivery code is checked by the web service.
-    TakeInvite {},
+    TakeInvite { hop: u8 },
     /// Allocate an address and issue new keys.
     Create { revision: u64, name: String },
     /// Change the descriptive label only.
@@ -33,6 +33,28 @@ pub enum Request {
     Reissue { revision: u64, id: u64 },
     /// Remove the peer and free the address.
     Delete { revision: u64, id: u64 },
+}
+
+/// Only relays before the last possible hop have enrolment material.
+pub fn valid_target(here: u8, target: u8) -> bool {
+    here <= target && target < 8
+}
+
+/// A fixed operation and an absolute hop. No opaque payload or routing input.
+pub fn decode_link(here: u8, frame: &[u8]) -> Option<u8> {
+    match frame {
+        [1, target] if here > 0 && valid_target(here, *target) => Some(*target),
+        _ => None,
+    }
+}
+
+/// The original empty request means the first server.
+pub fn delivery_hop(input: &[u8]) -> Option<u8> {
+    match input {
+        b"{}" => Some(0),
+        [n @ b'0'..=b'7'] => Some(n - b'0'),
+        _ => None,
+    }
 }
 
 /// Parse before privilege crossing, and again on the receiving end.
@@ -58,6 +80,20 @@ pub fn parse(input: &[u8]) -> Option<Request> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cannot_turn_around_or_request_arbitrary_frames() {
+        assert_eq!(decode_link(1, &[1, 7]), Some(7));
+        for bad in [&[][..], &[1], &[1, 1], &[1, 8], &[2, 2], &[1, 2, 0]] {
+            assert!(decode_link(2, bad).is_none());
+        }
+        assert!(decode_link(0, &[1, 7]).is_none());
+        assert_eq!(delivery_hop(b"{}"), Some(0));
+        assert_eq!(delivery_hop(b"2"), Some(2));
+        for bad in [b"8".as_slice(), b"00", b"-1", b"", b"1\n"] {
+            assert!(delivery_hop(bad).is_none());
+        }
+    }
 
     #[test]
     fn only_bounded_typed_actions() {

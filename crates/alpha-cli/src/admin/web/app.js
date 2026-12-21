@@ -1,6 +1,6 @@
 import {active, activity, matching, escape as esc, initials, size, total, date, csv} from "./model.mjs";
 
-import {checkRoute, routeMap, exits, hopDetails, changes} from "./topology.mjs";
+import {commandFor, pendingLink, checkRoute, routeMap, exits, hopDetails, changes} from "./topology.mjs";
 
 const $ = id => document.getElementById(id);
 const sheet = $("sheet");
@@ -323,9 +323,9 @@ function render() {
   $("count").textContent = state.clients.length;
   $("connection").className = problems.length ? "off" : "ok";
   $("health").textContent = problems.length ? "Есть проблемы" : "Сервер доступен";
-  $("invite-node").hidden = page !== "path" || !state.invite_available || !!state.reachable;
+  $("invite-node").hidden = page !== "path" || pendingLink(state) === null;
   $("invite-node").disabled = !verified;
-  if (sheet.dataset.nodeCode && (!state.invite_available || state.reachable)) {
+  if (sheet.dataset.nodeCode && Number(sheet.dataset.nodeCode) !== pendingLink(state)) {
     sheet.close();
     toast("Приглашение больше не действует");
   }
@@ -497,27 +497,50 @@ async function submit(form) {
   }
 }
 function invitation() {
-  if (!state?.invite_available || state.reachable || !verified) return;
-  const address = state.domain || "127.0.0.1:8787";
-  const run = /^[0-9a-f]{40}$/.test(state.version)
-    ? `curl -fsSL https://raw.githubusercontent.com/Asofwar/Protocol-alpha/${state.version}/deploy/install.sh | sudo bash -s -- ${state.version}`
-    : "sudo bash bundle/setup.sh";
-  const command = run + " --role exit --join " + address;
+  const hop = pendingLink(state);
+  if (hop === null || !verified) return;
   const tunnel = state.domain ? "" :
-    '<p>Если у панели нет домена, сначала откройте на новом сервере SSH-туннель к этому серверу. Подставьте логин и адрес.</p><code>ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 user@server</code>';
-  openSheet("Подключить выход",`<div class="join-steps">${tunnel}
-    <p>На новом сервере запустите установку. Дождитесь запроса кода.</p>
-    <code>${esc(command)}</code>
-    <button class="soft" data-copy="${esc(command)}">${icon("copy")}Скопировать команду</button>
-    <p>Код действует 10 минут и подходит для одного подключения. Новый код отменит предыдущий.</p>
+    '<p>На новом сервере откройте SSH-туннель к панели. Подставьте логин и адрес входного сервера.</p><code>ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 user@server</code>';
+  openSheet("Добавить узел "+(hop+2),`<div class="join-steps">
+    <div id="join-settings" class="group">
+      <label class="line">Роль<select id="join-role"><option value="exit">Выход</option>
+        ${hop<7 ? '<option value="relay">Промежуточный</option>' : ""}</select></label>
+      <label class="line" id="relay-transport" hidden>Дальше по<select id="join-link">
+        <option value="https">TCP · HTTP/2</option><option value="udp">UDP</option></select></label>
+      <label id="relay-endpoint" hidden>Адрес нового сервера для следующего узла
+        <input type="text" id="next-address" maxlength="60" autocomplete="off" spellcheck="false"
+          placeholder="[2001:db8:21::2]:8443"></label>
+    </div>
+    <p>Панель сможет управлять этим участком через предыдущий сервер.</p>${tunnel}
+    <p>Запустите установку и дождитесь запроса кода.</p>
+    <code id="join-command"></code>
+    <button class="soft" id="copy-join">${icon("copy")}Скопировать команду</button>
+    <p>Код действует 10 минут. Новый код отменит предыдущий.</p>
     <div id="delivery"><button class="primary wide" id="issue-code">Получить код</button></div></div>`);
+  const update = () => {
+    const relay = $("join-role").value === "relay";
+    $("relay-transport").hidden = $("relay-endpoint").hidden = !relay;
+    const command = commandFor(state,$("join-role").value,$("next-address").value.trim(),$("join-link").value);
+    $("join-command").textContent = command || "Введите IP и порт от 1024 до 65535.";
+    $("copy-join").disabled = $("issue-code").disabled = !command;
+    $("copy-join").dataset.copy = command;
+  };
+  $("join-settings").oninput = update;
+  update();
+  $("join-role").focus();
   $("issue-code").onclick = async () => {
+    if (pendingLink(state) !== hop || !verified) {
+      message($("sheet-error"),"Состояние каскада изменилось. Проверьте маршрут.");
+      return;
+    }
     const box = $("delivery");
     $("issue-code").disabled = true;
     try {
-      const answer = await request("/issue",{});
+      const answer = await request("/issue",hop);
       if (!answer || !box.isConnected) return;
-      sheet.dataset.nodeCode = "yes";
+      sheet.dataset.nodeCode = String(hop);
+      $("join-settings").oninput = null;
+      for (const control of $("join-settings").querySelectorAll("select,input")) control.disabled=true;
       box.innerHTML = `<code>${esc(answer.code)}</code>
         <button class="primary wide" data-copy="${esc(answer.code)}">${icon("copy")}Скопировать код</button>
         <button class="plain red wide" id="cancel-code">Отозвать код</button>`;

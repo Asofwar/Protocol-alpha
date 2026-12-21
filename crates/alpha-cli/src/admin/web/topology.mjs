@@ -86,7 +86,7 @@ export function exits(state, values) {
     return '<div class="group line">Нет данных с выхода</div><p class="foot">Проверьте связь между узлами.</p>';
   }
   const rows = checks(last.internet);
-  const primary = rows.length ? values(rows) +
+  const primary = last.internet && rows.length ? values(rows) +
     `<p class="foot">Узел ${last.index+1} · проверено ${Math.max(0,state.at-last.internet.at)} с назад.</p>` :
     '<div class="group line">Адрес не проверялся</div><p class="foot">Чтобы проверить IPv6, выполните на выходном сервере <code>sudo alphactl probe v6</code>. Для IPv4 укажите <code>v4</code>.</p>';
   if (!state.direct || !last.index) return primary;
@@ -95,7 +95,7 @@ export function exits(state, values) {
 }
 
 export function hopDetails(state, index, values) {
-  const hop = state.network[index];
+  const hop = state.network?.[index];
   if (!hop) return null;
   const info = [["Данные получены",Math.max(0,state.at-hop.at)+" с назад"]];
   if (!index) info.push(["Для клиентов",state.endpoint]);
@@ -123,4 +123,29 @@ export function changes() {
     current = issue;
     return issue || "Связь восстановлена";
   };
+}
+export function pendingLink(state) {
+  const tail = state?.network?.at(-1);
+  if (!tail?.next || tail.index >= 8 || tail.next.reached) return null;
+  return (tail.index === 0 ? state.invite_available : tail.available) ? tail.index : null;
+}
+
+export function commandFor(state, role, address = "", link = "https") {
+  const index = pendingLink(state);
+  if (index === null || !["exit","relay"].includes(role) ||
+      !["https","udp"].includes(link) || (state.domain && !/^[a-z0-9.-]+$/.test(state.domain))) return "";
+  const panel = state.domain || "127.0.0.1:8787";
+  const run = /^[0-9a-f]{40}$/.test(state.version)
+    ? `curl -fsSL https://raw.githubusercontent.com/Asofwar/Protocol-alpha/${state.version}/deploy/install.sh | sudo bash -s -- ${state.version}`
+    : "sudo bash bundle/setup.sh";
+  let command = `${run} --role ${role} --join ${panel} --managed yes`;
+  if (role === "relay") {
+    if (index >= 7 || !/^(?:\[[0-9A-Fa-f:]+\]|(?:\d{1,3}\.){3}\d{1,3}):[1-9]\d{3,4}$/.test(address)) return "";
+    try {
+      const url = new URL("http://"+address);
+      if (+url.port < 1024 || (url.hostname+":"+url.port) !== address.toLowerCase() && !address.startsWith("[")) return "";
+    } catch { return ""; }
+    command += ` --next '${address}' --link ${link}`;
+  }
+  return command;
 }

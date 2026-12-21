@@ -6,6 +6,8 @@ use libfuzzer_sys::fuzz_target;
 mod request;
 
 fuzz_target!(|data: &[u8]| {
+    let _ = request::decode_link(1, data);
+    let _ = request::delivery_hop(data);
     if let Some(action) = request::parse(data) {
         let canonical = serde_json::to_vec(&action).unwrap();
         assert!(request::parse(&canonical).is_some());
