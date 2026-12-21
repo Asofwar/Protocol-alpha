@@ -7,9 +7,13 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 project=https://github.com/Asofwar/Protocol-alpha.git
 work=
 worker=
+staging=
 
 cleanup() {
     if [[ -n $worker ]]; then userdel "$worker" 2>/dev/null || :; fi
+    if [[ $staging == /root/alpha-update.?????????? && ! -L $staging ]]; then
+        rm -rf --one-file-system -- "$staging"
+    fi
     if [[ $work == /var/tmp/alpha-build.?????????? && -d $work && ! -L $work ]]; then
         rm -rf --one-file-system -- "$work"
     fi
@@ -60,6 +64,29 @@ main() {
         return 1
     fi
     if [[ ! ${1:-} =~ ^[a-f0-9]{40}$ ]]; then echo "Укажите полный SHA коммита." >&2; return 1; fi
+    if [[ ${2:-} == --update ]]; then
+        local lib=/usr/local/lib/alpha-console rev=$1
+        if [[ $# != 2 || ! -x $lib/upgrade.sh || ! -s /etc/alpha-console/version ]]; then
+            echo 'Нужна действующая установка с командой update.' >&2
+            return 1
+        fi
+        if [[ $(</etc/alpha-console/version) == "$rev" ]]; then
+            echo 'Эта версия уже установлена.'
+            return
+        fi
+        exec 6>/run/lock/alpha-build.lock
+        flock -n 6 || { echo 'На узле уже идёт сборка.' >&2; return 1; }
+        local current
+        current=$(</etc/alpha-console/version)
+        build "$rev"
+        # Re-enter the privileged updater only through a private, root-owned
+        # copy. The installer must never execute scripts out of the build home.
+        staging=$(mktemp -d /root/alpha-update.XXXXXXXXXX)
+        cp -R -- "$work/bundle/." "$staging/"
+        [[ $(<"$staging/version") == "$rev" ]] || { echo 'Версия пакета не совпадает с запросом.' >&2; return 1; }
+        "$lib/upgrade.sh" update "$staging" "$current"
+        return
+    fi
     if [[ -f /etc/alpha-console/version && -x /usr/local/sbin/alphactl ]]; then
         if [[ ${2:-} == --restore ]]; then echo 'Используйте sudo alphactl restore на установленном узле.' >&2; return 1; fi
         echo "Установка уже есть. Сохранены настройки и ключи."

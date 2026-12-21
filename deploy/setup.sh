@@ -280,7 +280,7 @@ provision() {
     mkdir -m 700 "$conf"
     started=true
     install -d -m 755 "$lib"
-    install -m 755 "$bundle"/{alpha,alpha-admin,network.sh,transport.sh,archive.sh,restore.sh,runtime.sh,upgrade.sh} "$lib/"
+    install -m 755 "$bundle"/{alpha,alpha-admin,install.sh,network.sh,transport.sh,archive.sh,restore.sh,runtime.sh,upgrade.sh} "$lib/"
     install -m 755 "$bundle/alphactl.sh" "$ctl"
     if [[ -n $copy ]]; then
         cp -a -- "$copy/." "$conf/"
