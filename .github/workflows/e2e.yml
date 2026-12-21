@@ -30,12 +30,14 @@ jobs:
         run: cargo build --bin alpha --example portable_loop
       - name: Run netns tunnel test
         run: sudo bash scripts/netns-test.sh
+      - name: Check delayed and failed SHA-256 receivers
+        run: sudo bash scripts/bench-pair-verify-test.sh
       - name: Check monotonic RTT in a fresh tunnel
         run: |
           set -euo pipefail
           knobs=(/proc/sys/net/ipv4/{tcp_rmem,tcp_wmem,ping_group_range})
           before=$(cat "${knobs[@]}")
-          sudo env RTT=mono TCP_MAX_MIB=32 ROUNDS=1 SECS=1 IPERF_ARGS="-b 4M" \
+          sudo env RTT=mono VERIFY_MB=1 TCP_MAX_MIB=32 ROUNDS=1 SECS=1 IPERF_ARGS="-b 4M" \
             bash scripts/bench-pair.sh smoke=./target/debug/alpha | tee "$RUNNER_TEMP/bench.log"
           grep -Eq 'idle p50 .+ replies [1-9][0-9]?/10 .+ loaded p50 .+ replies [1-9][0-9]?/10' "$RUNNER_TEMP/bench.log"
           test "$(cat "${knobs[@]}")" = "$before"

@@ -599,7 +599,7 @@ PY
 # verify <label>: SHA-256 of random bytes sent both ways through the tunnel
 # of the first client.
 verify() {
-    local label="$1" server="$2" want got dir rx_ns tx_ns ip rx
+    local label="$1" server="$2" want got dir rx_ns tx_ns ip rx stream ready
     head -c "${VERIFY_MB}M" /dev/urandom > "$WORKDIR/data"
     want="$(sha256sum < "$WORKDIR/data" | cut -d' ' -f1)"
     for dir in up down; do
@@ -611,16 +611,24 @@ verify() {
             tx_ns="$NS_SRV"
             ip="${server%.*.*}.1.2"
         fi
-        ip netns exec "$rx_ns" python3 -I -c '
+        # A fresh pipe signals listen() for this direction without using up
+        # the receiver's only accept(). EOF also reports a failed startup.
+        exec {stream}< <(exec ip netns exec "$rx_ns" python3 -I -c '
 import hashlib, socket, sys
 s = socket.create_server((sys.argv[1], 5301))
+print("ready", flush=True)
 c, _ = s.accept()
 h = hashlib.sha256()
 while b := c.recv(1 << 20):
     h.update(b)
-print(h.hexdigest())' "$ip" > "$WORKDIR/got" &
+print(h.hexdigest())' "$ip")
         rx=$!
-        sleep 0.3
+        if ! IFS= read -r -t 10 -u "$stream" ready || [[ $ready != ready ]]; then
+            echo "error: $label SHA-256 receiver ($dir) exited or timed out before listening (10 s)" >&2
+            kill -KILL "$rx" 2>/dev/null || true
+            wait "$rx" 2>/dev/null || true
+            exit 1
+        fi
         ip netns exec "$tx_ns" python3 -I -c '
 import socket, sys
 c = socket.create_connection((sys.argv[1], 5301))
@@ -629,8 +637,11 @@ with open(sys.argv[2], "rb") as f:
         c.sendall(b)
 c.shutdown(socket.SHUT_WR)
 c.recv(1)' "$ip" "$WORKDIR/data"
-        wait "$rx"
-        got="$(cat "$WORKDIR/got")"
+        if ! wait "$rx" || ! IFS= read -r -u "$stream" got; then
+            echo "error: $label SHA-256 receiver ($dir) failed during transfer" >&2
+            exit 1
+        fi
+        exec {stream}<&-
         if [[ "$got" != "$want" ]]; then
             echo "error: $label corrupted data ($dir): sha256 $got, want $want" >&2
             exit 1
