@@ -16,10 +16,21 @@ pub struct Hop {
     pub managed: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Resources>,
     pub index: u8,
     pub at: u64,
     pub next: Option<Link>,
     pub internet: Option<Internet>,
+}
+
+/// Coarse server-wide utilization. Never transmitted for unmanaged peers.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resources {
+    pub uptime: u64,
+    pub cpu: Option<u8>,
+    pub memory: u8,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -66,6 +77,12 @@ pub fn parse(bytes: &[u8], first: u8, now: u64) -> Option<Vec<Hop>> {
     }
     for (i, hop) in route.iter().enumerate() {
         if hop.index != first + i as u8
+            || hop.resources.as_ref().is_some_and(|r| {
+                (hop.index != 0 && !hop.managed)
+                    || r.memory > 100
+                    || r.cpu.is_some_and(|p| p > 100)
+                    || r.uptime > 3_155_760_000
+            })
             || hop.at > now.saturating_add(5)
             || now.saturating_sub(hop.at) > 45
             || hop.internet.as_ref().is_some_and(|v| !v.valid(now))
@@ -95,6 +112,7 @@ mod tests {
     fn report() -> Vec<Hop> {
         vec![
             Hop {
+                resources: None,
                 managed: false,
                 available: false,
                 index: 1,
@@ -111,6 +129,7 @@ mod tests {
                 internet: None,
             },
             Hop {
+                resources: None,
                 managed: false,
                 available: false,
                 index: 2,
@@ -149,6 +168,21 @@ mod tests {
         assert!(parse(&bytes, 8, 120).is_none());
         exit.next = report().remove(0).next;
         assert!(parse(&serde_json::to_vec(&[exit]).unwrap(), RESERVE, 120).is_none());
+    }
+    #[test]
+    fn machine_samples_require_delegation_and_bounded_percentages() {
+        let mut route = report();
+        let valid = |r: &[Hop]| parse(&serde_json::to_vec(r).unwrap(), 1, 110).is_some();
+        route[0].resources = Some(Resources {
+            memory: 17,
+            cpu: None,
+            uptime: 92,
+        });
+        assert!(!valid(&route));
+        route[0].managed = true;
+        assert!(valid(&route));
+        route[0].resources.as_mut().unwrap().cpu = Some(101);
+        assert!(!valid(&route));
     }
     #[test]
     fn reject_inconsistent_or_stale_hops() {

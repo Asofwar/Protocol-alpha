@@ -59,7 +59,14 @@ function name(hop) {
   if (!hop.index) return hop.next ? "Вход" : "Сервер";
   return hop.next ? "Промежуточный узел" : "Выход";
 }
-function label(hop) { return `${hop.index+1}. ${name(hop)}`; }
+function label(state,hop) {
+  const alias = state.labels?.[hop.index];
+  return hop.index === 9 ? alias || "Резервный выход" : `${hop.index+1}. ${alias || name(hop)}`;
+}
+function uptime(seconds) {
+  const days = Math.floor(seconds/86400);
+  return (days ? days+" дн. " : "") + Math.floor(seconds/3600)%24+" ч "+Math.floor(seconds/60)%60+" мин";
+}
 
 function point(icon, title, hint, index, tone) {
   const control = index == null ? "div" : "button";
@@ -77,11 +84,11 @@ export function routeMap(state) {
   for (const hop of route) {
     const link = hop.next;
     const hint = hop.index ? "Узел на связи" : state.domain || state.endpoint;
-    html += point(link ? "server" : "network",label(hop),hint,hop.index,link ? "transit" : "finish");
+    html += point(link ? "server" : "network",label(state,hop),state.labels?.[hop.index] ? name(hop)+" · "+hint : hint,hop.index,link ? "transit" : "finish");
     if (!hop.index && state.direct) html += `<div class="fork">Прямой выход · ${state.direct} ${subnets.select(state.direct)==="one" ? "сеть" : subnets.select(state.direct)==="few" ? "сети" : "сетей"}</div>`;
     if (!hop.index && state.reserve) {
       const status = state.exits?.active === "reserve" ? "выбран" : state.exits?.reserve_ok ? "готов" : "нет связи";
-      html += '<div class="fork">Резервный выход · '+status+'</div>';
+      html += '<button class="fork standby" data-hop="9">'+esc(label(state,{index:9}))+' · '+status+symbol("right")+'</button>';
     }
     if (!link) continue;
     const status = link.reached ? delay(link) : "Нет ответа";
@@ -145,9 +152,17 @@ export function switchResult(state, job, time) {
 }
 
 export function hopDetails(state, index, values) {
-  const hop = state.network?.[index];
+  const spare = index === 9 && state.reserve;
+  const hop = spare ? {index:9,at:state.exits?.at,internet:state.exits?.reserve_exit} : state.network?.[index];
   if (!hop) return null;
-  const info = [["Данные получены",Math.max(0,state.at-hop.at)+" с назад"]];
+  const info = [];
+  if (state.labels?.[index]) info.push(["Роль",spare ? "Резервный выход" : name(hop)]);
+  if (hop.at) info.push(["Данные получены",Math.max(0,state.at-hop.at)+" с назад"]);
+  if (spare) info.push(exitRows(state).at(-1));
+  if (hop.resources) {
+    const {cpu,memory,uptime:seconds} = hop.resources;
+    info.push(["Время работы",uptime(seconds)],["Процессор",cpu == null ? "Первый замер" : cpu+" %"],["Занято памяти",memory+" %"]);
+  }
   if (!index) info.push(["Для клиентов",state.endpoint]);
   const link = hop.next;
   if (link) {
@@ -161,7 +176,7 @@ export function hopDetails(state, index, values) {
     '<p class="foot">Для диагностики на сервере выполните <code>sudo alphactl doctor</code>.</p>';
   const control = canSwitch(state,index)
     ? '<button class="wide soft" id="change-link" data-transport="'+(link.tcp ? "udp" : "tcp")+'">Перейти на '+(link.tcp ? "UDP" : "TCP")+'</button>' : "";
-  return [label(hop),html+control];
+  return [label(state,hop),html+control+'<button class="plain wide" id="name-node">Изменить название</button>'];
 }
 
 // One notification per sustained transition, including recovery. A

@@ -27,6 +27,12 @@ pub enum Request {
     Metrics {},
     /// Internal RPC after a delivery code is checked by the web service.
     TakeInvite { hop: u8 },
+    /// A name stored on this entry only. Empty clears the previous name.
+    LabelNode {
+        hop: u8,
+        name: String,
+        expected: String,
+    },
     /// Change the default path if the displayed mode is still current.
     SelectExit { mode: Choice, expected: Choice },
     /// Switch the outgoing link of the selected node.
@@ -105,14 +111,23 @@ pub fn parse(input: &[u8]) -> Option<Request> {
     if matches!(cmd, Request::Transport { hop: 8.., .. }) {
         return None;
     }
-    if let Request::Create { name, .. } | Request::Rename { name, .. } = &mut cmd {
+    let label = matches!(cmd, Request::LabelNode { .. });
+    if let Request::LabelNode { hop, expected, .. } = &cmd {
+        if *hop > 9 || expected.chars().count() > 48 {
+            return None;
+        }
+    }
+    if let Request::Create { name, .. }
+    | Request::Rename { name, .. }
+    | Request::LabelNode { name, .. } = &mut cmd
+    {
         if name.chars().any(|c| {
             c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         }) {
             return None;
         }
         *name = name.trim().to_owned();
-        if name.is_empty() || name.chars().count() > 48 {
+        if (!label && name.is_empty()) || name.chars().count() > 48 {
             return None;
         }
     }
@@ -123,6 +138,18 @@ pub fn parse(input: &[u8]) -> Option<Request> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn labels_may_be_cleared_but_never_escape_the_node_list() {
+        assert!(
+            parse(br#"{"action":"label_node","hop":9,"name":"","expected":"backup"}"#).is_some()
+        );
+        assert!(
+            parse(br#"{"action":"label_node","hop":10,"name":"test","expected":""}"#).is_none()
+        );
+        assert!(
+            parse(br#"{"action":"label_node","hop":0,"name":"a\u202eb","expected":""}"#).is_none()
+        );
+    }
     #[test]
     fn cannot_turn_around_or_request_arbitrary_frames() {
         assert_eq!(

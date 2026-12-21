@@ -7,6 +7,7 @@ const sheet = $("sheet");
 const icon = (name, css = "") => `<svg aria-hidden="true" class="${css}"><use href="#${name}"/></svg>`;
 const pages = {clients:"Клиенты",path:"Сеть",usage:"Трафик",host:"Сервер"};
 const messages = {
+  label:"Название уже изменилось или его не удалось сохранить. Откройте карточку заново.",
   exit:"Режим изменился или выход недоступен. Проверьте оба пути и повторите попытку.",
   transport:"Состояние участка изменилось. Обновите схему и проверьте доступ к узлам.",
   invite:"Приглашение уже использовано или удалено. Проверьте состояние узла.",
@@ -315,6 +316,37 @@ function chooseLink(target) {
   };
 }
 
+function editNode() {
+  if (!verified) { message($("sheet-error"),messages.network); return; }
+  const hop = Number(sheet.dataset.hop);
+  const expected = state.labels?.[hop] || "";
+  delete sheet.dataset.hop;
+  openSheet("Название узла",`<form data-action="label_node">
+    <label for="node-name">Название на схеме</label>
+    <div class="field"><input id="node-name" maxlength="48" autocomplete="off" value="${esc(expected)}" placeholder="Например, Стокгольм"></div>
+    <p class="foot">Название хранится на входном сервере. Чтобы вернуть подпись по умолчанию, очистите поле.</p>
+    <button class="wide primary">Сохранить</button>
+    <button class="plain wide" type="button" id="cancel">Отмена</button></form>`);
+  $("node-name").form.onsubmit = async event => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (pending || !verified) return;
+    const name = $("node-name").value.trim();
+    const scope = ++generation;
+    pending = true;
+    for (const b of sheet.querySelectorAll("input,button")) b.disabled = true;
+    try {
+      const reply = await request("/api",{action:"label_node",hop,expected,name});
+      if (reply?.saved && scope === generation) sheet.close();
+    } catch (e) {message($("sheet-error"),e.message);}
+    finally {
+      pending = false;
+      for (const b of sheet.querySelectorAll("input,button")) b.disabled = false;
+      if (state) refresh();
+    }
+  };
+}
+
 function chooseExit(mode) {
   if (!verified || !selectAllowed(state,mode)) return;
   const expected = state.exits.mode;
@@ -363,11 +395,11 @@ function network() {
   if (sheet.open && sheet.dataset.hop != null) {
     const [title, html] = hopDetails(state,Number(sheet.dataset.hop),values) ||
       ["Узел недоступен",'<p>Нет свежего отчёта об этом узле.</p>'];
-    const restore = document.activeElement?.id === "change-link";
+    const restore = ["change-link","name-node"].find(id => document.activeElement?.id === id);
     $("sheet-title").textContent = title;
     $("sheet-inner").innerHTML = html;
     if ($("change-link")) $("change-link").disabled = !!transportJob || !verified;
-    if (restore) ($("change-link") || $("close-sheet")).focus({preventScroll:true});
+    if (restore) ($(restore) || $("close-sheet")).focus({preventScroll:true});
   }
   $("path-choice").hidden = !state.reserve;
   if (state.reserve) {
@@ -718,6 +750,7 @@ document.addEventListener("click",event => {
   const key = button.dataset;
   if (key.copy) { copy(key.copy,button); return; }
   if (!state) return;
+  if (button.id === "name-node") { editNode(); return; }
   if (key.route) { chooseExit(key.route); return; }
   if (key.transport) { chooseLink(key.transport); return; }
   if (key.hop != null) {

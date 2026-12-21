@@ -19,6 +19,8 @@ use zeroize::Zeroizing;
 mod agent;
 #[path = "delivery.rs"]
 mod delivery;
+#[path = "directory.rs"]
+mod directory;
 #[path = "failover.rs"]
 mod failover;
 #[path = "links.rs"]

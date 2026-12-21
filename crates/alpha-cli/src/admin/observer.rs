@@ -228,6 +228,57 @@ fn check(config: &str) -> Option<Internet> {
         at: now(),
     })
 }
+fn cpu_totals(line: &str) -> Option<(u64, u64)> {
+    let mut fields = line.split_whitespace();
+    if fields.next()? != "cpu" {
+        return None;
+    }
+    let mut counts = [0u64; 8];
+    for value in &mut counts {
+        *value = fields.next()?.parse().ok()?;
+    }
+    // guest and guest_nice are already included in user and nice.
+    let total = counts.iter().try_fold(0u64, |a, n| a.checked_add(*n))?;
+    Some((total, total.checked_sub(counts[3])?.checked_sub(counts[4])?))
+}
+
+fn percent(part: u64, whole: u64) -> Option<u8> {
+    if whole == 0 || part > whole {
+        return None;
+    }
+    Some(((u128::from(part) * 100 + u128::from(whole / 2)) / u128::from(whole)) as u8)
+}
+
+fn resources(previous: &mut Option<(u64, u64)>) -> Option<super::observation::Resources> {
+    let stat = fs::read_to_string("/proc/stat").ok()?;
+    let (total, busy) = cpu_totals(stat.lines().next()?)?;
+    let cpu = previous
+        .replace((total, busy))
+        .and_then(|(t, b)| percent(busy.checked_sub(b)?, total.checked_sub(t)?));
+    let mem = fs::read_to_string("/proc/meminfo").ok()?;
+    let field = |key: &str| {
+        mem.lines()
+            .find_map(|line| line.strip_prefix(key))?
+            .split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()
+    };
+    let capacity = field("MemTotal:")?;
+    let memory = percent(capacity.checked_sub(field("MemAvailable:")?)?, capacity)?;
+    let uptime = fs::read_to_string("/proc/uptime")
+        .ok()?
+        .split('.')
+        .next()?
+        .parse()
+        .ok()?;
+    Some(super::observation::Resources {
+        uptime,
+        cpu,
+        memory,
+    })
+}
+
 pub(super) fn serve() -> Result<()> {
     let dir = std::path::PathBuf::from(
         env::var_os("CREDENTIALS_DIRECTORY").ok_or("missing credentials")?,
@@ -286,6 +337,7 @@ pub(super) fn serve() -> Result<()> {
         fs::set_permissions(IPC, fs::Permissions::from_mode(0o666))?;
         let dest = cache.clone();
         thread::spawn(move || {
+            let mut previous_cpu = None;
             let mut window = Window::default();
             loop {
                 let (next, mut peers) = if node.next.is_some() {
@@ -300,10 +352,17 @@ pub(super) fn serve() -> Result<()> {
                     .clone()
                     .filter(|v| v.valid(now()))
                     .or_else(|| missing_probe(&mode, now()));
+                let managed = index > 0 && Path::new("/run/alpha-links/managed").is_file();
+                let resources = if managed || index == 0 {
+                    resources(&mut previous_cpu)
+                } else {
+                    None
+                };
                 peers.insert(
                     0,
                     Hop {
-                        managed: index > 0 && Path::new("/run/alpha-links/managed").is_file(),
+                        managed,
+                        resources,
                         available: Path::new("/run/alpha-links/available").is_file(),
                         index,
                         at: now(),
@@ -416,6 +475,14 @@ pub(super) fn doctor(dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn utilization_excludes_idle_wait_and_duplicate_guest_time() {
+        assert_eq!(cpu_totals("cpu 14 1 5 72 3 1 3 1 10 1"), Some((100, 25)));
+        assert!(cpu_totals("cpu0 14 1 5 72 3 1 3 1").is_none());
+        assert_eq!(percent(1, 3), Some(33));
+        assert_eq!(percent(u64::MAX, u64::MAX), Some(100));
+        assert!(percent(2, 1).is_none() && percent(0, 0).is_none());
+    }
     #[test]
     fn enabled_probe_requires_a_result() {
         assert!(missing_probe("off", 10).is_none());
