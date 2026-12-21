@@ -228,6 +228,7 @@ pub(super) fn check(dir: &Path) -> Result<()> {
                 && keys::derive_pq_public_key_b64(pq.trim())? == public.pq
                 && text("domain")? == node.domain,
         )?;
+        super::metrics::check(dir)?;
         agent::check_registry(dir, &node)?;
         tunnel(dir, "pa-users.toml", "pa-users", Some(ep.port()), &node, 0)?;
         directory::read(dir)?;

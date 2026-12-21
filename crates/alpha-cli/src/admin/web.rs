@@ -226,6 +226,7 @@ async fn rpc(action: Action) -> Result<Reply> {
             serde_json::from_slice::<String>(&bytes)?,
         )),
         Action::Snapshot {}
+        | Action::History { .. }
         | Action::Transport { .. }
         | Action::SelectExit { .. }
         | Action::LabelNode { .. } => Ok(respond(StatusCode::OK, JSON, Bytes::from_owner(bytes))),

@@ -47,6 +47,8 @@ fn invisible(c: char) -> bool {
 pub enum Request {
     /// List clients and current counters.
     Snapshot {},
+    /// Daily byte counts for one existing client, identified independently of its IP.
+    History { id: u64 },
     /// Read only the numeric monitoring series.
     Metrics {},
     /// Internal RPC after a delivery code is checked by the web service.
@@ -188,6 +190,16 @@ pub fn parse(input: &[u8]) -> Option<Request> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_requires_one_numeric_client_id() {
+        assert!(matches!(
+            parse(br#"{"action":"history","id":1}"#),
+            Some(Request::History { id: 1 })
+        ));
+        assert!(parse(br#"{"action":"history"}"#).is_none());
+        assert!(parse(br#"{"action":"history","id":1,"file":"other"}"#).is_none());
+    }
 
     #[test]
     fn terms_allow_legacy_create_and_reject_custom_deadlines() {
