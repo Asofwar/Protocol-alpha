@@ -41,6 +41,8 @@ pub(super) struct Client {
     pub(super) created: u64,
     pub(super) issued: u64,
     #[serde(default)]
+    pub(super) quota: Option<super::budget::Quota>,
+    #[serde(default)]
     pub(super) route: Route,
     #[serde(default)]
     pub(super) group: String,
@@ -79,11 +81,27 @@ struct Registry {
 }
 
 impl Registry {
+    fn has_quotas(&self) -> bool {
+        self.clients.iter().any(|client| client.quota.is_some())
+    }
+
     fn has_paths(&self) -> bool {
         self.clients.iter().any(|c| c.route != Route::Default)
     }
 
     fn valid_paths(&self, dir: &Path, node: &Node) -> bool {
+        let mut serials = std::collections::HashSet::new();
+        for client in &self.clients {
+            if let Some(q) = client.quota {
+                if q.serial <= client.id
+                    || q.serial > self.revision
+                    || !(1..=request::MAX_MIB).contains(&q.mib)
+                    || !serials.insert(q.serial)
+                {
+                    return false;
+                }
+            }
+        }
         if self.has_paths() && node.role != node::Role::Entry {
             return false;
         }
@@ -171,6 +189,9 @@ fn config_text(dir: &Path, node: &Node, registry: &Registry) -> Result<String> {
     );
     // Older releases compare the generated profile with the saved one on
     // rollback. Do not let them silently ignore an active subscription.
+    if registry.has_quotas() {
+        body.push_str("# client-quota-v1\n");
+    }
     if registry.has_paths() {
         body.push_str("# client-path-v1\n");
     }
@@ -275,6 +296,7 @@ fn apply(
                 slot,
                 keys,
                 enabled: true,
+                quota: None,
                 route: Route::Default,
                 created: timestamp,
                 expires_at: deadline(term, None, timestamp)?,
@@ -284,6 +306,19 @@ fn apply(
             });
             change.profile = Some(profile);
             change.id = revision;
+        }
+        Request::Quota {
+            revision: rev,
+            id,
+            mib,
+        } => {
+            valid(rev)?;
+            let client = clients.iter_mut().find(|c| c.id == id).ok_or("conflict")?;
+            client.quota = (mib != 0).then_some(super::budget::Quota {
+                serial: revision,
+                mib,
+            });
+            change.id = id;
         }
         Request::ClientPath {
             revision: rev,
@@ -353,7 +388,8 @@ fn apply(
         Request::Delete { revision: rev, id } => {
             valid(rev)?;
             let idx = clients.iter().position(|c| c.id == id).ok_or("conflict")?;
-            restart = clients.remove(idx).enabled;
+            let removed = clients.remove(idx);
+            restart = removed.enabled || removed.quota.is_some();
             change.id = id;
         }
         _ => return Err("invalid"),
@@ -408,7 +444,7 @@ fn reload_clients(dir: &Path) -> Result<()> {
     if !registry.valid_paths(dir, &node) {
         return Err("unavailable client route".into());
     }
-    super::policy::sync(&node, &registry.clients)
+    super::policy::sync(dir, &node, &registry.clients)
 }
 
 fn handle(
@@ -472,6 +508,19 @@ fn handle(
                 .prometheus(),
         ),
         cmd => {
+            if let Request::Quota {
+                revision,
+                id,
+                mib: 1..,
+            } = cmd
+            {
+                if revision != state.revision || !state.clients.iter().any(|c| c.id == id) {
+                    return Err("conflict");
+                }
+                meter
+                    .prepare(dir, revision.checked_add(1).ok_or("full")?)
+                    .map_err(|_| "storage")?;
+            }
             let deleted = matches!(cmd, Request::Delete { .. });
             let created = matches!(cmd, Request::Create { .. });
             let (new, reply) = commit(dir, node, state, cmd, || reload_clients(dir))?;
@@ -571,7 +620,7 @@ pub(super) fn serve(dir: &Path) -> Result<()> {
             return Err(err);
         }
         if refreshed.elapsed() >= Duration::from_secs(3600) {
-            super::policy::sync(&node, &state.clients)?;
+            super::policy::sync(dir, &node, &state.clients)?;
             refreshed = std::time::Instant::now();
         }
         if exit.is_finished() {
@@ -613,6 +662,64 @@ mod tests {
             term: Term::Unlimited,
             name: "Телефон".into(),
         }
+    }
+
+    #[test]
+    fn quota_is_stable_across_renewal_pause_and_reissue() {
+        let (tmp, node, mut state) = fixture();
+        apply(&node, &mut state, add()).unwrap();
+        let quota = |revision, mib| Request::Quota {
+            revision,
+            id: 1,
+            mib,
+        };
+        let (change, reload) = apply(&node, &mut state, quota(1, 10)).unwrap();
+        assert!(change.profile.is_none() && reload);
+        assert_eq!(
+            apply(&node, &mut state, quota(1, 0)).err(),
+            Some("conflict")
+        );
+        apply(
+            &node,
+            &mut state,
+            Request::Terms {
+                revision: 2,
+                id: 1,
+                group: "Home".into(),
+                term: Term::Day,
+            },
+        )
+        .unwrap();
+        apply(
+            &node,
+            &mut state,
+            Request::Access {
+                revision: 3,
+                id: 1,
+                enabled: false,
+            },
+        )
+        .unwrap();
+        apply(
+            &node,
+            &mut state,
+            Request::Access {
+                revision: 4,
+                id: 1,
+                enabled: true,
+            },
+        )
+        .unwrap();
+        apply(&node, &mut state, Request::Reissue { revision: 5, id: 1 }).unwrap();
+        let quota_id = state.clients[0].quota.unwrap().serial;
+        assert_eq!(quota_id, 2);
+        assert!(config_text(&tmp.0, &node, &state)
+            .unwrap()
+            .contains("# client-quota"));
+        apply(&node, &mut state, quota(6, 10)).unwrap();
+        assert_eq!(state.clients[0].quota.unwrap().serial, 7);
+        apply(&node, &mut state, quota(7, 0)).unwrap();
+        assert!(state.clients[0].quota.is_none());
     }
 
     #[test]

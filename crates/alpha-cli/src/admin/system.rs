@@ -17,6 +17,8 @@ use zeroize::Zeroizing;
 
 #[path = "agent.rs"]
 mod agent;
+#[path = "budget.rs"]
+mod budget;
 #[path = "delivery.rs"]
 mod delivery;
 #[path = "directory.rs"]

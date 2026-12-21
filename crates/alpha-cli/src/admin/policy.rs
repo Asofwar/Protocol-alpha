@@ -44,8 +44,11 @@ pub(super) fn rules(node: &Node, clients: &[Client], now: u64) -> String {
     text
 }
 
-pub(super) fn sync(node: &Node, clients: &[Client]) -> Result<()> {
-    let text = rules(node, clients, super::now());
+pub(super) fn sync(dir: &std::path::Path, node: &Node, clients: &[Client]) -> Result<()> {
+    let mut text = rules(node, clients, super::now());
+    let live = super::metrics::read()?.grants;
+    let saved = super::metrics::grants(dir)?;
+    text += &super::budget::rules(node, clients, &live, &saved)?;
     let mut child = Command::new("nft")
         .args(["-f", "-"])
         .stdin(Stdio::piped())
