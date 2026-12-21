@@ -261,6 +261,23 @@ fn rejects_client_without_server_address() {
 }
 
 #[test]
+fn udp_cannot_use_an_https_address_in_an_app_profile() {
+    let only_https = full_toml().replace("endpoint = \"203.0.113.10:51820\"\n", "");
+    let text = only_https.replace("\"auto\"", "\"udp\"");
+    let error = err_of(&text);
+    assert_no_secrets(&error);
+    assert!(error.contains("UDP needs peer.endpoint"));
+
+    // Import and the profile editor share this rule. Keeping a spare HTTPS
+    // address on a working UDP profile is still allowed.
+    let https = only_https.replace("\"auto\"", "\"https\"");
+    let mut view = Profile::from_toml(&https).unwrap().view().clone();
+    view.peer.transport = Some("udp".into());
+    assert!(Profile::new(view, &DEVICE_KEY, Some(&TEST_PSK), None).is_err());
+    assert!(Profile::from_toml(&full_toml().replace("\"auto\"", "\"udp\"")).is_ok());
+}
+
+#[test]
 fn rejects_own_key_as_server() {
     let own = public_key_of(&DEVICE_KEY).unwrap();
     let toml = minimal_toml().replace(&server_public(), &own);

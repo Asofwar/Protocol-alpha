@@ -469,6 +469,9 @@ impl Profile {
                 "peer needs endpoint or https_endpoint: the app is a client",
             ));
         }
+        if peer.endpoint.is_none() && peer.effective_transport() == TransportMode::Udp {
+            return Err(ProfileError::new("UDP needs peer.endpoint"));
+        }
         // The shared rules accept a key that decodes; the server key must
         // also differ from our own, or the handshake can never succeed.
         let server = parse_public_key_b64(&peer.public_key)
