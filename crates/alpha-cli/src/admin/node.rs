@@ -224,7 +224,8 @@ fn pair(dir: &Path, name: &str) -> Result<Public> {
 pub(super) fn interface(dir: &Path, name: &str, addresses: &str, port: Option<u16>) -> String {
     let root = dir.display();
     let listen = port.map_or_else(String::new, |p| format!("listen_port = {p}\n"));
-    format!("[interface]\nprivate_key_file = \"{root}/{name}.key\"\npq_private_key_file = \"{root}/{name}.pq\"\n{listen}address = [{addresses}]\nmtu = 1380\npadding = \"bucket\"\n")
+    let mtu = if port.is_some() { "mtu = 1380\n" } else { "" };
+    format!("[interface]\nprivate_key_file = \"{root}/{name}.key\"\npq_private_key_file = \"{root}/{name}.pq\"\n{listen}address = [{addresses}]\n{mtu}padding = \"bucket\"\n")
 }
 
 pub(super) fn peer(keys: &Public, prefixes: &str) -> String {
@@ -768,6 +769,7 @@ mod tests {
         let active = load("pa-up.toml");
         assert!(tcp.peers[0].https_ca_file.is_some());
         assert!(tcp.peers[0].endpoint.is_none());
+        assert!(udp.interface.mtu.is_none());
         assert!(active.peers[0].endpoint.is_some());
         assert_eq!(active.peers[0].endpoint, udp.peers[0].endpoint);
         assert_eq!(tcp.peers[0].allowed_ips, udp.peers[0].allowed_ips);

@@ -333,6 +333,9 @@ impl TunnelSetup {
         } else {
             EndpointRole::Initiator
         };
+        #[cfg(target_os = "linux")]
+        let mtu = crate::udp_family::tunnel_mtu(config);
+        #[cfg(not(target_os = "linux"))]
         let mtu = config.interface.effective_mtu();
         let mut peer_configs = Vec::with_capacity(config.peers.len());
         let mut allowed = Vec::with_capacity(config.peers.len());
