@@ -3,6 +3,8 @@
 //! The UDP transport lives in the data plane; this module holds the
 //! HTTPS/WebSocket transport, which knows nothing about the protocol itself.
 
+#[cfg(target_os = "linux")]
+mod delay;
 pub mod https;
 pub mod https_client;
 pub mod records;
@@ -27,6 +29,9 @@ struct SendQueue {
     remote: SocketAddr,
     full: AtomicU64,
     closed: AtomicU64,
+    #[cfg(target_os = "linux")]
+    // One early drop for a full data burst. Only the HTTP/2 server sets it.
+    pressure: std::sync::atomic::AtomicBool,
 }
 
 impl SendQueue {
@@ -36,6 +41,8 @@ impl SendQueue {
             remote,
             full: AtomicU64::new(0),
             closed: AtomicU64::new(0),
+            #[cfg(target_os = "linux")]
+            pressure: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -58,6 +65,17 @@ impl SendQueue {
         packets: impl ExactSizeIterator<Item = &'a [u8]>,
     ) -> usize {
         let count = packets.len();
+        // Give a sustained overload one early signal only when this
+        // connection already lacks room for the whole data burst.
+        #[cfg(target_os = "linux")]
+        let packets = {
+            let signal = count > 2
+                && writer.wait == BURST_WAIT
+                && self.pressure.load(Ordering::Relaxed)
+                && self.tx.capacity() < count
+                && self.pressure.swap(false, Ordering::Relaxed);
+            packets.take(count - usize::from(signal))
+        };
         let sent = writer.send(&self.tx, packets);
         if sent < count {
             self.record_drop(count - sent, self.tx.is_closed());
@@ -161,6 +179,53 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use tokio::sync::mpsc;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pressure_only_shortens_a_burst_that_already_lacks_space() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let q = SendQueue::new("127.0.0.1:443".parse().unwrap(), tx);
+        let burst = [b"a".as_slice(), b"b", b"c"];
+        q.pressure.store(true, Ordering::Relaxed);
+        assert!(q.send(b"control"));
+        assert_eq!(
+            q.send_batch(&mut TunWriter::dedicated(), burst.into_iter()),
+            3
+        );
+        assert!(q.pressure.load(Ordering::Relaxed));
+        assert_eq!(rx.try_recv().unwrap(), &b"control"[..]);
+        assert_eq!(rx.try_recv().unwrap(), &b"a"[..]);
+        assert_eq!(
+            q.send_batch(&mut TunWriter::dedicated(), burst.into_iter()),
+            2
+        );
+        assert!(!q.pressure.load(Ordering::Relaxed));
+        assert_eq!(q.full.load(Ordering::Relaxed), 1);
+        for msg in [b"b", b"c", b"a", b"b"] {
+            assert_eq!(rx.try_recv().unwrap(), &msg[..]);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shared_reads_and_short_bursts_do_not_consume_pressure() {
+        let (tx, _rx) = mpsc::channel(1);
+        let q = SendQueue::new("127.0.0.1:443".parse().unwrap(), tx);
+        q.pressure.store(true, Ordering::Relaxed);
+        let burst = [b"a".as_slice(), b"b", b"c"];
+        let mut shared = TunWriter {
+            wait: QUEUE_POLL,
+            ..TunWriter::default()
+        };
+        assert_eq!(q.send_batch(&mut shared, burst.into_iter()), 1);
+        assert!(q.pressure.load(Ordering::Relaxed));
+        assert_eq!(
+            q.send_batch(&mut TunWriter::dedicated(), [b"x".as_slice()].into_iter()),
+            0
+        );
+        assert!(q.pressure.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn drops_are_separate_for_each_queue_and_reason() {

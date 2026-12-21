@@ -311,6 +311,9 @@ struct Registration<'a> {
     remote: SocketAddr,
     id: u64,
     rx: mpsc::Receiver<Bytes>,
+    #[cfg(target_os = "linux")]
+    // A replacement must still close the old receiver. The monitor never owns a sender.
+    queue: std::sync::Weak<super::SendQueue>,
     last_valid: Arc<AtomicU64>,
 }
 
@@ -420,16 +423,21 @@ impl HttpsHub {
         let (tx, rx) = mpsc::channel(WS_SEND_QUEUE);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let last_valid = Arc::new(AtomicU64::new(NEVER_VALID));
+        let tx = super::SendQueue::new(remote, tx);
+        #[cfg(target_os = "linux")]
+        let queue = Arc::downgrade(&tx);
         self.lock().insert(
             remote,
             ConnEntry {
                 id,
-                tx: super::SendQueue::new(remote, tx),
+                tx,
                 last_valid: Arc::clone(&last_valid),
             },
         );
         Registration {
             hub: self,
+            #[cfg(target_os = "linux")]
+            queue,
             remote,
             id,
             rx,
@@ -851,7 +859,12 @@ async fn serve_http2(
         .initial_stream_window_size(H2_STREAM_WINDOW)
         .initial_connection_window_size(H2_CONN_WINDOW)
         .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS);
-    let conn = builder.serve_connection(TokioIo::new(tls), service);
+    // The driver borrows the TLS stream. Its socket stays owned by this
+    // future until the driver and its delay monitor have both been dropped.
+    #[cfg(target_os = "linux")]
+    let socket = std::os::fd::AsRawFd::as_raw_fd(tls.get_ref().0);
+    let mut tls = tls;
+    let conn = builder.serve_connection(TokioIo::new(&mut tls), service);
     tokio::pin!(conn);
 
     let start = tokio::select! {
@@ -867,13 +880,16 @@ async fn serve_http2(
             return;
         }
     };
+    let tunnel = shared.hub.register(remote);
+    #[cfg(target_os = "linux")]
+    let conn = super::delay::watch(socket, tunnel.queue.clone(), conn);
     tokio::select! {
-        res = conn.as_mut() => {
+        res = conn => {
             if let Err(e) = res {
                 tracing::debug!(error = %e, "https connection error");
             }
         }
-        () = run_h2_tunnel(start, remote, shared) => {}
+        () = run_h2_tunnel(start, remote, shared, tunnel) => {}
     }
     // Dropping `conn` here closes the TCP connection: no GOAWAY, nothing
     // else is written (SPEC §12.6).
@@ -924,9 +940,13 @@ fn tunnel_response(body_rx: mpsc::Receiver<Bytes>) -> Response<H2Body> {
 /// queued messages from [`HttpsHub::send`] go to the response body as
 /// records (`SPEC.md` §12.4.2, §12.5–12.7). Returns when the tunnel ends for
 /// any reason; the caller then closes the connection.
-async fn run_h2_tunnel(start: TunnelStart, remote: SocketAddr, shared: &Shared) {
+async fn run_h2_tunnel(
+    start: TunnelStart,
+    remote: SocketAddr,
+    shared: &Shared,
+    mut tunnel: Registration<'_>,
+) {
     let TunnelStart { mut body, body_tx } = start;
-    let mut tunnel = shared.hub.register(remote);
     tracing::debug!(framing = %"h2", "https tunnel opened");
 
     // Idle rules as for the WebSocket (SPEC §12.6): only messages the data
