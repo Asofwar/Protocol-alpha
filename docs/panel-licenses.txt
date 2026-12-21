@@ -1,0 +1,13 @@
+Ключи доступа в панели Alpha
+
+Перечисленные библиотеки используются без изменений. На их исходный код
+распространяется Mozilla Public License 2.0 (MPL-2.0).
+Текст лицензии доступен на https://www.mozilla.org/en-US/MPL/2.0/
+
+Исходный код библиотек в этой сборке можно получить по ссылкам ниже.
+
+https://crates.io/api/v1/crates/webauthn-rs/0.6.3/download
+https://crates.io/api/v1/crates/webauthn-rs-core/0.6.3/download
+https://crates.io/api/v1/crates/webauthn-rs-proto/0.6.3/download
+https://crates.io/api/v1/crates/webauthn-attestation-ca/0.6.3/download
+https://crates.io/api/v1/crates/crypto-glue/0.2.3/download
