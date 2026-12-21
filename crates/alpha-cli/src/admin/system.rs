@@ -97,6 +97,9 @@ enum Mode {
     Web,
     /// Print supported panel state formats without reading any credentials.
     WebCapabilities,
+    /// Print licenses and source locations for the panel's WebAuthn libraries.
+    #[cfg(feature = "panel-passkeys")]
+    WebLicenses,
     /// Replace both access tokens. Requires a web service restart.
     ResetTokens,
     /// Render a checked tunnel configuration from the committed registry.
@@ -162,6 +165,13 @@ pub(super) fn run() -> Result<()> {
             writeln!(io::stdout().lock(), "state-v1\ntotp-v1")?;
             #[cfg(feature = "panel-passkeys")]
             writeln!(io::stdout().lock(), "passkeys-v1")?;
+            Ok(())
+        }
+        #[cfg(feature = "panel-passkeys")]
+        Mode::WebLicenses => {
+            io::stdout()
+                .lock()
+                .write_all(include_bytes!("../../../../docs/panel-licenses.txt"))?;
             Ok(())
         }
         Mode::Web => unreachable!(),

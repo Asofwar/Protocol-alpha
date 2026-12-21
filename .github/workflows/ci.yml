@@ -35,6 +35,14 @@ jobs:
           shellcheck deploy/*.sh deploy/tests/*.sh
           node --input-type=module --check < crates/alpha-cli/src/admin/web/app.js
           node --test deploy/tests/*.test.mjs
+          bash deploy/tests/web-upgrade.sh
+          bash deploy/tests/web-recovery.sh
+      - name: Check panel access with a software authenticator
+        if: steps.cargo.outputs.present == 'true'
+        run: |
+          cargo clippy --locked -p alpha-cli --all-targets --features panel-passkeys-tests -- -D warnings
+          cargo test --locked -p alpha-cli --bin alpha-admin --features panel-passkeys-tests
+          cargo run --locked -p alpha-cli --bin alpha-admin --features panel-passkeys -- web-licenses | cmp - docs/panel-licenses.txt
       - name: Check OpenWrt and LuCI integration
         if: steps.cargo.outputs.present == 'true'
         run: |
