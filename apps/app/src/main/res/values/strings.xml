@@ -20,4 +20,7 @@
     <string name="qr_camera_denied">Scanning a QR code needs the camera</string>
     <string name="qr_camera_failed">Could not open the camera</string>
     <string name="qr_close">Close</string>
+    <string name="widget_start">Connect</string>
+    <string name="widget_stop">Disconnect</string>
+    <string name="widget_open">Open app</string>
 </resources>
