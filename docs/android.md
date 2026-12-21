@@ -251,7 +251,7 @@ java -Xcheck:jni -Djava.library.path=target/debug --class-path "$bridge" scripts
 
 ## 7. Приложение `:app`
 
-`apps/app` это приложение для Android (ROADMAP T-20.3): общие экраны `:ui` поверх туннеля `:tunnel`. Идентификатор `io.github.asofwar.protocolalpha`, Android 8.0 и новее (`minSdk 26`), `targetSdk 37`.
+`apps/app` это приложение для Android (ROADMAP T-20.3): общие экраны `:ui` поверх туннеля `:tunnel`. Идентификатор `io.github.asofwar.protocolalpha`, Android 8.0 и новее (`minSdk 26`), `targetSdk 37`. Готовый APK рассчитан на 64-битную систему ARM64 или x86-64. Для каждой из этих архитектур в нём есть ядро Alpha. Команда `:app:check` проверяет состав обеих сборок APK после упаковки. Без собранного JNI остаются доступны тесты на JVM.
 
 ### Что уже работает
 

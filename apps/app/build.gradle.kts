@@ -1,3 +1,6 @@
+import com.android.build.api.artifact.SingleArtifact
+import java.util.zip.ZipFile
+
 // The Android app (ROADMAP.md T-20.3): the shared screens of :ui on top of
 // the tunnel of :tunnel, plus what only Android has: the Keystore for the
 // keys, the Activity Result API for files and permissions, Wi-Fi names, the
@@ -49,6 +52,9 @@ android {
         targetSdk = 37
         versionCode = workspaceVersionCode
         versionName = workspaceVersion
+        // CameraX and Compose also ship 32-bit libraries. Only advertise ABIs
+        // for which the Android build ships the Rust tunnel (T-16.4).
+        ndk { abiFilters += setOf("arm64-v8a", "x86_64") }
     }
 
     buildTypes {
@@ -100,4 +106,39 @@ dependencies {
 
 tasks.withType<Test>().configureEach {
     useJUnitPlatform()
+}
+
+// Each ABI advertised by the APK must be able to load NativeBridge. Check the
+// packaged artifact, since transitive AARs contribute their own native code.
+androidComponents.onVariants { variant ->
+    val apks = variant.artifacts.get(SingleArtifact.APK)
+    val rustLibs = rootProject.fileTree("tunnel/build/rustJniLibs") {
+        include("*/libalpha_android.so")
+    }
+    val verify = tasks.register("check${variant.name.replaceFirstChar { it.uppercase() }}ApkAbis") {
+        inputs.dir(apks)
+        inputs.files(rustLibs)
+        doLast {
+            val apk = apks.get().asFile.listFiles().orEmpty().single { it.extension == "apk" }
+            ZipFile(apk).use { zip ->
+                val abis = zip.entries().asSequence().map { it.name }
+                    .filter { it.startsWith("lib/") && it.endsWith(".so") }
+                    .map { it.substringAfter('/').substringBefore('/') }
+                    .toSet()
+                check(abis == setOf("arm64-v8a", "x86_64")) {
+                    "Unexpected native ABIs in ${apk.name}: $abis"
+                }
+                // A checkout without cargo-ndk still supports JVM-only development.
+                if (!rustLibs.isEmpty) {
+                    for (abi in abis) {
+                        val path = "lib/$abi/libalpha_android.so"
+                        check((zip.getEntry(path)?.size ?: 0L) > 0L) {
+                            "Missing or empty $path in ${apk.name}"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tasks.named("check") { dependsOn(verify) }
 }

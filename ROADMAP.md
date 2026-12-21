@@ -319,6 +319,7 @@ keepalive = 25
 - `[T-16.2]` Crate `alpha-android`: JNI для ключей и профиля (`generatePrivateKey`, `publicKeyOf`, `parseProfile`, `toToml`) и для туннеля на `alpha_cli::client` (`startTunnel(fd, profile)`, `stopTunnel`, `tunnelStats`, `nextEvent`), тесты на хосте, fuzz-цель разбора профиля, формат профиля и контракт JNI в `docs/android.md`.
 - `[T-16.3]` Вошёл в T-16.2: запуск туннеля из JNI сделан там же. Номер не используется, чтобы T-16.4 сохранил свой.
 - `[T-16.4]` Модуль `:tunnel` (Android library: `AlphaVpnService`, реализация `TunnelBackend`), сборка `.so` и модуля в CI. Меняет `.github/`, сливает владелец.
+  - `[T-16.4]` Приложение объявляет в APK только те архитектуры, для которых собирается ядро Alpha. При сборке с JNI проверяется его наличие для ARM64 и x86-64. Готово.
 
 ### T-17. HTTPS-транспорт и автопереход на Windows
 
