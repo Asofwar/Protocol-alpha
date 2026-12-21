@@ -27,6 +27,46 @@ pub fn destination(v6: bool) -> IpAddr {
     }
 }
 
+/// Check the return tuple before giving a packet to the private TCP device.
+/// Other connections to the same host and fragmented packets stay on the TUN.
+pub fn is_reply(packet: &[u8], local: IpAddr, port: u16) -> bool {
+    use smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv6Packet, TcpPacket};
+    let peer = destination(local.is_ipv6());
+    let payload = match local {
+        IpAddr::V4(address) => {
+            let Ok(ip) = Ipv4Packet::new_checked(packet) else {
+                return false;
+            };
+            if ip.version() != 4
+                || ip.header_len() < 20
+                || ip.next_header() != IpProtocol::Tcp
+                || ip.more_frags()
+                || ip.frag_offset() != 0
+                || ip.dst_addr() != address
+                || IpAddr::from(ip.src_addr()) != peer
+            {
+                return false;
+            }
+            ip.payload()
+        }
+        IpAddr::V6(address) => {
+            let Ok(ip) = Ipv6Packet::new_checked(packet) else {
+                return false;
+            };
+            if ip.version() != 6
+                || ip.next_header() != IpProtocol::Tcp
+                || ip.dst_addr() != address
+                || IpAddr::from(ip.src_addr()) != peer
+            {
+                return false;
+            }
+            ip.payload()
+        }
+    };
+    TcpPacket::new_checked(payload)
+        .is_ok_and(|tcp| tcp.src_port() == 443 && tcp.dst_port() == port && port != 0)
+}
+
 /// A fresh measurement. The delay covers the TCP handshake, excluding TLS and HTTP.
 #[derive(serde::Serialize)]
 pub struct Measurement {
@@ -203,6 +243,12 @@ async fn transfer(
             _ = tokio::time::sleep(wait) => {}
         }
     }
+}
+
+/// Simulate the remote TCP peer on a loopback Alpha server's IP endpoint.
+#[cfg(test)]
+pub(crate) async fn test_server(link: &UnixDatagram, v6: bool, stream: DuplexStream) {
+    transfer(link, destination(v6), Side::Server, 1280, stream).await;
 }
 
 #[cfg(test)]

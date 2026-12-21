@@ -16,6 +16,9 @@
 //! Event and counter JSON never holds keys or packet contents
 //! (`CLAUDE.md` §6.6): the client's messages are free of them by contract.
 
+#[cfg(unix)]
+mod probe;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io;
@@ -102,6 +105,7 @@ pub struct FdTun {
     file: std::fs::File,
     wake_rx: std::os::unix::net::UnixDatagram,
     wake_tx: std::os::unix::net::UnixDatagram,
+    probe: Option<Arc<probe::Probe>>,
 }
 
 #[cfg(unix)]
@@ -133,6 +137,7 @@ impl FdTun {
             file: std::fs::File::from(fd),
             wake_rx,
             wake_tx,
+            probe: None,
         })
     }
 
@@ -142,17 +147,23 @@ impl FdTun {
         use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
         use std::os::fd::AsFd;
 
+        let extra = self.probe.as_ref().filter(|_| events == PollFlags::POLLIN);
         loop {
             let mut fds = [
                 PollFd::new(self.file.as_fd(), events),
                 PollFd::new(self.wake_rx.as_fd(), PollFlags::POLLIN),
+                PollFd::new(
+                    extra.map_or(self.wake_rx.as_fd(), |p| p.packets.as_fd()),
+                    PollFlags::POLLIN,
+                ),
             ];
-            match poll(&mut fds, PollTimeout::NONE) {
+            let count = if extra.is_some() { 3 } else { 2 };
+            match poll(&mut fds[..count], PollTimeout::NONE) {
                 Ok(_) => {}
                 Err(nix::errno::Errno::EINTR) => continue,
                 Err(err) => return Err(err.into()),
             }
-            let [device, wake] = fds;
+            let [device, wake, probe] = fds;
             if wake.any().unwrap_or(false) {
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
@@ -160,7 +171,7 @@ impl FdTun {
                 ));
             }
             // Ready, or an error or hang-up that the next call reports.
-            if device.any().unwrap_or(true) {
+            if device.any().unwrap_or(true) || probe.any().unwrap_or(false) {
                 return Ok(());
             }
         }
@@ -171,6 +182,9 @@ impl FdTun {
     fn read_once(&self, buf: &mut [u8]) -> io::Result<usize> {
         use std::io::Read;
 
+        if let Some(n) = self.probe.as_ref().and_then(|p| p.read(buf)) {
+            return Ok(n);
+        }
         match (&self.file).read(buf) {
             Ok(0) => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -206,6 +220,9 @@ impl BlockingTun for FdTun {
     fn send(&self, packet: &[u8]) -> io::Result<usize> {
         use std::io::Write;
 
+        if self.probe.as_ref().is_some_and(|p| p.capture(packet)) {
+            return Ok(packet.len());
+        }
         loop {
             match (&self.file).write(packet) {
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -220,6 +237,9 @@ impl BlockingTun for FdTun {
     /// Wakes every waiting call for good: the wake-up socket is never
     /// drained, so every later wait fails at once too.
     fn close(&self) {
+        if let Some(probe) = &self.probe {
+            probe.stop();
+        }
         // The socket buffer always has room for one byte here: only this
         // call writes to it, once.
         let _ = self.wake_tx.send(&[1]);
@@ -246,7 +266,16 @@ pub fn start_tunnel(fd: std::os::fd::OwnedFd, profile: &Profile) -> Result<i64, 
         vec![profile.psk()],
     )
     .map_err(|e| StartError::Setup(e.to_string()))?;
-    launch(setup, move || FdTun::new(fd))
+    let probe = probe::Probe::new(profile.view()).map(Arc::new);
+    let handle = launch(setup, || {
+        let mut tun = FdTun::new(fd)?;
+        tun.probe = probe.clone();
+        Ok(tun)
+    })?;
+    if let Some(entry) = tunnels().get_mut(&handle) {
+        entry.probe = probe;
+    }
+    Ok(handle)
 }
 
 /// [`start_tunnel`] from the parts `NativeBridge.startTunnel` receives:
@@ -269,6 +298,8 @@ pub fn start_tunnel_from_parts(
 struct Tunnel {
     control: Arc<Control>,
     events: Arc<EventQueue>,
+    #[cfg(unix)]
+    probe: Option<Arc<probe::Probe>>,
     thread: JoinHandle<()>,
 }
 
@@ -325,6 +356,8 @@ where
         handle,
         Tunnel {
             control,
+            #[cfg(unix)]
+            probe: None,
             events,
             thread,
         },
@@ -348,6 +381,17 @@ pub fn stop_tunnel(handle: i64) {
         // for anyone still waiting in `next_event`.
         tunnel.events.finish(Some(INTERNAL_ERROR.to_owned()));
     }
+}
+
+/// A single, explicit exit check for a running tunnel, on a blocking worker.
+/// A family missing from the tunnel's addresses or allowed routes fails locally.
+/// Neither the registry lock nor the endpoint lock is held while waiting.
+#[cfg(unix)]
+pub fn check_exit(handle: i64, v6: bool) -> Option<String> {
+    let probe = tunnels().get(&handle)?.probe.clone()?;
+    let result = probe.run(v6)?;
+    tunnels().get(&handle)?;
+    serde_json::to_string(&result).ok()
 }
 
 /// Counters of the tunnel as JSON (`docs/android.md`), or `None` for an
