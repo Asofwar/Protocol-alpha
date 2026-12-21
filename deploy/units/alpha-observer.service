@@ -1,6 +1,7 @@
 [Unit]
 Description=Protocol Alpha link and egress measurements
 Requires=alpha-network.service
+Wants=alpha-echo.service
 PartOf=alpha-network.service
 After=alpha-network.service alpha-managed@pa-up.service alpha-managed@pa-down.service
 StartLimitIntervalSec=0

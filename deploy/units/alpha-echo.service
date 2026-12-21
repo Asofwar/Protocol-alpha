@@ -1,7 +1,9 @@
 [Unit]
 Description=Protocol Alpha adjacent peer ping
 Requires=alpha-network.service
-After=alpha-managed@pa-down.service alpha-network.service
+After=alpha-managed@pa-down.service alpha-managed@pa-up.service alpha-network.service
+ConditionPathExists=|/etc/alpha-console/pa-up.toml
+ConditionPathExists=|/etc/alpha-console/pa-down.toml
 PartOf=alpha-network.service
 StartLimitIntervalSec=0
 
