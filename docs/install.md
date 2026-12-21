@@ -6,7 +6,7 @@
 
 ## Что поддерживается
 
-Всё, что умеет Protocol Alpha, делает одна программа `alpha` (`alpha.exe` на Windows): она создаёт ключи, проверяет конфиг, поднимает туннель и проверяет связь с сервером.
+В командной строке программа `alpha` (`alpha.exe` на Windows) создаёт ключи, проверяет конфиг, поднимает туннель и проверяет связь с сервером. На телефоне используйте приложение для [Android](android.md#7-приложение-app) или [iPhone](ios.md).
 
 | Платформа | Клиент | Сервер (UDP) | Сервер HTTPS | Состояние |
 |---|---|---|---|---|
@@ -16,6 +16,7 @@
 | Windows 10 и 11, x86_64 | да, через Wintun; транспорт `udp`, `https`, `auto` | нет | нет | готово, входит в релизный workflow |
 | macOS | да, через `utun`, запуск `sudo alpha up`; транспорт `udp`, `https`, `auto` | нет | нет | готово ([ROADMAP](../ROADMAP.md), T-15.2), только сборка из исходников: [macOS](macos.md) |
 | Android 8.0 и новее, ARM64 или x86-64 | да, приложение ([Android](android.md#7-приложение-app)) | нет | нет | готово; релизного APK пока нет (нужна подпись), отладочный APK собирает CI (артефакт `android-debug-apk` job `apps`) или вы сами |
+| iPhone с iOS 17 и новее | да, через Packet Tunnel, режимы `udp`, `https` и `auto` | нет | нет | [Сборка на Mac](ios.md#сборка-на-mac). Для [установки на телефон](ios.md#установка-на-телефон) подпишите приложение и расширение. В App Store приложения пока нет |
 | Настольное приложение для Windows, macOS и Linux | да, через службу `alpha service` | нет | нет | готово ([Настольное приложение](desktop-app.md)); установщики MSI, DMG, DEB и RPM входят в релизный workflow, без подписи |
 
 Сервер HTTPS это секция `[https]` в конфиге сервера ([Транспорт HTTPS](https-transport.md)). На Windows и macOS `alpha up` с такой секцией завершается ошибкой `the HTTPS transport server ([https]) runs on Linux only`.
@@ -186,5 +187,7 @@ sudo rm -rf /etc/alpha
 - [Настройка сервера](server-setup.md)
 - [Клиент на Linux](linux-client.md)
 - [Windows](windows.md)
+- [Приложение для Android](android.md#7-приложение-app)
+- [Приложение для iPhone](ios.md)
 - [Команды `alpha`](cli.md)
 - [Для разработчиков](development.md)
