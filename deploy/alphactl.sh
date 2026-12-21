@@ -68,6 +68,13 @@ backup() {
     tar -czf "$file" -C /etc alpha-console
     echo "Резервная копия с секретами — $file"
 }
+ticket() {
+    case "$1" in
+        "") file=$conf/next.invite ;;
+        reserve) file=$conf/reserve/next.invite ;;
+        *) fail 'Для резервного выхода укажите reserve.' ;;
+    esac
+}
 case "${1:-status}" in
     status)
         echo "Protocol Alpha · $role · $pool · $(cut -c1-12 "$conf/version")"
@@ -75,6 +82,7 @@ case "${1:-status}" in
             printf '%-28s ' "$item"
             systemctl is-active "$item.service" || :
         done
+        if [[ -e /run/alpha-network/exit ]]; then echo "Текущий маршрут — $(</run/alpha-network/exit)"; fi
         if ((previous)); then
             if ping -q -I pa-up -c 2 -W 2 "10.253.$previous.1" >/dev/null; then
                 echo 'Предыдущий узел отвечает через Alpha.'
@@ -89,6 +97,21 @@ case "${1:-status}" in
             systemctl is-active --quiet "$item.service" || fail "Не работает служба $item."
         done
         "$lib/alpha-admin" doctor
+        ;;
+    exit)
+        [[ -s $conf/reserve/port ]] || fail 'Резервный выход не настроен.'
+        exec 7>/run/lock/alpha-exit.lock
+        flock -n 7 || fail 'Уже выбирают выход.'
+        case "${2:-}" in
+            reserve) device=pa-spare; peer=10.253.9.2 ;;
+            primary) device=pa-down; peer=10.253.1.2 ;;
+            *) fail 'Укажите primary или reserve.' ;;
+        esac
+        ping -n -I "$device" -c 2 -W 2 "$peer" >/dev/null || fail 'Соседний узел не отвечает. Выход не изменился.'
+        echo "$2" >"$conf/exit.next"
+        "$lib/network.sh" select "$2"
+        mv -f "$conf/exit.next" "$conf/exit"
+        echo "Выбран маршрут $2. Прямые сети по-прежнему выходят здесь."
         ;;
     transport)
         case "${2:-}" in tcp|udp) ;; *) fail "Укажите tcp или udp." ;; esac
@@ -132,15 +155,18 @@ case "${1:-status}" in
         ;;
     invite)
         terminal
-        [[ -s $conf/next.invite ]] || fail 'Приглашения нет или копия уже удалена.'
+        ticket "${2:-}"
+        [[ -s $file ]] || fail 'Приглашения нет или копия уже удалена.'
         echo 'Скопируйте строку целиком. Она содержит закрытый ключ следующего узла.'
-        cat "$conf/next.invite"
-        echo 'Когда узел подключится, удалите эту копию командой sudo alphactl forget-invite.'
+        cat "$file"
+        echo
+        echo "Когда узел подключится, удалите эту копию командой sudo alphactl forget-invite ${2:-}."
         ;;
     forget-invite)
         confirm "Копия приглашения будет удалена. Действующее соединение сохранится."
-        rm -f /run/alpha-links/available
-        rm -f "$conf/next.invite"
+        ticket "${2:-}"
+        if [[ -z ${2:-} ]]; then rm -f /run/alpha-links/available; fi
+        rm -f "$file"
         ;;
     routes) routes "${2:-}" ;;
     backup) backup ;;
@@ -155,5 +181,5 @@ case "${1:-status}" in
         rm -f /usr/local/sbin/alphactl
         echo "Управляемые службы удалены."
         ;;
-    *) fail 'Команды — status, doctor, transport, probe, login, metrics-key, reset-tokens, invite, forget-invite, routes, backup, remove.' ;;
+    *) fail 'Команды — status, doctor, exit, transport, probe, login, metrics-key, reset-tokens, invite, forget-invite, routes, backup, remove.' ;;
 esac
