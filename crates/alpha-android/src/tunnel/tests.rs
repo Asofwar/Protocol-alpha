@@ -362,8 +362,8 @@ mod fd {
         };
         let config = parse_and_validate_config(&format!(
             "[interface]\nprivate_key_file = \"/unused\"\n{pq_own}listen_port = {port}\n\
-             address = [\"10.77.0.1/24\"]\n\n[[peer]]\npublic_key = \"{device}\"\n\
-             {pq_device}{psk_line}allowed_ips = [\"10.77.0.2/32\"]\n",
+             address = [\"10.77.0.1/24\", \"fd00:77::1/64\"]\n\n[[peer]]\npublic_key = \"{device}\"\n\
+             {pq_device}{psk_line}allowed_ips = [\"10.77.0.2/32\", \"fd00:77::2/128\"]\n",
             device = public_key_of(&DEVICE_KEY).unwrap(),
         ))
         .unwrap();
@@ -475,6 +475,109 @@ mod fd {
             before_last.iter().all(|e| e["type"] == "handshake_retry"),
             "{rest:?}"
         );
+    }
+
+    fn with_probe(port: u16, v6: bool) -> (i64, UnixDatagram) {
+        let mut view = client_view(port, SERVER_KEY);
+        view.peer.allowed_ips = vec![if v6 { "::/0" } else { "0.0.0.0/0" }.parse().unwrap()];
+        if v6 {
+            view.addresses = vec!["fd00:77::2/128".parse().unwrap()];
+        }
+        let (fd, system) = tun_pair();
+        let profile = Profile::new(view, &DEVICE_KEY, None, None).unwrap();
+        (start_tunnel(fd, &profile).unwrap(), system)
+    }
+
+    #[test]
+    fn probe_uses_alpha_for_both_families_and_rejects_plaintext() {
+        use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+
+        for v6 in [false, true] {
+            let port = free_udp_port();
+            let (server, system) = start_server(port, false);
+            let (client, phone) = with_probe(port, v6);
+            assert!(check_exit(client, !v6).is_none());
+            let worker = std::thread::spawn(move || check_exit(client, v6));
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                system.set_nonblocking(true).unwrap();
+                let link = tokio::net::UnixDatagram::from_std(system).unwrap();
+                let (stream, mut peer) = duplex(4096);
+                let observed = std::cell::Cell::new(false);
+                let handshake = async {
+                    // A genuine TLS ClientHello crossed the encrypted tunnel.
+                    let mut head = [0; 6];
+                    peer.read_exact(&mut head).await.unwrap();
+                    assert_eq!(head[0], 22);
+                    observed.set(true);
+                    assert_eq!(head[5], 1);
+                    peer.write_all(b"HTTP/1.1 200 OK\r\n\r\nip=192.0.2.1\nloc=SE\n")
+                        .await
+                        .unwrap();
+                    let _ = peer.read_to_end(&mut Vec::new()).await;
+                };
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::select! {
+                        _ = crate::egress::test_server(&link, v6, stream) => {}
+                        _ = handshake => {}
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "v6={v6} hello={} done={}",
+                        observed.get(),
+                        worker.is_finished()
+                    )
+                });
+                assert!(observed.get());
+                // The host TUN never receives the replies intended for the probe.
+                phone.set_nonblocking(true).unwrap();
+                assert_eq!(
+                    phone.recv(&mut [0; 64]).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+            });
+            assert!(worker.join().unwrap().is_none());
+            stop_tunnel(client);
+            stop_tunnel(server);
+        }
+    }
+
+    #[test]
+    fn probe_is_exclusive_preserves_other_flows_and_stops_with_the_profile() {
+        assert!(probe::Probe::new(&client_view(1024, SERVER_KEY)).is_none());
+        let port = free_udp_port();
+        let (server, system) = start_server(port, false);
+        let (client, phone) = with_probe(port, false);
+        let worker = std::thread::spawn(move || check_exit(client, false));
+        let syn = recv_packet(&system);
+        let tcp = smoltcp::wire::TcpPacket::new_checked(&syn[20..]).unwrap();
+        assert!(tcp.syn());
+        assert_eq!(tcp.dst_port(), 443);
+        let here = Ipv4Addr::new(10, 77, 0, 2);
+        let there = Ipv4Addr::new(1, 1, 1, 1);
+        assert_eq!(syn[16..20], there.octets());
+        assert!(check_exit(client, false).is_none());
+        let mut reply = syn.clone();
+        reply[12..16].copy_from_slice(&there.octets());
+        reply[16..20].copy_from_slice(&here.octets());
+        reply[20..22].copy_from_slice(&443u16.to_be_bytes());
+        reply[22..24].copy_from_slice(&tcp.src_port().to_be_bytes());
+        assert!(crate::egress::is_reply(&reply, here.into(), tcp.src_port()));
+        reply[23] ^= 1;
+        system.send(&reply).unwrap();
+        assert_eq!(recv_packet(&phone), reply);
+        exchange_packets(&phone, &system);
+        let since = std::time::Instant::now();
+        stop_tunnel(client);
+        assert!(worker.join().unwrap().is_none());
+        assert!(since.elapsed() < Duration::from_secs(3));
+        assert!(check_exit(client, false).is_none());
+        stop_tunnel(server);
     }
 
     #[test]
