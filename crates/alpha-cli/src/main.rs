@@ -111,6 +111,10 @@ enum Command {
         /// Path to the TOML configuration file.
         file: PathBuf,
     },
+    /// Run the installed client listener with root-only peer updates.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    ManagedClients,
     /// Bring up a TUN interface and run the Protocol Alpha tunnel.
     Up {
         /// Path to the TOML configuration file.
@@ -242,6 +246,11 @@ fn run(cmd: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 cfg.interface.effective_mtu(),
                 cfg.interface.effective_padding()
             )?;
+        }
+        #[cfg(target_os = "linux")]
+        Command::ManagedClients => {
+            init_logging();
+            platform::managed::run()?;
         }
         Command::Up { file, interface } => {
             init_logging();

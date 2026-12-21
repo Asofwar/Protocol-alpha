@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Protocol Alpha</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" type="module"></script>
+</head>
+<body>
+<svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="people" viewBox="0 0 24 24"><circle cx="9" cy="7.6" r="3.7"/><path d="M2 20v-1.1c0-3.2 3.1-5.2 7-5.2s7 2 7 5.2V20ZM16 4.4a3.4 3.4 0 0 1 0 6.5M18.4 14c2 .7 3.6 2.3 3.6 4.7V20h-2.4"/></symbol>
+  <symbol id="traffic" viewBox="0 0 24 24"><path d="M2 12h4.6L10 3l4 18 3.4-9H22"/></symbol>
+  <symbol id="server" viewBox="0 0 24 24"><rect x="2.5" y="3" width="19" height="7" rx="2.5"/><rect x="2.5" y="14" width="19" height="7" rx="2.5"/><path d="M6.5 6.5h.1M6.5 17.5h.1M14.5 6.5h3.2m-3.2 11h3.2"/></symbol>
+  <symbol id="logout-icon" viewBox="0 0 24 24"><path d="M10 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h5m-1-9h12m-5-5 5 5-5 5"/></symbol>
+  <symbol id="plus" viewBox="0 0 24 24"><path d="M4 12h16M12 4v16"/></symbol>
+  <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7.1"/><path d="m15.5 15.5 5 5"/></symbol>
+  <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M5 16a2.5 2.5 0 0 1-2-2.5v-8A2.5 2.5 0 0 1 5.5 3h8A2.5 2.5 0 0 1 16 5"/></symbol>
+  <symbol id="save" viewBox="0 0 24 24"><path d="M12 2.5v13m-5-5 5 5 5-5M4 15v3a2.6 2.6 0 0 0 2.6 2.6h10.8A2.6 2.6 0 0 0 20 18v-3"/></symbol>
+  <symbol id="right" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+  <symbol id="down" viewBox="0 0 24 24"><path d="M12 4v16M5 13l7 7 7-7"/></symbol>
+  <symbol id="up" viewBox="0 0 24 24"><path d="M12 4v16M5 11l7-7 7 7"/></symbol>
+  <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12m-12 0L18 6"/></symbol>
+  <symbol id="check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+  <symbol id="eye" viewBox="0 0 24 24"><path d="M1.7 12S5.5 5.5 12 5.5 22.3 12 22.3 12 18.5 18.5 12 18.5 1.7 12 1.7 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="key" viewBox="0 0 24 24"><path d="M10.2 10a6.1 6.1 0 1 1 4 4l-2.1 2.1H9.5v2.7H7V21H3v-4Z"/><circle cx="17.2" cy="6.8" r=".85"/></symbol>
+  <symbol id="edit" viewBox="0 0 24 24"><path d="m4 15 12-12a2 2 0 0 1 3 0l2 2a2 2 0 0 1 0 3L9 20l-6 1ZM14 5l5 5"/></symbol>
+  <symbol id="trash" viewBox="0 0 24 24"><path d="M3 6h18m-12 0V3h6v3m-9 0 1 13c.1 1.2.8 2 2 2h6c1.3 0 2-.8 2-2l1-13m-8 4 .3 7m3.7-7-.3 7"/></symbol>
+  <symbol id="pause" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M9.5 8v8m5-8v8"/></symbol>
+  <symbol id="network" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4.5" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+  <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M12 6.7V12l3.7 2.4"/></symbol>
+</svg>
+<div class="boot" id="boot" role="status">Открываю панель…</div>
+<main id="gate" hidden>
+  <form id="signin" class="signin">
+    <img src="/icon.svg" class="logo large" alt="" width="96" height="96">
+    <h1>Protocol Alpha</h1>
+    <p>Управление клиентами</p>
+    <label class="sr" for="token">Ключ администратора</label>
+    <div class="field">
+      <svg aria-hidden="true"><use href="#key"/></svg>
+      <input type="password" id="token" required placeholder="Ключ администратора" maxlength="128" autocomplete="current-password" autocapitalize="off" spellcheck="false">
+      <button class="plain" type="button" id="reveal" aria-label="Показать ключ" aria-pressed="false"><svg aria-hidden="true"><use href="#eye"/></svg></button>
+    </div>
+    <p class="error" id="login-error" role="alert" hidden></p>
+    <button class="primary wide" id="signin-btn">Войти</button>
+    <p class="hint">Чтобы получить ключ, выполните на сервере</p>
+    <button class="command" type="button" data-copy="sudo alphactl login" title="Скопировать команду"><code>sudo alphactl login</code><svg aria-hidden="true"><use href="#copy"/></svg></button>
+  </form>
+</main>
+<div id="shell" hidden>
+  <aside>
+    <div class="brand">
+      <img class="logo" src="/icon.svg" alt="" width="46" height="46">
+      <div>Protocol Alpha<small id="mode"></small></div>
+    </div>
+    <nav aria-label="Разделы">
+      <button data-page="clients" aria-current="page"><svg aria-hidden="true"><use href="#people"/></svg>Клиенты<span id="count"></span></button>
+      <button data-page="usage"><svg aria-hidden="true"><use href="#traffic"/></svg>Трафик</button>
+      <button data-page="host"><svg aria-hidden="true"><use href="#server"/></svg>Сервер</button>
+    </nav>
+    <div id="connection"><span class="indicator"></span><span id="health">Проверка связи</span></div>
+    <button id="logout"><svg aria-hidden="true"><use href="#logout-icon"/></svg>Выйти</button>
+  </aside>
+  <main id="content">
+    <header>
+      <h1 tabindex="-1" id="title">Клиенты</h1>
+      <button class="primary" id="add"><svg aria-hidden="true"><use href="#plus"/></svg>Добавить</button>
+      <button class="soft" id="export" hidden><svg aria-hidden="true"><use href="#save"/></svg>Скачать CSV</button>
+    </header>
+    <div id="problem" hidden role="alert"></div>
+    <section id="clients" aria-label="Клиенты">
+      <div class="toolbar">
+        <label class="field search">
+          <svg aria-hidden="true"><use href="#search"/></svg>
+          <input type="search" id="query" autocomplete="off" placeholder="Поиск по имени или IP" aria-label="Поиск по имени или IP">
+        </label>
+        <div class="segments" role="group" aria-label="Фильтр клиентов">
+          <button data-filter="all" aria-pressed="true">Все</button>
+          <button data-filter="active" aria-pressed="false">Активные</button>
+          <button data-filter="paused" aria-pressed="false">На паузе</button>
+        </div>
+      </div>
+      <div class="group" id="client-list">
+        <div id="columns" class="cols"><span>Клиент</span><span>Активность</span><span>Трафик</span><span>Доступ</span></div>
+        <ul id="rows"></ul>
+      </div>
+      <div id="empty" class="group empty" hidden>
+        <svg aria-hidden="true"><use href="#people"/></svg>
+        <h2></h2><p></p>
+        <button class="plain" id="empty-action"></button>
+      </div>
+      <p class="foot" id="summary" aria-live="polite"></p>
+    </section>
+    <section id="usage" aria-label="Трафик" hidden>
+      <div class="group graph">
+        <div id="rates"></div>
+        <svg viewBox="0 0 760 182" id="chart" role="img" aria-label="Скорость передачи за последние пять минут"></svg>
+        <p class="foot" id="chart-note"></p>
+      </div>
+      <h2>По клиентам</h2>
+      <div class="group" id="breakdown"></div>
+      <p class="foot" id="period"></p>
+    </section>
+    <section id="host" aria-label="Сервер" hidden>
+      <div id="details"></div>
+      <button class="plain red" id="logout-mobile">Выйти из панели</button>
+    </section>
+  </main>
+</div>
+<dialog id="sheet" aria-labelledby="sheet-title">
+  <div class="sheet-body">
+    <div class="sheet-head">
+      <h2 id="sheet-title"></h2>
+      <button id="close-sheet" class="round" aria-label="Закрыть"><svg aria-hidden="true"><use href="#close"/></svg></button>
+    </div>
+    <div id="sheet-inner"></div>
+    <p class="error" id="sheet-error" role="alert" hidden></p>
+  </div>
+</dialog>
+<div id="toast" role="status" hidden></div>
+</body>
+</html>

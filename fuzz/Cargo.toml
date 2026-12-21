@@ -15,6 +15,8 @@ alpha-core = { path = "../crates/alpha-core" }
 alpha-cli = { path = "../crates/alpha-cli" }
 bytes = "1"
 http = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [[bin]]
 name = "decrypt_data_packet"
@@ -120,6 +122,13 @@ bench = false
 [[bin]]
 name = "service_request"
 path = "fuzz_targets/service_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "admin_request"
+path = "fuzz_targets/admin_request.rs"
 test = false
 doc = false
 bench = false

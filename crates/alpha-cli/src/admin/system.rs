@@ -1,0 +1,181 @@
+//! The installer, the local privileged agent and the sandboxed HTTP service.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use clap::{Parser, Subcommand};
+use rand_core::{OsRng, RngCore};
+use serde::{de::DeserializeOwned, Serialize};
+use zeroize::Zeroizing;
+
+#[path = "agent.rs"]
+mod agent;
+#[path = "metrics.rs"]
+mod metrics;
+#[path = "node.rs"]
+mod node;
+#[path = "request.rs"]
+mod request;
+#[path = "web.rs"]
+mod web;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+const ROOT: &str = "/etc/alpha-console";
+const SOCKET: &str = "/run/alpha-console/control.sock";
+const USERS: &str = "pa-users";
+const PORT: u16 = 8787;
+
+#[derive(Parser)]
+struct Cli {
+    #[command(subcommand)]
+    mode: Mode,
+}
+
+#[derive(Subcommand)]
+enum Mode {
+    /// Create a new node in the empty, root-only state directory.
+    Init(node::Options),
+    /// Run the local command socket. No TCP listener or HTTP parsing.
+    Agent,
+    /// Serve embedded assets and the authenticated API on loopback.
+    Web,
+    /// Replace both access tokens. Requires a web service restart.
+    ResetTokens,
+    /// Render a checked tunnel configuration from the committed registry.
+    Render,
+    /// Validate and normalize an IPv4/IPv6 prefix list for the entry node.
+    Prefixes {
+        /// Prepare empty sets for a full cascade.
+        #[arg(long)]
+        empty: bool,
+    },
+}
+
+pub(super) fn run() -> Result<()> {
+    let mode = Cli::parse().mode;
+    if matches!(mode, Mode::Web) {
+        return tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?
+            .block_on(web::serve());
+    }
+    let dir = Path::new(ROOT);
+    match mode {
+        Mode::Init(options) => {
+            let invite = node::create(dir, options, io::stdin().lock())?;
+            if let Some(token) = invite {
+                writeln!(io::stdout().lock(), "{}", token.as_str())?;
+            }
+            Ok(())
+        }
+        Mode::Agent => agent::serve(dir),
+        Mode::Web => unreachable!(),
+        Mode::ResetTokens => tokens(dir),
+        Mode::Render => agent::restore(dir),
+        Mode::Prefixes { empty } => {
+            let list = if empty {
+                node::sets(&[], &[])
+            } else {
+                node::prefixes(io::stdin().lock())?
+            };
+            io::stdout().lock().write_all(list.as_bytes())?;
+            Ok(())
+        }
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn random_token() -> Zeroizing<String> {
+    let mut bytes = Zeroizing::new([0; 32]);
+    OsRng.fill_bytes(&mut *bytes);
+    Zeroizing::new(URL_SAFE_NO_PAD.encode(*bytes))
+}
+
+fn tokens(dir: &Path) -> Result<()> {
+    for filename in ["admin.token", "metrics.token"] {
+        atomic(&dir.join(filename), random_token().as_bytes())?;
+    }
+    Ok(())
+}
+
+// Always replace a regular file in a private directory on the same filesystem.
+// Readers (including systemd during boot) see either entire generation.
+fn atomic(path: &Path, data: &[u8]) -> Result<()> {
+    let parent = path.parent().ok_or("missing parent")?;
+    let tmp = parent.join(format!(".new-{:016x}", OsRng.next_u64()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let mut write = || -> io::Result<()> {
+        file.write_all(data)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        File::open(parent)?.sync_all()
+    };
+    if let Err(err) = write() {
+        let _ = fs::remove_file(tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    Ok(serde_json::from_reader(File::open(path)?)?)
+}
+
+fn save_json(path: &Path, data: &impl Serialize) -> Result<()> {
+    atomic(path, &serde_json::to_vec(data)?)
+}
+
+fn bounded(input: impl Read, limit: usize) -> Result<Zeroizing<Vec<u8>>> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(limit.min(4096)));
+    input.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err("input too large".into());
+    }
+    Ok(bytes)
+}
+
+fn checked(cmd: &mut Command) -> Result<()> {
+    if !cmd.status()?.success() {
+        return Err("system command failed".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{os::unix::fs::DirBuilderExt, path::PathBuf};
+
+    pub(super) struct Temp(pub PathBuf);
+    impl Temp {
+        pub(super) fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("alpha-admin-{:016x}", OsRng.next_u64()));
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}

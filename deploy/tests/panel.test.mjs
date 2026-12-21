@@ -1,0 +1,53 @@
+import test from "node:test";
+import { readFileSync } from "node:fs";
+import assert from "node:assert/strict";
+import { activity, active, matching, escape, initials, size, total, csv } from "../../crates/alpha-cli/src/admin/web/model.mjs";
+
+test("each panel control has a unique target, distinct from SVG symbols", () => {
+  const html = readFileSync(new URL("../../crates/alpha-cli/src/admin/web/index.html",import.meta.url),"utf8");
+  const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(result => result[1]);
+  const duplicates = ids.filter((id, index) => ids.indexOf(id) !== index);
+  assert.deepEqual(duplicates,[]);
+  const buttons = new Set([...html.matchAll(/<button\b[^>]*\bid="([^"]+)"/g)].map(result => result[1]));
+  for (const id of ["logout","logout-mobile"]) assert.ok(buttons.has(id),id);
+  const symbols = new Set([...html.matchAll(/<symbol id="([^"]+)"/g)].map(result => result[1]));
+  for (const ref of html.matchAll(/<use href="#([^"]+)"/g)) assert.ok(symbols.has(ref[1]),ref[1]);
+});
+
+const client = {id:1, name:"Анна • ноутбук", enabled:true, ip:"10.84.0.2",ipv6:"fd61::2",
+  traffic:{received:2700,sent:500,last:960}};
+const data = {at:1000, since:950, ok:true, clients:[
+  client,
+  {...client,id:2,ip:"10.84.0.3",name:"Телефон",enabled:false},
+  {...client,id:3,ip:"10.84.0.4",name:"Планшет",traffic:null}
+]};
+
+test("access is independent from activity and missing statistics", () => {
+  assert.equal(active(client,1000),true);
+  assert.equal(active(client,1020),false);
+  assert.equal(active(data.clients[1],1000),false);
+  assert.equal(activity(data.clients[1],1000,true),"На паузе");
+  assert.equal(activity(data.clients[2],1000,true),"Нет трафика");
+  assert.equal(activity(client,1000,false),"Нет данных");
+  assert.equal(activity(client,1080,true),"2 мин назад");
+  assert.equal(total(data.clients[2]),0);
+  assert.equal(total(client),3200);
+  assert.match(size(total(client),true),/^3,2\sКБ\/с$/u);
+});
+
+test("search, filters and unicode initials", () => {
+  assert.deepEqual(matching(data,"active"," анНА "),[client]);
+  assert.equal(matching(data,"paused","ТЕЛЕФОН").length,1);
+  assert.equal(matching(data,"all","10.84.0.4")[0].id,3);
+  assert.deepEqual(matching({...data,ok:false},"active",""),[]);
+  assert.equal(initials(client.name),"АН");
+  assert.equal(initials("…"),"?");
+});
+
+test("names cannot create HTML or spreadsheet formulas", () => {
+  assert.equal(escape('<b>"O\'Brien" &</b>'),"&lt;b&gt;&quot;O&#39;Brien&quot; &amp;&lt;/b&gt;");
+  const text=csv({...data,clients:[{...client,name:'=cmd;"test"'}]});
+  assert.ok(text.startsWith("\uFEFF"));
+  assert.ok(text.includes('"\u0027=cmd;""test"""'));
+  assert.equal(text.trim().split("\r\n").length,2);
+});

@@ -731,3 +731,60 @@ fn pq_handshake_over_https_transport() {
     let got = feed(&mut server, t0, c_addr, &data, &mut rng);
     assert_eq!(delivered(&got), vec![(PeerId(0), b"w".to_vec())]);
 }
+#[test]
+fn managed_slots_preserve_an_unrelated_session_and_revoke_the_old_credential() {
+    use alpha_core::endpoint::ResponderPeer;
+    let (mut client, mut server, keys, server_keys, mut rng) = pq_pair(123);
+    let entry = |k: &Keys| {
+        Some(ResponderPeer {
+            public_key: k.x25519_pub,
+            pq_public_key: k.pq_pub.clone().unwrap(),
+        })
+    };
+    let other = Keys::new(&mut rng, true);
+    let c = udp("192.0.2.10:40000");
+    let s = udp("203.0.113.1:51820");
+    let now = secs(1);
+    let init = sent_bytes(&client.send_ip_packet(now, unix_at(now), PeerId(0), b"one", &mut rng));
+    let resp = sent_bytes(&feed(&mut server, now, c, &init, &mut rng));
+    let data = sent_bytes(&feed(&mut client, now, s, &resp, &mut rng));
+    assert_eq!(
+        delivered(&feed(&mut server, now, c, &data, &mut rng)).len(),
+        1
+    );
+    assert!(!client.replace_responder_peers(vec![entry(&other)]));
+    assert!(server.replace_responder_peers(vec![entry(&keys), None, entry(&other)]));
+    assert!(!server.replace_responder_peers(vec![entry(&other), entry(&other)]));
+    assert_eq!(server.peer_addr(PeerId(0)), Some(c));
+    assert!(delivered(&feed(&mut server, now, c, &data, &mut rng)).is_empty());
+    let send = |client: &mut Endpoint, rng: &mut TestRng| {
+        sent_bytes(&client.send_ip_packet(now, unix_at(now), PeerId(0), b"two", rng))
+    };
+    let data = send(&mut client, &mut rng);
+    assert_eq!(
+        delivered(&feed(&mut server, now, c, &data, &mut rng)).len(),
+        1
+    );
+    let pending = send(&mut client, &mut rng);
+    assert!(server.replace_responder_peers(vec![None, None, entry(&other)]));
+    assert!(server.peer_addr(PeerId(0)).is_none());
+    assert!(delivered(&feed(&mut server, now, c, &pending, &mut rng)).is_empty());
+    let mut previous = client_endpoint(&keys, &server_keys, s, true);
+    let later = secs(2);
+    let retired =
+        sent_bytes(&previous.send_ip_packet(later, unix_at(later), PeerId(0), b"old", &mut rng));
+    assert!(sent_bytes(&feed(&mut server, later, c, &retired, &mut rng)).is_empty());
+}
+
+#[test]
+fn replacing_only_a_managed_pq_key_clears_the_old_slot() {
+    use alpha_core::endpoint::ResponderPeer;
+    let (_, mut server, keys, _, mut rng) = pq_pair(901);
+    let changed = Keys::new(&mut rng, true);
+    server.set_peer_addr(PeerId(0), udp("192.0.2.12:40123"));
+    assert!(server.replace_responder_peers(vec![Some(ResponderPeer {
+        public_key: keys.x25519_pub,
+        pq_public_key: changed.pq_pub.unwrap(),
+    })]));
+    assert!(server.peer_addr(PeerId(0)).is_none());
+}

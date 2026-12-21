@@ -1,0 +1,28 @@
+[Unit]
+Description=Protocol Alpha tunnel %i
+Requires=alpha-network.service
+After=alpha-network.service
+PartOf=alpha-network.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/lib/alpha-console/network.sh prepare %i
+ExecStart=/usr/local/lib/alpha-console/network.sh run %i
+ExecStartPost=/usr/local/lib/alpha-console/network.sh ready %i
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=20
+TimeoutStopSec=8
+KillSignal=SIGINT
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+ReadWritePaths=/etc/alpha-console
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+UMask=0077
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,29 @@
+[Unit]
+Description=Protocol Alpha local client registry
+After=alpha-managed@pa-users.service
+Wants=alpha-managed@pa-users.service
+StartLimitIntervalSec=0
+Requires=alpha-network.service
+PartOf=alpha-network.service
+
+[Service]
+Group=alpha-console
+RuntimeDirectory=alpha-console
+RuntimeDirectoryMode=0750
+ExecStart=/usr/local/lib/alpha-console/alpha-admin agent
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/alpha-console
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET
+IPAddressDeny=any
+IPAddressAllow=10.253.1.2/32
+UMask=0077
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

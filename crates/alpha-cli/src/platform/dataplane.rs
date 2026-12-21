@@ -338,6 +338,14 @@ impl Shared {
         self.start.elapsed()
     }
 
+    /// Publish one validated registry under the existing packet lock.
+    pub(super) fn replace_clients(
+        &self,
+        slots: Vec<Option<alpha_core::endpoint::ResponderPeer>>,
+    ) -> bool {
+        self.endpoint().replace_responder_peers(slots)
+    }
+
     /// Report pre-session losses once, without logging from the TUN reader.
     pub(super) fn log_pending_drops(&self) {
         let losses: Vec<_> = {

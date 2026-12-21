@@ -1,0 +1,513 @@
+import {active, activity, matching, escape as esc, initials, size, total, date, csv} from "./model.mjs";
+
+const $ = id => document.getElementById(id);
+const sheet = $("sheet");
+const icon = (name, css = "") => `<svg aria-hidden="true" class="${css}"><use href="#${name}"/></svg>`;
+const pages = {clients:"Клиенты",usage:"Трафик",host:"Сервер"};
+const messages = {
+  login:"Проверьте ключ. Получить его можно на сервере командой sudo alphactl login.",
+  conflict:"Список клиентов изменился. Закройте окно и проверьте данные ещё раз.",
+  origin:"Откройте адрес панели из команды sudo alphactl login.",
+  full:"Нет свободных адресов. Удалите профиль, который больше не нужен.",
+  invalid:"Проверьте введённые данные.",
+  reload:"Изменения отменены. Сервер не принял обновлённый список клиентов.",
+  rollback:"Службу клиентов пришлось остановить. Выполните sudo alphactl status на сервере.",
+  storage:"Не удалось сохранить изменения. Проверьте место на сервере.",
+  unavailable:"Нет связи со службой Alpha. Проверьте sudo alphactl status на сервере.",
+  network:"Нет связи с панелью. Проверьте подключение и повторите попытку.",
+  unknown:"Не удалось выполнить запрос. Проверьте состояние сервера."
+};
+let state = null;
+let page = "clients";
+let filter = "all";
+let pending = false;
+let updating = false;
+let generation = 0;
+let issued = null;
+let selected = null;
+let toastTimer;
+let verified = true;
+
+function message(el,text) {
+  el.textContent = text;
+  el.hidden = !text;
+}
+
+function toast(text) {
+  clearTimeout(toastTimer);
+  message($("toast"),text);
+  toastTimer = setTimeout(() => { $("toast").hidden = true; },3000);
+}
+
+async function copy(text, button) {
+  try {
+    await navigator.clipboard.writeText(text);
+    if (!button.isConnected) return;
+    const original = button.innerHTML;
+    button.innerHTML = icon("check") + "Скопировано";
+    button.disabled = true;
+    setTimeout(() => { button.innerHTML = original; button.disabled = false; },1800);
+  } catch {
+    if (sheet.open) message($("sheet-error"),"Браузер не разрешил копирование. Скачайте файл профиля.");
+    else toast("Выделите команду и скопируйте вручную.");
+  }
+}
+function save(name, text, type) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text],{type}));
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href),3000);
+}
+
+function clearSheet() {
+  issued = selected = null;
+  $("sheet-inner").replaceChildren();
+  $("sheet-title").textContent = "";
+  message($("sheet-error"),"");
+}
+
+function locked(reason = "") {
+  generation++;
+  state = null;
+  if (sheet.open) sheet.close();
+  clearSheet();
+  for (const id of ["rows","breakdown","chart","rates","details"]) $(id).replaceChildren();
+  $("shell").hidden = $("boot").hidden = true;
+  $("gate").hidden = false;
+  $("token").value = "";
+  $("token").type = "password";
+  $("reveal").setAttribute("aria-pressed","false");
+  $("reveal").setAttribute("aria-label","Показать ключ");
+  $("query").value = "";
+  filter = "all";
+  page = "clients";
+  document.title = "Protocol Alpha";
+  message($("login-error"),reason);
+  $("token").focus({preventScroll:true});
+}
+
+async function request(url, data) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), data === undefined ? 11000 : 50000);
+  const login = url === "/login";
+  try {
+    const response = await fetch(url, {
+      method:data === undefined ? "GET" : "POST",
+      headers:data === undefined ? {} : {"Content-Type":login ? "text/plain" : "application/json"},
+      body:login ? data : JSON.stringify(data), signal:controller.signal, cache:"no-store", redirect:"error"
+    });
+    const result = await response.json();
+    if (response.status === 401 && !login) {
+      locked(state ? "Сеанс завершён. Войдите ещё раз." : "");
+      return null;
+    }
+    if (!response.ok) throw new Error(messages[result.error] || messages.unknown);
+    return result;
+  } catch (e) {
+    if (e.name === "AbortError" || e instanceof TypeError) throw new Error(messages.network);
+    throw e;
+  } finally { clearTimeout(timer); }
+}
+
+async function refresh() {
+  if (pending || updating) return;
+  const scope = generation;
+  updating = true;
+  try {
+    const next = await request("/api");
+    if (!next || scope !== generation) return;
+    const opening = !state;
+    state = next;
+    verified = true;
+    $("boot").hidden = $("gate").hidden = true;
+    $("shell").hidden = false;
+    if (opening) navigate("clients",false);
+    else render();
+  } catch (e) {
+    if (scope !== generation) return;
+    if (!state) locked(e.message);
+    else {verified = false; render();}
+  } finally { updating = false; }
+}
+
+function navigate(key, focus = true) {
+  page = key;
+  $("title").textContent = pages[key];
+  document.title = pages[key] + " · Protocol Alpha";
+  for (const entry of Object.keys(pages)) $(entry).hidden = entry !== key;
+  for (const button of document.querySelectorAll("[data-page]")) {
+    if (button.dataset.page === key) button.setAttribute("aria-current","page");
+    else button.removeAttribute("aria-current");
+  }
+  $("add").hidden = key !== "clients";
+  $("export").hidden = key !== "usage";
+  render();
+  if (focus) $("title").focus({preventScroll:true});
+  window.scrollTo(0,0);
+}
+
+function person(c) {
+  return `<span class="person">
+    <span aria-hidden="true" class="avatar h${(c.id - 1) % 6}">${esc(initials(c.name))}</span>
+    <span class="name"><strong>${esc(c.name)}</strong><small>${esc(c.ip)}</small></span>
+  </span>`;
+}
+
+function list() {
+  const all = state.clients;
+  const items = matching(state,filter,$("query").value);
+  for (const item of document.querySelectorAll("[data-filter]")) {
+    item.setAttribute("aria-pressed",String(item.dataset.filter === filter));
+  }
+  const rows = $("rows");
+  // Retain the row buttons and keyboard focus when only counters change.
+  const previous = new Map([...rows.children].map(row => [Number(row.dataset.id),row]));
+  for (const c of items) {
+    let row = previous.get(c.id);
+    previous.delete(c.id);
+    if (!row) {
+      row = document.createElement("li");
+      row.className = "client";
+      row.dataset.id = c.id;
+      row.innerHTML = `<button data-view="${c.id}"><span class="identity"></span><span class="active-time"></span>
+        <span class="total"></span>${icon("right","chev")}</button>
+        <button data-switch="${c.id}" class="toggle" role="switch"></button>`;
+      const insert = [...rows.children].find(r => Number(r.dataset.id) > c.id);
+      rows.insertBefore(row,insert || null);
+    }
+    row.classList.toggle("paused",!c.enabled);
+    const [details,toggle] = row.querySelectorAll("button");
+    const who = details.querySelector(".identity");
+    if (who.dataset.name !== c.name) {
+      who.dataset.name = c.name;
+      who.innerHTML = person(c);
+    }
+    const time = details.querySelector(".active-time");
+    const live = state.ok && verified && active(c,state.at);
+    time.classList.toggle("live",live);
+    time.innerHTML = (live ? '<span class="indicator"></span>' : "") + activity(c,state.at,state.ok && verified);
+    details.querySelector(".total").textContent = c.traffic ? size(total(c)) : "—";
+    toggle.setAttribute("aria-label","Доступ для " + c.name);
+    toggle.setAttribute("aria-checked",String(c.enabled));
+    toggle.disabled = !verified;
+  }
+  for (const orphan of previous.values()) orphan.remove();
+  $("client-list").hidden = !items.length;
+  $("empty").hidden = !!items.length;
+  if (!items.length) {
+    const empty = !all.length;
+    $("empty").querySelector("h2").textContent = empty ? "Пока нет клиентов" : "Нет совпадений";
+    $("empty").querySelector("p").textContent = empty ? "Добавьте клиента и передайте ему профиль файлом или через QR-код." : "Измените запрос или сбросьте фильтр.";
+    $("empty-action").textContent = empty ? "Добавить клиента" : "Показать всех";
+  }
+  const enabled = all.filter(c => c.enabled).length;
+  const live = all.filter(c => active(c,state.at)).length;
+  const summary = "С доступом " + enabled + " из " + all.length +
+    (verified && state.ok ? " · Активных за минуту — " + live : "");
+  if ($("summary").textContent !== summary) $("summary").textContent = summary;
+  $("summary").hidden = !all.length;
+}
+
+function values(items) {
+  return '<dl class="group">' + items.map(([title,content,good]) =>
+    `<div class="line"><dt>${esc(title)}</dt><dd class="${good ? "live" : ""}">${esc(content)}</dd></div>`).join("") + "</dl>";
+}
+function host() {
+  const next = state.next;
+  const info = [
+    ["Режим",next ? "Вход в каскад" : "Отдельный сервер"],
+    ["Для клиентов",state.endpoint + " · UDP"],
+    ["Подсеть",state.pool],
+    ["Профили",state.clients.length + " из 253"],
+    ["Панель",state.domain || "Через SSH"],
+  ];
+  for (const iface of state.interfaces) info.push([iface.name,iface.up ? "Запущен" : "Остановлен",iface.up]);
+  let html = values(info);
+  if (next) {
+    const reach = state.reachable;
+    html += "<h2>Каскад</h2>" + values([
+      ["Между узлами",state.link === "https" ? "HTTP/2 · TLS" : "UDP"],
+      ["Вход для узла",next],
+      ["Следующий узел",reach === null ? "Проверка…" : reach ? "Отвечает" : "Нет ответа",reach],
+      ["Прямой выход",state.direct ? "Сетей — " + state.direct : "Выключен"]
+    ]) + '<p class="foot">Проверяем связь с соседним узлом каждые 15 секунд.</p>';
+  }
+  html += '<h2>Мониторинг</h2>' + values([["Метрики",state.ok ? "Сбор включён" : "Нет данных",state.ok],
+    ["Начало сбора",date(state.since)],["Prometheus","/metrics"]]) +
+    '<p class="foot">Для Prometheus нужен отдельный ключ. Выполните на сервере <code>sudo alphactl metrics-key</code>.</p>';
+  $("details").innerHTML = html;
+}
+
+function render() {
+  if (!state) return;
+  const up = state.interfaces.every(item => item.up);
+  const problems = [];
+  if (!verified) problems.push("Нет связи с панелью. На экране последние полученные данные.");
+  else {
+    if (!up) problems.push("Один из интерфейсов остановлен. Проверьте раздел «Сервер».");
+    if (state.reachable === false) problems.push("Нет ответа от следующего узла. Проверьте каскад.");
+    if (!state.ok) problems.push("Не удалось прочитать счётчики. Трафик может отображаться с задержкой.");
+  }
+  message($("problem"),problems.join(" "));
+  $("mode").textContent = state.next ? "Вход в каскад" : "Сервер";
+  $("count").textContent = state.clients.length;
+  $("connection").className = problems.length ? "off" : "ok";
+  $("health").textContent = problems.length ? "Есть проблемы" : "Сервер доступен";
+  $("add").disabled = !verified;
+  $("export").disabled = !state.clients.length || !verified || !state.ok;
+  if (page === "clients") list();
+  if (page === "usage") usage();
+  if (page === "host") host();
+}
+function graph(points) {
+  const chart = $("chart");
+  const width = Math.max(290, Math.round(chart.getBoundingClientRect().width));
+  const height = width < 520 ? 165 : 197;
+  const right = width - (width < 520 ? 76 : 96);
+  const top = 8, bottom = height - 28;
+  const max = Math.max(1,...points.map(p => Math.max(p.tx,p.rx)));
+  const grid = max < 10 ? 10 : Math.pow(10,Math.floor(Math.log10(max)));
+  const ceiling = Math.ceil(max / grid * 2) * grid / 2;
+  const y = value => bottom - value / ceiling * (bottom - top);
+  const x = seconds => right * (1 - seconds / 300);
+  chart.setAttribute("viewBox",`0 0 ${width} ${height}`);
+  let svg = "";
+  for (const share of [0,.5,1]) {
+    const value = ceiling * share;
+    const v = y(value);
+    svg += `<line x1="0" x2="${right}" y1="${v}" y2="${v}"/><text x="${right+9}" y="${v+4}">${size(value,true)}</text>`;
+  }
+  for (const minutes of (width < 540 ? [5,3,0] : [5,4,3,2,1,0])) {
+    const anchor = minutes === 5 ? "start" : minutes ? "middle" : "end";
+    svg += `<text x="${x(minutes * 60)}" y="${height-1}" text-anchor="${anchor}">${minutes ? "−" + minutes + " мин" : "Сейчас"}</text>`;
+  }
+  for (const kind of ["rx","tx"]) {
+    const coords = points.map(p => [x(Math.max(0,state.at-p.at)),y(p[kind])]);
+    if (!coords.length) continue;
+    const line = coords.map(point => point.join(",")).join(" ");
+    const first = coords[0][0], [last, end] = coords[coords.length-1];
+    svg += `<g class="${kind}"><path fill="currentColor" opacity=".10" d="M${first} ${bottom} L${line} L${last} ${bottom} Z"/>
+      <polyline class="trace" points="${line}"/><circle cx="${last}" cy="${end}" r="3" fill="currentColor"/></g>`;
+  }
+  chart.innerHTML = svg;
+}
+
+function usage() {
+  const points = state.history.filter(p => state.at - p.at <= 300);
+  const rate = points[points.length-1];
+  const speed = tag => state.ok && verified && rate ? size(rate[tag],true) : "—";
+  $("rates").innerHTML = `<div class="rate"><span class="rx">${icon("down")}Получают</span><strong>${speed("rx")}</strong></div>
+    <div class="rate"><span class="tx">${icon("up")}Отправляют</span><strong>${speed("tx")}</strong></div>`;
+  graph(points);
+  $("chart-note").textContent = !state.ok ? "Нет свежих данных." :
+    "Скорость всех клиентов за последние пять минут. Обновление каждые 3 секунды.";
+  const sorted = state.clients.slice().sort((a,b) => total(b)-total(a));
+  const focusId = $("breakdown").contains(document.activeElement) && document.activeElement.dataset.view;
+  $("breakdown").innerHTML = sorted.map(c => `<button class="line" data-view="${c.id}">
+    ${person(c)}<span class="bytes rx">${icon("down")}<span class="sr">Принято </span>${size(c.traffic?.received || 0)}</span>
+    <span class="bytes tx">${icon("up")}<span class="sr">Отправлено </span>${size(c.traffic?.sent || 0)}</span></button>`).join("") ||
+      '<p class="empty">Здесь появится трафик клиентов.</p>';
+  if (focusId) $("breakdown").querySelector('[data-view="'+focusId+'"]')?.focus({preventScroll:true});
+  $("period").textContent = "Данные с " + date(state.since) + ". При перезапуске службы сбора счётчики обнуляются.";
+}
+
+function openSheet(title,html) {
+  $("sheet-title").textContent = title;
+  $("sheet-inner").innerHTML = html;
+  message($("sheet-error"),"");
+  if (!sheet.open) sheet.showModal();
+  sheet.scrollTo(0,0);
+  const input = $("sheet-inner").querySelector("input");
+  (input || $("close-sheet")).focus({preventScroll:true});
+  if (input) input.select();
+}
+
+function button(action,label,symbol,danger = false) {
+  return `<button class="line${danger ? " red" : ""}" data-edit="${action}">${icon(symbol)}${label}${icon("right","chev")}</button>`;
+}
+
+function details(c) {
+  selected = {...c, revision:state.revision};
+  const rows = [
+    ["Доступ",c.enabled ? "Разрешён" : "На паузе",c.enabled],
+    ["IPv4",c.ip], ["IPv6",c.ipv6],
+    ["Профиль выдан",date(c.issued)],
+    ["Активность",c.traffic?.last ? date(c.traffic.last) : "Нет данных"],
+    ["Получено",size(c.traffic?.received || 0)],
+    ["Отправлено",size(c.traffic?.sent || 0)]
+  ];
+  openSheet(c.name,values(rows) + '<div class="group">' +
+    button("rename","Переименовать","edit") +
+    button("access",c.enabled ? "Приостановить доступ" : "Возобновить доступ",c.enabled ? "pause" : "check") +
+    button("reissue","Выдать новый профиль","key") +
+    button("delete","Удалить клиента","trash",true) + "</div>");
+}
+
+const reconnect = "Соединения других клиентов сохранятся.";
+function edit(action) {
+  const c = selected;
+  const name = esc(c?.name || "");
+  if (action === "create" || action === "rename") {
+    const create = action === "create";
+    const label = create ? "Выдать профиль" : "Сохранить";
+    const hint = create ? "Получите файл и QR-код. " + reconnect : "Действующий профиль останется прежним.";
+    openSheet(create ? "Новый клиент" : "Переименовать",
+      `<form data-action="${action}">
+        <label for="client-name">Имя клиента</label>
+        <div class="field"><input id="client-name" required maxlength="48" value="${name}" placeholder="Например, телефон Анны" autocomplete="off"></div>
+        <p class="foot">${hint}</p>
+        <button class="wide primary">${label}</button>
+      </form>`);
+    return;
+  }
+  const what = {
+    reissue:["Выдать новый профиль?","Старый профиль «"+name+"» перестанет работать. " +
+      (c.enabled ? "Передайте клиенту новый файл или QR-код." : "Доступ останется на паузе."),"Перевыпустить"],
+    delete:["Удалить клиента?","Профиль «"+name+"» перестанет работать. Его адрес освободится, статистика исчезнет из панели.","Удалить"],
+    access:c.enabled ? ["Приостановить доступ?","Клиент «"+name+"» отключится. Позже можно вернуть доступ с тем же профилем.","Приостановить"] :
+      ["Возобновить доступ?","Клиент «"+name+"» снова сможет подключаться по своему профилю.","Возобновить"]
+  };
+  const [title,description,submit] = what[action];
+  openSheet(title,`<form data-action="${action}"><p>${description}</p>
+    ${c.enabled || action === "access" ? '<p class="foot">'+reconnect+'</p>' : ""}
+    <button class="wide primary${action === "delete" ? " destroy" : ""}">${submit}</button>
+    <button class="plain wide" type="button" id="cancel">Отмена</button></form>`);
+}
+
+function newProfile(reply, name) {
+  issued = reply;
+  const image = reply.qr ? '<img class="qr" width="340" height="340" alt="QR-код профиля" src="data:image/png;base64,'+reply.qr+'">' : "";
+  const text = reply.qr ? "Отсканируйте код в приложении Alpha или скачайте файл." : "QR-код недоступен. Скачайте файл.";
+  openSheet("Профиль готов",`<div class="profile"><p>${esc(name)}</p>${image}
+    <p class="foot">${text} После закрытия окна получить ключ повторно нельзя.</p>
+    <button class="wide primary" id="download">${icon("save")}Скачать профиль</button>
+    <button class="wide plain" id="copy-profile">${icon("copy")}Скопировать настройки</button></div>`);
+}
+
+async function submit(form) {
+  if (pending) return;
+  const action = form.dataset.action;
+  const data = {action,revision:selected.revision};
+  if (action !== "create") data.id = selected.id;
+  if (action === "access") data.enabled = !selected.enabled;
+  if (action === "create" || action === "rename") {
+    data.name = $("client-name").value.trim();
+    if (!data.name) { message($("sheet-error"),"Введите имя клиента."); $("client-name").focus(); return; }
+  }
+  message($("sheet-error"),"");
+  pending = true;
+  generation++;
+  for (const control of sheet.querySelectorAll("input,button")) control.disabled = true;
+  try {
+    const result = await request("/api",data);
+    if (!result) return;
+    if (result.profile) {
+      if (action === "create") { filter = "all"; $("query").value = ""; }
+      newProfile(result,data.name || selected.name);
+    } else {
+      sheet.close();
+      toast(action === "delete" ? "Клиент удалён" : action === "access" ?
+        (data.enabled ? "Доступ разрешён" : "Доступ на паузе") : "Имя сохранено");
+    }
+  } catch (e) {
+    const note = e.message === messages.network || e.message === messages.unavailable ?
+      " Проверьте список клиентов. Если файл не сохранился, перевыпустите профиль." : "";
+    message($("sheet-error"),e.message+note);
+  } finally {
+    pending = false;
+    for (const control of sheet.querySelectorAll("input,button")) control.disabled = false;
+    if (state) await refresh();
+  }
+}
+function create() {
+  if (!state || !verified) return;
+  selected = {revision:state.revision};
+  edit("create");
+}
+
+async function signOut() {
+  if (pending) return;
+  generation++;
+  try {
+    await request("/logout",{});
+    locked();
+  } catch {
+    locked("Не удалось завершить сеанс на сервере. Закройте браузер и очистите данные сайта.");
+  }
+}
+
+$("signin").addEventListener("submit",async event => {
+  event.preventDefault();
+  const btn = $("signin-btn");
+  if (btn.disabled) return;
+  btn.disabled = true;
+  message($("login-error"),"");
+  try {
+    const result = await request("/login",$("token").value.trim());
+    $("token").value = "";
+    if (result) await refresh();
+  } catch (error) {
+    message($("login-error"),error.message);
+    $("token").focus();
+    $("token").select();
+  } finally { btn.disabled = false; }
+});
+$("reveal").onclick = () => {
+  const hidden = $("token").type === "password";
+  $("token").type = hidden ? "text" : "password";
+  $("reveal").setAttribute("aria-label",hidden ? "Скрыть ключ" : "Показать ключ");
+  $("reveal").setAttribute("aria-pressed",String(hidden));
+};
+$("add").onclick = create;
+$("empty-action").onclick = () => {
+  if (!state.clients.length) { create(); return; }
+  $("query").value = "";
+  filter = "all";
+  list();
+};
+$("query").oninput = list;
+$("logout").onclick = $("logout-mobile").onclick = signOut;
+$("close-sheet").onclick = () => { if (!pending) sheet.close(); };
+sheet.addEventListener("cancel",event => { if (pending) event.preventDefault(); });
+sheet.addEventListener("close",clearSheet);
+sheet.addEventListener("submit",event => {event.preventDefault();submit(event.target);});
+$("export").onclick = () => save("alpha-traffic.csv",csv(state),"text/csv;charset=utf-8");
+document.addEventListener("click",event => {
+  const button = event.target.closest("button");
+  if (!button || pending) return;
+  const key = button.dataset;
+  if (key.copy) { copy(key.copy,button); return; }
+  if (!state) return;
+  if (key.page) navigate(key.page);
+  if (key.filter) {filter = key.filter;list();}
+  if (key.view || key.switch) {
+    const client = state.clients.find(c => c.id === Number(key.view || key.switch));
+    if (!client) return;
+    if (key.view) details(client);
+    else {
+      selected = {...client, revision:state.revision};
+      edit("access");
+    }
+  }
+  if (key.edit) edit(key.edit);
+  if (button.id === "cancel") sheet.close();
+  if (button.id === "copy-profile" && issued) copy(issued.profile,button);
+  if (button.id === "download" && issued) {
+    save("alpha-"+issued.id+".toml",issued.profile,"application/toml");
+    button.innerHTML = icon("check") + "Скачать ещё раз";
+  }
+});
+
+window.addEventListener("resize",() => {
+  if (state && page === "usage") graph(state.history.filter(p => state.at - p.at <= 300));
+});
+window.addEventListener("pagehide",() => {
+  if (issued) {sheet.close();clearSheet();}
+  $("token").value = "";
+});
+document.addEventListener("visibilitychange",() => {
+  if (!document.hidden && state) refresh();
+});
+setInterval(() => { if (!document.hidden && state) refresh(); },3000);
+refresh();

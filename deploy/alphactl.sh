@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Local root-only administration. Credentials never appear in argv.
+set -euo pipefail
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+conf=/etc/alpha-console
+lib=/usr/local/lib/alpha-console
+fail() { echo "$*" >&2; exit 1; }
+((EUID==0)) || fail 'Запустите через sudo.'
+read -r role pool _ previous _ <"$conf/network"
+mapfile -t services <"$conf/services"
+
+terminal() { [[ -t 1 ]] || fail 'Откройте интерактивный терминал SSH.'; }
+confirm() {
+    local answer
+    terminal
+    printf '%s Введите «да» для подтверждения. ' "$1"
+    IFS= read -r answer </dev/tty
+    [[ $answer == да ]] || exit 0
+}
+panel() {
+    [[ -f $conf/domain ]] || fail "На этом узле нет панели."
+    local domain
+    domain=$(<"$conf/domain")
+    if [[ -n $domain ]]; then
+        echo "Панель — https://$domain/"
+    else
+        echo 'На компьютере откройте туннель, подставив свой логин и адрес сервера.'
+        echo 'ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 user@server'
+        echo 'Затем откройте http://127.0.0.1:8787/'
+    fi
+}
+routes() (
+    local source=$1 dir
+    [[ $role == entry ]] || fail "Прямые маршруты настраивают на входе в каскад."
+    exec 8>/run/lock/alpha-routes.lock
+    flock -n 8 || fail "Обновление маршрутов уже идёт."
+    dir=$(mktemp -d "$conf/.routes.XXXXXXXXXX")
+    trap 'rm -f -- "$dir/ripe" "$dir/new" "$dir/check"; rmdir "$dir"' EXIT
+    case "$source" in
+        off) "$lib/alpha-admin" prefixes --empty >"$dir/new" ;;
+        ru)
+            curl -fSsL --proto '=https' --max-time 120 --retry 2 --max-filesize 33554432 \
+                https://ftp.ripe.net/pub/stats/ripencc/delegated-ripencc-latest -o "$dir/ripe"
+            "$lib/alpha-admin" prefixes <"$dir/ripe" >"$dir/new"
+            ;;
+        *) [[ -f $source ]] || fail "Укажите путь к списку CIDR, ru или off."
+            "$lib/alpha-admin" prefixes <"$source" >"$dir/new"
+            ;;
+    esac
+    {
+        echo 'flush set inet pa_console direct4'
+        echo 'flush set inet pa_console direct6'
+        echo 'table inet pa_console {'
+        cat "$dir/new"
+        echo '}'
+    } >"$dir/check"
+    nft --check --file "$dir/check"
+    # One kernel transaction for both families. If it fails the files
+    # and running sets stay untouched. No restart of any tunnel.
+    nft --file "$dir/check"
+    mv -f "$dir/new" "$conf/direct.nft"
+    echo 'Прямые маршруты обновлены.'
+)
+backup() {
+    local file
+    file=$(mktemp /var/backups/alpha-console-XXXXXXXXXX.tar.gz)
+    tar -czf "$file" -C /etc alpha-console
+    echo "Резервная копия с секретами — $file"
+}
+case "${1:-status}" in
+    status)
+        echo "Protocol Alpha · $role · $pool · $(cut -c1-12 "$conf/version")"
+        for item in "${services[@]}"; do
+            printf '%-28s ' "$item"
+            systemctl is-active "$item.service" || :
+        done
+        if ((previous)); then
+            if ping -q -I pa-up -c 2 -W 2 "10.253.$previous.1" >/dev/null; then
+                echo 'Предыдущий узел отвечает через Alpha.'
+            else
+                echo 'Предыдущий узел пока не отвечает через Alpha.'
+            fi
+        fi
+        if [[ -e $conf/domain ]]; then panel; fi
+        ;;
+    login)
+        terminal
+        panel
+        printf 'Ключ входа\n%s\n' "$(<"$conf/admin.token")"
+        ;;
+    metrics-key)
+        terminal
+        [[ -e $conf/metrics.token ]] || fail "На этом узле нет метрик."
+        printf 'Ключ Prometheus для /metrics\n%s\n' "$(<"$conf/metrics.token")"
+        ;;
+    reset-tokens)
+        [[ -e $conf/domain ]] || fail "На этом узле нет панели."
+        confirm "Все сеансы завершатся. Оба ключа доступа к панели и метрикам изменятся."
+        "$lib/alpha-admin" reset-tokens
+        systemctl restart alpha-web.service
+        echo 'Получите новые ключи через sudo alphactl login и sudo alphactl metrics-key.'
+        ;;
+    invite)
+        terminal
+        [[ -s $conf/next.invite ]] || fail 'Приглашения нет или копия уже удалена.'
+        echo 'Скопируйте строку целиком. Она содержит закрытый ключ следующего узла.'
+        cat "$conf/next.invite"
+        echo 'Когда узел подключится, удалите эту копию командой sudo alphactl forget-invite.'
+        ;;
+    forget-invite)
+        confirm "Копия приглашения будет удалена. Действующее соединение сохранится."
+        rm -f "$conf/next.invite"
+        ;;
+    routes) routes "${2:-}" ;;
+    backup) backup ;;
+    remove)
+        confirm "Остановить и удалить управляемые службы и конфигурацию этого узла? Резервная копия останется в /var/backups."
+        backup
+        for ((i=${#services[@]}-1;i>=0;i--)); do systemctl disable --now "${services[i]}.service"; done
+        rm -f /etc/systemd/system/alpha-{agent,web,tls,network,managed@}.service
+        systemctl daemon-reload
+        if [[ -e $conf/domain ]]; then groupdel alpha-console; fi
+        rm -rf --one-file-system "$conf" "$lib"
+        rm -f /usr/local/sbin/alphactl
+        echo "Управляемые службы удалены."
+        ;;
+    *) fail 'Команды — status, login, metrics-key, reset-tokens, invite, forget-invite, routes, backup, remove.' ;;
+esac
