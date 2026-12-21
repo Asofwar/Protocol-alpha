@@ -25,11 +25,20 @@ jobs:
       - name: Install Rust (version from rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - name: Install network tools
-        run: sudo apt-get update && sudo apt-get install -y iproute2 iputils-ping tcpdump nftables openssl curl python3
+        run: sudo apt-get update && sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iputils-ping tcpdump nftables openssl curl python3 iperf3
       - name: Build alpha binary and the portable client loop
         run: cargo build --bin alpha --example portable_loop
       - name: Run netns tunnel test
         run: sudo bash scripts/netns-test.sh
+      - name: Check monotonic RTT in a fresh tunnel
+        run: |
+          set -euo pipefail
+          knobs=(/proc/sys/net/ipv4/{tcp_rmem,tcp_wmem,ping_group_range})
+          before=$(cat "${knobs[@]}")
+          sudo env RTT=mono TCP_MAX_MIB=32 ROUNDS=1 SECS=1 IPERF_ARGS="-b 4M" \
+            bash scripts/bench-pair.sh smoke=./target/debug/alpha | tee "$RUNNER_TEMP/bench.log"
+          grep -Eq 'idle p50 .+ replies [1-9][0-9]?/10 .+ loaded p50 .+ replies [1-9][0-9]?/10' "$RUNNER_TEMP/bench.log"
+          test "$(cat "${knobs[@]}")" = "$before"
       - name: Run active probing test
         run: sudo bash scripts/obfs-probe-test.sh
       - name: Run HTTPS fallback test
