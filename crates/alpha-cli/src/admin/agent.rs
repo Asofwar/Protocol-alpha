@@ -265,7 +265,9 @@ fn handle(
     cmd: Request,
 ) -> Outcome<Zeroizing<Vec<u8>>> {
     let result = match cmd {
-        Request::TakeInvite {} => return node::take_invite(dir).map_err(|_| "invite"),
+        Request::TakeInvite { hop } => {
+            return super::links::collect(dir, node, 0, hop).map_err(|_| "invite")
+        }
         Request::Snapshot {} => {
             serde_json::to_vec(&meter.snapshot(node, &state.clients, state.revision))
         }

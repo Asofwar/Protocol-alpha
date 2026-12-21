@@ -10,6 +10,8 @@ const MAX_HOP: u8 = 8;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hop {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub available: bool,
     pub index: u8,
     pub at: u64,
     pub next: Option<Link>,
@@ -88,6 +90,7 @@ mod tests {
     fn report() -> Vec<Hop> {
         vec![
             Hop {
+                available: false,
                 index: 1,
                 at: 100,
                 next: Some(Link {
@@ -102,6 +105,7 @@ mod tests {
                 internet: None,
             },
             Hop {
+                available: false,
                 index: 2,
                 at: 98,
                 next: None,

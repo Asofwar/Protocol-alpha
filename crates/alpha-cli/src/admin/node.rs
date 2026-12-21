@@ -152,6 +152,14 @@ fn valid_pool(pool: Ipv4Net) -> bool {
         && !pool.addr().octets().starts_with(&[10, 253])
 }
 
+pub(super) fn check_invite(data: &[u8], node: &Node, expected: u8) -> Result<()> {
+    let invitation = read_invitation(data)?;
+    if invitation.hop != expected || invitation.pool != node.pool {
+        return Err("wrong invitation".into());
+    }
+    Ok(())
+}
+
 pub(super) fn take_invite(dir: &Path) -> Result<Zeroizing<Vec<u8>>> {
     let path = dir.join("next.invite");
     let data = bounded(fs::File::open(&path)?, MAX_INVITE + 1)?;
@@ -601,6 +609,9 @@ mod tests {
         let invite = create(&entry.0, sample(Role::Entry), &[][..])
             .unwrap()
             .unwrap();
+        let node: Node = super::super::read_json(&entry.0.join("node.json")).unwrap();
+        assert!(check_invite(invite.as_bytes(), &node, 1).is_ok());
+        assert!(check_invite(invite.as_bytes(), &node, 2).is_err());
         assert!(create(&middle.0, sample(Role::Relay), &invite.as_bytes()[..250]).is_err());
         let next = create(&middle.0, sample(Role::Relay), invite.as_bytes())
             .unwrap()

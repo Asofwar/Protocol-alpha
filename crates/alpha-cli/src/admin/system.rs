@@ -19,6 +19,8 @@ use zeroize::Zeroizing;
 mod agent;
 #[path = "delivery.rs"]
 mod delivery;
+#[path = "links.rs"]
+mod links;
 #[path = "metrics.rs"]
 mod metrics;
 #[path = "node.rs"]
@@ -48,6 +50,8 @@ struct Cli {
 enum Mode {
     /// Create a new node in the empty, root-only state directory.
     Init(node::Options),
+    /// Serve the optional, peer-bound relay control socket.
+    Links,
     /// Collect link samples outside the HTTP and forwarding processes.
     Observe,
     /// Check local and downstream status.
@@ -86,6 +90,7 @@ pub(super) fn run() -> Result<()> {
             }
             Ok(())
         }
+        Mode::Links => links::serve(dir),
         Mode::Observe => observer::serve(),
         Mode::Doctor => observer::doctor(dir),
         Mode::Agent => agent::serve(dir),

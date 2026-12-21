@@ -1,0 +1,30 @@
+[Unit]
+Description=Protocol Alpha delegated relay control
+Requires=alpha-network.service
+After=alpha-network.service alpha-managed@pa-up.service
+PartOf=alpha-network.service alpha-managed@pa-up.service
+ConditionPathExists=/etc/alpha-console/delegated
+StartLimitIntervalSec=0
+
+[Service]
+RuntimeDirectory=alpha-links
+RuntimeDirectoryMode=0755
+ExecStart=/usr/local/lib/alpha-console/alpha-admin links
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ReadWritePaths=/etc/alpha-console
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=10.253.0.0/16
+CapabilityBoundingSet=
+UMask=0077
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

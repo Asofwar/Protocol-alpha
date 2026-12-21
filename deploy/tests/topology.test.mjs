@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {bits, checkRoute, routeMap, exits, hopDetails, changes} from "../../crates/alpha-cli/src/admin/web/topology.mjs";
+import {bits, commandFor, pendingLink, checkRoute, routeMap, exits, hopDetails, changes} from "../../crates/alpha-cli/src/admin/web/topology.mjs";
 
 const node = {index:0, at:99, next:{tcp:true,reached:true,rtt_us:2300,attempts:10,missed:1,tx_bps:1200000,rx_bps:null}};
 const exit = {index:1,at:93,next:null,internet:{check6:true,ipv6:"2001:db8::80",at:87}};
@@ -25,6 +25,8 @@ test("a diagram and details reflect actual addresses, units, loss and split rout
   assert.equal(bits(null),"—");
   assert.equal(bits(1000),"1\u00a0Кбит/с");
   assert.equal(bits(0),"0\u00a0бит/с");
+  assert.doesNotMatch(routeMap({...state,pool:"<img>",endpoint:"<b>unsafe</b>"}),/<img>|<b>unsafe/);
+  assert.equal(hopDetails({},1,JSON.stringify),null);
   assert.doesNotMatch(routeMap({...state,domain:"<b>test</b>"}),/<b>test/);
 });
 
@@ -32,4 +34,17 @@ test("a sustained fault or recovery emits once", () => {
   const emit = changes();
   assert.deepEqual(["","down","","down","down","down","lost","lost","","",""].map(emit),
     ["","","","","down","","","lost","","Связь восстановлена",""]);
+});
+
+test("a code belongs to the pending leg and the command contains only checked words", () => {
+  const waiting = {...state, network:[node,{index:1,available:true,next:{reached:false}}]};
+  assert.equal(pendingLink(state),null);
+  assert.equal(pendingLink(waiting),1);
+  assert.equal(pendingLink({network:[{index:8,available:true,next:{reached:false}}]}),null);
+  assert.match(commandFor(waiting,"relay","[2001:db8::1]:8443","udp"),/--role relay .*--next '\[2001:db8::1\]:8443' --link udp$/);
+  assert.match(commandFor({...waiting,domain:"admin.example.org"},"exit"),/--join admin.example.org --managed yes$/);
+  assert.equal(commandFor({...waiting,domain:"admin.host && ls"},"exit"),"");
+  for (const addr of ["","999.2.1.2:8443","1.2.3.4:80","1.2.3.4:65536","[::1]:8443; id","1.1.1.1:8443'"]) {
+    assert.equal(commandFor(waiting,"relay",addr),"");
+  }
 });
