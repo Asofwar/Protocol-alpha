@@ -24,6 +24,7 @@ import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import io.github.asofwar.protocolalpha.ui.screens.InvitationDialog
 import io.github.asofwar.protocolalpha.tunnel.api.Transport
 import io.github.asofwar.protocolalpha.tunnel.api.TunnelState
 import kotlinx.coroutines.CoroutineScope
@@ -177,6 +178,34 @@ class ScreenshotTest {
         rig.add("Дом", "198.51.100.7:51820")
         rig.backend.force(TunnelState.Error(name, "Сервер не отвечает"))
         shoot("10-compact-error", rig, widthDp = 320, heightDp = 640, fontScale = 1.3f)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun openingAnInvitationNeverDownloadsUntilConfirmed() = runComposeUiTest {
+        val visible = mutableStateOf(true)
+        var requests = 0
+        setContent {
+            AlphaTheme(ThemeMode.LIGHT) {
+                if (visible.value) {
+                    InvitationDialog("alpha.example.org", onDismiss = { visible.value = false }) {
+                        requests++
+                        visible.value = false
+                    }
+                }
+            }
+        }
+        onNodeWithText("alpha.example.org").assertIsDisplayed()
+        onNodeWithTag("cancel").performClick()
+        runOnIdle {
+            assertEquals(0, requests)
+            visible.value = true
+        }
+        val take = onNodeWithTag("get-profile")
+        take.performSemanticsAction(SemanticsActions.RequestFocus).assertIsFocused()
+        take.performKeyInput { pressKey(Key.Enter) }
+        waitForIdle()
+        assertEquals(1, requests)
     }
 
     @OptIn(ExperimentalTestApi::class)

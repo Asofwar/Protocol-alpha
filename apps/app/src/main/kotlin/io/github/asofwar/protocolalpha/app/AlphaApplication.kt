@@ -3,6 +3,7 @@ package io.github.asofwar.protocolalpha.app
 import android.app.Application
 import android.app.PendingIntent
 import android.content.Intent
+import android.widget.Toast
 import android.os.SystemClock
 import io.github.asofwar.protocolalpha.tunnel.AlphaTunnel
 import io.github.asofwar.protocolalpha.tunnel.AndroidTunnelBackend
@@ -12,6 +13,7 @@ import io.github.asofwar.protocolalpha.tunnel.api.TunnelState
 import io.github.asofwar.protocolalpha.ui.AppController
 import io.github.asofwar.protocolalpha.ui.FileTunnelStore
 import io.github.asofwar.protocolalpha.ui.JsonSettingsStore
+import io.github.asofwar.protocolalpha.ui.Strings
 import io.github.asofwar.protocolalpha.ui.toRules
 import java.io.File
 import kotlinx.coroutines.CancellationException
@@ -19,6 +21,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 
 /**
@@ -45,6 +49,41 @@ class AlphaApplication : Application() {
     // The controller's work: the main thread, as the screens that share its
     // state; a failure of one job does not cancel the others.
     internal val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    internal val invitations = InvitationInbox()
+
+    internal fun offerInvitation(ticket: ProfileInvitation?) {
+        if (ticket == null || !invitations.offer(ticket)) {
+            val error = if (ticket == null) Strings.INVITE_INVALID else Strings.INVITE_BUSY
+            Toast.makeText(this, error, Toast.LENGTH_LONG).show()
+            return
+        }
+        scope.launch {
+            delay(600_000L)
+            invitations.dismiss(ticket)
+        }
+    }
+
+    internal fun receiveInvitation(ticket: ProfileInvitation) {
+        if (!invitations.take(ticket)) return
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { ticket.receive() }
+                if (result is ProfileFile.Result.Text) {
+                    controller.importProfile(result.text, ticket.domain)
+                } else {
+                    Toast.makeText(this@AlphaApplication, Strings.INVITE_FAILED, Toast.LENGTH_LONG).show()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Transport errors can include sensitive message bodies.
+                Toast.makeText(this@AlphaApplication, Strings.INVITE_FAILED, Toast.LENGTH_LONG).show()
+            } finally {
+                ticket.clear()
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()

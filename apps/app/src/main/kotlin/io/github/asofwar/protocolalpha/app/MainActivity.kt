@@ -27,6 +27,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import io.github.asofwar.protocolalpha.R
 import io.github.asofwar.protocolalpha.ui.AlphaApp
+import io.github.asofwar.protocolalpha.ui.AlphaTheme
+import io.github.asofwar.protocolalpha.ui.screens.InvitationDialog
 import io.github.asofwar.protocolalpha.ui.ThemeMode
 
 /**
@@ -80,10 +82,12 @@ class MainActivity : ComponentActivity(), ActivityHost {
         val controller = app.controller
         applySystemBars(controller.settings.value.theme)
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) openInvitation(intent)
         app.platform.attach(this)
         setContent {
             val settings by controller.settings.collectAsState()
             val stack by controller.backStack.collectAsState()
+            val invitation by app.invitations.pending.collectAsState()
             val secure = showsKeys(stack)
             LaunchedEffect(settings.theme) { applySystemBars(settings.theme) }
             LaunchedEffect(secure) {
@@ -92,7 +96,38 @@ class MainActivity : ComponentActivity(), ActivityHost {
             }
             BackHandler(enabled = canGoBack(stack)) { controller.back() }
             AlphaApp(controller)
+            invitation?.let { ticket ->
+                AlphaTheme(settings.theme) {
+                    InvitationDialog(
+                        ticket.domain,
+                        onDismiss = { app.invitations.dismiss(ticket) },
+                        accept = { app.receiveInvitation(ticket) },
+                    )
+                }
+            }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        openInvitation(intent)
+    }
+
+    private fun openInvitation(incoming: Intent) {
+        if (incoming.action != Intent.ACTION_VIEW) return
+        setIntent(Intent())
+        if (incoming.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        val ticket = try {
+            ProfileInvitation.parse(
+                incoming.dataString,
+                incoming.getStringExtra("server"),
+                incoming.getStringExtra("code"),
+            )
+        } catch (_: RuntimeException) {
+            // A foreign intent can contain a malformed parcel.
+            null
+        }
+        app.offerInvitation(ticket)
     }
 
     override fun onResume() {
