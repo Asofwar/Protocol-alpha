@@ -28,6 +28,9 @@
 #                in both directions (first client) and compare SHA-256
 #                (iperf3 does not check payload)
 #   THREADS=1    per-thread share of run time and run-queue wait
+#   UNDERLAY=6  IPv6 between peers, still IPv4 for the inner TCP stream
+#   DELAY_MS=N  add N milliseconds of one-way delay at each end with netem
+#   RTT=1       measure idle and loaded RTT on the first client
 #   IPERF_ARGS   extra iperf3 client flags, e.g. "-P 4", "-R" (server to
 #                clients) or "-C cubic"
 set -euo pipefail
@@ -50,6 +53,14 @@ VERIFY_MB="${VERIFY_MB:-0}"
 WG_GO_BIN="${WG_GO_BIN:-wireguard-go}"
 AWG_BIN="${AWG_BIN:-awg}"
 AWG_GO_BIN="${AWG_GO_BIN:-amneziawg-go}"
+UNDERLAY="${UNDERLAY:-4}"
+DELAY_MS="${DELAY_MS:-0}"
+if ! [[ $UNDERLAY =~ ^[46]$ && $DELAY_MS =~ ^(0|[1-9][0-9]{0,2})$ &&
+        $SECS =~ ^[1-9][0-9]{0,3}$ && $ROUNDS =~ ^[1-9][0-9]{0,2}$ ]]; then
+    echo "error: UNDERLAY must be 4 or 6, DELAY_MS 0..999, SECS 1..9999, ROUNDS 1..999" >&2
+    exit 1
+fi
+if ((DELAY_MS)); then command -v tc >/dev/null || { echo 'error: tc not found' >&2; exit 1; }; fi
 MTU=1380
 NS_SRV="pair-srv"
 SRV_IP="10.77.0.1"
@@ -95,10 +106,17 @@ for spec in "$@"; do
     CLIENT_BINS+=("$client_bin")
 done
 
-# Client i: namespace pair-c<i>, underlay 198.51.<100+i>.0/24, tunnel
+# Client i: namespace pair-c<i>, underlay per veth pair, tunnel
 # address 10.77.<i>.2 (Alpha) and 10.78.<i>.2 (wireguard-go).
 cli_ns() { echo "pair-c$1"; }
-cli_underlay() { echo "198.51.$((100 + $1))"; }
+cli_underlay() {
+    if [[ $UNDERLAY == 6 ]]; then echo "2001:db8:$1::"; else echo "198.51.$((100 + $1))."; fi
+}
+server_address() {
+    local host
+    host="$(cli_underlay "$1")1"
+    if [[ $UNDERLAY == 6 ]]; then echo "[$host]"; else echo "$host"; fi
+}
 
 WORKDIR="$(mktemp -d /tmp/alpha-pair-XXXXXX)"
 CREATED_NS=()
@@ -138,10 +156,19 @@ for i in $(seq 1 "$CLIENTS"); do
     ip link add "veth-ps$i" type veth peer name "veth-pc$i"
     ip link set "veth-ps$i" netns "$NS_SRV"
     ip link set "veth-pc$i" netns "$ns"
-    ip -n "$NS_SRV" addr add "$net.1/24" dev "veth-ps$i"
-    ip -n "$ns" addr add "$net.2/24" dev "veth-pc$i"
+    if [[ $UNDERLAY == 6 ]]; then
+        ip -n "$NS_SRV" -6 addr add "${net}1/64" dev "veth-ps$i" nodad
+        ip -n "$ns" -6 addr add "${net}2/64" dev "veth-pc$i" nodad
+    else
+        ip -n "$NS_SRV" addr add "${net}1/24" dev "veth-ps$i"
+        ip -n "$ns" addr add "${net}2/24" dev "veth-pc$i"
+    fi
     ip -n "$NS_SRV" link set "veth-ps$i" up
     ip -n "$ns" link set "veth-pc$i" up
+    if ((DELAY_MS)); then
+        ip netns exec "$NS_SRV" tc qdisc add dev "veth-ps$i" root netem delay "${DELAY_MS}ms"
+        ip netns exec "$ns" tc qdisc add dev "veth-pc$i" root netem delay "${DELAY_MS}ms"
+    fi
     # One iperf3 server per client: a server runs one test at a time.
     ip netns exec "$NS_SRV" "${TS_SRV[@]}" iperf3 -s -D -p $((5200 + i)) >/dev/null 2>&1
 done
@@ -181,7 +208,7 @@ mtu = $MTU
 [[peer]]
 public_key = "$SRV_PUB"
 allowed_ips = ["$SRV_IP/32"]
-endpoint = "$(cli_underlay "$i").1:51820"
+endpoint = "$(server_address "$i"):51820"
 EOF
     done
 fi
@@ -240,7 +267,7 @@ start_wg() {
         ns="$(cli_ns "$i")"
         ip netns exec "$ns" "$tool" set "$dev-pc$i" "${opts[@]}" private-key "$WORKDIR/wg-cli$i.key" \
             peer "$("$tool" pubkey < "$WORKDIR/wg-srv.key")" allowed-ips "$WG_SRV_IP/32" \
-            endpoint "$(cli_underlay "$i").1:51821"
+            endpoint "$(server_address "$i"):51821"
         ip -n "$ns" addr add "10.78.$i.2/32" dev "$dev-pc$i"
         ip -n "$ns" link set "$dev-pc$i" mtu "$MTU" up
         ip -n "$ns" route add "$WG_SRV_IP/32" dev "$dev-pc$i"
@@ -281,16 +308,44 @@ thread_stats() {
         done
     done
 }
-idle_ticks() { awk '/^cpu /{print $5}' /proc/stat; }
+# Account for setup and TCP drain outside iperf's requested duration.
+# Guest time is already counted under user/nice in /proc/stat.
+idle_ticks() {
+    awk '/^cpu / { printf "%.0f %.0f\n", $5, $2+$3+$4+$5+$6+$7+$8+$9; exit }' /proc/stat
+}
+
+# The first client samples the same inner IP as iperf, once before and
+# once during the run. A missing echo counts as loss, never as zero RTT.
+latency() {
+    local dst=$1 count=$2
+    LC_ALL=C ip netns exec "$(cli_ns 1)" "${TS_CLI[@]}" ping -n -i 0.1 -W 3 -c "$count" "$dst" ||
+        [[ $? == 1 ]]
+}
+percentiles() {
+    local log=$1 count=$2
+    sed -nE 's/.*time[=<]([0-9.]+) ms.*/\1/p' "$log" | LC_ALL=C sort -n |
+        LC_ALL=C awk -v count="$count" '{ v[NR]=$1 } END {
+            if (!NR) {printf "no replies (0/%d)", count; exit}
+            printf "p50 %.3f ms  p95 %.3f ms  replies %d/%d", v[int((NR+1)/2)], v[int((95*NR+99)/100)],NR,count
+        }'
+}
 
 # measure <round> <label> <server ip>: one iperf3 run per client at the same
 # time, one result line for their sum.
 measure() {
-    local round="$1" label="$2" dst="$3" c0 c1 s0 s1 i0 i1 i ipids=()
+    local round="$1" label="$2" dst="$3" c0 c1 s0 s1 i0 i1 t0 t1 i ipids=()
+    local probe="" count=$((10 * SECS))
+    if [[ ${RTT:-} == 1 ]]; then
+        latency "$dst" 10 >"$WORKDIR/idle"
+    fi
     c0="$(cpu_ticks "${TUNNEL_PIDS[@]}")"
     s0="$(ctx_switches "${TUNNEL_PIDS[@]}")"
-    i0="$(idle_ticks)"
+    read -r i0 t0 < <(idle_ticks)
     if [[ -n "${THREADS:-}" ]]; then thread_stats > "$WORKDIR/sched0"; fi
+    if [[ ${RTT:-} == 1 ]]; then
+        latency "$dst" "$count" >"$WORKDIR/loaded" &
+        probe=$!
+    fi
     for i in $(seq 1 "$CLIENTS"); do
         # shellcheck disable=SC2086 # IPERF_ARGS is a list of flags
         ip netns exec "$(cli_ns "$i")" "${TS_CLI[@]}" iperf3 -c "$dst" -p $((5200 + i)) \
@@ -301,11 +356,16 @@ measure() {
     if [[ -n "${THREADS:-}" ]]; then thread_stats > "$WORKDIR/sched1"; fi
     c1="$(cpu_ticks "${TUNNEL_PIDS[@]}")"
     s1="$(ctx_switches "${TUNNEL_PIDS[@]}")"
-    i1="$(idle_ticks)"
+    read -r i1 t1 < <(idle_ticks)
+    if [[ -n $probe ]]; then
+        wait "$probe"
+        printf "  %s · idle %s · loaded %s\n" "$label" \
+            "$(percentiles "$WORKDIR/idle" 10)" "$(percentiles "$WORKDIR/loaded" "$count")"
+    fi
     python3 -I - "$round" "$label" "$WORKDIR" "$CLIENTS" "$((c1 - c0))" "$((s1 - s0))" \
-        "$((i1 - i0))" "$(getconf CLK_TCK)" "$(nproc)" "$SECS" <<'PY' | tee -a "$WORKDIR/results"
+        "$((i1 - i0))" "$(getconf CLK_TCK)" "$((t1 - t0))" <<'PY' | tee -a "$WORKDIR/results"
 import json, sys
-rnd, label, workdir, clients, ticks, csw, idle, hz, ncpu, secs = sys.argv[1:]
+rnd, label, workdir, clients, ticks, csw, idle, hz, elapsed = sys.argv[1:]
 bits = nbytes = retr = 0
 for i in range(1, int(clients) + 1):
     end = json.load(open(f"{workdir}/iperf{i}.json"))["end"]
@@ -316,7 +376,7 @@ gb = nbytes / 1e9
 cpu = int(ticks) / int(hz)
 print(f"r{rnd} {label:<12} {bits / 1e9:6.3f} Gbit/s  "
       f"cpu/GB {cpu / gb:5.2f} s  csw/GB {int(csw) / gb / 1e3:5.0f}k  "
-      f"retr {retr}  idle {100 * int(idle) / int(hz) / int(ncpu) / float(secs):3.0f}%")
+      f"retr {retr}  idle {100 * int(idle) / max(1, int(elapsed)):3.0f}%")
 PY
     if [[ -n "${THREADS:-}" ]]; then
         paste "$WORKDIR/sched0" "$WORKDIR/sched1" | awk -v s="$SECS" '{
@@ -397,6 +457,7 @@ for round in $(seq 1 "$ROUNDS"); do
     done
 done
 
+echo "IPv$UNDERLAY underlay, ${DELAY_MS} ms added per direction, MTU $MTU"
 echo "summary over $ROUNDS rounds of ${SECS} s, $CLIENTS client(s)${PIN:+, pinned}${IPERF_ARGS:+, iperf3 $IPERF_ARGS}:"
 python3 -I - "$WORKDIR/results" <<'PY'
 import re, statistics, sys
