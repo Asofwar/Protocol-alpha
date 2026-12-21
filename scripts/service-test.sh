@@ -66,8 +66,10 @@ ip -n "$NS_SRV" link set lo up
 ip -n "$NS_CLI" addr add 198.51.100.2/24 dev veth-svc-c
 ip -n "$NS_CLI" link set veth-svc-c up
 ip -n "$NS_CLI" link set lo up
-# A full tunnel needs the original default route for the server's host route.
+# The server happens to be the gateway too. Its own route is on-link.
 ip -n "$NS_CLI" route add default via 198.51.100.1
+v4_before="$(ip -n "$NS_CLI" route show)"
+ip -n "$NS_CLI" route get 198.51.100.1 | grep '^198.51.100.1 dev veth-svc-c'
 
 umask 077
 "$ALPHA_BIN" genkey --output "$WORKDIR/srv.key"
@@ -157,15 +159,24 @@ EOF
 
 echo "Bringing the profile up through the service..."
 python3 -I "$WORKDIR/ctl.py" "$SOCKET" up "$WORKDIR/profile.toml"
-# The state is `connecting` before the runner has set the interface up.
-for _ in $(seq 50); do
-    ip -n "$NS_CLI" route show 0.0.0.0/1 | grep -q 'dev alpha-gui' && break
-    sleep 0.1
-done
-ip -n "$NS_CLI" route show
+# The state is already connecting while the runner installs its routes.
+# Read one snapshot per poll so grep -q cannot close a pipe on a live dump.
+wait_for_routes() {
+    local family="$1" last="$2" routes
+    for _ in $(seq 50); do
+        routes="$(ip -n "$NS_CLI" "-$family" route show)"
+        if [[ "$routes" == *"$last dev alpha-gui"* ]]; then
+            break
+        fi
+        sleep 0.1
+    done
+    echo "$routes"
+}
+v4="$(wait_for_routes 4 128.0.0.0/1)"
+echo "$v4"
 for want in "0.0.0.0/1 dev alpha-gui" "128.0.0.0/1 dev alpha-gui" \
-    "198.51.100.1 via 198.51.100.1 dev veth-svc-c"; do
-    if ! ip -n "$NS_CLI" route show | grep -q "^$want"; then
+    "198.51.100.1 dev veth-svc-c"; do
+    if ! grep -q "^$want" <<<"$v4"; then
         echo "error: no route $want" >&2
         exit 1
     fi
@@ -173,9 +184,10 @@ done
 # Without an IPv6 default route the IPv6 halves still go into the tunnel;
 # a kernel without IPv6 gets none.
 if ip netns exec "$NS_CLI" test -e /proc/net/if_inet6; then
-    ip -n "$NS_CLI" -6 route show
+    v6="$(wait_for_routes 6 8000::/1)"
+    echo "$v6"
     for want in "::/1 dev alpha-gui" "8000::/1 dev alpha-gui"; do
-        if ! ip -n "$NS_CLI" -6 route show | grep -q "^$want"; then
+        if ! grep -q "^$want" <<<"$v6"; then
             echo "error: no route $want" >&2
             exit 1
         fi
@@ -249,8 +261,8 @@ if ip -n "$NS_CLI" link show alpha-gui >/dev/null 2>&1; then
     echo "error: the TUN interface is still there after down" >&2
     exit 1
 fi
-if ip -n "$NS_CLI" route show | grep -q -e '0.0.0.0/1' -e '198.51.100.1 via' ||
-    ip -n "$NS_CLI" -6 route show 2>/dev/null | grep -q -e '^::/1' -e '^8000::/1'; then
+if [[ "$(ip -n "$NS_CLI" route show)" != "$v4_before" ]] ||
+    grep -q -e '^::/1' -e '^8000::/1' <<<"$(ip -n "$NS_CLI" -6 route show 2>/dev/null)"; then
     echo "error: routes of the tunnel are left after down" >&2
     ip -n "$NS_CLI" route show >&2
     exit 1

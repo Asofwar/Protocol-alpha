@@ -109,6 +109,8 @@ pub struct Supervisor {
     fallback: bool,
     /// When the next UDP probe is due while on HTTPS.
     next_udp_probe: Option<Duration>,
+    /// Last usable path reported to the operator, separate from TUN setup.
+    ready_addr: Option<PeerAddr>,
     /// Since when the tunnel has worked over UDP with HTTPS still on.
     udp_ok_since: Option<Duration>,
 }
@@ -124,6 +126,7 @@ impl Supervisor {
             https_enabled: false,
             fallback: false,
             next_udp_probe: None,
+            ready_addr: None,
             udp_ok_since: None,
         }
     }
@@ -181,6 +184,21 @@ impl Supervisor {
             peer_addr: endpoint.peer_addr(peer),
             https_remote,
         };
+        let ready = input.peer_addr.filter(|addr| {
+            status.has_session
+                && match addr {
+                    PeerAddr::Udp(_) => true,
+                    PeerAddr::Https(remote) => Some(*remote) == https_remote,
+                }
+        });
+        if ready != self.ready_addr {
+            self.ready_addr = ready;
+            if let Some(addr) = ready {
+                info!(%addr, "tunnel session ready");
+            } else {
+                info!("tunnel session unavailable");
+            }
+        }
         let mut out = Driven::default();
         for action in self.step(&input) {
             match action {
@@ -316,6 +334,7 @@ mod tests {
     fn status(has_session: bool, pending_attempts: u32, via: Option<PeerAddr>) -> HandshakeStatus {
         HandshakeStatus {
             has_session,
+            session_started_at: has_session.then_some(Duration::ZERO),
             pending_attempts,
             pending_via: via,
         }
@@ -1116,5 +1135,168 @@ mod sim_tests {
         assert!(net.on_https());
         assert_eq!(net.delivered_udp, 0);
         assert!(net.delivered_https > 650);
+    }
+
+    // Hold one data packet just before the next supervisor step. It must
+    // remain deliverable without changing the path selected by that step.
+    fn delay_across_switch(net: &mut Net, dst: PeerAddr, src: PeerAddr, fast: bool) {
+        let sent = net.now + Duration::from_millis(990);
+        let mut bytes = net
+            .server
+            .send_ip_packet(sent, unix_at(sent), PeerId(0), b"before", &mut OsRng)
+            .into_iter()
+            .find_map(|action| match action {
+                Action::SendDatagram { addr, bytes } if addr == dst => Some(bytes),
+                _ => None,
+            })
+            .expect("data on the old path");
+        net.second();
+        let now = net.now + Duration::from_millis(5);
+        let current = net.client.peer_addr(PeerId(0)).unwrap();
+        assert_ne!(current, src);
+        if fast {
+            let target = net.client.data_target(now, src, &bytes).unwrap();
+            let (ctr, range) = target
+                .cipher
+                .open_in_place(&target.header, &mut bytes)
+                .unwrap();
+            assert_eq!(&bytes[range], b"before");
+            assert!(net.client.commit_data(now, &target, ctr, src, false));
+        } else {
+            let actions = net
+                .client
+                .handle_datagram(now, unix_at(now), src, &bytes, &mut OsRng);
+            assert!(actions
+                .iter()
+                .any(|a| matches!(a, Action::DeliverIpPacket { .. })));
+        }
+        assert_eq!(net.client.peer_addr(PeerId(0)), Some(current));
+    }
+
+    #[test]
+    fn late_https_data_does_not_undo_a_successful_udp_probe() {
+        for fast in [false, true] {
+            let mut net = Net::new(TransportMode::Auto);
+            net.udp_blocked = true;
+            net.run(30);
+            assert!(net.on_https());
+            net.udp_blocked = false;
+            let due = net.sup.next_udp_probe.unwrap();
+            while net.now + Duration::from_secs(1) < due {
+                net.second();
+            }
+            delay_across_switch(
+                &mut net,
+                PeerAddr::Https(sa(C_TCP)),
+                PeerAddr::Https(sa(S_TCP)),
+                fast,
+            );
+            assert!(net.on_udp());
+            let before = net.delivered_udp;
+            net.run(20);
+            assert!(net.on_udp() && net.delivered_udp > before);
+            assert_eq!(
+                net.server.peer_addr(PeerId(0)),
+                Some(PeerAddr::Udp(sa(C_UDP)))
+            );
+        }
+    }
+
+    #[test]
+    fn late_udp_data_does_not_undo_https_fallback() {
+        for fast in [false, true] {
+            let mut net = Net::new(TransportMode::Auto);
+            net.run(5);
+            net.udp_blocked = true;
+            for _ in 0..35 {
+                net.second();
+                if net.https_up {
+                    break;
+                }
+            }
+            assert!(net.https_up && net.on_udp());
+            delay_across_switch(
+                &mut net,
+                PeerAddr::Udp(sa(C_UDP)),
+                PeerAddr::Udp(sa(S_UDP)),
+                fast,
+            );
+            assert!(net.on_https());
+            let before = net.delivered_https;
+            net.run(10);
+            assert!(net.on_https() && net.delivered_https > before);
+        }
+    }
+
+    #[test]
+    fn auto_falls_back_within_25s_when_a_download_stalls() {
+        let mut net = Net::new(TransportMode::Auto);
+        net.run(5);
+        assert!(net.on_udp());
+        net.send_data = false;
+        for _ in 0..12 {
+            let data = net.server.send_ip_packet(
+                net.now,
+                unix_at(net.now),
+                PeerId(0),
+                b"download",
+                &mut OsRng,
+            );
+            net.deliver_from_server(data);
+            net.second();
+        }
+        net.udp_blocked = true;
+        run_until_https(&mut net, 25).expect("download failed to switch to HTTPS");
+        net.send_data = true;
+        net.run(5);
+        assert!(net.delivered_https > 0);
+    }
+
+    #[test]
+    fn https_delivers_the_first_packet_sent_before_connect() {
+        for (mode, seconds) in [(TransportMode::Https, 4), (TransportMode::Auto, 12)] {
+            let mut net = Net::new(mode);
+            net.udp_blocked = true;
+            net.send_data = false;
+            let first = net.client.send_ip_packet(
+                net.now,
+                unix_at(net.now),
+                PeerId(0),
+                b"one-shot",
+                &mut OsRng,
+            );
+            net.deliver(first);
+            assert_eq!(net.sup.ready_addr, None);
+            net.run(seconds);
+            assert_eq!(net.delivered_udp, 0);
+            assert_eq!(net.delivered_https, 1);
+            assert_eq!(net.sup.ready_addr, Some(PeerAddr::Https(sa(S_TCP))));
+        }
+    }
+
+    #[test]
+    fn udp_does_not_replay_queued_packets_after_a_long_outage() {
+        let mut net = Net::new(TransportMode::Udp);
+        net.udp_blocked = true;
+        net.send_data = false;
+        let first =
+            net.client
+                .send_ip_packet(net.now, unix_at(net.now), PeerId(0), b"before", &mut OsRng);
+        net.deliver(first);
+        net.run(100);
+        assert_eq!(
+            net.client
+                .handshake_status(net.now, PeerId(0))
+                .unwrap()
+                .pending_attempts,
+            0
+        );
+        net.now += Duration::from_secs(3600);
+        net.udp_blocked = false;
+        let after =
+            net.client
+                .send_ip_packet(net.now, unix_at(net.now), PeerId(0), b"after", &mut OsRng);
+        net.deliver(after);
+        assert_eq!(net.delivered_udp, 1);
     }
 }

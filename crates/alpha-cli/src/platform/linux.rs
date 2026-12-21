@@ -6,6 +6,7 @@
 //! ([`run`], `ROADMAP.md` T-20.4f), which reports state and counters
 //! through `client::Control`, and with the same routes.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::process::Command;
 use std::sync::Arc;
@@ -63,6 +64,9 @@ impl Route {
                 gw.to_owned(),
                 "dev".to_owned(),
                 dev.to_owned(),
+                // This is the immediate next hop chosen by the kernel, even
+                // on uplinks with a /32 or /128 and no connected subnet.
+                "onlink".to_owned(),
             ],
         }
     }
@@ -137,6 +141,13 @@ pub fn run(
     if config.https.is_some() || setup.role() != EndpointRole::Initiator {
         return Err("the service runs client tunnels only".into());
     }
+    let routes = plan_client_routes(
+        ifname,
+        &config.interface.address,
+        setup.allowed_ips(),
+        setup.server_addrs(),
+        endpoint_route,
+    )?;
     let mtu = setup.mtu();
     // Blocking reads on their own thread, woken by an event on stop.
     let dev = Arc::new(InterruptibleTun::new(
@@ -155,12 +166,7 @@ pub fn run(
     // Declared after `dev`, so dropped first: the routes and the DNS
     // settings go while the interface still exists.
     let mut installed = InstalledRoutes::new();
-    install_client_routes(
-        ifname,
-        setup.allowed_ips(),
-        setup.server_addrs(),
-        &mut installed,
-    )?;
+    install_client_routes(routes, &mut installed)?;
     let _dns = LinkDns::apply(ifname, dns);
     info!(ifname, mtu, "tunnel interface of the service is up");
 
@@ -293,15 +299,11 @@ pub(super) fn run_up(
                 server_endpoints.push(ep.ip());
             }
         }
-        if let Some(settings) = https_client_settings(peer, &public_key)? {
-            #[cfg(feature = "openwrt")]
-            let settings = match &network {
-                Network::Standalone => settings,
-                Network::Netifd(link) => {
-                    let mut settings = settings;
-                    settings.addrs = link.https_addresses(settings.addrs);
-                    settings
-                }
+        if let Some(mut settings) = https_client_settings(peer, &public_key)? {
+            settings.addrs = match &network {
+                Network::Standalone => client::standalone_https_addresses(settings.addrs),
+                #[cfg(feature = "openwrt")]
+                Network::Netifd(link) => link.https_addresses(settings.addrs),
             };
             server_endpoints.extend(settings.addrs.iter().map(SocketAddr::ip));
             https_peer = Some((PeerId(idx), mode, peer.endpoint, settings));
@@ -322,6 +324,20 @@ pub(super) fn run_up(
     server_endpoints.sort_unstable();
     server_endpoints.dedup();
 
+    // Resolve every affected endpoint before assigning even a connected TUN
+    // prefix. netifd owns its routes and must not be altered here.
+    let routes = if matches!(&network, Network::Standalone) && role == EndpointRole::Initiator {
+        plan_client_routes(
+            ifname,
+            &config.interface.address,
+            &allowed_lists,
+            &server_endpoints,
+            endpoint_route,
+        )?
+    } else {
+        Vec::new()
+    };
+
     let mut ep_cfg = EndpointConfig::new(role, local_static);
     ep_cfg.tun_mtu = mtu;
     ep_cfg.padding_mode = config.interface.effective_padding();
@@ -336,8 +352,14 @@ pub(super) fn run_up(
     let routing = RoutingTable::new(allowed_lists.clone());
 
     let bind_addr = alpha_cli::client::udp_bind_addr(&config);
-    let udps = bind_udp_group(bind_addr, pipeline_count(role)).map_err(|err| {
-        format!("cannot bind UDP {bind_addr}: {err} (is another server using this listen_port?)")
+    let udps = match role {
+        EndpointRole::Initiator => {
+            alpha_cli::udp_family::bind_tunnel_udp(bind_addr, role).map(|socket| vec![socket])
+        }
+        EndpointRole::Responder => bind_udp_group(bind_addr, pipeline_count(role)),
+    }
+    .map_err(|err| {
+        std::io::Error::new(err.kind(), format!("cannot bind UDP {bind_addr}: {err}"))
     })?;
     for udp in &udps {
         tune_udp_buffers(udp);
@@ -383,9 +405,7 @@ pub(super) fn run_up(
                 &["dev".to_owned(), ifname.to_owned(), "up".to_owned()],
             )?;
             _pid_guard = PidFile::acquire(pid_file_path(ifname))?;
-            if role == EndpointRole::Initiator {
-                install_client_routes(ifname, &allowed_lists, &server_endpoints, &mut installed)?;
-            }
+            install_client_routes(routes, &mut installed)?;
         }
         // netifd owns the process and configures the link after startup.
         #[cfg(feature = "openwrt")]
@@ -408,10 +428,13 @@ pub(super) fn run_up(
     #[cfg(feature = "openwrt")]
     let _status = match network {
         Network::Standalone => None,
-        Network::Netifd(link) => Some(link.ready(ifname, &config, &server_endpoints, shared)?),
+        Network::Netifd(link) => {
+            Some(link.ready(ifname, &config, &server_endpoints, Arc::clone(&shared))?)
+        }
     };
     info!(ifname, mtu, offload, pipelines, "tunnel interface is up");
     wait_for_shutdown(stopped)?;
+    shared.log_pending_drops();
 
     // `installed` and `_pid_guard` clean up automatically on return / drop.
     Ok(())
@@ -486,44 +509,13 @@ fn start_https_client(
     Ok((rt, client, rx))
 }
 
-/// Installs client routes without modifying the host's existing default route.
-///
-/// Full-tunnel prefixes (`0.0.0.0/0`, `::/0`) are split into `/1` halves.
-/// A server of that family needs a host route around the tunnel through
-/// the default gateway, so then the gateway must be found; without a
-/// server of that family (`::/0` on an IPv4-only network) the halves need
-/// none.
 fn install_client_routes(
-    ifname: &str,
-    allowed_lists: &[Vec<IpNet>],
-    server_endpoints: &[IpAddr],
+    routes: Vec<Route>,
     installed: &mut InstalledRoutes,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let gateway_v4 = if needs_gateway(allowed_lists, server_endpoints, false) {
-        Some(
-            detect_default_gateway("-4")
-                .ok_or("full tunnel 0.0.0.0/0 requested, but no IPv4 default gateway found")?,
-        )
-    } else {
-        None
-    };
-    let gateway_v6 = if needs_gateway(allowed_lists, server_endpoints, true) {
-        Some(
-            detect_default_gateway("-6")
-                .ok_or("full tunnel ::/0 requested, but no IPv6 default gateway found")?,
-        )
-    } else {
-        None
-    };
     let ipv6 = ipv6_available();
     let mut skipped = 0usize;
-    for route in plan_client_routes(
-        ifname,
-        allowed_lists,
-        server_endpoints,
-        gateway_v4.as_ref(),
-        gateway_v6.as_ref(),
-    ) {
+    for route in routes {
         // A kernel without IPv6 (`ipv6.disable=1`) refuses IPv6 routes and
         // has no IPv6 traffic that could leave outside the tunnel.
         if route.v6 && !ipv6 {
@@ -547,13 +539,6 @@ fn ipv6_available() -> bool {
     std::path::Path::new("/proc/net/if_inet6").exists()
 }
 
-/// Whether the routes of the family (`v6`) need its default gateway: a
-/// full tunnel with a server of that family, which must stay reachable
-/// outside the tunnel.
-fn needs_gateway(allowed_lists: &[Vec<IpNet>], server_endpoints: &[IpAddr], v6: bool) -> bool {
-    wants_full_tunnel(allowed_lists, v6) && server_endpoints.iter().any(|ip| ip.is_ipv6() == v6)
-}
-
 /// Whether `allowed_lists` has a default prefix of the family (`v6`).
 fn wants_full_tunnel(allowed_lists: &[Vec<IpNet>], v6: bool) -> bool {
     allowed_lists
@@ -562,43 +547,55 @@ fn wants_full_tunnel(allowed_lists: &[Vec<IpNet>], v6: bool) -> bool {
         .any(|p| p.prefix_len() == 0 && matches!(p, IpNet::V6(_)) == v6)
 }
 
-/// The routes of a client in the order they are added: per family with a
-/// default prefix in `allowed_ips`, host routes to the server's addresses
-/// of that family through its default gateway `(via, dev)`, if given, then
-/// the two `/1` halves into the tunnel; after that one route into the
-/// tunnel per other allowed prefix.
+/// Protect covered endpoints before installing the prefixes that would
+/// otherwise send their transport traffic back into the tunnel.
 fn plan_client_routes(
     ifname: &str,
+    addresses: &[IpNet],
     allowed_lists: &[Vec<IpNet>],
     server_endpoints: &[IpAddr],
-    gateway_v4: Option<&(String, String)>,
-    gateway_v6: Option<&(String, String)>,
-) -> Vec<Route> {
+    mut bypass: impl FnMut(IpAddr) -> std::io::Result<Option<Route>>,
+) -> std::io::Result<Vec<Route>> {
     let mut routes = Vec::new();
-    for (v6, gateway, halves) in [
-        (false, gateway_v4, ["0.0.0.0/1", "128.0.0.0/1"]),
-        (true, gateway_v6, ["::/1", "8000::/1"]),
+    // Assigning a TUN address already adds its connected prefix. A more
+    // specific allowed prefix still needs its own route.
+    let mut installed: HashSet<IpNet> = addresses.iter().map(IpNet::trunc).collect();
+    for (v6, halves) in [
+        (false, ["0.0.0.0/1", "128.0.0.0/1"]),
+        (true, ["::/1", "8000::/1"]),
     ] {
-        if !wants_full_tunnel(allowed_lists, v6) {
-            continue;
-        }
-        if let Some((gw, dev)) = gateway {
-            for ip in server_endpoints.iter().filter(|ip| ip.is_ipv6() == v6) {
-                routes.push(Route::via(*ip, gw, dev));
+        for &ip in server_endpoints.iter().filter(|ip| ip.is_ipv6() == v6) {
+            if allowed_lists
+                .iter()
+                .flatten()
+                .chain(addresses)
+                .any(|prefix| prefix.contains(&ip))
+            {
+                if let Some(route) = bypass(ip)? {
+                    routes.push(route);
+                }
             }
         }
-        for half in halves {
-            if let Ok(prefix) = half.parse::<IpNet>() {
-                routes.push(Route::dev(prefix, ifname));
+        if wants_full_tunnel(allowed_lists, v6) {
+            for half in halves {
+                if let Ok(prefix) = half.parse::<IpNet>() {
+                    if installed.insert(prefix) {
+                        routes.push(Route::dev(prefix, ifname));
+                    }
+                }
             }
         }
     }
-    for prefix in allowed_lists.iter().flatten() {
-        if prefix.prefix_len() != 0 {
-            routes.push(Route::dev(*prefix, ifname));
+    for prefix in allowed_lists.iter().flatten().map(IpNet::trunc) {
+        // A host equal to the transport destination must stay outside.
+        if prefix.prefix_len() != 0
+            && !server_endpoints.iter().any(|&ip| prefix == IpNet::from(ip))
+            && installed.insert(prefix)
+        {
+            routes.push(Route::dev(prefix, ifname));
         }
     }
-    routes
+    Ok(routes)
 }
 
 /// Blocks until SIGINT or SIGTERM arrives, or until a packet thread stops.
@@ -813,23 +810,50 @@ fn run_ip_cmd(prefix: &[String], args: &[String]) -> Result<(), Box<dyn std::err
     Ok(())
 }
 
-fn detect_default_gateway(family_flag: &str) -> Option<(String, String)> {
-    let out = Command::new("ip")
-        .args([family_flag, "route", "show", "default"])
-        .output()
-        .ok()?;
-    let line = String::from_utf8_lossy(&out.stdout);
-    let mut parts = line.split_whitespace();
-    let mut gw = None;
+/// A host route already present in the main table belongs to the user.
+fn endpoint_route(ip: IpAddr) -> std::io::Result<Option<Route>> {
+    if ip.is_ipv6() && !ipv6_available() {
+        return Ok(None);
+    }
+    let family = if ip.is_ipv6() { "-6" } else { "-4" };
+    let lookup = |operation: &str, dest: String| -> std::io::Result<String> {
+        let out = Command::new("ip")
+            .args([family, "route", operation, &dest])
+            .output()?;
+        if !out.status.success() {
+            return Err(std::io::Error::other(format!(
+                "cannot resolve outside route to {ip}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    if !lookup("show", IpNet::from(ip).to_string())?
+        .trim()
+        .is_empty()
+    {
+        return Ok(None);
+    }
+    parse_endpoint_route(ip, &lookup("get", ip.to_string())?)
+}
+
+fn parse_endpoint_route(ip: IpAddr, output: &str) -> std::io::Result<Option<Route>> {
+    let mut words = output.lines().next().unwrap_or_default().split_whitespace();
+    let mut via = None;
     let mut dev = None;
-    while let Some(tok) = parts.next() {
-        if tok == "via" {
-            gw = parts.next().map(str::to_owned);
-        } else if tok == "dev" {
-            dev = parts.next().map(str::to_owned);
+    while let Some(word) = words.next() {
+        match word {
+            "local" => return Ok(None), // The local table already takes precedence.
+            "via" => via = words.next(),
+            "dev" => dev = words.next(),
+            _ => {}
         }
     }
-    Some((gw?, dev?))
+    let dev = dev.ok_or_else(|| std::io::Error::other(format!("missing interface for {ip}")))?;
+    Ok(Some(match via {
+        Some(gateway) => Route::via(ip, gateway, dev),
+        None => Route::dev(IpNet::from(ip), dev), // On-link and point-to-point uplinks.
+    }))
 }
 
 #[cfg(test)]
@@ -959,11 +983,97 @@ mod tests {
         );
     }
 
+    fn routes_with_gateways(
+        ifname: &str,
+        allowed: &[Vec<IpNet>],
+        servers: &[IpAddr],
+        gateway_v4: Option<&(String, String)>,
+        gateway_v6: Option<&(String, String)>,
+    ) -> Vec<Route> {
+        plan_client_routes(ifname, &[], allowed, servers, |ip| {
+            let (via, dev) = if ip.is_ipv6() { gateway_v6 } else { gateway_v4 }
+                .expect("unexpected route lookup");
+            Ok(Some(Route::via(ip, via, dev)))
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn connected_tun_prefix_cannot_capture_an_outside_endpoint() {
+        let v4 = "198.51.100.5".parse().unwrap();
+        let v6 = "2001:db8:4::5".parse().unwrap();
+        let addresses = [net("198.51.100.2/24"), net("2001:db8:4::2/64")];
+        let routes = plan_client_routes(
+            "alpha0",
+            &addresses,
+            &[vec![net("10.0.0.0/8"), net("fd77::/64")]],
+            &[v4, v6],
+            |ip| Ok(Some(Route::dev(IpNet::from(ip), "wan"))),
+        )
+        .unwrap();
+        assert_eq!(
+            commands(&routes, "add"),
+            [
+                argv("route add 198.51.100.5/32 dev wan"),
+                argv("-6 route add 2001:db8:4::5/128 dev wan"),
+                argv("route add 10.0.0.0/8 dev alpha0"),
+                argv("-6 route add fd77::/64 dev alpha0"),
+            ]
+        );
+    }
+
+    #[test]
+    fn connected_tun_prefix_is_not_added_twice() {
+        let addresses = [net("10.77.0.2/24"), net("fd77::2/64")];
+        let routes = plan_client_routes(
+            "alpha0",
+            &addresses,
+            &[vec![
+                net("10.77.0.0/24"),
+                net("fd77::/64"),
+                net("10.77.0.5/32"),
+            ]],
+            &[],
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(
+            commands(&routes, "add"),
+            [argv("route add 10.77.0.5/32 dev alpha0")]
+        );
+    }
+
+    #[test]
+    fn keeps_existing_host_routes_and_handles_on_link_and_ipv6_paths() {
+        let v4 = "198.51.100.1".parse().unwrap();
+        let v6 = "2001:db8::8".parse().unwrap();
+        let routes =
+            plan_client_routes("alpha0", &[], &[vec![IpNet::from(v4)]], &[v4], |_| Ok(None))
+                .unwrap();
+        assert!(routes.is_empty());
+        assert_eq!(
+            parse_endpoint_route(v4, "198.51.100.1 dev ppp0 src 10.0.0.2").unwrap(),
+            Some(Route::dev(IpNet::from(v4), "ppp0"))
+        );
+        assert_eq!(
+            parse_endpoint_route(
+                v6,
+                "2001:db8::8 from :: via fe80::1 dev wan6 src 2001:db8::9 metric 12"
+            )
+            .unwrap(),
+            Some(Route::via(v6, "fe80::1", "wan6"))
+        );
+        assert!(parse_endpoint_route(v6, "local ::1 dev lo")
+            .unwrap()
+            .is_none());
+        assert!(parse_endpoint_route(v4, "unreachable").is_err());
+    }
+
     #[test]
     fn full_tunnel_routes_for_both_families() {
         let gw4 = ("192.0.2.1".to_owned(), "eth0".to_owned());
         let gw6 = ("fe80::1".to_owned(), "eth0".to_owned());
-        let routes = plan_client_routes(
+        let routes = routes_with_gateways(
             "alpha0",
             &[vec![net("0.0.0.0/0"), net("::/0")]],
             &[
@@ -976,10 +1086,10 @@ mod tests {
         assert_eq!(
             commands(&routes, "add"),
             vec![
-                argv("route add 203.0.113.10/32 via 192.0.2.1 dev eth0"),
+                argv("route add 203.0.113.10/32 via 192.0.2.1 dev eth0 onlink"),
                 argv("route add 0.0.0.0/1 dev alpha0"),
                 argv("route add 128.0.0.0/1 dev alpha0"),
-                argv("-6 route add 2001:db8::10/128 via fe80::1 dev eth0"),
+                argv("-6 route add 2001:db8::10/128 via fe80::1 dev eth0 onlink"),
                 argv("-6 route add ::/1 dev alpha0"),
                 argv("-6 route add 8000::/1 dev alpha0"),
             ]
@@ -988,7 +1098,7 @@ mod tests {
 
     #[test]
     fn split_tunnel_routes_each_prefix_with_its_family() {
-        let routes = plan_client_routes(
+        let routes = routes_with_gateways(
             "alpha0",
             &[vec![net("10.77.0.0/24"), net("fd77::/64")]],
             &["203.0.113.10".parse().unwrap()],
@@ -1007,7 +1117,7 @@ mod tests {
     #[test]
     fn negative_family_flag_never_follows_route() {
         let gw = ("fe80::1".to_owned(), "eth0".to_owned());
-        let routes = plan_client_routes(
+        let routes = routes_with_gateways(
             "alpha0",
             &[vec![net("::/0"), net("fd00::/8"), net("10.0.0.0/8")]],
             &["2001:db8::10".parse().unwrap()],
@@ -1030,14 +1140,12 @@ mod tests {
         // tunnel, and only the IPv4 server needs a route around it.
         let allowed = [vec![net("0.0.0.0/0"), net("::/0")]];
         let servers = ["203.0.113.10".parse().unwrap()];
-        assert!(needs_gateway(&allowed, &servers, false));
-        assert!(!needs_gateway(&allowed, &servers, true));
         let gw4 = ("192.0.2.1".to_owned(), "eth0".to_owned());
-        let routes = plan_client_routes("alpha0", &allowed, &servers, Some(&gw4), None);
+        let routes = routes_with_gateways("alpha0", &allowed, &servers, Some(&gw4), None);
         assert_eq!(
             commands(&routes, "add"),
             vec![
-                argv("route add 203.0.113.10/32 via 192.0.2.1 dev eth0"),
+                argv("route add 203.0.113.10/32 via 192.0.2.1 dev eth0 onlink"),
                 argv("route add 0.0.0.0/1 dev alpha0"),
                 argv("route add 128.0.0.0/1 dev alpha0"),
                 argv("-6 route add ::/1 dev alpha0"),
@@ -1047,14 +1155,42 @@ mod tests {
     }
 
     #[test]
-    fn negative_split_tunnel_never_needs_a_gateway() {
+    fn split_tunnel_bypasses_only_covered_endpoints() {
+        let gw4 = ("192.0.2.1".into(), "out4".into());
+        let gw6 = ("fe80::1".into(), "out6".into());
+        let routes = routes_with_gateways(
+            "alpha0",
+            &[vec![net("198.51.100.0/24"), net("2001:db8:4::/48")]],
+            &[
+                "198.51.100.5".parse().unwrap(),
+                "203.0.113.2".parse().unwrap(),
+                "2001:db8:4::5".parse().unwrap(),
+            ],
+            Some(&gw4),
+            Some(&gw6),
+        );
+        assert_eq!(
+            commands(&routes, "add"),
+            vec![
+                argv("route add 198.51.100.5/32 via 192.0.2.1 dev out4 onlink"),
+                argv("-6 route add 2001:db8:4::5/128 via fe80::1 dev out6 onlink"),
+                argv("route add 198.51.100.0/24 dev alpha0"),
+                argv("-6 route add 2001:db8:4::/48 dev alpha0"),
+            ]
+        );
+    }
+
+    #[test]
+    fn disjoint_prefixes_require_no_outside_lookup() {
         let allowed = [vec![net("10.0.0.0/8"), net("fd00::/8")]];
         let servers = [
             "203.0.113.10".parse().unwrap(),
             "2001:db8::10".parse().unwrap(),
         ];
-        assert!(!needs_gateway(&allowed, &servers, false));
-        assert!(!needs_gateway(&allowed, &servers, true));
+        assert_eq!(
+            routes_with_gateways("alpha0", &allowed, &servers, None, None).len(),
+            2
+        );
     }
 
     #[test]

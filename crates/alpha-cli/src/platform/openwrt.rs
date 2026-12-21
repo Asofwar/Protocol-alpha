@@ -59,31 +59,12 @@ fn notify(message: &Value) -> Result<()> {
     ubus("network.interface", "notify_proto", message).map(|_| ())
 }
 
-fn select_addresses(
-    answers: Vec<SocketAddr>,
-    reachable: impl Fn(IpAddr) -> bool,
-) -> Vec<SocketAddr> {
-    if answers.len() <= 1 {
-        return answers;
-    }
-    let usable: Vec<_> = answers
-        .iter()
-        .copied()
-        .filter(|a| reachable(a.ip()))
-        .collect();
-    // No WAN yet: leave a real host for netifd to watch and retry on link-up.
-    if usable.is_empty() {
-        answers
-    } else {
-        usable
-    }
-}
-
 impl Link {
     /// netifd requires *all* declared dependencies. Do the same route lookup
     /// before pinning a multi-address HTTPS host, e.g. A + AAAA on IPv4 WAN.
     pub(super) fn https_addresses(&self, answers: Vec<SocketAddr>) -> Vec<SocketAddr> {
-        select_addresses(answers, |ip| {
+        alpha_cli::client::select_https_addresses(answers, |addr| {
+            let ip = addr.ip();
             if ip.is_loopback() {
                 return true;
             }
@@ -121,6 +102,27 @@ impl Link {
     }
 }
 
+// A listener conflict persists until an operator changes the port or
+// releases it. Let netifd retry transient failures (e.g. uplink not ready).
+fn start_failure(server: bool, err: &(dyn std::error::Error + 'static)) -> (&'static str, bool) {
+    if server
+        && err
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+    {
+        ("ALPHA_PORT", true)
+    } else {
+        ("ALPHA_START", false)
+    }
+}
+
+fn report_failure(name: &str, code: &str, block_restart: bool) {
+    let _ = notify(&json!({"action":3,"interface":name,"error":[code]}));
+    if block_restart {
+        let _ = notify(&json!({"action":4,"interface":name}));
+    }
+}
+
 pub(crate) fn run(action: Action) -> Result<()> {
     let vault = Vault(Path::new("/etc/alpha/keys"));
     let name = match &action {
@@ -142,17 +144,17 @@ pub(crate) fn run(action: Action) -> Result<()> {
         return Ok(());
     }
     let (cfg, link) = loaded.inspect_err(|_| {
-        let _ = notify(&json!({"action":3,"interface":name,"error":["ALPHA_CONFIG"]}));
-        let _ = notify(&json!({"action":4,"interface":name}));
+        report_failure(name, "ALPHA_CONFIG", true);
     })?;
     if Path::new("/sys/class/net").join(name).exists() {
-        let _ = notify(&json!({"action":3,"interface":name,"error":["ALPHA_DEVICE"]}));
-        let _ = notify(&json!({"action":4,"interface":name}));
+        report_failure(name, "ALPHA_DEVICE", true);
         return Err("interface already exists".into());
     }
     crate::init_logging();
-    linux::run_up(cfg, name, linux::Network::Netifd(link)).inspect_err(|_| {
-        let _ = notify(&json!({"action":3,"interface":name,"error":["ALPHA_START"]}));
+    let server = cfg.interface.listen_port.is_some();
+    linux::run_up(cfg, name, linux::Network::Netifd(link)).inspect_err(|err| {
+        let (code, block_restart) = start_failure(server, err.as_ref());
+        report_failure(name, code, block_restart);
     })
 }
 

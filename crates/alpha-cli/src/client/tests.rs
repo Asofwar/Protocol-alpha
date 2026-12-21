@@ -9,6 +9,25 @@ use tokio::time::timeout;
 
 use crate::config::parse_and_validate_config;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn pin_routable_https_answers_before_installing_routes() {
+    let v4 = "192.0.2.9:443".parse().unwrap();
+    let v6 = "[2001:db8::9]:443".parse().unwrap();
+    let answers = vec![v4, v6];
+    assert_eq!(
+        select_https_addresses(answers.clone(), |addr| addr.is_ipv4()),
+        [v4]
+    );
+    assert_eq!(
+        select_https_addresses(answers.clone(), |addr| addr.is_ipv6()),
+        [v6]
+    );
+    // Keep the pinned addresses for retry while the uplink is still down.
+    assert_eq!(select_https_addresses(answers.clone(), |_| false), answers);
+    assert_eq!(select_https_addresses(answers.clone(), |_| true), answers);
+}
+
 /// Test-only static keys (`CLAUDE.md` §6.11).
 pub(super) const CLIENT_KEY: [u8; 32] = [0x51; 32];
 pub(super) const SERVER_KEY: [u8; 32] = [0x52; 32];
@@ -511,9 +530,10 @@ fn stop_before_start_is_remembered() {
     });
 }
 
-fn status(has_session: bool, pending_attempts: u32) -> Option<HandshakeStatus> {
+fn status(started: Option<u64>, pending_attempts: u32) -> Option<HandshakeStatus> {
     Some(HandshakeStatus {
-        has_session,
+        has_session: started.is_some(),
+        session_started_at: started.map(Duration::from_secs),
         pending_attempts,
         pending_via: None,
     })
@@ -532,16 +552,25 @@ fn tracker_reports_handshakes_transports_and_loss() {
     let https = Some(PeerAddr::Https("198.51.100.1:443".parse().unwrap()));
     let t = |s: u64| UNIX_EPOCH + Duration::from_secs(s);
 
-    tracker.observe(status(false, 1), udp, t(1), &control);
+    let mut observe = |started, pending, addr, at| {
+        tracker.observe(
+            status(started, pending),
+            addr,
+            Duration::from_secs(at),
+            t(at),
+            &control,
+        );
+    };
+    observe(None, 1, udp, 1);
     assert!(drain(&mut events).is_empty());
-    tracker.observe(status(false, 2), udp, t(6), &control);
+    observe(None, 2, udp, 6);
     assert_eq!(
         drain(&mut events),
         [TunnelEvent::HandshakeRetry { attempt: 2 }]
     );
     assert_eq!(control.stats().transport, None);
 
-    tracker.observe(status(true, 0), udp, t(7), &control);
+    observe(Some(7), 0, udp, 7);
     assert_eq!(
         drain(&mut events),
         [TunnelEvent::Up {
@@ -554,14 +583,14 @@ fn tracker_reports_handshakes_transports_and_loss() {
     assert_eq!(stats.endpoint.as_deref(), Some("udp://198.51.100.1:51820"));
 
     // A rekey: one Init, then done. No event, but a new handshake time.
-    tracker.observe(status(true, 1), udp, t(130), &control);
-    tracker.observe(status(true, 0), udp, t(131), &control);
+    observe(Some(7), 1, udp, 130);
+    observe(Some(131), 0, udp, 131);
     assert!(drain(&mut events).is_empty());
     assert_eq!(control.stats().last_handshake, Some(t(131)));
 
     // The supervisor moves the peer to HTTPS and handshakes there.
-    tracker.observe(status(true, 1), https, t(140), &control);
-    tracker.observe(status(true, 0), https, t(141), &control);
+    observe(Some(131), 1, https, 140);
+    observe(Some(141), 0, https, 141);
     assert_eq!(
         drain(&mut events),
         [TunnelEvent::TransportChanged {
@@ -572,7 +601,7 @@ fn tracker_reports_handshakes_transports_and_loss() {
     assert_eq!(control.stats().transport, Some(Transport::Https));
 
     // The session expires with no new handshake.
-    tracker.observe(status(false, 1), https, t(400), &control);
+    observe(None, 1, https, 400);
     assert_eq!(drain(&mut events), [TunnelEvent::Connecting]);
     assert_eq!(control.stats().transport, None);
     assert_eq!(control.stats().last_handshake, Some(t(141)));
@@ -583,9 +612,15 @@ fn tracker_ignores_servers_and_unknown_peers() {
     let control = Control::new();
     let mut events = control.subscribe();
     let mut server_side = StatusTracker::new(None);
-    server_side.observe(status(true, 0), None, UNIX_EPOCH, &control);
+    server_side.observe(
+        status(Some(0), 0),
+        None,
+        Duration::ZERO,
+        UNIX_EPOCH,
+        &control,
+    );
     let mut client = StatusTracker::new(Some(PeerId(3)));
-    client.observe(None, None, UNIX_EPOCH, &control);
+    client.observe(None, None, Duration::ZERO, UNIX_EPOCH, &control);
     assert!(drain(&mut events).is_empty());
     assert_eq!(control.stats(), TunnelStats::default());
 }
@@ -899,4 +934,146 @@ async fn client_runs_over_the_https_transport() {
 
     control.stop();
     timeout(WAIT, client).await.unwrap().unwrap().unwrap();
+}
+
+#[test]
+fn mixed_udp_peers_reach_both_families_in_either_order() {
+    if !ipv6_loopback_available() {
+        return;
+    }
+    for v4_first in [false, true] {
+        let four = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let six = StdUdpSocket::bind("[::1]:0").unwrap();
+        let a = four.local_addr().unwrap();
+        let b = six.local_addr().unwrap();
+        let mut peers = vec![
+            (a, public_b64(SERVER_KEY), "10.77.1.0/24"),
+            (b, public_b64([0x63; 32]), "10.77.2.0/24"),
+        ];
+        if !v4_first {
+            peers.reverse();
+        }
+        let mut text =
+            String::from("[interface]\nprivate_key_file=\"/unused\"\naddress=[\"10.77.0.2/32\"]\n");
+        for (addr, pubkey, allowed) in peers {
+            text.push_str(&format!("[[peer]]\npublic_key=\"{pubkey}\"\nendpoint=\"{addr}\"\nallowed_ips=[\"{allowed}\"]\n"));
+        }
+        let cfg = parse_and_validate_config(&text).unwrap();
+        let setup = TunnelSetup::from_config(
+            &cfg,
+            StaticKeyPair::from_secret_bytes(CLIENT_KEY),
+            vec![None, None],
+        )
+        .unwrap();
+        let sock = udp_family::bind_tunnel_udp(setup.bind_addr(), setup.role()).unwrap();
+        let v6 = udp_family::is_ipv6_socket(&sock);
+        for receiver in [&four, &six] {
+            let dest = udp_family::for_socket(receiver.local_addr().unwrap(), v6);
+            assert_eq!(sock.send_to(&[1u8], dest).unwrap(), 1);
+            receiver
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut buf = [0u8; 1];
+            assert_eq!(receiver.recv_from(&mut buf).unwrap().0, 1);
+            assert_eq!(buf, [1]);
+        }
+    }
+}
+
+fn wall_time(t: u64) -> Tai64n {
+    Tai64n::from_unix(1_700_000_000 + t, 0).unwrap()
+}
+
+fn establish_https_session(client: &mut Endpoint, server: &mut Endpoint, t: u64) {
+    let at = Duration::from_secs(t);
+    let peer = PeerId(0);
+    let address = PeerAddr::Https("192.0.2.1:443".parse().unwrap());
+    let source = PeerAddr::Https("192.0.2.2:43000".parse().unwrap());
+    client.set_peer_addr(peer, address);
+    let initial = client.start_handshake_via(at, wall_time(t), peer, address, &mut OsRng);
+    let mut replies = 0;
+    for a in initial {
+        let Action::SendDatagram { bytes, .. } = a else {
+            continue;
+        };
+        for response in server.handle_datagram(at, wall_time(t), source, &bytes, &mut OsRng) {
+            let Action::SendDatagram { bytes, .. } = response else {
+                continue;
+            };
+            replies += 1;
+            for ack in client.handle_datagram(at, wall_time(t), address, &bytes, &mut OsRng) {
+                if let Action::SendDatagram { bytes, .. } = ack {
+                    let _ = server.handle_datagram(at, wall_time(t), source, &bytes, &mut OsRng);
+                }
+            }
+        }
+    }
+    assert_eq!(replies, 1);
+    let status = client.handshake_status(at, peer).unwrap();
+    assert!(status.has_session && status.pending_attempts == 0);
+}
+
+fn sample_handshake(client: &Endpoint, tracker: &mut StatusTracker, ctl: &Control, t: u64) -> u32 {
+    let at = Duration::from_secs(t);
+    let peer = PeerId(0);
+    let status = client.handshake_status(at, peer).unwrap();
+    assert!(status.has_session);
+    let attempts = status.pending_attempts;
+    tracker.observe(
+        Some(status),
+        client.peer_addr(peer),
+        at,
+        UNIX_EPOCH + at,
+        ctl,
+    );
+    attempts
+}
+
+#[test]
+fn failed_udp_probe_is_not_a_new_handshake() {
+    let mut client = client_setup(51820, false).endpoint;
+    let mut server = server_setup(51820, false).endpoint;
+    let ctl = Control::new();
+    let mut tracker = StatusTracker::new(Some(PeerId(0)));
+    establish_https_session(&mut client, &mut server, 240);
+    assert_eq!(sample_handshake(&client, &mut tracker, &ctl, 240), 0);
+    let via = PeerAddr::Udp("192.0.2.1:51820".parse().unwrap());
+    let _ = client.start_handshake_via(
+        Duration::from_secs(300),
+        wall_time(300),
+        PeerId(0),
+        via,
+        &mut OsRng,
+    );
+    // Do not deliver either UDP probe. The previous HTTPS session remains valid.
+    let mut trace = Vec::new();
+    for t in 300..=314 {
+        let _ = client.tick(Duration::from_secs(t), wall_time(t), &mut OsRng);
+        let attempts = sample_handshake(&client, &mut tracker, &ctl, t);
+        if trace.last() != Some(&attempts) {
+            trace.push(attempts);
+        }
+    }
+    assert_eq!(trace, vec![1, 2, 0]);
+    assert_eq!(
+        ctl.stats().last_handshake,
+        Some(UNIX_EPOCH + Duration::from_secs(240))
+    );
+}
+
+#[test]
+fn handshake_finished_between_ticks() {
+    let mut client = client_setup(51820, false).endpoint;
+    let mut server = server_setup(51820, false).endpoint;
+    let ctl = Control::new();
+    let mut tracker = StatusTracker::new(Some(PeerId(0)));
+    establish_https_session(&mut client, &mut server, 240);
+    assert_eq!(sample_handshake(&client, &mut tracker, &ctl, 240), 0);
+    assert_eq!(sample_handshake(&client, &mut tracker, &ctl, 299), 0);
+    establish_https_session(&mut client, &mut server, 300);
+    assert_eq!(sample_handshake(&client, &mut tracker, &ctl, 301), 0);
+    assert_eq!(
+        ctl.stats().last_handshake,
+        Some(UNIX_EPOCH + Duration::from_secs(300))
+    );
 }

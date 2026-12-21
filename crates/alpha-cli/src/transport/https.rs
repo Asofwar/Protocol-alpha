@@ -284,7 +284,7 @@ impl Default for Timeouts {
 struct ConnEntry {
     /// Distinguishes a connection from a newer one with the same address.
     id: u64,
-    tx: mpsc::Sender<Bytes>,
+    tx: Arc<super::SendQueue>,
     /// Time of the last valid inbound message, see [`HttpsHub::touch`].
     last_valid: Arc<AtomicU64>,
 }
@@ -354,7 +354,7 @@ impl HttpsHub {
     pub fn send(&self, remote: SocketAddr, msg: &[u8]) -> bool {
         let conns = self.lock();
         match conns.get(&remote) {
-            Some(entry) => entry.tx.try_send(Bytes::copy_from_slice(msg)).is_ok(),
+            Some(entry) => entry.tx.send(msg),
             None => false,
         }
     }
@@ -366,8 +366,18 @@ impl HttpsHub {
         remote: SocketAddr,
         packets: impl ExactSizeIterator<Item = &'a [u8]>,
     ) -> usize {
+        self.send_from_tun(remote, packets, &mut super::TunWriter::dedicated())
+    }
+
+    /// Send one run from the current TUN read, sharing the wait budget.
+    pub fn send_from_tun<'a>(
+        &self,
+        remote: SocketAddr,
+        packets: impl ExactSizeIterator<Item = &'a [u8]>,
+        writer: &mut super::TunWriter,
+    ) -> usize {
         let tx = self.lock().get(&remote).map(|entry| entry.tx.clone());
-        tx.map_or(0, |tx| super::send_tun_batch(&tx, packets))
+        tx.map_or(0, |tx| tx.send_batch(writer, packets))
     }
 
     /// Address the server is listening on.
@@ -392,7 +402,7 @@ impl HttpsHub {
             remote,
             ConnEntry {
                 id,
-                tx,
+                tx: super::SendQueue::new(remote, tx),
                 last_valid: Arc::clone(&last_valid),
             },
         );

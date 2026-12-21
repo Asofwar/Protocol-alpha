@@ -45,6 +45,7 @@ use super::{
 };
 use crate::routing::RoutingTable;
 use crate::transport::https_client::HttpsClient;
+use crate::transport::TunWriter;
 use crate::udp_family;
 
 mod batch;
@@ -203,9 +204,10 @@ async fn run_inner<T: BlockingTun>(
         server,
         mtu,
         bind,
+        role,
         ..
     } = setup;
-    let udp = udp_family::bind_udp(bind)?;
+    let udp = udp_family::bind_tunnel_udp(bind, role)?;
     let udp_v6 = udp_family::is_ipv6_socket(&udp);
     tune_udp(&udp)?;
     let batch_sends = batch::probe(&udp);
@@ -221,7 +223,6 @@ async fn run_inner<T: BlockingTun>(
         None => (None, None),
     };
     let shared = Arc::new(Shared {
-        single_peer: endpoint.peer_count() == 1,
         endpoint: Mutex::new(endpoint),
         routing,
         udp,
@@ -275,7 +276,7 @@ async fn run_inner<T: BlockingTun>(
                     }
                     if let Some(peer) = server {
                         let status = endpoint.handshake_status(now, peer);
-                        tracker.observe(status, endpoint.peer_addr(peer), std::time::SystemTime::now(), control);
+                        tracker.observe(status, endpoint.peer_addr(peer), now, std::time::SystemTime::now(), control);
                     }
                 }
                 shared.dispatch(actions);
@@ -300,7 +301,6 @@ async fn run_inner<T: BlockingTun>(
 /// What the packet threads and the tokio task share.
 struct Shared<T> {
     endpoint: Mutex<Endpoint>,
-    single_peer: bool,
     routing: RoutingTable,
     udp: UdpSocket,
     /// `udp` is IPv6 (a dual-stack server socket, or a client of an IPv6
@@ -687,6 +687,7 @@ fn tun_reader<T: BlockingTun>(s: &Shared<T>) -> Result<(), ClientError> {
         .collect();
     let mut sizes = [0usize; TUN_BATCH];
     // Destination peer and buffer index of each routable packet, in order.
+    let mut writer = TunWriter::default();
     let mut routed: Vec<(PeerId, usize)> = Vec::with_capacity(TUN_BATCH);
     loop {
         let count = read_tun_batch(s, &mut bufs, &mut sizes, read_len)?;
@@ -707,6 +708,9 @@ fn tun_reader<T: BlockingTun>(s: &Shared<T>) -> Result<(), ClientError> {
             }
         }
         // Consecutive packets for the same peer are planned together.
+        if s.https.is_some() {
+            writer.begin_read(s.now(), &routed);
+        }
         let mut rest = routed.as_slice();
         while let Some(&(peer_id, _)) = rest.first() {
             let run_len = rest.iter().take_while(|(p, _)| *p == peer_id).count();
@@ -728,7 +732,7 @@ fn tun_reader<T: BlockingTun>(s: &Shared<T>) -> Result<(), ClientError> {
                 planned
             };
             match planned {
-                Ok(prepared) => seal_and_send(s, prepared, run, &mut bufs, &sizes),
+                Ok(prepared) => seal_and_send(s, prepared, run, &mut bufs, &sizes, &mut writer),
                 Err(actions) => s.dispatch(actions),
             }
         }
@@ -788,6 +792,7 @@ fn seal_and_send<T: BlockingTun>(
     run: &[(PeerId, usize)],
     bufs: &mut [Vec<u8>],
     sizes: &[usize],
+    writer: &mut TunWriter,
 ) {
     let PreparedSend {
         addr,
@@ -818,9 +823,9 @@ fn seal_and_send<T: BlockingTun>(
         PeerAddr::Udp(dst) if sealed.len() > 1 && s.batch_sends.load(Ordering::Relaxed) => {
             s.send_batched(dst, &sealed);
         }
-        PeerAddr::Https(remote) if s.single_peer => {
+        PeerAddr::Https(remote) => {
             let sent = s.https.as_ref().map_or(0, |client| {
-                client.send_tun_batch(remote, sealed.iter().copied())
+                client.send_from_tun(remote, sealed.iter().copied(), writer)
             });
             if sent < sealed.len() {
                 debug!(%addr, dropped = sealed.len() - sent, "HTTPS send queue full or closed");

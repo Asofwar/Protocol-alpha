@@ -120,6 +120,9 @@ pub const REKEY_TIMEOUT_JITTER_MS: u64 = 333;
 /// Maximum duration in seconds to keep retrying handshakes without new data (`SPEC.md` §4.5, §8.1).
 pub const REKEY_ATTEMPT_TIME_SECS: u64 = 90;
 
+/// Maximum age of an IP packet waiting for the initial session (SPEC §12.7).
+pub const PENDING_PACKET_TTL_SECS: u64 = 30;
+
 /// Default keepalive interval in seconds (`SPEC.md` §5, §8.1).
 pub const KEEPALIVE_SECS: u64 = 25;
 
@@ -128,7 +131,8 @@ pub const KEEPALIVE_SECS: u64 = 25;
 pub const PASSIVE_KEEPALIVE_SECS: u64 = 10;
 
 /// Seconds after the first data packet sent without any valid packet
-/// received since, after which the initiator starts a new handshake
+/// received since, or since the end of a sustained inbound stream,
+/// after which the initiator starts a new handshake
 /// (`SPEC.md` §5, §8.1).
 pub const DEAD_PEER_SECS: u64 = PASSIVE_KEEPALIVE_SECS + REKEY_TIMEOUT_SECS;
 

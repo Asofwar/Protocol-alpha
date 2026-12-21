@@ -348,6 +348,11 @@ impl TunnelSetup {
                 }
             }
             if let Some(settings) = https_client_settings(peer, &public_key)? {
+                #[cfg(target_os = "linux")]
+                let settings = HttpsClientSettings {
+                    addrs: standalone_https_addresses(settings.addrs),
+                    ..settings
+                };
                 server_addrs.extend(settings.addrs.iter().map(SocketAddr::ip));
                 https = Some(HttpsPeer {
                     peer: PeerId(idx),
@@ -443,26 +448,21 @@ impl TunnelSetup {
 /// Local address of the tunnel's UDP socket (`ROADMAP.md` T-23.8).
 ///
 /// A server binds `[::]:listen_port`, a dual-stack socket that takes
-/// clients over IPv4 and IPv6 ([`crate::udp_family`]). A client binds port
-/// 0 in the address family of its server's UDP `endpoint`, since an IPv4
-/// socket cannot reach an IPv6 server and the other way round; a client
-/// whose server has no UDP address binds IPv4.
+/// clients over IPv4 and IPv6 ([`crate::udp_family`]). A client needs that
+/// same socket if any of its UDP destinations uses IPv6, regardless of order.
 #[must_use]
 pub fn udp_bind_addr(config: &Config) -> SocketAddr {
     if let Some(port) = config.interface.listen_port {
         return SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
     }
-    // The server of a client is its first peer with an address, as in
-    // `TunnelSetup`; `transport = "https"` never uses UDP (SPEC §12.8).
-    let server_udp = config
-        .peers
-        .iter()
-        .find(|peer| peer.endpoint.is_some() || peer.https_endpoint.is_some())
-        .filter(|peer| peer.effective_transport() != TransportMode::Https)
-        .and_then(|peer| peer.endpoint);
-    let ip = match server_udp {
-        Some(SocketAddr::V6(_)) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-        _ => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+    let needs_v6 = config.peers.iter().any(|peer| {
+        peer.effective_transport() != TransportMode::Https
+            && matches!(peer.endpoint, Some(SocketAddr::V6(_)))
+    });
+    let ip = if needs_v6 {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
     };
     SocketAddr::new(ip, 0)
 }
@@ -495,6 +495,42 @@ pub fn https_client_settings(
         // SPEC §12.8: the client offers ALPN by this setting.
         framing: peer.effective_https_framing(),
     }))
+}
+
+/// When at least one answer has an outside route, pin only those that can
+/// be reached. Otherwise keep the list for the caller's normal error or
+/// retry handling. An empty list would trigger a second DNS lookup.
+#[cfg(target_os = "linux")]
+pub fn select_https_addresses(
+    answers: Vec<SocketAddr>,
+    reachable: impl Fn(SocketAddr) -> bool,
+) -> Vec<SocketAddr> {
+    if answers.len() <= 1 {
+        return answers;
+    }
+    let usable: Vec<_> = answers.iter().copied().filter(|a| reachable(*a)).collect();
+    if usable.is_empty() {
+        answers
+    } else {
+        usable
+    }
+}
+
+/// Ask Linux for a source address before installing the tunnel routes.
+/// Connecting a UDP socket performs the route lookup without sending a packet.
+/// netifd has its own lookup that also knows about the configured uplink.
+#[cfg(target_os = "linux")]
+pub fn standalone_https_addresses(answers: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    select_https_addresses(answers, |addr| {
+        let bind = if addr.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        std::net::UdpSocket::bind(bind)
+            .and_then(|socket| socket.connect(addr))
+            .is_ok()
+    })
 }
 
 /// Resolves the HTTPS server name once, before the tunnel routes exist.
@@ -542,9 +578,10 @@ async fn run_inner<T: TunIo>(
         server,
         mtu,
         bind,
+        role,
         ..
     } = setup;
-    let udp = udp_family::bind_udp(bind)?;
+    let udp = udp_family::bind_tunnel_udp(bind, role)?;
     let udp_v6 = udp_family::is_ipv6_socket(&udp);
     udp.set_nonblocking(true)?;
     let udp = UdpSocket::from_std(udp)?;
@@ -627,7 +664,7 @@ async fn run_inner<T: TunIo>(
                 }
                 if let Some(peer) = server {
                     let status = endpoint.handshake_status(now, peer);
-                    tracker.observe(status, endpoint.peer_addr(peer), SystemTime::now(), control);
+                    tracker.observe(status, endpoint.peer_addr(peer), now, SystemTime::now(), control);
                 }
                 actions
             }
@@ -803,7 +840,7 @@ async fn recv_https(https: &mut Option<ClientHttps>) -> Option<(SocketAddr, Vec<
 #[derive(Debug)]
 struct StatusTracker {
     server: Option<PeerId>,
-    had_session: bool,
+    session_started_at: Option<Duration>,
     attempts: u32,
     reported: Option<Transport>,
 }
@@ -812,7 +849,7 @@ impl StatusTracker {
     fn new(server: Option<PeerId>) -> Self {
         Self {
             server,
-            had_session: false,
+            session_started_at: None,
             attempts: 0,
             reported: None,
         }
@@ -822,6 +859,7 @@ impl StatusTracker {
         &mut self,
         status: Option<HandshakeStatus>,
         addr: Option<PeerAddr>,
+        now: Duration,
         wall: SystemTime,
         control: &Control,
     ) {
@@ -833,12 +871,11 @@ impl StatusTracker {
         let mut st = control.lock_status();
         st.endpoint = addr.map(|a| a.to_string());
 
-        // A handshake finished: the first session, or a rekey or a new
-        // handshake on another transport while the old session lives on.
-        let finished = status.has_session
-            && (!self.had_session || (self.attempts > 0 && status.pending_attempts == 0));
-        if finished {
-            st.last_handshake = Some(wall);
+        // Attempts may disappear on timeout, and a rekey can finish between polls.
+        if let Some(started) = status.session_started_at {
+            if self.session_started_at != Some(started) {
+                st.last_handshake = wall.checked_sub(now.saturating_sub(started));
+            }
         }
         st.transport = if status.has_session { transport } else { None };
         drop(st);
@@ -848,7 +885,7 @@ impl StatusTracker {
                 attempt: status.pending_attempts,
             });
         }
-        match (self.had_session, status.has_session) {
+        match (self.session_started_at.is_some(), status.has_session) {
             (false, true) => {
                 if let Some(t) = transport {
                     control.emit(TunnelEvent::Up { transport: t });
@@ -869,7 +906,7 @@ impl StatusTracker {
             }
             (false, false) => {}
         }
-        self.had_session = status.has_session;
+        self.session_started_at = status.session_started_at;
         self.attempts = status.pending_attempts;
     }
 }

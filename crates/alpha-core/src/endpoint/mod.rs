@@ -24,9 +24,9 @@ use crate::assembly::{InitAssembler, Resp2Collector};
 use crate::constants::{
     DATA_PACKET_OVERHEAD, DEAD_PEER_SECS, DEFAULT_TUN_MTU, HANDSHAKE_CLOCK_SKEW_SECS,
     HANDSHAKE_RATE_LIMIT_PER_IP, HTTPS_FALLBACK_INIT_ATTEMPTS, KEEPALIVE_SECS,
-    OLD_SESSION_GRACE_SECS, PASSIVE_KEEPALIVE_SECS, REJECT_AFTER_SECS, REKEY_AFTER_SECS,
-    REKEY_ATTEMPT_TIME_SECS, REKEY_TIMEOUT_JITTER_MS, REKEY_TIMEOUT_SECS, RESP2_CHUNK_LEN,
-    X25519_KEY_LEN,
+    OLD_SESSION_GRACE_SECS, PASSIVE_KEEPALIVE_SECS, PENDING_PACKET_TTL_SECS, REJECT_AFTER_SECS,
+    REKEY_AFTER_SECS, REKEY_ATTEMPT_TIME_SECS, REKEY_TIMEOUT_JITTER_MS, REKEY_TIMEOUT_SECS,
+    RESP2_CHUNK_LEN, X25519_KEY_LEN,
 };
 use crate::data::DATA_HEADER_LEN;
 use crate::handshake::{
@@ -239,11 +239,26 @@ struct PendingHandshake {
 pub struct HandshakeStatus {
     /// A confirmed session exists for sending data.
     pub has_session: bool,
+    /// Start of this confirmed session on the endpoint's monotonic clock.
+    pub session_started_at: Option<Duration>,
     /// Init messages sent by the handshake in progress (0 if none).
     pub pending_attempts: u32,
     /// Destination of the handshake in progress when it probes an address
     /// other than the peer's current one.
     pub pending_via: Option<PeerAddr>,
+}
+
+/// Outgoing IP packets discarded before a usable session (SPEC §12.7).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PendingDrops {
+    /// A responder cannot queue traffic for a future handshake.
+    pub no_session: u64,
+    /// The pending queue was full or disabled.
+    pub full: u64,
+    /// The packet reached its age limit.
+    pub expired: u64,
+    /// The handshake exhausted its retry window.
+    pub abandoned: u64,
 }
 
 struct Peer {
@@ -260,7 +275,11 @@ struct Peer {
     /// (`SPEC.md` §4.5).
     unconfirmed: Option<SessionSlot>,
     pending_handshake: Option<PendingHandshake>,
-    pending_queue: VecDeque<Vec<u8>>,
+    pending_drops: PendingDrops,
+    /// Expiry and payload, oldest first. Only initiators buffer before connecting.
+    pending_queue: VecDeque<(Duration, Vec<u8>)>,
+    /// Start and latest packet of an incoming data stream without outgoing IP traffic.
+    incoming_stream: Option<(Duration, Duration)>,
     /// Time of the first data packet (not keepalive) sent since the last
     /// valid packet received; the dead peer timer (`SPEC.md` §5).
     unanswered_sent_at: Option<Duration>,
@@ -289,8 +308,13 @@ impl Peer {
     /// §4.5, §5). The per-packet paths call this for the one peer they
     /// touch; [`Endpoint::tick`] sweeps every peer.
     fn expire_sessions(&mut self, now: Duration) {
+        while self.pending_queue.front().is_some_and(|(at, _)| *at <= now) {
+            self.pending_queue.pop_front();
+            self.pending_drops.expired = self.pending_drops.expired.saturating_add(1);
+        }
         if self.current.as_ref().is_some_and(|s| s.is_expired(now)) {
             self.current = None;
+            self.incoming_stream = None;
         }
         if self
             .previous
@@ -309,8 +333,9 @@ impl Peer {
     /// dead peer timer unless it already runs (`SPEC.md` §5).
     fn note_sent(&mut self, now: Duration, is_data: bool) {
         self.unanswered_received_at = None;
-        if is_data && self.unanswered_sent_at.is_none() {
-            self.unanswered_sent_at = Some(now);
+        if is_data {
+            self.incoming_stream = None;
+            self.unanswered_sent_at.get_or_insert(now);
         }
     }
 
@@ -319,10 +344,34 @@ impl Peer {
     /// peer timer and, for data, starts the passive keepalive timer unless
     /// it already runs (`SPEC.md` §5).
     fn note_received(&mut self, now: Duration, is_data: bool) {
+        if is_data && self.unanswered_sent_at.is_none() {
+            let first = match self.incoming_stream {
+                Some((start, last))
+                    if now.saturating_sub(last) < Duration::from_secs(DEAD_PEER_SECS) =>
+                {
+                    start
+                }
+                _ => now,
+            };
+            self.incoming_stream = Some((first, now));
+        } else {
+            self.incoming_stream = None;
+        }
         self.unanswered_sent_at = None;
         if is_data && self.unanswered_received_at.is_none() {
             self.unanswered_received_at = Some(now);
         }
+    }
+
+    /// A sustained incoming stream can be the only sign of life (SPEC §5).
+    /// Passive keepalives must not hide a cut, or keep rearming an idle link.
+    fn dead_peer_deadline(&self) -> Option<Duration> {
+        let since = self.unanswered_sent_at.or_else(|| {
+            let (first, last) = self.incoming_stream?;
+            (last.saturating_sub(first) >= Duration::from_secs(PASSIVE_KEEPALIVE_SECS))
+                .then_some(last)
+        })?;
+        Some(since + Duration::from_secs(DEAD_PEER_SECS))
     }
 }
 
@@ -383,7 +432,9 @@ impl Endpoint {
                 previous: None,
                 unconfirmed: None,
                 pending_handshake: None,
+                pending_drops: PendingDrops::default(),
                 pending_queue: VecDeque::new(),
+                incoming_stream: None,
                 unanswered_sent_at: None,
                 unanswered_received_at: None,
             });
@@ -443,14 +494,26 @@ impl Endpoint {
         self.peers.get(peer_id.0).and_then(|p| p.addr)
     }
 
+    /// Per-peer counters since startup, or `None` for an unknown peer.
+    #[must_use]
+    pub fn pending_drops(&self, peer_id: PeerId) -> Option<PendingDrops> {
+        self.peers.get(peer_id.0).map(|peer| peer.pending_drops)
+    }
+
     /// Returns the handshake state of `peer_id`, or `None` for an unknown
     /// peer. The client uses it to fall back from UDP to HTTPS after
     /// unanswered Init messages (`SPEC.md` §12.8).
     #[must_use]
     pub fn handshake_status(&self, now: Duration, peer_id: PeerId) -> Option<HandshakeStatus> {
         let peer = self.peers.get(peer_id.0)?;
+        let session_started_at = peer
+            .current
+            .as_ref()
+            .filter(|s| !s.is_expired(now))
+            .map(|s| s.created_at);
         Some(HandshakeStatus {
-            has_session: peer.current.as_ref().is_some_and(|s| !s.is_expired(now)),
+            has_session: session_started_at.is_some(),
+            session_started_at,
             pending_attempts: peer.pending_handshake.as_ref().map_or(0, |ph| ph.attempts),
             pending_via: peer.pending_handshake.as_ref().and_then(|ph| ph.via),
         })
@@ -649,17 +712,13 @@ impl Endpoint {
         let Some(peer) = self.peers.get(peer_id.0) else {
             return actions;
         };
-        if peer.addr.is_none() {
-            return actions;
-        }
-
         let needs_rekey = peer
             .current
             .as_ref()
             .is_some_and(|slot| slot.needs_rekey(now));
         let has_current = peer.current.is_some();
 
-        if has_current {
+        if has_current && peer.addr.is_some() {
             if let Some(action) = self.encrypt_for_peer(peer_id, now, ip_packet, rng) {
                 actions.push(action);
                 if needs_rekey && self.role == EndpointRole::Initiator {
@@ -674,14 +733,20 @@ impl Endpoint {
             }
         }
 
-        // No usable session yet: queue packet (bounded) and initiate handshake on client.
-        if let Some(p) = self.peers.get_mut(peer_id.0) {
-            if p.pending_queue.len() >= self.max_pending_queue {
-                let _ = p.pending_queue.pop_front();
+        // A client may still be connecting to its HTTPS endpoint (§12.7).
+        // Only the initiator drains the queue on a valid handshake response.
+        let peer = &mut self.peers[peer_id.0];
+        if self.role == EndpointRole::Responder {
+            peer.pending_drops.no_session = peer.pending_drops.no_session.saturating_add(1);
+        } else {
+            if peer.pending_queue.len() >= self.max_pending_queue {
+                peer.pending_queue.pop_front();
+                peer.pending_drops.full = peer.pending_drops.full.saturating_add(1);
             }
-            p.pending_queue.push_back(ip_packet.to_vec());
-        }
-        if self.role == EndpointRole::Initiator {
+            if self.max_pending_queue > 0 {
+                let expires = now.saturating_add(Duration::from_secs(PENDING_PACKET_TTL_SECS));
+                peer.pending_queue.push_back((expires, ip_packet.to_vec()));
+            }
             self.maybe_start_handshake(peer_id, now, unix_now, rng, &mut actions);
         }
         self.push_next_tick(now, &mut actions);
@@ -824,7 +889,8 @@ impl Endpoint {
             slot.as_ref()
                 .is_some_and(|s| s.session.opens_with(&target.cipher))
         };
-        let established = if is_target(&peer.current) {
+        let current = is_target(&peer.current);
+        let established = if current {
             peer.current.as_mut()
         } else if is_target(&peer.previous) {
             peer.previous.as_mut()
@@ -836,6 +902,10 @@ impl Endpoint {
                 return false;
             }
             slot.last_received = now;
+            if !current {
+                // Accept in-flight packets but do not undo a transport switch.
+                return true;
+            }
         } else if is_target(&peer.unconfirmed) {
             let Some(slot) = peer.unconfirmed.as_mut() else {
                 return false;
@@ -895,7 +965,19 @@ impl Endpoint {
 
             match retry_action {
                 Some(false) => {
-                    self.peers[idx].pending_handshake = None;
+                    let peer = &mut self.peers[idx];
+                    if !peer
+                        .pending_handshake
+                        .as_ref()
+                        .is_some_and(|ph| ph.via.is_some())
+                    {
+                        peer.pending_drops.abandoned = peer
+                            .pending_drops
+                            .abandoned
+                            .saturating_add(peer.pending_queue.len() as u64);
+                        peer.pending_queue.clear();
+                    }
+                    peer.pending_handshake = None;
                 }
                 Some(true) => {
                     let (started_at, attempts, via) = self.peers[idx]
@@ -921,10 +1003,11 @@ impl Endpoint {
             // sent starts it again. Initiator only, and never over a
             // handshake in progress (`SPEC.md` §5).
             let dead_peer = self.peers[idx]
-                .unanswered_sent_at
-                .is_some_and(|at| now >= at + Duration::from_secs(DEAD_PEER_SECS));
+                .dead_peer_deadline()
+                .is_some_and(|at| now >= at);
             if dead_peer {
                 self.peers[idx].unanswered_sent_at = None;
+                self.peers[idx].incoming_stream = None;
                 if self.role == EndpointRole::Initiator {
                     self.maybe_start_handshake(peer_id, now, unix_now, rng, &mut actions);
                 }
@@ -1197,7 +1280,7 @@ impl Endpoint {
             last_sent: now,
             last_received: now,
         };
-        let queued: Vec<Vec<u8>> = {
+        let queued = {
             let peer = &mut self.peers[peer_id.0];
             peer.pending_handshake = None;
             // A valid Resp is a valid packet received (`SPEC.md` §5).
@@ -1207,7 +1290,7 @@ impl Endpoint {
                 prev.promoted_at = now;
             }
             peer.previous = old;
-            peer.pending_queue.drain(..).collect()
+            std::mem::take(&mut peer.pending_queue)
         };
         self.update_peer_addr(peer_id, src_addr);
 
@@ -1217,7 +1300,7 @@ impl Endpoint {
                 actions.push(action);
             }
         } else {
-            for pkt in queued {
+            for (_, pkt) in queued {
                 if let Some(action) = self.encrypt_for_peer(peer_id, now, &pkt, rng) {
                     actions.push(action);
                 }
@@ -1284,7 +1367,8 @@ impl Endpoint {
             }
         };
         if accepted_prev {
-            return Some(self.accept_data(peer_id, now, src_addr, plain));
+            // Old traffic is deliverable but says nothing about the current path.
+            return Some((!plain.is_empty()).then_some(plain));
         }
 
         let accepted_unconfirmed = {
@@ -1530,8 +1614,11 @@ impl Endpoint {
                 earliest = min_opt(earliest, at + Duration::from_secs(PASSIVE_KEEPALIVE_SECS));
             }
             if self.role == EndpointRole::Initiator {
-                if let Some(at) = peer.unanswered_sent_at {
-                    earliest = min_opt(earliest, at + Duration::from_secs(DEAD_PEER_SECS));
+                if let Some((at, _)) = peer.pending_queue.front() {
+                    earliest = min_opt(earliest, *at);
+                }
+                if let Some(at) = peer.dead_peer_deadline() {
+                    earliest = min_opt(earliest, at);
                 }
             }
             if let Some(ph) = &peer.pending_handshake {
@@ -1565,4 +1652,68 @@ impl Endpoint {
 
 fn min_opt(current: Option<Duration>, candidate: Duration) -> Option<Duration> {
     Some(current.map_or(candidate, |c| c.min(candidate)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand_core::OsRng;
+
+    fn endpoint(role: EndpointRole, limit: usize) -> Endpoint {
+        let mut config = EndpointConfig::new(role, StaticKeyPair::generate(&mut OsRng));
+        config.max_pending_queue = limit;
+        let peer = PeerConfig {
+            public_key: StaticKeyPair::generate(&mut OsRng).public_bytes(),
+            psk: None,
+            endpoint: Some(PeerAddr::Udp("192.0.2.1:51820".parse().unwrap())),
+            keepalive_secs: None,
+        };
+        Endpoint::new(config, vec![peer])
+    }
+
+    #[test]
+    fn responder_and_zero_capacity_client_leave_no_packets_pending() {
+        for mut ep in [
+            endpoint(EndpointRole::Responder, 2),
+            endpoint(EndpointRole::Initiator, 0),
+        ] {
+            let wall = Tai64n::from_unix(1_700_000_000, 0).unwrap();
+            let result = ep.prepare_send(
+                Duration::ZERO,
+                wall,
+                PeerId(0),
+                &[b"one", b"two"],
+                &mut OsRng,
+            );
+            assert!(result.is_err());
+            assert!(ep.peers[0].pending_queue.is_empty());
+            let drops = ep.pending_drops(PeerId(0)).unwrap();
+            match ep.role {
+                EndpointRole::Responder => assert_eq!((drops.no_session, drops.full), (2, 0)),
+                EndpointRole::Initiator => assert_eq!((drops.no_session, drops.full), (0, 2)),
+            }
+        }
+    }
+
+    #[test]
+    fn giving_up_a_handshake_also_drops_recent_packets() {
+        let mut ep = endpoint(EndpointRole::Initiator, 2);
+        let wall = |t| Tai64n::from_unix(1_700_000_000 + t, 0).unwrap();
+        let end = REKEY_ATTEMPT_TIME_SECS;
+        for t in [0, end - 1] {
+            ep.send_ip_packet(
+                Duration::from_secs(t),
+                wall(t),
+                PeerId(0),
+                b"pending",
+                &mut OsRng,
+            );
+        }
+        assert_eq!(ep.peers[0].pending_queue.len(), 1);
+        ep.tick(Duration::from_secs(end), wall(end), &mut OsRng);
+        let drops = ep.pending_drops(PeerId(0)).unwrap();
+        assert_eq!((drops.expired, drops.abandoned), (1, 1));
+        assert!(ep.peers[0].pending_handshake.is_none());
+        assert!(ep.peers[0].pending_queue.is_empty());
+    }
 }

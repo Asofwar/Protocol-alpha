@@ -12,6 +12,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 
+use alpha_core::endpoint::EndpointRole;
 use socket2::{Domain, Protocol, Socket, Type};
 use tracing::warn;
 
@@ -20,12 +21,32 @@ use tracing::warn;
 /// IPv4 socket on `0.0.0.0` and the same port instead. A port in use is
 /// an error either way.
 pub fn bind_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
-    let (socket, addr) = match open_udp(addr) {
+    bind_tunnel_udp(addr, EndpointRole::Responder)
+}
+
+/// Bind the transport before starting any packet loops. Only a listener can
+/// fall back to IPv4: an IPv6 client bind means at least one peer needs it.
+pub fn bind_tunnel_udp(addr: SocketAddr, role: EndpointRole) -> io::Result<UdpSocket> {
+    bind_with(addr, role, open_udp)
+}
+
+fn bind_with(
+    addr: SocketAddr,
+    role: EndpointRole,
+    open: impl Fn(SocketAddr) -> io::Result<Socket>,
+) -> io::Result<UdpSocket> {
+    let (socket, addr) = match open(addr) {
         Ok(socket) => (socket, addr),
         Err(err) if is_dual_stack(addr) && is_no_ipv6(&err) => {
+            if role == EndpointRole::Initiator {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "a UDP peer requires IPv6, which is unavailable on this host",
+                ));
+            }
             warn!(%err, "no IPv6 on this host, listening on IPv4 only");
             let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), addr.port());
-            (open_udp(v4)?, v4)
+            (open(v4)?, v4)
         }
         Err(err) => return Err(err),
     };
@@ -201,6 +222,23 @@ mod tests {
         if let Err(err) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) {
             assert!(is_no_ipv6(&err), "{err}");
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn only_servers_can_fall_back_on_an_ipv4_only_kernel() {
+        let v4_only = |a: SocketAddr| {
+            if a.is_ipv6() {
+                Err(io::Error::from_raw_os_error(97))
+            } else {
+                open_udp(a)
+            }
+        };
+        let any = addr("[::]:0");
+        let listener = bind_with(any, EndpointRole::Responder, v4_only).unwrap();
+        assert!(listener.local_addr().unwrap().is_ipv4());
+        let error = bind_with(any, EndpointRole::Initiator, v4_only).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     }
 
     #[test]

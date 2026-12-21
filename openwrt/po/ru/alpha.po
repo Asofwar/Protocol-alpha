@@ -34,6 +34,9 @@ msgstr "Не удалось импортировать профиль. Испо�
 msgid "Check the Protocol Alpha keys, addresses and peers."
 msgstr "Проверьте ключи, адреса и список узлов Protocol Alpha."
 
+msgid "The server port is in use. Choose another port or free it, then restart the interface."
+msgstr "Порт сервера занят. Освободите его или выберите другой порт, затем перезапустите интерфейс."
+
 msgid "Check the uplink, server address, port and TUN module."
 msgstr "Проверьте подключение к сети, адрес сервера, порт и модуль TUN."
 
