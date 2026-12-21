@@ -622,6 +622,20 @@ fn timer_keeps_the_earliest_tick_until_reset() {
 }
 
 #[test]
+fn packet_refs_keep_only_the_current_run_in_order() {
+    let mut slots = [&[][..]; TUN_BATCH];
+    let packets: Vec<_> = (0..TUN_BATCH).map(|i| [i as u8]).collect();
+    let all = packet_refs(&mut slots, packets.iter().map(|p| p.as_slice()));
+    assert_eq!(all, packets.as_slice());
+    let some = packet_refs(
+        &mut slots,
+        [1, 4].into_iter().map(|i| packets[i].as_slice()),
+    );
+    assert_eq!(some, [&[1][..], &[4][..]]);
+    assert!(packet_refs(&mut slots, std::iter::empty()).is_empty());
+}
+
+#[test]
 fn negative_packet_at_rejects_lengths_past_the_buffer() {
     let bufs = vec![vec![0u8; SEAL_HEADROOM + 10]];
     assert_eq!(packet_at(&bufs, 0, 10).map(<[u8]>::len), Some(10));

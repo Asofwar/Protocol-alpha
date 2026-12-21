@@ -36,13 +36,17 @@ pub(super) fn probe(udp: &UdpSocket) -> bool {
 /// all `lens[0]` bytes long except that the last may be shorter, at most
 /// [`MAX_SEGMENTS`] and [`MAX_BYTES`] in total. At least 1 for a non-empty
 /// list (one datagram is always sendable on its own).
-pub(super) fn run_len(lens: &[usize]) -> usize {
-    let Some(&segment) = lens.first() else {
+pub(super) fn run_len(lens: impl IntoIterator<Item = usize>) -> usize {
+    let mut lens = lens.into_iter().take(MAX_SEGMENTS);
+    let Some(segment) = lens.next() else {
         return 0;
     };
-    let mut total = 0usize;
-    let mut run = 0usize;
-    for &len in lens.iter().take(MAX_SEGMENTS) {
+    if segment == 0 || segment > MAX_BYTES {
+        return 1;
+    }
+    let mut total = segment;
+    let mut run = 1;
+    for len in lens {
         if len == 0 || len > segment {
             break;
         }
@@ -55,7 +59,7 @@ pub(super) fn run_len(lens: &[usize]) -> usize {
             break; // a shorter datagram can only be the last one
         }
     }
-    run.max(1)
+    run
 }
 
 /// Sends `datagrams` (as [`run_len`] allows) to `dst` in one system call.
@@ -68,6 +72,9 @@ pub(super) fn send_segments(
     let Some(first) = datagrams.first() else {
         return Ok(());
     };
+    if datagrams.len() > MAX_SEGMENTS {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let segment = u16::try_from(first.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
     imp::send_segments(udp, dst, segment, datagrams)
 }
@@ -153,13 +160,17 @@ mod imp {
         segment: u16,
         datagrams: &[&[u8]],
     ) -> io::Result<()> {
-        let mut iov: Vec<libc::iovec> = datagrams
-            .iter()
-            .map(|d| libc::iovec {
-                iov_base: d.as_ptr().cast_mut().cast(),
-                iov_len: d.len(),
-            })
-            .collect();
+        let mut iov = [libc::iovec {
+            iov_base: ptr::null_mut(),
+            iov_len: 0,
+        }; super::MAX_SEGMENTS];
+        let iov = iov
+            .get_mut(..datagrams.len())
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        for (slot, d) in iov.iter_mut().zip(datagrams) {
+            slot.iov_base = d.as_ptr().cast_mut().cast();
+            slot.iov_len = d.len();
+        }
         let addr = socket2::SockAddr::from(dst);
         let mut control = ControlBuf([0; 32]);
         // SAFETY: pure arithmetic on the length.
@@ -482,26 +493,43 @@ mod tests {
     use crate::client::tests::ipv6_loopback_available;
 
     #[test]
+    fn mixed_sizes_only_inspect_the_prefix_and_first_boundary() {
+        let mut visited = 0;
+        let lengths = (1..=MAX_SEGMENTS).inspect(|_| visited += 1);
+        assert_eq!(run_len(lengths), 1);
+        assert_eq!(visited, 2);
+    }
+
+    #[test]
+    fn negative_a_call_cannot_exceed_the_segment_array() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let dst = socket.local_addr().unwrap();
+        let datagrams = [&[0u8][..]; MAX_SEGMENTS + 1];
+        let err = send_segments(&socket, dst, &datagrams).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
     fn a_run_takes_equal_datagrams_and_a_shorter_last_one() {
-        assert_eq!(run_len(&[1400, 1400, 1400, 600, 1400]), 4);
-        assert_eq!(run_len(&[1400, 1400, 1400]), 3);
-        assert_eq!(run_len(&[700]), 1);
-        assert_eq!(run_len(&[]), 0);
+        assert_eq!(run_len([1400, 1400, 1400, 600, 1400]), 4);
+        assert_eq!(run_len([1400, 1400, 1400]), 3);
+        assert_eq!(run_len([700]), 1);
+        assert_eq!(run_len([]), 0);
     }
 
     #[test]
     fn negative_a_run_stops_at_a_longer_or_empty_datagram() {
-        assert_eq!(run_len(&[700, 1400]), 1);
-        assert_eq!(run_len(&[1400, 1400, 1500]), 2);
-        assert_eq!(run_len(&[1400, 0, 1400]), 1);
+        assert_eq!(run_len([700, 1400]), 1);
+        assert_eq!(run_len([1400, 1400, 1500]), 2);
+        assert_eq!(run_len([1400, 0, 1400]), 1);
         // A first datagram that cannot be batched still goes alone.
-        assert_eq!(run_len(&[0, 0]), 1);
+        assert_eq!(run_len([0, 0]), 1);
     }
 
     #[test]
     fn a_run_respects_the_system_limits() {
-        assert_eq!(run_len(&[100; 200]), MAX_SEGMENTS);
-        let run = run_len(&[1450; 64]);
+        assert_eq!(run_len([100; 200]), MAX_SEGMENTS);
+        let run = run_len([1450; 64]);
         assert_eq!(run, MAX_BYTES / 1450);
         assert!(run * 1450 <= MAX_BYTES);
     }
@@ -636,8 +664,7 @@ mod tests {
             .map(|i| vec![i; 1200])
             .chain(std::iter::once(vec![9u8; 333]))
             .collect();
-        let lens: Vec<usize> = sent.iter().map(Vec::len).collect();
-        assert_eq!(run_len(&lens), sent.len());
+        assert_eq!(run_len(sent.iter().map(Vec::len)), sent.len());
         let slices: Vec<&[u8]> = sent.iter().map(Vec::as_slice).collect();
         if !probe(&tx) {
             // Linux CI kernels are far newer than 4.18.

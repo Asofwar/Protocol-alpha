@@ -383,12 +383,8 @@ impl<T: BlockingTun> Shared<T> {
     fn send_batched(&self, dst: SocketAddr, datagrams: &[&[u8]]) {
         let mut rest = datagrams;
         while !rest.is_empty() {
-            let lens: Vec<usize> = rest
-                .iter()
-                .take(batch::MAX_SEGMENTS)
-                .map(|d| d.len())
-                .collect();
-            let (run, later) = rest.split_at(batch::run_len(&lens).min(rest.len()));
+            let count = batch::run_len(rest.iter().map(|d| d.len()));
+            let (run, later) = rest.split_at(count.min(rest.len()));
             rest = later;
             if run.len() > 1 && self.batch_sends.load(Ordering::Relaxed) {
                 let to = udp_family::for_socket(dst, self.udp_v6);
@@ -717,13 +713,18 @@ fn tun_reader<T: BlockingTun>(s: &Shared<T>) -> Result<(), ClientError> {
             let (run, later) = rest.split_at(run_len);
             rest = later;
             let planned = {
-                let packets: Vec<&[u8]> = run
-                    .iter()
-                    .filter_map(|&(_, i)| packet_at(&bufs, i, *sizes.get(i)?))
-                    .collect();
+                let mut refs = [&[][..]; TUN_BATCH];
+                let packets = packet_refs(
+                    &mut refs,
+                    run.iter()
+                        .filter_map(|&(_, i)| packet_at(&bufs, i, *sizes.get(i)?)),
+                );
+                if packets.len() != run.len() {
+                    continue;
+                }
                 let now = s.now();
                 let mut endpoint = s.endpoint();
-                let planned = endpoint.prepare_send(now, unix_now, peer_id, &packets, &mut OsRng);
+                let planned = endpoint.prepare_send(now, unix_now, peer_id, packets, &mut OsRng);
                 if planned.is_ok() {
                     if let Some(at) = endpoint.timer_deadline(now) {
                         s.timer.schedule(at);
@@ -784,6 +785,20 @@ fn packet_at(bufs: &[Vec<u8>], i: usize, len: usize) -> Option<&[u8]> {
     bufs.get(i)?.get(SEAL_HEADROOM..end)
 }
 
+/// A run comes from at most one TUN read. Keep the temporary slice of
+/// references on the reader stack instead of allocating it for every peer.
+fn packet_refs<'a, 'b>(
+    refs: &'a mut [&'b [u8]; TUN_BATCH],
+    packets: impl Iterator<Item = &'b [u8]>,
+) -> &'a [&'b [u8]] {
+    let mut count = 0;
+    for (slot, packet) in refs.iter_mut().zip(packets) {
+        *slot = packet;
+        count += 1;
+    }
+    &refs[..count]
+}
+
 /// Seals the packets of one planned run in their buffers and sends them.
 /// A packet that fails to seal is wiped by `seal_in_place` and dropped.
 fn seal_and_send<T: BlockingTun>(
@@ -802,26 +817,29 @@ fn seal_and_send<T: BlockingTun>(
     // `prepare_send` returns one slot per packet; a run whose packets could
     // not all be read again (never expected) is dropped whole, so a padding
     // length never meets another packet.
-    if slots.len() != run.len() {
+    if slots.len() != run.len() || run.len() > TUN_BATCH {
         return;
     }
-    let mut sealed_at = Vec::with_capacity(run.len());
-    for ((counter, pad), &(_, i)) in slots.into_iter().zip(run) {
+    let mut sealed_at = [None; TUN_BATCH];
+    for (index, ((counter, pad), &(_, i))) in sealed_at.iter_mut().zip(slots.into_iter().zip(run)) {
         let (Some(buf), Some(&len)) = (bufs.get_mut(i), sizes.get(i)) else {
             continue;
         };
         buf.truncate(SEAL_HEADROOM.saturating_add(len));
         if cipher.seal_in_place(counter, buf, pad).is_ok() {
-            sealed_at.push(i);
+            *index = Some(i);
         }
     }
-    let sealed: Vec<&[u8]> = sealed_at
-        .iter()
-        .filter_map(|&i| bufs.get(i).map(Vec::as_slice))
-        .collect();
+    let mut refs = [&[][..]; TUN_BATCH];
+    let sealed = packet_refs(
+        &mut refs,
+        sealed_at[..run.len()]
+            .iter()
+            .filter_map(|&i| bufs.get(i?).map(Vec::as_slice)),
+    );
     match addr {
         PeerAddr::Udp(dst) if sealed.len() > 1 && s.batch_sends.load(Ordering::Relaxed) => {
-            s.send_batched(dst, &sealed);
+            s.send_batched(dst, sealed);
         }
         PeerAddr::Https(remote) => {
             let sent = s.https.as_ref().map_or(0, |client| {
