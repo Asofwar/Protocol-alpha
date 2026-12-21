@@ -12,6 +12,8 @@ data class AutoTunnelSettings(
     val onEthernet: Boolean = false,
     /** Trusted Wi-Fi entries (names or addresses): no tunnel on these networks. */
     val trustedWifi: List<String> = emptyList(),
+    /** Names picked from the current Wi-Fi. Never parsed as patterns or addresses. */
+    val exactWifi: List<String> = emptyList(),
     /** Entries may use `*`, `?`, `!` and `\` (see [WifiPattern]). */
     val useWildcards: Boolean = false,
     /** Stop the tunnel when the device has no network at all. */
@@ -109,7 +111,9 @@ fun decide(network: Network?, settings: AutoTunnelSettings, tunnels: List<Tunnel
 private fun decideWifi(network: Network, settings: AutoTunnelSettings, tunnels: List<TunnelRule>): Target {
     if (network.captivePortal && settings.stopOnCaptivePortal) return Target.Off(OffReason.CAPTIVE_PORTAL)
     val trusted = WifiPatternList(settings.trustedWifi, settings.useWildcards)
-    if (trusted.contains(network.ssid, network.bssid)) return Target.Off(OffReason.TRUSTED_WIFI)
+    val exact = !network.ssid.isNullOrEmpty() && network.ssid in settings.exactWifi &&
+        !trusted.blacklists(network.ssid, network.bssid)
+    if (exact || trusted.contains(network.ssid, network.bssid)) return Target.Off(OffReason.TRUSTED_WIFI)
     if (!settings.onWifi) return Target.Off(OffReason.NETWORK_TYPE_OFF)
     val mapped = mappedTunnel(network, settings.useWildcards, tunnels)
     return if (mapped != null) Target.On(mapped) else startOrNone(settings.wifiTunnel, settings, tunnels)

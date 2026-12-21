@@ -16,6 +16,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import io.github.asofwar.protocolalpha.ui.AppController
 import io.github.asofwar.protocolalpha.ui.AutoTunnelPrefs
@@ -67,6 +68,22 @@ fun AutoTunnelScreen(controller: AppController) {
                 }
             }
 
+            val wifiName = currentWifi?.takeIf { it.isNotBlank() && wifiAccess == WifiAccess.GRANTED }
+            if (traits.hasMobileData && tunnels.isNotEmpty() && wifiName != null &&
+                (!prefs.enabled || !prefs.onMobile || !prefs.onWifi || wifiName !in prefs.exactWifi)
+            ) {
+                SectionHeader(Strings.AUTO_HOME)
+                ListGroup {
+                    HintText(Strings.AUTO_HOME_HINT, Modifier.padding(top = 8.dp))
+                    TextButton(
+                        onClick = { controller.rememberWifi(wifiName, enableAway = true) },
+                        modifier = Modifier.padding(horizontal = 8.dp).testTag("home-wifi"),
+                    ) {
+                        Text(Strings.homeWifi(wifiName))
+                    }
+                }
+            }
+
             SectionHeader(Strings.AUTO_NETWORKS)
             ListGroup {
                 SwitchRow(Strings.AUTO_ON_WIFI, prefs.onWifi, { on -> update { it.copy(onWifi = on) } }, enabled = prefs.enabled)
@@ -80,12 +97,14 @@ fun AutoTunnelScreen(controller: AppController) {
                 }, enabled = prefs.enabled)
             }
             SectionHeader(Strings.AUTO_TRUSTED)
-            val wifiName = currentWifi
             val addCurrent: (@Composable () -> Unit)? =
-                if (wifiName != null && wifiName !in prefs.trustedWifi) {
+                if (wifiName != null && wifiName !in prefs.exactWifi) {
                     {
-                        TextButton(onClick = { update { it.copy(trustedWifi = it.trustedWifi + wifiName) } }) {
-                            Text("${Strings.AUTO_ADD_CURRENT}: $wifiName")
+                        TextButton(
+                            onClick = { controller.rememberWifi(wifiName, enableAway = false) },
+                            modifier = Modifier.testTag("add-current"),
+                        ) {
+                            Text("${Strings.AUTO_ADD_CURRENT} «$wifiName»")
                         }
                     }
                 } else {
@@ -93,6 +112,20 @@ fun AutoTunnelScreen(controller: AppController) {
                 }
             ListGroup {
                 HintText(Strings.AUTO_TRUSTED_HINT, Modifier.padding(top = 8.dp))
+                prefs.exactWifi.forEach { saved ->
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(saved, style = MaterialTheme.typography.bodyLarge)
+                            Text(Strings.AUTO_SAVED, style = MaterialTheme.typography.bodySmall)
+                        }
+                        TextButton(onClick = { update { it.copy(exactWifi = it.exactWifi - saved) } }) {
+                            Text(Strings.DELETE)
+                        }
+                    }
+                }
                 EntryListEditor(
                     entries = prefs.trustedWifi,
                     onChange = { list -> update { it.copy(trustedWifi = list) } },

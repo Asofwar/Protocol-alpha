@@ -145,6 +145,35 @@ class ScreenshotTest {
     }
 
     @Test
+    fun homeWifiOnNarrowScreen() {
+        val rig = Rig()
+        rig.add("В дороге", "192.0.2.10:51820")
+        rig.platform.currentWifiName.value = "Дом 5 ГГц"
+        rig.controller.selectTab(Screen.AutoTunnel)
+        shoot("home-wifi", rig, widthDp = 360, heightDp = 850)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun homeWifiEnablesAwayAndCanBeForgotten() = runComposeUiTest {
+        val rig = Rig()
+        val profile = rig.add("В дороге", "192.0.2.10:51820")
+        rig.platform.currentWifiName.value = "House*"
+        rig.controller.selectTab(Screen.AutoTunnel)
+        setContent { AlphaApp(rig.controller) }
+        onNodeWithTag("home-wifi").performScrollTo().performClick()
+        onNodeWithTag("auto-enabled").assertIsOn()
+        onNodeWithTag("home-wifi").assertDoesNotExist()
+        val saved = requireNotNull(rig.platform.lastSettings).autoTunnel.toSettings()
+        assertTrue(saved.onMobile && saved.onWifi)
+        assertEquals(listOf("House*"), saved.exactWifi)
+        assertEquals(profile.id, saved.defaultTunnel)
+        onNodeWithText(Strings.DELETE).performScrollTo().performClick()
+        waitForIdle()
+        assertTrue(rig.controller.settings.value.autoTunnel.exactWifi.isEmpty())
+    }
+
+    @Test
     fun settings() {
         val rig = Rig()
         rig.controller.selectTab(Screen.Settings)
@@ -242,6 +271,20 @@ class ScreenshotTest {
         onNodeWithText(Strings.MSG_VPN_DENIED).assertExists()
         assertTrue(rig.backend.started.isEmpty())
         assertEquals(TunnelState.Down, rig.backend.state.value)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun observedNamesAreNotManualPatterns() = runComposeUiTest {
+        val rig = Rig()
+        rig.withThreeTunnels()
+        rig.platform.currentWifiName.value = "Home-*"
+        rig.controller.selectTab(Screen.AutoTunnel)
+        setContent { AlphaApp(rig.controller) }
+        onNodeWithTag("add-current").performScrollTo().performClick()
+        waitForIdle()
+        assertEquals(listOf("Home-*"), rig.controller.settings.value.autoTunnel.exactWifi)
+        assertTrue("Home-*" !in rig.controller.settings.value.autoTunnel.trustedWifi)
     }
 
     @OptIn(ExperimentalTestApi::class)

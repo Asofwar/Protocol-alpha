@@ -49,6 +49,17 @@ class AutoTunnelControllerTest {
     }
 
     @Test
+    fun leavingHomeStartsTheTunnelAndComingBackWaits() {
+        val c = controller(settings.copy(trustedWifi = emptyList(), exactWifi = listOf("Home")))
+        assertEquals(emptyList(), c.onNetworksChanged(0, listOf(home, mobile)))
+        assertEquals(listOf<Action>(Action.Start("vpn")), c.onNetworksChanged(1, listOf(mobile)))
+        assertEquals(listOf<Action>(Action.ScheduleTimer(10_010)), c.onNetworksChanged(10, listOf(home)))
+        assertEquals(emptyList(), c.onTimer(10_009))
+        assertEquals(listOf<Action>(Action.Stop), c.onTimer(10_010))
+        assertEquals(listOf<Action>(Action.Start("vpn")), c.onNetworksChanged(10_011, listOf(cafe)))
+    }
+
+    @Test
     fun flappingWifiCancelsTheStop() {
         val c = controller()
         c.onNetworksChanged(0, listOf(mobile))

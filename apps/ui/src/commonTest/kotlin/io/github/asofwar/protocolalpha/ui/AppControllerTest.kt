@@ -373,6 +373,34 @@ class AppControllerTest {
     }
 
     @Test
+    fun homeWifiRejectsStaleConsentAndKeepsCustomRules() = runTest {
+        val rig = Rig(this)
+        val a = requireNotNull(rig.controller.importProfile(rig.codec.sampleText(), "A"))
+        val b = requireNotNull(rig.controller.importProfile(rig.codec.sampleText(), "B"))
+        rig.settings.update { it.copy(lastTunnelId = b.id, autoTunnel = it.autoTunnel.copy(wifiTunnel = a.id)) }
+        rig.platform.currentWifiName.value = "Office"
+        rig.controller.rememberWifi("Home", true)
+        advanceUntilIdle()
+        assertNull(rig.platform.lastSettings)
+        rig.platform.vpnAllowed = false
+        rig.controller.rememberWifi("Office", true)
+        advanceUntilIdle()
+        assertNull(rig.platform.lastSettings)
+        rig.platform.vpnAllowed = true
+        rig.platform.wifiAccess.value = WifiAccess.NEEDS_PERMISSION
+        rig.controller.rememberWifi("Office", true)
+        advanceUntilIdle()
+        assertNull(rig.platform.lastSettings)
+        rig.platform.wifiAccess.value = WifiAccess.GRANTED
+        repeat(2) { rig.controller.rememberWifi("Office", true) }
+        advanceUntilIdle()
+        val prefs = requireNotNull(rig.platform.lastSettings).autoTunnel
+        assertEquals(b.id, prefs.defaultTunnel)
+        assertEquals(a.id, prefs.wifiTunnel)
+        assertEquals(listOf("Office"), prefs.exactWifi)
+    }
+
+    @Test
     fun wifiEntriesFeedAutoTunnelRules() = runTest {
         val rig = Rig(this)
         val entry = assertNotNull(rig.controller.importProfile(rig.codec.sampleText(), "Работа"))
