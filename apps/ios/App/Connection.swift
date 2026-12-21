@@ -58,31 +58,41 @@ extension NETunnelProviderManager {
     }
 }
 
-/// Network Extension may deliver a nil reply or disappear during a switch.
-/// Resolve each request once, including late replies after a timeout.
+/// Each message owns its reply stream. Late or repeated callbacks cannot
+/// complete a different poll, even if the same request object is reused.
 @MainActor
 final class StatusRequest {
-    private var pending: CheckedContinuation<LiveStatus?, Never>?
-
     func send(_ op: Operation, via session: NETunnelProviderSession) async -> LiveStatus? {
-        await withCheckedContinuation { callback in
-            pending = callback
-            do {
-                try session.sendProviderMessage(Data([op.rawValue])) { data in
-                    Task { @MainActor in self.finish(data) }
-                }
-            } catch {
-                finish(nil)
-                return
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { self.finish(nil) }
+        await send(op) { bytes, reply in
+            try session.sendProviderMessage(bytes, responseHandler: reply)
         }
     }
 
-    private func finish(_ data: Data?) {
-        guard let callback = pending else { return }
-        pending = nil
-        let status = data.flatMap { try? JSONDecoder().decode(LiveStatus.self, from: $0) }
-        callback.resume(returning: status)
+    func send(_ op: Operation,
+              waitForTimeout: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(15)) },
+              transmit: (Data, @escaping @Sendable (Data?) -> Void) throws -> Void) async -> LiveStatus? {
+        guard !Task.isCancelled else { return nil }
+        let (replies, reply) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        do {
+            try transmit(Data([op.rawValue])) { data in
+                if let data { reply.yield(data) }
+                reply.finish()
+            }
+        } catch {
+            reply.finish()
+            return nil
+        }
+
+        let deadline = Task {
+            try? await waitForTimeout()
+            reply.finish()
+        }
+        defer { deadline.cancel() }
+
+        // Cancelling the owner also ends a suspended next(). Check cancellation
+        // separately when a response was already buffered.
+        var iterator = replies.makeAsyncIterator()
+        guard let bytes = await iterator.next(), !Task.isCancelled else { return nil }
+        return try? JSONDecoder().decode(LiveStatus.self, from: bytes)
     }
 }
