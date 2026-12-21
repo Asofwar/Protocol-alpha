@@ -90,6 +90,8 @@ enum Mode {
     Agent,
     /// Serve embedded assets and the authenticated API on loopback.
     Web,
+    /// Print supported panel state formats without reading any credentials.
+    WebCapabilities,
     /// Replace both access tokens. Requires a web service restart.
     ResetTokens,
     /// Render a checked tunnel configuration from the committed registry.
@@ -151,6 +153,10 @@ pub(super) fn run() -> Result<()> {
         }
         Mode::Doctor => observer::doctor(dir),
         Mode::Agent => agent::serve(dir),
+        Mode::WebCapabilities => {
+            writeln!(io::stdout().lock(), "state-v1")?;
+            Ok(())
+        }
         Mode::Web => unreachable!(),
         Mode::ResetTokens => tokens(dir),
         Mode::Render => agent::restore(dir),

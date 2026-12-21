@@ -468,7 +468,22 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
     }
 }
 
+fn require_absent(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err("unsupported panel credentials".into()),
+    }
+}
+
 pub(super) async fn serve() -> Result<()> {
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("STATE_DIRECTORY").ok_or("systemd state directory required")?,
+    );
+    if !dir.is_absolute() || !dir.is_dir() {
+        return Err("invalid panel state directory".into());
+    }
+    require_absent(&dir.join("totp.json"))?;
+    require_absent(&dir.join("passkeys.json"))?;
     let cred = std::env::var_os("CREDENTIALS_DIRECTORY").ok_or("systemd credentials required")?;
     let read = |name: &str| fs::read_to_string(Path::new(&cred).join(name));
     let app = Arc::new(State {
@@ -519,6 +534,18 @@ mod tests {
             codes: Mutex::default(),
             access: Mutex::default(),
         }
+    }
+
+    #[test]
+    fn unsupported_credentials_block_startup_even_if_unreadable() {
+        let dir = crate::system::tests::Temp::new();
+        let file = dir.0.join("future.json");
+        require_absent(&file).unwrap();
+        fs::write(&file, b"").unwrap();
+        assert!(require_absent(&file).is_err());
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(dir.0.join("missing"), &file).unwrap();
+        assert!(require_absent(&file).is_err());
     }
 
     #[test]

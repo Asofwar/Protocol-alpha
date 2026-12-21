@@ -77,3 +77,4 @@ echo 'alpha-network' >"$conf/services"
 convert
 printf 'alpha-network\nalpha-observer\n' | cmp - "$copy/services"
 echo 'Legacy service and port conversion OK'
+bash deploy/tests/web-upgrade.sh

@@ -14,6 +14,7 @@ fail() { echo "$*" >&2; exit 1; }
 exec 9>/run/lock/alpha-console.lock
 flock -n 9 || fail 'Установка уже запущена.'
 (cd "$bundle" && sha256sum --check --quiet SHA256SUMS)
+"$bundle/upgrade.sh" check-web
 [[ -x $ctl && -f $conf/services && ! -e $lib/upgrade.sh && ! -e $conf/probe ]] ||
     fail 'Нужна первая версия панели без команды update.'
 [[ -z $(find "$conf" "$lib" -type l -print -quit) ]] || fail 'Проверьте ссылки в каталогах узла.'

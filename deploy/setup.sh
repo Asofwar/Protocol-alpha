@@ -370,6 +370,7 @@ if [[ -f $conf/version && -x $ctl ]]; then
     exit 0
 fi
 (cd "$bundle" && sha256sum --check --quiet SHA256SUMS)
+"$bundle/upgrade.sh" check-web
 options "$@"
 temp=$(mktemp -d /var/tmp/alpha-setup.XXXXXXXXXX)
 trap cleanup EXIT

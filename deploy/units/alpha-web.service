@@ -5,6 +5,8 @@ After=alpha-agent.service
 
 [Service]
 DynamicUser=yes
+StateDirectory=alpha-web
+StateDirectoryMode=0700
 User=alpha-panel
 SupplementaryGroups=alpha-console
 LoadCredential=admin:/etc/alpha-console/admin.token
