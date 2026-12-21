@@ -48,7 +48,7 @@ use crate::transport::https_client::HttpsClient;
 use crate::transport::TunWriter;
 use crate::udp_family;
 
-mod batch;
+pub mod batch;
 
 /// A TUN device that the packet threads read and write with blocking calls.
 ///
