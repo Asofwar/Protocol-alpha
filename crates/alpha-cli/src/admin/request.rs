@@ -13,6 +13,8 @@ pub enum Request {
     Snapshot {},
     /// Read only the numeric monitoring series.
     Metrics {},
+    /// Internal RPC after a delivery code is checked by the web service.
+    TakeInvite {},
     /// Allocate an address and issue new keys.
     Create { revision: u64, name: String },
     /// Change the descriptive label only.
