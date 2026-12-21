@@ -17,6 +17,8 @@ use zeroize::Zeroizing;
 
 #[path = "agent.rs"]
 mod agent;
+#[path = "budget.rs"]
+mod budget;
 #[path = "delivery.rs"]
 mod delivery;
 #[path = "directory.rs"]
@@ -33,6 +35,8 @@ mod node;
 mod observation;
 #[path = "observer.rs"]
 mod observer;
+#[path = "policy.rs"]
+mod policy;
 #[path = "recovery.rs"]
 mod recovery;
 #[path = "request.rs"]

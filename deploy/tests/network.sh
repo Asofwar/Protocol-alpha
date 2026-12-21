@@ -30,6 +30,26 @@ for net in 10.84.0.0/25 10.252.0.0/15 fd61:6c70:6861::/48; do
     if nft list table inet pa_console 2>/dev/null; then exit 1; fi
 done
 bash network.sh start
+nft -f - <<'EOF'
+add limit inet pa_usage tx1_8 { rate over 1000000 bytes/second burst 125000 bytes; }
+add rule inet pa_usage speed iifname "pa-users" limit name ip saddr map { 10.84.0.2 : "tx1_8" } drop
+add rule inet pa_usage speed iifname "pa-users" limit name ip6 saddr map { fd61:6c70:6861:a54::2 : "tx1_8" } drop
+add quota inet pa_usage q2 { over 1048576 bytes used 320 bytes; }
+add rule inet pa_usage budget iifname "pa-users" quota name ip saddr map { 10.84.0.2 : "q2" } drop
+add rule inet pa_usage budget oifname "pa-users" quota name ip6 daddr map { fd61:6c70:6861:a54::2 : "q2" } drop
+EOF
+nft list quota inet pa_usage q2 |grep 'used 320 bytes' >/dev/null
+nft -f - <<'EOF'
+flush chain inet pa_usage budget
+flush chain inet pa_usage speed
+delete limit inet pa_usage tx1_8
+delete quota inet pa_usage q2
+EOF
+nft add element inet pa_console allow4 '{ 10.84.0.2 timeout 86400s }'
+nft add element inet pa_console allow6 '{ fd61:6c70:6861:a54::2 timeout 3s }'
+nft add element inet pa_console main4 '{ 10.84.0.2 }'
+nft list chain inet pa_console select_next | grep 'saddr @main4 meta mark set' >/dev/null
+nft list chain inet pa_console forward | grep 'ip6 daddr != @allow6 drop' >/dev/null
 nft list chain inet pa_console link_filter | grep 'udp dport 8443 drop' >/dev/null
 ip link add pa-users type dummy
 ip address add 10.84.0.1/24 dev pa-users

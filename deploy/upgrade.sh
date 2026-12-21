@@ -16,6 +16,7 @@ source "$lib/runtime.sh"
 
 files=(alpha alpha-admin network.sh alphactl.sh transport.sh archive.sh restore.sh runtime.sh upgrade.sh
        units/alpha-{agent,echo,exit,links,managed@,network,observer,tls,transport@,web}.service version)
+if [[ -f $lib/install.sh ]]; then files+=(install.sh); fi
 location() {
     case "$1" in
         units/*) echo "$units/${1#units/}" ;;
@@ -137,6 +138,9 @@ case "$1" in
     update) target=${2:-} ;;
     *) fail 'Выберите update или rollback.' ;;
 esac
+if [[ -n ${3:-} && ${3} != "$(<"$conf/version")" ]]; then
+    fail 'Во время сборки версия на узле изменилась. Проверьте её через sudo alphactl status.'
+fi
 [[ -d $target ]] || fail 'Не найден пакет для смены версии.'
 verify "$target"
 if cmp -s "$conf/version" "$target/version"; then echo 'Эта версия уже установлена.'; exit 0; fi

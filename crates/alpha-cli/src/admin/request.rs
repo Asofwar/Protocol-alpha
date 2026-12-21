@@ -5,6 +5,12 @@ use serde::{Deserialize, Serialize};
 /// Limit each command before attempting JSON decoding.
 pub const LIMIT: usize = 1024;
 
+/// Upper bound for a single administrative grant, 100 TiB.
+pub const MAX_MIB: u32 = 104_857_600;
+
+/// Upper bound per direction in decimal megabits per second.
+pub const MAX_RATE: u16 = 10000;
+
 /// Operator policy for a preconfigured pair of exits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -17,12 +23,53 @@ pub enum Choice {
     Auto,
 }
 
+/// Override only non-direct destinations on a configured entry.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Route {
+    /// Follow the gateway, including automatic changes.
+    #[default]
+    Default,
+    /// Require the ordinary downstream tunnel.
+    Primary,
+    /// Require the independent backup tunnel.
+    Reserve,
+    /// Use this gateway for all permitted destinations.
+    Local,
+}
+
+/// Subscription changes are relative to the server clock or a later deadline.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Term {
+    /// Do not change the existing deadline.
+    Keep,
+    /// No automatic expiration.
+    #[default]
+    Unlimited,
+    /// Extend service by 24 hours.
+    Day,
+    /// Extend service by 30 days.
+    Month,
+}
+
+/// Validate the optional display group in commands and saved registries.
+pub fn valid_group(group: &str) -> bool {
+    group.chars().count() <= 32 && !group.chars().any(invisible)
+}
+
+fn invisible(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 /// Mutations carry the generation the operator saw to prevent stale edits.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields, tag = "action", rename_all = "snake_case")]
 pub enum Request {
     /// List clients and current counters.
     Snapshot {},
+    /// Daily byte counts for one existing client, identified independently of its IP.
+    History { id: u64 },
     /// Read only the numeric monitoring series.
     Metrics {},
     /// Internal RPC after a delivery code is checked by the web service.
@@ -38,7 +85,36 @@ pub enum Request {
     /// Switch the outgoing link of the selected node.
     Transport { hop: u8, tcp: bool },
     /// Allocate an address and issue new keys.
-    Create { revision: u64, name: String },
+    Create {
+        revision: u64,
+        name: String,
+        #[serde(default)]
+        group: String,
+        #[serde(default)]
+        term: Term,
+    },
+    /// Set a separate ceiling per direction. Zero removes a ceiling.
+    Rate {
+        revision: u64,
+        id: u64,
+        up_mbps: u16,
+        down_mbps: u16,
+    },
+    /// Allocate a fresh allowance. Zero disables the quota.
+    Quota { revision: u64, id: u64, mib: u32 },
+    /// Pin one profile to a route configured on this entry.
+    ClientPath {
+        revision: u64,
+        id: u64,
+        route: Route,
+    },
+    /// Change a group and subscription without rotating the peer keys.
+    Terms {
+        revision: u64,
+        id: u64,
+        group: String,
+        term: Term,
+    },
     /// Change the descriptive label only.
     Rename {
         revision: u64,
@@ -51,6 +127,14 @@ pub enum Request {
         id: u64,
         enabled: bool,
     },
+    /// Authorize or cancel a single future delivery without rotating a key.
+    Offer {
+        revision: u64,
+        id: u64,
+        enable: bool,
+    },
+    /// Internal RPC after consuming a valid client delivery code.
+    Claim { id: u64, grant: u64 },
     /// Revoke a credential and issue its replacement.
     Reissue { revision: u64, id: u64 },
     /// Remove the peer and free the address.
@@ -108,8 +192,29 @@ pub fn parse(input: &[u8]) -> Option<Request> {
         return None;
     }
     let mut cmd = serde_json::from_slice(input).ok()?;
+    if matches!(cmd, Request::Rate {up_mbps,down_mbps,..} if up_mbps.max(down_mbps)>MAX_RATE) {
+        return None;
+    }
+    if matches!(cmd, Request::Quota {mib,..} if mib > MAX_MIB) {
+        return None;
+    }
     if matches!(cmd, Request::Transport { hop: 8.., .. }) {
         return None;
+    }
+    if matches!(
+        cmd,
+        Request::Create {
+            term: Term::Keep,
+            ..
+        }
+    ) {
+        return None;
+    }
+    if let Request::Create { group, .. } | Request::Terms { group, .. } = &mut cmd {
+        if !valid_group(group) {
+            return None;
+        }
+        *group = group.trim().to_owned();
     }
     let label = matches!(cmd, Request::LabelNode { .. });
     if let Request::LabelNode { hop, expected, .. } = &cmd {
@@ -121,9 +226,7 @@ pub fn parse(input: &[u8]) -> Option<Request> {
     | Request::Rename { name, .. }
     | Request::LabelNode { name, .. } = &mut cmd
     {
-        if name.chars().any(|c| {
-            c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        }) {
+        if name.chars().any(invisible) {
             return None;
         }
         *name = name.trim().to_owned();
@@ -137,6 +240,77 @@ pub fn parse(input: &[u8]) -> Option<Request> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rates_are_bounded_integer_mbps() {
+        let r = |up, down| {
+            format!(r#"{{"action":"rate","id":2,"revision":5,"up_mbps":{up},"down_mbps":{down}}}"#)
+        };
+        assert!(matches!(
+            parse(r("0", "10000").as_bytes()),
+            Some(Request::Rate { .. })
+        ));
+        for n in ["-1", "10001", "1.5", "true"] {
+            assert!(parse(r(n, "10").as_bytes()).is_none());
+            assert!(parse(r("10", n).as_bytes()).is_none());
+        }
+    }
+
+    #[test]
+    fn quota_commands_reject_fractions_and_unbounded_limits() {
+        let q = |n| format!(r#"{{"action":"quota","id":2,"revision":5,"mib":{n}}}"#);
+        for n in ["0", "1", "102400", "104857600"] {
+            assert!(matches!(
+                parse(q(n).as_bytes()),
+                Some(Request::Quota { .. })
+            ));
+        }
+        for n in ["-1", "0.5", "104857601", "null", "true", r#""1""#] {
+            assert!(parse(q(n).as_bytes()).is_none());
+        }
+    }
+
+    #[test]
+    fn paths_require_a_fixed_exit_name() {
+        let request =
+            |route| format!(r#"{{"action":"client_path","revision":1,"id":2,"route":"{route}"}}"#);
+        for route in ["default", "primary", "local", "reserve"] {
+            assert!(matches!(
+                parse(request(route).as_bytes()),
+                Some(Request::ClientPath { id: 2, .. })
+            ));
+        }
+        for route in ["", "pa-users", "auto", "10.0.0.1", "wan"] {
+            assert!(parse(request(route).as_bytes()).is_none());
+        }
+    }
+
+    #[test]
+    fn history_requires_one_numeric_client_id() {
+        assert!(matches!(
+            parse(br#"{"action":"history","id":1}"#),
+            Some(Request::History { id: 1 })
+        ));
+        assert!(parse(br#"{"action":"history"}"#).is_none());
+        assert!(parse(br#"{"action":"history","id":1,"file":"other"}"#).is_none());
+    }
+
+    #[test]
+    fn terms_allow_legacy_create_and_reject_custom_deadlines() {
+        assert!(
+            matches!(parse(br#"{"action":"create","revision":1,"name":"old"}"#),Some(Request::Create{term:Term::Unlimited,group,..}) if group.is_empty())
+        );
+        assert!(
+            matches!(parse(br#"{"action":"terms","revision":1,"id":2,"group":"  Test  ","term":"day"}"#),Some(Request::Terms{term:Term::Day,group,..}) if group=="Test")
+        );
+        for raw in [
+            br#"{"action":"create","revision":1,"name":"test","term":"keep"}"#.as_slice(),
+            br#"{"action":"create","revision":1,"name":"test","term":"week"}"#,
+            br#"{"action":"terms","revision":1,"id":2,"group":"a\nb","term":"keep"}"#,
+            br#"{"action":"terms","revision":1,"id":2,"group":"a","term":"day","expires":55}"#,
+            br#"{"action":"terms","revision":1,"id":2,"group":"123456789012345678901234567890123","term":"keep"}"#,
+        ]{assert!(parse(raw).is_none());}
+    }
 
     #[test]
     fn labels_may_be_cleared_but_never_escape_the_node_list() {

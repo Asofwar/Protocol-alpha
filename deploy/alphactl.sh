@@ -164,8 +164,15 @@ case "${1:-status}" in
         ;;
     routes) routes "${2:-}" ;;
     update|rollback)
+        if [[ $1 == update && $# == 2 && $2 =~ ^[a-f0-9]{40}$ ]]; then
+            [[ -x $lib/install.sh ]] || fail 'Для этой установки используйте deploy/install.sh с полным SHA и параметром --update.'
+            if [[ $(<"$conf/version") == "$2" ]]; then echo 'Эта версия уже установлена.'; exit 0; fi
+            confirm "Собрать и установить коммит $2 с GitHub? Будут выполнены код сборки и программы из этого коммита. При обновлении туннеля связь ненадолго прервётся."
+            systemd-run --quiet --wait --pipe --collect --unit=alpha-build "$lib/install.sh" "$2" --update
+            exit
+        fi
         [[ ( $1 == rollback && $# == 1 ) || ( $1 == update && $# == 2 && $2 == /* ) ]] ||
-            fail 'Укажите полный путь к доверенному пакету или выполните rollback без параметров.'
+            fail 'Укажите полный SHA, путь к доверенному пакету или выполните rollback без параметров.'
         confirm 'Сохранить копию и сменить версию Alpha? При обновлении туннеля связь ненадолго прервётся.'
         systemd-run --quiet --wait --pipe --collect --unit=alpha-upgrade "$lib/upgrade.sh" "$@"
         ;;

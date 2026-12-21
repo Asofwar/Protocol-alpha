@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex,nofollow,noarchive">
+  <title>Приглашение · Protocol Alpha</title>
+  <link rel="icon" href="/icon.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/invite.mjs"></script>
+</head>
+<body>
+  <main id="gate">
+    <section class="signin receive" id="invitation">
+      <img class="logo large" width="82" height="82" alt="" src="/icon.svg">
+      <h1>Ваш профиль Alpha</h1>
+      <p id="provider"></p>
+      <p id="description">Ссылка действует 10 минут. После получения настроек прежний профиль отключится.</p>
+      <a id="open-app" class="primary wide" hidden>Открыть в Alpha</a>
+      <button class="primary wide" id="collect" hidden>Скачать профиль</button>
+      <p id="result" class="hint" role="status">Открывайте приглашения только от тех, кому доверяете.</p>
+      <noscript>Для получения профиля включите JavaScript.</noscript>
+    </section>
+  </main>
+</body>
+</html>
