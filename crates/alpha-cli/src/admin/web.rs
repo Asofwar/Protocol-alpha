@@ -174,7 +174,7 @@ fn respond(status: StatusCode, kind: &'static str, body: impl Into<Bytes>) -> Re
         ("content-type",kind), ("cache-control","no-store"), ("referrer-policy","no-referrer"),
         ("x-content-type-options","nosniff"),("x-frame-options","DENY"),
         ("permissions-policy","camera=(), microphone=(), geolocation=()"),
-        ("content-security-policy","default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"),
+        ("content-security-policy","default-src 'none'; script-src 'self'; style-src 'self'; manifest-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"),
     ] {reply.headers_mut().insert(k,HeaderValue::from_static(v));}
     reply
 }
@@ -351,6 +351,34 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
         }
         (&Method::GET, "/app.js") => {
             return asset("text/javascript; charset=utf-8", include_str!("web/app.js"))
+        }
+        (&Method::GET, "/manifest.webmanifest") => {
+            return asset(
+                "application/manifest+json",
+                include_str!("web/manifest.webmanifest"),
+            )
+        }
+        (&Method::GET, "/install.mjs") => {
+            return asset(
+                "text/javascript; charset=utf-8",
+                include_str!("web/install.mjs"),
+            )
+        }
+        (&Method::GET, "/icon-192.png") => {
+            return respond(
+                StatusCode::OK,
+                "image/png",
+                Bytes::from_static(include_bytes!("web/icon-192.png")),
+            )
+        }
+        (&Method::GET, "/icon-512.png") => {
+            return respond(
+                StatusCode::OK,
+                "image/png",
+                Bytes::from_static(include_bytes!(
+                    "../../../../apps/desktop/icons/protocol-alpha.png"
+                )),
+            )
         }
         (&Method::GET, "/icon.svg") => {
             return asset(

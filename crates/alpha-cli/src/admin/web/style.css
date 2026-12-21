@@ -420,3 +420,12 @@ body:has(dialog[open]) { overflow:hidden; }
 #join-settings .line { flex-wrap:wrap; padding-block:6px; }
 #relay-endpoint { display:block; padding:14px 18px; border-top:1px solid var(--line); color:var(--muted); font-size:.875rem; }
 #next-address { display:block; padding:10px 12px; background:var(--bg); color:var(--ink); font-size:1rem; margin-top:6px; border-radius:10px; }
+.install-panel {
+  display:flex; width:100%; text-align:left; justify-content:flex-start; gap:13px;
+  background:var(--panel); border-radius:16px; padding:14px 16px; margin-bottom:20px;
+  font-weight:600; color:var(--accent);
+}
+.install-panel small { display:block; font-weight:400; color:var(--muted); margin-top:2px; }
+.install-panel svg { width:17px; margin-left:auto; color:var(--muted); }
+.install-help h3 { margin:0 0 5px; font-size:1.05rem; }
+.install-help .foot { margin:0; }
