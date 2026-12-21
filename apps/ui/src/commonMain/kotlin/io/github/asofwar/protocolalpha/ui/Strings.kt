@@ -104,6 +104,11 @@ object Strings {
     // Auto-tunneling
     const val AUTO_ENABLE = "Включать и выключать туннель по сети"
     const val AUTO_ENABLE_HINT = "На доверенных Wi-Fi туннель выключается, в остальных сетях включается."
+    const val AUTO_HOME = "Дома без туннеля"
+    const val AUTO_HOME_HINT = "На мобильном интернете и чужом Wi-Fi туннель включится сам. Дома он отключится с задержкой. Все сети с этим именем будут доверенными."
+    fun homeWifi(name: String): String = "Считать «$name» домашней сетью"
+    const val AUTO_WIFI_CHANGED = "Проверьте подключение к Wi-Fi и выбранный профиль."
+    const val AUTO_SAVED = "По точному имени"
     const val AUTO_NETWORKS = "Где держать туннель"
     const val AUTO_ON_WIFI = "На чужих Wi-Fi"
     const val AUTO_ON_MOBILE = "В мобильной сети"

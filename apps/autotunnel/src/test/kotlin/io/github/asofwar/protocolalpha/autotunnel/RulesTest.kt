@@ -15,6 +15,22 @@ class RulesTest {
     private val ethernet = Network(NetworkKind.ETHERNET)
 
     @Test
+    fun observedNamesAreAlwaysLiteralAndDoNotOverrideExceptions() {
+        val names = listOf("Home-*", "?", "!Home", " Work ", "a\\b", "aa:bb:cc:dd:ee:ff")
+        val trusted = Target.Off(OffReason.TRUSTED_WIFI)
+        for (wildcards in listOf(false, true)) {
+            val settings = on.copy(exactWifi = names, useWildcards = wildcards)
+            for (name in names) assertEquals(trusted, decide(wifi(name), settings, tunnels))
+            for (name in listOf("Home-A", "A", "Home", "Work", "ab", null, "")) {
+                assertEquals(Target.On("first"), decide(wifi(name, names.last()), settings, tunnels))
+            }
+        }
+        val blocked = on.copy(useWildcards = true, exactWifi = names, trustedWifi = listOf("!Home*", "!aa:bb:cc:*"))
+        assertEquals(Target.On("first"), decide(wifi("Home-*"), blocked, tunnels))
+        assertEquals(Target.On("first"), decide(wifi("?", names.last()), blocked, tunnels))
+    }
+
+    @Test
     fun networkPriority() {
         assertEquals(ethernet, activeNetwork(listOf(mobile, wifi("Home"), ethernet), true))
         assertEquals(wifi("Home"), activeNetwork(listOf(mobile, wifi("Home")), true))

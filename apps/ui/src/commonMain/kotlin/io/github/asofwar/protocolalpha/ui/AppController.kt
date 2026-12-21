@@ -518,6 +518,43 @@ class AppController(
 
     // Settings
 
+    /** Trusts a literal observed name. Optionally enables automatic use outside trusted Wi-Fi. */
+    fun rememberWifi(name: String, enableAway: Boolean) {
+        scope.launch {
+            fun current() = name.isNotBlank() && platform.wifiAccess.value == WifiAccess.GRANTED &&
+                platform.currentWifiName.value == name
+            if (!current()) {
+                say(Strings.AUTO_WIFI_CHANGED)
+                return@launch
+            }
+            if (enableAway && !platform.prepareVpn()) {
+                say(Strings.MSG_VPN_DENIED)
+                return@launch
+            }
+            // Consent can take time. Recheck the network and the available profiles at commit.
+            var saved = false
+            settingsStore.update { old ->
+                if (!current() || (enableAway && tunnels.value.isEmpty())) return@update old
+                val prefs = old.autoTunnel
+                val exact = (prefs.exactWifi + name).distinct()
+                saved = true
+                if (!enableAway) return@update old.copy(autoTunnel = prefs.copy(exactWifi = exact))
+                val ids = tunnels.value.map { it.id }
+                old.copy(
+                    autoTunnel = prefs.copy(
+                        enabled = true,
+                        onWifi = true,
+                        onMobile = prefs.onMobile || platform.traits.hasMobileData,
+                        exactWifi = exact,
+                        defaultTunnel = listOfNotNull(prefs.defaultTunnel, old.lastTunnelId).firstOrNull { it in ids }
+                            ?: ids.first(),
+                    ),
+                )
+            }
+            if (saved) platform.onSettingsChanged(settings.value) else say(Strings.AUTO_WIFI_CHANGED)
+        }
+    }
+
     /** Changes auto-tunneling preferences. */
     fun updateAutoTunnel(transform: (AutoTunnelPrefs) -> AutoTunnelPrefs) {
         updateSettings { it.copy(autoTunnel = transform(it.autoTunnel)) }
