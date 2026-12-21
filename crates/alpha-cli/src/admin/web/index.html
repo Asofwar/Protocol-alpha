@@ -18,6 +18,7 @@
 <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <symbol id="people" viewBox="0 0 24 24"><circle cx="9" cy="7.6" r="3.7"/><path d="M2 20v-1.1c0-3.2 3.1-5.2 7-5.2s7 2 7 5.2V20ZM16 4.4a3.4 3.4 0 0 1 0 6.5M18.4 14c2 .7 3.6 2.3 3.6 4.7V20h-2.4"/></symbol>
   <symbol id="traffic" viewBox="0 0 24 24"><path d="M2 12h4.6L10 3l4 18 3.4-9H22"/></symbol>
+  <symbol id="devices" viewBox="0 0 24 24"><rect x="1.5" y="4" width="15" height="12" rx="2"/><path d="M5 20h8m-4-4v4"/><rect x="14" y="9" width="8.5" height="12.5" rx="1.8" fill="var(--panel)"/><path d="M18 19h.5"/></symbol>
   <symbol id="server" viewBox="0 0 24 24"><rect x="2.5" y="3" width="19" height="7" rx="2.5"/><rect x="2.5" y="14" width="19" height="7" rx="2.5"/><path d="M6.5 6.5h.1M6.5 17.5h.1M14.5 6.5h3.2m-3.2 11h3.2"/></symbol>
   <symbol id="logout-icon" viewBox="0 0 24 24"><path d="M10 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h5m-1-9h12m-5-5 5 5-5 5"/></symbol>
   <symbol id="plus" viewBox="0 0 24 24"><path d="M4 12h16M12 4v16"/></symbol>
@@ -149,6 +150,11 @@
         <span>Установить панель<small>Быстрый доступ с главного экрана</small></span>
         <svg aria-hidden="true"><use href="#right"/></svg>
       </button>
+      <h2>Вход и безопасность</h2>
+      <div class="group" id="security">
+        <button class="line" id="sessions"><svg aria-hidden="true"><use href="#devices"/></svg>Сеансы панели<svg class="chev" aria-hidden="true"><use href="#right"/></svg></button>
+      </div>
+      <h2>Об этом сервере</h2>
       <div id="details"></div>
       <button class="plain red" id="logout-mobile">Выйти из панели</button>
     </section>

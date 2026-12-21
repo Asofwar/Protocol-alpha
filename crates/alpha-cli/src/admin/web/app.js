@@ -1,3 +1,4 @@
+import {sessionsView, confirmRevoke} from "./access.mjs";
 import {installPanel, instructions} from "./install.mjs";
 import {clientLink} from "./invite.mjs";
 import {fieldsFor, limitSummary, limitView} from "./limits.mjs";
@@ -19,6 +20,7 @@ const messages = {
   exit:"Режим изменился или выход недоступен. Проверьте оба пути и повторите попытку.",
   transport:"Состояние участка изменилось. Обновите схему и проверьте доступ к узлам.",
   invite:"Приглашение уже использовано или удалено. Проверьте состояние узла.",
+  session_gone:"Этот сеанс уже завершён. Откройте список заново.",
   login:"Проверьте ключ. Получить его можно на сервере командой sudo alphactl login.",
   conflict:"Список клиентов изменился. Закройте окно и проверьте данные ещё раз.",
   origin:"Откройте адрес панели из команды sudo alphactl login.",
@@ -882,6 +884,19 @@ function create() {
   edit("create");
 }
 
+async function sessions(target) {
+  if (!state || pending) return;
+  pending = true;
+  if (!target) openSheet("Сеансы панели",'<p class="foot" role="status">Загружаю сеансы…</p>');
+  try {
+    const list = await request("/sessions",target);
+    if (list && sheet.open) openSheet("Сеансы панели",sessionsView(list));
+  } catch (error) {
+    if (!target) $("sheet-inner").replaceChildren();
+    message($("sheet-error"),error.message);
+  } finally { pending = false; }
+}
+
 async function signOut() {
   if (pending) return;
   generation++;
@@ -938,6 +953,9 @@ document.addEventListener("click",event => {
   const button = event.target.closest("button");
   if (!button || pending) return;
   const key = button.dataset;
+  if (button.id === "sessions" || button.id === "keep-session") { sessions(); return; }
+  if (key.revoke) { openSheet(...confirmRevoke(key.revoke)); return; }
+  if (key.end) { sessions(key.end); return; }
   if (key.copy) { copy(key.copy,button); return; }
   if (!state) return;
   if (button.id === "speed-test") { testLink(); return; }
