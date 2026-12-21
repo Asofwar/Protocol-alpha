@@ -10,8 +10,9 @@ pub mod https_client;
 pub mod records;
 pub mod select;
 
+use crate::AtomicU64;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
