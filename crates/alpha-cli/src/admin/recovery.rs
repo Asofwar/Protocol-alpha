@@ -257,6 +257,38 @@ pub(super) fn check(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Exchange whole directories. A reset between stop and start must always
+/// leave exactly one bootable configuration in the live path.
+#[cfg(target_env = "gnu")]
+pub(super) fn swap(live: &Path, staged: &Path) -> Result<()> {
+    use nix::fcntl::{renameat2, RenameFlags};
+    let parent = live.parent().ok_or("missing parent")?;
+    let dir = staged.parent().ok_or("missing stage")?;
+    require(
+        dir.parent() == Some(parent)
+            && dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.starts_with(".alpha-restore."))
+            && staged.ends_with("copy")
+            && [dir, live, staged]
+                .iter()
+                .all(|p| p.is_dir() && !p.is_symlink()),
+    )?;
+    let root = fs::File::open(parent)?;
+    let work = fs::File::open(dir)?;
+    renameat2(
+        &root,
+        live.file_name().ok_or("missing live root")?,
+        &work,
+        "copy",
+        RenameFlags::RENAME_EXCHANGE,
+    )?;
+    root.sync_all()?;
+    work.sync_all()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,6 +325,23 @@ mod tests {
             fs::write(&path, saved).unwrap();
         }
         check(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_env = "gnu")]
+    fn swap_is_reversible_and_scoped() {
+        let tmp = super::super::tests::Temp::new();
+        let live = tmp.0.join("alpha-console");
+        let copy = tmp.0.join(".alpha-restore.test/copy");
+        fs::create_dir(&live).unwrap();
+        fs::create_dir_all(&copy).unwrap();
+        fs::write(live.join("original"), "old").unwrap();
+        fs::write(copy.join("replacement"), "new").unwrap();
+        assert!(swap(&live, &tmp.0).is_err());
+        swap(&live, &copy).unwrap();
+        assert!(live.join("replacement").exists() && copy.join("original").exists());
+        swap(&live, &copy).unwrap();
+        assert!(live.join("original").exists() && copy.join("replacement").exists());
     }
 
     #[test]
