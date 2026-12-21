@@ -33,6 +33,9 @@
 #                 (default udp; wg/awg always use UDP)
 #   UNDERLAY=6  IPv6 between peers, still IPv4 for the inner TCP stream
 #   DELAY_MS=N  add N milliseconds of one-way delay at each end with netem
+#   TCP_MAX_MIB  maximum TCP receive/send buffers in each test namespace
+#                (0 leaves both unchanged; otherwise 8..128 MiB)
+#   ROTATE=1    shift the first build by one each round (default 0)
 #   RTT=1       measure idle and loaded RTT on the first client
 #   IPERF_ARGS   extra iperf3 client flags, e.g. "-P 4", "-R" (server to
 #                clients) or "-C cubic"
@@ -56,6 +59,13 @@ VERIFY_MB="${VERIFY_MB:-0}"
 WG_GO_BIN="${WG_GO_BIN:-wireguard-go}"
 AWG_BIN="${AWG_BIN:-awg}"
 AWG_GO_BIN="${AWG_GO_BIN:-amneziawg-go}"
+TCP_MAX_MIB="${TCP_MAX_MIB-0}"
+ROTATE="${ROTATE-0}"
+if ! [[ $TCP_MAX_MIB =~ ^(0|[1-9][0-9]{0,2})$ && $ROTATE =~ ^[01]$ ]] ||
+    ((TCP_MAX_MIB != 0 && (TCP_MAX_MIB < 8 || TCP_MAX_MIB > 128))); then
+    echo "error: TCP_MAX_MIB must be 0 or 8..128, ROTATE 0 or 1" >&2
+    exit 1
+fi
 ALPHA_TRANSPORT="${ALPHA_TRANSPORT:-udp}"
 if ! [[ $ALPHA_TRANSPORT =~ ^(udp|tcp)$ && ${RTT:-0} =~ ^[01]$ && $VERIFY_MB =~ ^(0|[1-9][0-9]{0,4})$ ]]; then
     echo 'error: ALPHA_TRANSPORT must be udp or tcp, RTT 0 or 1, VERIFY_MB 0..99999' >&2
@@ -157,15 +167,42 @@ cleanup() {
 }
 trap cleanup EXIT
 
-ip netns add "$NS_SRV"
-CREATED_NS+=("$NS_SRV")
-ip -n "$NS_SRV" link set lo up
+# Only touch TCP settings after creating and entering a fresh namespace.
+# Linux uses these same controls for IPv4 and IPv6 TCP sockets.
+create_ns() {
+    ip netns add "$1" || return 1
+    CREATED_NS+=("$1")
+    ip netns exec "$1" python3 -I - "$1" "$TCP_MAX_MIB" "$$" <<'PY' || return 1
+from pathlib import Path
+import sys
+
+ns, mib, parent = sys.argv[1:]
+if Path("/proc/self/ns/net").samefile(f"/proc/{parent}/ns/net"):
+    sys.exit(f"error: failed to enter {ns}")
+limit = int(mib) << 20
+limits = []
+for name in ("tcp_rmem", "tcp_wmem"):
+    path = Path("/proc/sys/net/ipv4") / name
+    low, default, high = map(int, path.read_text().split())
+    if limit:
+        if limit < max(low, default):
+            sys.exit(f"error: TCP_MAX_MIB too small for {ns} {name}")
+        path.write_text(f"{low} {default} {limit}\n")
+        actual = list(map(int, path.read_text().split()))
+        if actual != [low, default, limit]:
+            sys.exit(f"error: unexpected {ns} {name} values: {actual}")
+        high = actual[2]
+    limits.append(f"{name}={high}")
+print(f"{ns} TCP maxima (bytes):", *limits)
+PY
+    ip -n "$1" link set lo up
+}
+
+create_ns "$NS_SRV"
 for i in $(seq 1 "$CLIENTS"); do
     ns="$(cli_ns "$i")"
     net="$(cli_underlay "$i")"
-    ip netns add "$ns"
-    CREATED_NS+=("$ns")
-    ip -n "$ns" link set lo up
+    create_ns "$ns"
     ip link add "veth-ps$i" type veth peer name "veth-pc$i"
     ip link set "veth-ps$i" netns "$NS_SRV"
     ip link set "veth-pc$i" netns "$ns"
@@ -530,7 +567,9 @@ if [[ "$VERIFY_MB" -gt 0 ]]; then
 fi
 
 for round in $(seq 1 "$ROUNDS"); do
-    for i in "${!LABELS[@]}"; do
+    offset=$((ROTATE * (round - 1)))
+    for pos in "${!LABELS[@]}"; do
+        i=$(((pos + offset) % ${#LABELS[@]}))
         start_case "$i"
         measure "$round" "${LABELS[$i]}" "$destination"
         stop_tunnel
@@ -539,7 +578,7 @@ for round in $(seq 1 "$ROUNDS"); do
 done
 
 if [[ -n "$first_alpha" ]]; then echo "Alpha transport: $ALPHA_TRANSPORT (wg/awg always UDP)"; fi
-echo "IPv$UNDERLAY underlay, ${DELAY_MS} ms added per direction, MTU $MTU"
+echo "IPv$UNDERLAY underlay, ${DELAY_MS} ms added per direction, MTU $MTU, ROTATE=$ROTATE"
 echo "summary over $ROUNDS rounds of ${SECS} s, $CLIENTS client(s)${PIN:+, pinned}${IPERF_ARGS:+, iperf3 $IPERF_ARGS}:"
 python3 -I - "$WORKDIR/results" <<'PY'
 import re, statistics, sys
