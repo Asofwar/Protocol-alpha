@@ -4,6 +4,28 @@ import XCTest
 @testable import Alpha
 
 final class ConnectionTests: XCTestCase {
+    func testProfileRowFitsCompactAndWidePhonesWithLargeText() async throws {
+        try await MainActor.run {
+            let profile = try Profile(name: "Стокгольм через Москву · основной маршрут",
+                                      server: "[2001:db8:f012:abcd::1234]:51820")
+            let model = TunnelController()
+            for width in [CGFloat(320), CGFloat(430)] {
+                for scale in [DynamicTypeSize.large, .accessibility3] {
+                    let row = ProfileRow(profile: profile) {}
+                        .environmentObject(model)
+                        .environment(\.dynamicTypeSize, scale)
+                    let host = UIHostingController(rootView: row)
+                    // Leave space for grouped list margins and row insets.
+                    let available = width - 64
+                    let size = host.sizeThatFits(in: CGSize(width: available, height: 1_500))
+                    XCTAssertGreaterThanOrEqual(size.height, 44)
+                    XCTAssertLessThan(size.height, 1_500)
+                    XCTAssertLessThanOrEqual(size.width, available + 1)
+                }
+            }
+        }
+    }
+
     private func status(_ profile: UUID, _ session: UUID, transport: Transport = .https, probe: Bool = false) -> LiveStatus {
         let stats = TunnelStats(received: 44, sent: 20, lastHandshake: 15, transport: transport, endpoint: nil)
         let exit = probe ? ExitInfo(ip: "2001:db8::1", country: "SE", latency: 7) : nil
