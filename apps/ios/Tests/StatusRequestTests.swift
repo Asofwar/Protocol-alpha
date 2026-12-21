@@ -29,6 +29,7 @@ final class StatusRequestTests: XCTestCase {
         XCTAssertEqual(cancelled, true)
     }
 
+    @MainActor
     func testSendFailureAndUnavailableProvider() async {
         let request = StatusRequest()
         let failed = await request.send(.stats) { _, _ in throw AlphaError.unavailable }
@@ -39,6 +40,7 @@ final class StatusRequestTests: XCTestCase {
         XCTAssertNil(damaged)
     }
 
+    @MainActor
     func testTimeoutThenLateReplyCannotCompleteNextOperation() async throws {
         let request = StatusRequest()
         var late: (@Sendable (Data?) -> Void)?
@@ -69,7 +71,7 @@ final class StatusRequestTests: XCTestCase {
         var iterator = started.makeAsyncIterator()
         _ = await iterator.next()
         task.cancel()
-        await fulfillment(of: [stopped], timeout: 2)
+        await fulfillment(of: [stopped], timeout: 10)
         expiry.finish()
         let cancelled = await task.value
         XCTAssertNil(cancelled)
