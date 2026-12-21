@@ -226,7 +226,6 @@ async fn packets_cross_a_threaded_loopback_tunnel_both_ways() {
         assert_eq!(stats.transport, Some(Transport::Udp));
         assert_eq!(stats.endpoint, Some(format!("udp://127.0.0.1:{port}")));
         assert!(stats.last_handshake.is_some());
-        assert_eq!(server_ctl.stats().rx_bytes, up.len() as u64);
 
         client_ctl.stop();
         server_ctl.stop();
@@ -236,6 +235,8 @@ async fn packets_cross_a_threaded_loopback_tunnel_both_ways() {
         );
         assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
         assert_eq!(timeout(WAIT, server).await.unwrap().unwrap(), Ok(()));
+        // Counted after the write that woke next_packet(), on the server's thread.
+        assert_eq!(server_ctl.stats().rx_bytes, up.len() as u64);
     }
 }
 
@@ -396,7 +397,6 @@ async fn negative_replayed_tampered_and_foreign_datagrams_are_not_delivered() {
         .unwrap()
         .clone()
         .expect("relay saw the data packet");
-    let delivered = server_ctl.stats().rx_bytes;
 
     let attacker = StdUdpSocket::bind("127.0.0.1:0").unwrap();
     attacker
@@ -416,7 +416,6 @@ async fn negative_replayed_tampered_and_foreign_datagrams_are_not_delivered() {
     relay_side.send_to(&data, relay.addr).unwrap();
 
     no_packet(&mut server_ends, Duration::from_millis(500)).await;
-    assert_eq!(server_ctl.stats().rx_bytes, delivered);
     // Silence on invalid input (`SPEC.md` §6.6).
     let mut buf = [0u8; 2048];
     assert!(
@@ -433,6 +432,10 @@ async fn negative_replayed_tampered_and_foreign_datagrams_are_not_delivered() {
     server_ctl.stop();
     assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
     assert_eq!(timeout(WAIT, server).await.unwrap().unwrap(), Ok(()));
+    // Only the two genuine packets were counted. ChannelTun::send wakes the
+    // reader before deliver() counts the write, so check after the workers end.
+    let genuine = (up.len() + again.len()) as u64;
+    assert_eq!(server_ctl.stats().rx_bytes, genuine);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

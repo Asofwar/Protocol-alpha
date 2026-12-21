@@ -505,6 +505,7 @@ mod fd {
                 .unwrap();
             runtime.block_on(async {
                 system.set_nonblocking(true).unwrap();
+                phone.set_nonblocking(true).unwrap();
                 let link = tokio::net::UnixDatagram::from_std(system).unwrap();
                 let (stream, mut peer) = duplex(4096);
                 let observed = std::cell::Cell::new(false);
@@ -515,6 +516,13 @@ mod fd {
                     assert_eq!(head[0], 22);
                     observed.set(true);
                     assert_eq!(head[5], 1);
+                    // The host TUN does not receive the replies intended for
+                    // the probe. Check while it still waits for the response:
+                    // once it closes, a late ACK is no longer intercepted.
+                    assert_eq!(
+                        phone.recv(&mut [0; 64]).unwrap_err().kind(),
+                        io::ErrorKind::WouldBlock
+                    );
                     peer.write_all(b"HTTP/1.1 200 OK\r\n\r\nip=192.0.2.1\nloc=SE\n")
                         .await
                         .unwrap();
@@ -535,12 +543,6 @@ mod fd {
                     )
                 });
                 assert!(observed.get());
-                // The host TUN never receives the replies intended for the probe.
-                phone.set_nonblocking(true).unwrap();
-                assert_eq!(
-                    phone.recv(&mut [0; 64]).unwrap_err().kind(),
-                    io::ErrorKind::WouldBlock
-                );
             });
             assert!(worker.join().unwrap().is_none());
             stop_tunnel(client);
