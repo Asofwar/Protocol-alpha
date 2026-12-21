@@ -5,6 +5,29 @@ use serde::{Deserialize, Serialize};
 /// Limit each command before attempting JSON decoding.
 pub const LIMIT: usize = 1024;
 
+/// Secondary authentication is local to the web process. Borrowed fields
+/// stay in the bounded request body and cannot be forwarded to the agent.
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Security<'a> {
+    Begin { key: &'a str },
+    Confirm { code: &'a str },
+    Disable { key: &'a str, code: &'a str },
+}
+
+pub fn security(input: &[u8]) -> Option<Security<'_>> {
+    if input.len() > LIMIT {
+        return None;
+    }
+    serde_json::from_slice(input).ok()
+}
+
+/// A legacy token can have a trailing newline. A second line supplies TOTP.
+pub fn login(text: &str) -> (&str, &str) {
+    let text = text.trim();
+    text.split_once('\n').unwrap_or((text, ""))
+}
+
 /// Session commands never enter the privileged socket.
 pub fn session_target(input: &[u8]) -> Option<&str> {
     if input.len() > LIMIT {
