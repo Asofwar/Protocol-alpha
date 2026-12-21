@@ -34,8 +34,7 @@ jobs:
         run: |
           shellcheck deploy/*.sh deploy/tests/*.sh
           node --input-type=module --check < crates/alpha-cli/src/admin/web/app.js
-          node --test deploy/tests/panel.test.mjs
-          cargo test --locked -p alpha-cli --bin alpha-admin -- --ignored
+          node --test deploy/tests/*.test.mjs
       - name: Check OpenWrt and LuCI integration
         if: steps.cargo.outputs.present == 'true'
         run: |

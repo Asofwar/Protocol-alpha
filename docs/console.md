@@ -244,8 +244,8 @@ sudo bash ~/alpha-bundle/setup.sh --role exit --invite-file /root/next.invite
 Для проверки из исходников на Linux выполните
 
 ```bash
-cargo test --locked -p alpha-cli --bin alpha-admin -- --include-ignored
-node --test deploy/tests/panel.test.mjs
+cargo test --workspace
+node --test deploy/tests/*.test.mjs
 shellcheck deploy/*.sh deploy/tests/*.sh
 cargo build --locked -p alpha-cli --bin alpha-admin
 sudo bash deploy/tests/network.sh

@@ -166,6 +166,8 @@ mod tests {
         let bytes = serde_json::to_vec(&[&exit]).unwrap();
         assert!(parse(&bytes, RESERVE, 120).is_some());
         assert!(parse(&bytes, 8, 120).is_none());
+        let multiple = serde_json::to_vec(&[&exit, &exit]).unwrap();
+        assert!(parse(&multiple, RESERVE, 120).is_none());
         exit.next = report().remove(0).next;
         assert!(parse(&serde_json::to_vec(&[exit]).unwrap(), RESERVE, 120).is_none());
     }
