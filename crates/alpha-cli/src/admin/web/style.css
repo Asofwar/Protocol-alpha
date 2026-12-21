@@ -101,6 +101,10 @@ input::placeholder { color: var(--muted); opacity: 1; }
 .signin h1+p { margin: 6px 0 30px; color: var(--muted); font-size: 1.06rem; }
 .signin .field { background: var(--bg); padding-right: 3px; }
 .signin .wide { margin-top: 16px; }
+.receive a { align-items:center; justify-content:center; display:flex; text-decoration:none; }
+.receive #provider { overflow-wrap:anywhere; }
+.receive #description { line-height:1.45; }
+.client-code { display:block; width:100%; color:var(--ink); background:var(--panel); font:inherit; padding:14px 16px; margin-top:12px; border:0; border-radius:14px; resize:none; line-height:1.4; }
 #reveal { width: 44px; flex: none; color: var(--muted); }
 #reveal[aria-pressed=true] { color: var(--accent); }
 .hint,.foot { font-size: .875rem; color: var(--muted); line-height: 1.42; }
@@ -253,6 +257,7 @@ body:has(dialog[open]) { overflow:hidden; }
 .quota-bar progress[value="100"] { accent-color:var(--danger); }
 #sheet-inner .limits .field+label { margin-top:18px; }
 .limits .field span { white-space:nowrap; }
+#sheet-inner form[data-action="offer"] { margin-top:12px; }
 #sheet-inner .qr { display:block; background:#fff; width:min(100%,344px); height:auto; margin:0 auto; border-radius:14px; image-rendering:pixelated; }
 .profile { text-align:center; }
 .profile .foot { margin-bottom:18px !important; }

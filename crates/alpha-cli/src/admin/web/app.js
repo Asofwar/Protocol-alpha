@@ -1,3 +1,4 @@
+import {clientLink} from "./invite.mjs";
 import {fieldsFor, limitSummary, limitView} from "./limits.mjs";
 import {active, activity, exhausted, matching, groups, termNote, escape as esc, initials, size, total, date, csv} from "./model.mjs";
 
@@ -562,6 +563,7 @@ function details(c) {
   openSheet(c.name,values(rows) + '<div class="group">' +
     button("limits",state.role === "entry" ? "Маршрут и лимиты" : "Лимиты","network") +
     button("history","История трафика","traffic") +
+    (state.domain && c.enabled ? button("offer",c.offered_until ? "Управлять ссылкой" : "Пригласить по ссылке","key") : "") +
     button("rename","Переименовать","edit") +
     button("terms",c.expired ? "Продлить доступ" : "Группа и срок доступа","clock") +
     (c.expired ? "" : button("access",c.enabled ? "Приостановить доступ" : "Возобновить доступ",c.enabled ? "pause" : "check")) +
@@ -618,9 +620,36 @@ function termFields(c,create) {
 }
 
 const reconnect = "Соединения других клиентов сохранятся.";
+function offer(c) {
+  const note = c.offered_until ? `Приглашение выдано до ${esc(date(c.offered_until))}. Новая ссылка отменит прежнюю.` :
+    "Ссылка на одно устройство действует 10 минут.";
+  openSheet("Приглашение",`<p>${esc(c.name)}</p><p>${note}</p>
+    <p class="foot">Когда получатель заберёт настройки, прежний профиль отключится. До этого им можно пользоваться.</p>
+    <form data-action="offer" data-enable="yes">
+      <button class="wide primary">${c.offered_until ? "Заменить ссылку" : "Создать ссылку"}</button>
+    </form>${c.offered_until ? withdraw() : ""}`);
+}
+function withdraw() {
+  return '<form data-action="offer" data-enable="no"><button class="wide red">Отозвать ссылку</button></form>';
+}
+function offered(reply) {
+  const address=clientLink(state.domain,reply.code);
+  selected.revision=reply.revision;
+  openSheet("Одноразовая ссылка",`<p>Передайте её владельцу устройства «${esc(selected.name)}» в личном сообщении.</p>
+    <label for="client-url">Ссылка для получения профиля</label>
+    <textarea rows="4" id="client-url" class="client-code" readonly spellcheck="false">${esc(address)}</textarea>
+    <p class="foot">Действует 10 минут. После закрытия окна скопировать ссылку повторно не получится.</p>
+    <button class="wide primary" id="copy-url">${icon("copy")}Скопировать ссылку</button>${withdraw()}`);
+  clearTimeout(codeTimer);
+  codeTimer=setTimeout(()=>{
+    if ($("client-url")) {sheet.close();toast("Срок действия ссылки истёк");}
+  },reply.ttl*1000);
+}
+
 const policy = {rate:"Скорость",quota:"Лимит трафика",client_path:"Маршрут"};
 function edit(action) {
   const c = selected;
+  if (action === "offer") { issued = null; offer(c); return; }
   if (action === "limits") { openSheet(c.name, limitSummary(c,state)); return; }
   if (Object.hasOwn(policy,action)) { openSheet(policy[action],limitView(action,c,state)); return; }
   if (action === "history") { historyPage(c); return; }
@@ -669,7 +698,9 @@ function newProfile(reply, name) {
   openSheet("Профиль готов",`<div class="profile"><p>${esc(name)}</p>${image}
     <p class="foot">${text} После закрытия окна получить ключ повторно нельзя.</p>
     <button class="wide primary" id="download">${icon("save")}Скачать профиль</button>
-    <button class="wide plain" id="copy-profile">${icon("copy")}Скопировать настройки</button></div>`);
+    <button class="wide plain" id="copy-profile">${icon("copy")}Скопировать настройки</button>
+    ${state.domain && selected?.enabled !== false ? '<button class="wide plain" data-edit="offer">Пригласить по ссылке</button>' : ""}</div>`);
+  selected={id:reply.id,revision:reply.revision,name};
 }
 
 async function submit(form) {
@@ -677,6 +708,7 @@ async function submit(form) {
   const action = form.dataset.action;
   const data = {action,revision:selected.revision};
   if (action !== "create") data.id = selected.id;
+  if (action === "offer") data.enable = form.dataset.enable === "yes";
   if (Object.hasOwn(policy,action)) {
     try {
       Object.assign(data,fieldsFor(action,Object.fromEntries(new FormData(form)),state));
@@ -698,6 +730,11 @@ async function submit(form) {
   try {
     const result = await request("/api",data);
     if (!result) return;
+    if (action === "offer") {
+      if (data.enable) offered(result);
+      else {sheet.close();toast("Ссылка отозвана");}
+      return;
+    }
     if (result.profile) {
       if (action === "create") { $("groups").value = ""; filter = "all"; $("query").value = ""; }
       newProfile(result,data.name || selected.name);
@@ -878,6 +915,7 @@ document.addEventListener("click",event => {
   }
   if (key.edit) edit(key.edit);
   if (button.id === "cancel") sheet.close();
+  if (button.id === "copy-url") copy($("client-url").value,button);
   if (button.id === "copy-profile" && issued) copy(issued.profile,button);
   if (button.id === "download" && issued) {
     save("alpha-"+issued.id+".toml",issued.profile,"application/toml");
