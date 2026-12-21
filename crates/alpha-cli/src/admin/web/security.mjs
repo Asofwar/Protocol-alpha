@@ -1,8 +1,8 @@
 // Authentication data is kept out of URLs, navigation state and web storage.
-const otp = '<label for="factor-code">Код из приложения</label>' +
+export const otp = '<label for="factor-code">Код из приложения</label>' +
   '<div class="field"><input id="factor-code" class="digits" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" minlength="6" maxlength="6" placeholder="000000" required></div>';
 
-const admin = '<label for="factor-key">Ключ администратора</label>' +
+export const admin = '<label for="factor-key">Ключ администратора</label>' +
   '<div class="field"><input id="factor-key" type="password" autocapitalize="off" autocomplete="off" maxlength="128" spellcheck="false" required></div>';
 
 export function securityView({totp}) {

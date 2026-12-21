@@ -43,7 +43,7 @@ use alpha_cli::transport::https_client::HttpsClient;
 use alpha_cli::transport::select::{Driven, Supervisor};
 use alpha_cli::transport::TunWriter;
 use alpha_cli::udp_family;
-use alpha_core::constants::AEAD_TAG_LEN;
+use alpha_core::constants::{AEAD_TAG_LEN, DATA_PACKET_OVERHEAD};
 use alpha_core::data::SEAL_HEADROOM;
 use alpha_core::endpoint::{Action, DataTarget, Endpoint, PeerAddr, PeerId, PreparedSend};
 use alpha_core::Tai64n;
@@ -198,11 +198,17 @@ impl BufPool {
 struct LocalBufs {
     shared: Arc<BufPool>,
     cache: Vec<Vec<u8>>,
+    max_capacity: usize,
 }
 
 impl LocalBufs {
-    fn new(shared: &Arc<BufPool>) -> Self {
+    fn new(shared: &Arc<BufPool>, mtu: u16) -> Self {
+        // Allow Vec to double when a recycled buffer just misses a full packet.
+        // Larger reads already stay in ReadBufs. For ordinary MTUs the shared
+        // pool keeps at most 4096 buffers of 4 KiB each (16 MiB of payload).
+        let packet = usize::from(mtu) + DATA_PACKET_OVERHEAD;
         Self {
+            max_capacity: (2 * packet.min(KEEP_READ_MIN)).max(4096),
             shared: Arc::clone(shared),
             cache: Vec::with_capacity(2 * BUF_CHUNK),
         }
@@ -221,6 +227,9 @@ impl LocalBufs {
     /// Returns a buffer that holds no plaintext: ciphertext only, or its
     /// plaintext already wiped (`RxBatch::recycle`).
     fn give(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() > self.max_capacity {
+            return;
+        }
         buf.clear();
         self.cache.push(buf);
         if self.cache.len() >= 2 * BUF_CHUNK {
@@ -457,7 +466,8 @@ impl Shared {
     }
 
     /// Sends messages in order. Runs of equal-size UDP datagrams to one
-    /// address go out with one UDP GSO `sendmsg`. On a dedicated HTTPS link
+    /// address use UDP GSO, or `sendmmsg` when GSO is unavailable.
+    /// On a dedicated HTTPS link
     /// the TUN reader reserves queue space for a burst at a time.
     fn send_batch(&self, io: &Queue, queued: &[(PeerAddr, Vec<u8>)], writer: &mut TunWriter) {
         let mut rest = queued;
@@ -482,20 +492,28 @@ impl Shared {
                     continue;
                 }
             };
-            let run = gso_run_len(rest, dst, self.udp_gso.load(Ordering::Relaxed));
-            let (now, later) = rest.split_at(run);
+            let mut gso = self.udp_gso.load(Ordering::Relaxed);
+            let run = udp_run_len(rest, dst, gso);
+            let (mut unsent, later) = rest.split_at(run);
             rest = later;
             if run > 1 {
-                match send_gso(&io.udp, udp_family::for_socket(dst, io.udp_v6), now) {
-                    Ok(()) => continue,
-                    Err(err) if udp_batch::unsupported(&err) => {
-                        warn!(%err, "UDP GSO unsupported, disabling GSO");
-                        self.udp_gso.store(false, Ordering::Relaxed);
+                let to = udp_family::for_socket(dst, io.udp_v6);
+                if gso {
+                    match send_gso(&io.udp, to, unsent) {
+                        Ok(()) => continue,
+                        Err(err) if udp_batch::unsupported(&err) => {
+                            warn!(%err, "UDP GSO unsupported, disabling GSO");
+                            self.udp_gso.store(false, Ordering::Relaxed);
+                            gso = false;
+                        }
+                        Err(err) => warn!(%err, datagrams = run, "UDP GSO send failed"),
                     }
-                    Err(err) => warn!(%err, datagrams = run, "UDP GSO send failed"),
+                }
+                if !gso {
+                    unsent = unsent_after_mmsg(&io.udp, to, unsent);
                 }
             }
-            for (addr, bytes) in now {
+            for (addr, bytes) in unsent {
                 self.send_one(io, *addr, bytes);
             }
         }
@@ -935,7 +953,7 @@ fn udp_reader(shared: &Shared, q: usize, fifo: &SyncSender<RxBatch>) {
     let mut buf = shared.read_bufs.take();
     let mut cmsg = nix::cmsg_space!(i32);
     let fd = shared.io(q).udp.as_raw_fd();
-    let mut spare = LocalBufs::new(&shared.bufs);
+    let mut spare = LocalBufs::new(&shared.bufs, shared.mtu);
     loop {
         let mut batch = RxBatch::default();
         let mut kept = 0;
@@ -1070,7 +1088,7 @@ fn tun_writer(shared: &Shared, q: usize, order: &Receiver<RxBatch>) {
     let mut gro = GROTable::default();
     let mut tun_out = TunQueue::default();
     let mut udp_out: Sealed = Vec::new();
-    let mut spare = LocalBufs::new(&shared.bufs);
+    let mut spare = LocalBufs::new(&shared.bufs, shared.mtu);
     let mut next: Option<RxBatch> = None;
     let mut outcomes: Vec<RxOutcome> = Vec::new();
     // HTTPS connections that carried an accepted message (`SPEC.md` §12.6).
@@ -1322,18 +1340,31 @@ pub(crate) fn send_gso(
     udp_batch::send_segments(udp, addr, packets)
 }
 
+/// Try sendmmsg once. Send only the unaccepted suffix with send_one,
+/// including any tail beyond the limit when GSO has just been disabled.
+fn unsent_after_mmsg<'a>(
+    udp: &UdpSocket,
+    addr: SocketAddr,
+    run: &'a [(PeerAddr, Vec<u8>)],
+) -> &'a [(PeerAddr, Vec<u8>)] {
+    let packets = run.iter().map(|(_, packet)| packet.as_slice());
+    let sent = udp_batch::send_messages(udp, addr, packets).unwrap_or(0);
+    run.get(sent..).unwrap_or_default()
+}
+
 /// Length of a sendable prefix. Never combine peers or transports.
-fn gso_run_len(queue: &[(PeerAddr, Vec<u8>)], addr: SocketAddr, enabled: bool) -> usize {
-    if !enabled || queue.is_empty() {
-        return queue.len().min(1);
+fn udp_run_len(queue: &[(PeerAddr, Vec<u8>)], addr: SocketAddr, gso: bool) -> usize {
+    if queue.is_empty() {
+        return 0;
     }
-    udp_batch::run_len(
-        queue
-            .iter()
-            .take_while(|(dst, _)| *dst == PeerAddr::Udp(addr))
-            .map(|(_, packet)| packet.len()),
-    )
-    .max(1)
+    let same = queue
+        .iter()
+        .take_while(|(dst, _)| *dst == PeerAddr::Udp(addr));
+    if gso {
+        udp_batch::run_len(same.map(|(_, packet)| packet.len())).max(1)
+    } else {
+        same.take(udp_batch::MAX_MESSAGES).count().max(1)
+    }
 }
 
 #[cfg(test)]
@@ -1393,7 +1424,7 @@ mod tests {
     #[test]
     fn local_bufs_reuse_buffers_empty() {
         let pool = Arc::new(BufPool::new());
-        let mut bufs = LocalBufs::new(&pool);
+        let mut bufs = LocalBufs::new(&pool, MTU);
         let mut buf = bufs.take();
         buf.extend_from_slice(&[0xAA; 1500]);
         let cap = buf.capacity();
@@ -1405,15 +1436,54 @@ mod tests {
     }
 
     #[test]
+    fn local_bufs_limit_capacity_before_sharing() {
+        for (mtu, limit) in [
+            (1500, 4096),
+            (9000, 2 * (9000 + DATA_PACKET_OVERHEAD)),
+            (alpha_cli::config::MAX_TUN_MTU, 2 * KEEP_READ_MIN),
+        ] {
+            let pool = Arc::new(BufPool::new());
+            let mut bufs = LocalBufs::new(&pool, mtu);
+            for _ in 0..2 * BUF_CHUNK {
+                let mut buf = Vec::with_capacity(limit + 1);
+                buf.push(0);
+                bufs.give(buf);
+            }
+            assert!(pool.get.is_empty());
+            assert!(bufs.cache.is_empty());
+            bufs.give(Vec::with_capacity(limit));
+            assert_eq!(bufs.take().capacity(), limit);
+        }
+    }
+
+    #[test]
+    fn local_bufs_reuse_grown_mtu_packets() {
+        for mtu in [MTU, 1500, alpha_cli::config::MAX_HTTPS_TUN_MTU, 9000] {
+            let pool = Arc::new(BufPool::new());
+            let mut bufs = LocalBufs::new(&pool, mtu);
+            let data = vec![0; usize::from(mtu) + DATA_PACKET_OVERHEAD];
+            // A slightly smaller previous packet can make Vec double its capacity.
+            let mut buf = Vec::with_capacity(data.len() - 1);
+            buf.extend_from_slice(&data);
+            let ptr = buf.as_ptr();
+            bufs.give(buf);
+            let mut again = bufs.take();
+            assert!(again.capacity() >= data.len());
+            again.extend_from_slice(&data);
+            assert_eq!(again.as_ptr(), ptr);
+        }
+    }
+
+    #[test]
     fn local_bufs_trade_chunks_between_threads() {
         let pool = Arc::new(BufPool::new());
-        let mut producer = LocalBufs::new(&pool);
+        let mut producer = LocalBufs::new(&pool, MTU);
         for _ in 0..2 * BUF_CHUNK {
             producer.give(vec![0u8; 8]);
         }
         assert_eq!(pool.get.len(), 1, "one chunk moved to the shared pool");
         assert_eq!(producer.cache.len(), BUF_CHUNK);
-        let mut consumer = LocalBufs::new(&pool);
+        let mut consumer = LocalBufs::new(&pool, MTU);
         assert_eq!(consumer.take().capacity(), 8);
         assert_eq!(consumer.cache.len(), BUF_CHUNK - 1);
         assert_eq!(pool.get.len(), 0);
@@ -1422,7 +1492,7 @@ mod tests {
     #[test]
     fn buf_pool_is_bounded() {
         let pool = Arc::new(BufPool::new());
-        let mut bufs = LocalBufs::new(&pool);
+        let mut bufs = LocalBufs::new(&pool, MTU);
         for _ in 0..(BUF_POOL_CHUNKS + 4) * BUF_CHUNK {
             bufs.give(vec![0u8; 8]);
         }
@@ -1477,12 +1547,102 @@ mod tests {
     const B: &str = "198.51.100.2:51820";
 
     #[test]
-    fn negative_batching_disabled_never_joins_packets() {
+    fn without_gso_batch_distinct_packet_sizes_to_one_udp_address() {
+        let dst = A.parse().unwrap();
+        let mut q = dgrams(&[(A, 19), (A, 0), (A, 1400), (B, 80), (A, 100)]);
+        assert_eq!(udp_run_len(&q, dst, false), 3);
+        q.insert(1, (PeerAddr::Https(dst), vec![1]));
+        assert_eq!(udp_run_len(&q, dst, false), 1);
+        assert_eq!(udp_run_len(&q[..1], dst, false), 1);
+        assert_eq!(udp_run_len(&[], dst, false), 0);
+        let many = dgrams(&[(A, 1400); udp_batch::MAX_MESSAGES + 1]);
+        assert_eq!(udp_run_len(&many, dst, false), udp_batch::MAX_MESSAGES);
+    }
+
+    #[test]
+    fn udp_runs_handle_empty_batches_and_short_tails() {
         let q = dgrams(&[(A, 1400), (A, 1400), (A, 700)]);
         let dst = A.parse().unwrap();
-        assert_eq!(gso_run_len(&q, dst, false), 1);
-        assert_eq!(gso_run_len(&q, dst, true), 3);
-        assert_eq!(gso_run_len(&[], dst, true), 0);
+        assert_eq!(udp_run_len(&q, dst, false), 3);
+        assert_eq!(udp_run_len(&q, dst, true), 3);
+        assert_eq!(udp_run_len(&[], dst, true), 0);
+    }
+
+    // Exercise the actual syscall and the single-packet fallback without
+    // a TUN device. A 65536-byte UDP payload reliably fails with EMSGSIZE.
+    fn mmsg_loopback(tx: &UdpSocket, rx: &UdpSocket, sizes: &[usize], accepted: usize) {
+        let dst = rx.local_addr().unwrap();
+        let to = udp_family::for_socket(dst, udp_family::is_ipv6_socket(tx));
+        let queue: Sealed = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| (PeerAddr::Udp(dst), vec![i as u8; len]))
+            .collect();
+        let unsent = unsent_after_mmsg(tx, to, &queue);
+        assert_eq!(unsent, &queue[accepted..]);
+        for (_, packet) in unsent {
+            let result = tx.send_to(packet, to);
+            if packet.len() > udp_batch::MAX_BYTES {
+                assert_eq!(
+                    result.unwrap_err().raw_os_error(),
+                    Some(nix::libc::EMSGSIZE)
+                );
+            } else {
+                assert_eq!(result.unwrap(), packet.len());
+            }
+        }
+
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf = [0u8; 1500];
+        for (_, packet) in queue
+            .iter()
+            .filter(|(_, packet)| packet.len() <= udp_batch::MAX_BYTES)
+        {
+            let (n, src) = rx.recv_from(&mut buf).unwrap();
+            assert_eq!(src, udp_family::canonical(tx.local_addr().unwrap()));
+            assert_eq!(&buf[..n], packet);
+        }
+        rx.set_nonblocking(true).unwrap();
+        assert_eq!(
+            rx.recv_from(&mut buf).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        rx.set_nonblocking(false).unwrap();
+    }
+
+    #[test]
+    fn mmsg_keeps_boundaries_and_never_replays_an_accepted_prefix() {
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        mmsg_loopback(&tx, &rx, &[], 0);
+        mmsg_loopback(&tx, &rx, &[23, 0, 1400, 91], 4);
+        mmsg_loopback(&tx, &rx, &[23, 65536, 91], 1);
+        mmsg_loopback(&tx, &rx, &[65536, 91], 0);
+        let max = udp_batch::MAX_MESSAGES;
+        mmsg_loopback(&tx, &rx, &[73; udp_batch::MAX_MESSAGES + 1], max);
+    }
+
+    #[test]
+    fn mmsg_handles_ipv6_and_mapped_ipv4_destinations() {
+        let tx = match UdpSocket::bind("[::1]:0") {
+            Ok(socket) => socket,
+            Err(err)
+                if err.kind() == ErrorKind::AddrNotAvailable
+                    || err.raw_os_error() == Some(nix::libc::EAFNOSUPPORT) =>
+            {
+                return
+            }
+            Err(err) => panic!("IPv6 loopback: {err}"),
+        };
+        let rx = UdpSocket::bind("[::1]:0").unwrap();
+        mmsg_loopback(&tx, &rx, &[10, 900, 51], 3);
+
+        let tx = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None).unwrap();
+        tx.set_only_v6(false).unwrap();
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:0".parse().unwrap();
+        tx.bind(&mapped.into()).unwrap();
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        mmsg_loopback(&tx.into(), &rx, &[111, 125, 8], 3);
     }
 
     #[test]
@@ -1499,17 +1659,17 @@ mod tests {
     #[test]
     fn gso_run_takes_equal_datagrams_and_a_short_tail() {
         let q = dgrams(&[(A, 1400), (A, 1400), (A, 1400), (A, 700), (A, 1400)]);
-        assert_eq!(gso_run_len(&q, A.parse().unwrap(), true), 4);
+        assert_eq!(udp_run_len(&q, A.parse().unwrap(), true), 4);
     }
 
     #[test]
     fn negative_gso_run_stops_at_other_peer_or_longer_datagram() {
         let q = dgrams(&[(A, 1400), (B, 1400), (A, 1400)]);
-        assert_eq!(gso_run_len(&q, A.parse().unwrap(), true), 1);
+        assert_eq!(udp_run_len(&q, A.parse().unwrap(), true), 1);
         let q = dgrams(&[(A, 700), (A, 1400)]);
-        assert_eq!(gso_run_len(&q, A.parse().unwrap(), true), 1);
+        assert_eq!(udp_run_len(&q, A.parse().unwrap(), true), 1);
         let q = dgrams(&[(A, 100), (A, 0)]);
-        assert_eq!(gso_run_len(&q, A.parse().unwrap(), true), 1);
+        assert_eq!(udp_run_len(&q, A.parse().unwrap(), true), 1);
     }
 
     #[test]
@@ -1518,18 +1678,18 @@ mod tests {
         // (`SPEC.md` §12.5) and must not be glued into a UDP GSO run.
         let mut q = dgrams(&[(A, 1400), (A, 1400)]);
         q.insert(1, (PeerAddr::Https(A.parse().unwrap()), vec![0xAA; 1400]));
-        assert_eq!(gso_run_len(&q, A.parse().unwrap(), true), 1);
+        assert_eq!(udp_run_len(&q, A.parse().unwrap(), true), 1);
     }
 
     #[test]
     fn gso_run_respects_kernel_limits() {
         let q = dgrams(&[(A, 100); 100]);
         assert_eq!(
-            gso_run_len(&q, A.parse().unwrap(), true),
+            udp_run_len(&q, A.parse().unwrap(), true),
             udp_batch::MAX_SEGMENTS
         );
         let q = dgrams(&[(A, 1450); 64]);
-        let run = gso_run_len(&q, A.parse().unwrap(), true);
+        let run = udp_run_len(&q, A.parse().unwrap(), true);
         assert_eq!(run, udp_batch::MAX_BYTES / 1450);
         assert!(run * 1450 <= udp_batch::MAX_BYTES);
     }
@@ -1587,7 +1747,7 @@ mod tests {
         let to = PeerAddr::Udp(dst);
         let mut sent: Vec<(PeerAddr, Vec<u8>)> = (0..5u8).map(|i| (to, vec![i; 1200])).collect();
         sent.push((to, vec![0xEE; 300]));
-        assert_eq!(gso_run_len(&sent, dst, true), sent.len());
+        assert_eq!(udp_run_len(&sent, dst, true), sent.len());
 
         if !udp_batch::probe(&tx) {
             return;
@@ -1898,7 +2058,7 @@ mod tests {
         // the owned one to the packet buffer pool.
         let read_bufs = ReadBufs::new();
         let pool = Arc::new(BufPool::new());
-        let mut spare = LocalBufs::new(&pool);
+        let mut spare = LocalBufs::new(&pool, MTU);
         batch.recycle(&read_bufs, &mut spare);
         let back = read_bufs.get.try_recv().unwrap();
         assert_eq!(back.len(), UDP_READ_BUF);

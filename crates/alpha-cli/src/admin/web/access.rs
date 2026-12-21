@@ -10,7 +10,7 @@ use serde::Serialize;
 use zeroize::Zeroizing;
 
 use super::super::now;
-use super::{eq, fail, random_token, respond, value, Reply, State, JSON, SESSION};
+use super::{eq, fail, random_token, respond, value, Event, Reply, State, JSON, SESSION};
 
 const CAP: usize = 16;
 
@@ -142,16 +142,26 @@ impl State {
     pub(super) fn sign_in(&self, headers: &HeaderMap, text: &str) -> Reply {
         let (key, code) = super::request::login(text);
         if !eq(&self.admin, key) {
-            return fail(StatusCode::UNAUTHORIZED, "login");
+            return Event::LoginToken.mark(fail(StatusCode::UNAUTHORIZED, "login"));
         }
         let Ok(mut access) = self.access.lock() else {
             return fail(StatusCode::SERVICE_UNAVAILABLE, "session");
         };
+        let event = if access.totp.enabled() {
+            Event::LoginTotp
+        } else {
+            Event::LoginToken
+        };
         if let Some(reply) = access.verify(code) {
-            return reply;
+            // Asking the browser for its second factor is not a failed login.
+            return if code.is_empty() {
+                reply
+            } else {
+                event.mark(reply)
+            };
         }
         let secret = access.create(value(headers, "user-agent"));
-        self.set_cookie(&secret, SESSION)
+        event.mark(self.set_cookie(&secret, SESSION))
     }
 
     // The check and mutation share a lock, including after a slow POST.

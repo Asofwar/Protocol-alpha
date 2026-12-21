@@ -37,6 +37,7 @@ jobs:
           node --test deploy/tests/*.test.mjs
           bash deploy/tests/web-upgrade.sh
           bash deploy/tests/web-recovery.sh
+          bash deploy/tests/doctor.sh
       - name: Check panel access with a software authenticator
         if: steps.cargo.outputs.present == 'true'
         run: |
