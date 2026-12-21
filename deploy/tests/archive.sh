@@ -8,6 +8,23 @@ trap 'rm -rf --one-file-system -- "$dir"' EXIT
 mkdir "$dir/out" "$dir/alpha-console" "$dir/alpha-console/reserve"
 sed -e "s|^conf=.*|conf=$dir/alpha-console|" -e "s|^vault=.*|vault=$dir/vault|" \
     -e "s|^out=.*|out=$dir/out|" -e "s|/run/alpha-inspect|$dir/alpha-inspect|g" -e 's|^admin=.*|admin=/bin/true|' -e '/^export PATH=/d' -e '/^((EUID==0))/d' deploy/archive.sh >"$dir/run"
+# Load just the installer's argument parser. A restore must never accept
+# new credentials, endpoints or a role override from the command line.
+sed -n '/^options() {/,/^}/p' deploy/setup.sh >"$dir/options"
+(
+    archive=''
+    identity=''
+    fail() { exit 1; }
+    # shellcheck source=/dev/null
+    source "$dir/options"
+    options --restore /root/node.age --identity /root/offsite
+    [[ $archive == /root/node.age && $identity == /root/offsite ]] || fail
+    for option in --role --invite-file --domain; do
+        if (options --restore /root/node.age "$option" entry); then exit 1; fi
+    done
+    if (options --restore relative); then exit 1; fi
+    if (options --restore /root/node.age --identity); then exit 1; fi
+)
 cd "$dir"
 for f in network version node.json pa-users.key clients.json reserve/port next.invite admin.token metrics.token; do
     printf 'test field %s\n' "$f" >"alpha-console/$f"

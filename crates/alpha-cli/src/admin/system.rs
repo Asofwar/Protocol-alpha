@@ -84,6 +84,8 @@ enum Mode {
         path: std::path::PathBuf,
         #[arg(long)]
         tokens: bool,
+        #[arg(long)]
+        ports: bool,
     },
     /// Swap two managed directory trees as one Linux filesystem operation.
     #[cfg(target_env = "gnu")]
@@ -129,9 +131,18 @@ pub(super) fn run() -> Result<()> {
         Mode::CheckArchive {
             path,
             tokens: rotate,
+            ports,
         } => {
             recovery::check(&path)
                 .map_err(|_| "Архив не прошёл проверку конфигурации и ключей.")?;
+            if ports {
+                let node: node::Node = read_json(&path.join("node.json"))?;
+                println!(
+                    "{} {}",
+                    node.endpoint.map_or(0, |e| e.port()),
+                    node.next.map_or(0, |e| e.port())
+                );
+            }
             if rotate {
                 if path.join("admin.token").exists() || path.join("metrics.token").exists() {
                     return Err("Ключи уже существуют.".into());

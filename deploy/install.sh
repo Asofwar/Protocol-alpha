@@ -61,6 +61,7 @@ main() {
     fi
     if [[ ! ${1:-} =~ ^[a-f0-9]{40}$ ]]; then echo "Укажите полный SHA коммита." >&2; return 1; fi
     if [[ -f /etc/alpha-console/version && -x /usr/local/sbin/alphactl ]]; then
+        if [[ ${2:-} == --restore ]]; then echo 'Используйте sudo alphactl restore на установленном узле.' >&2; return 1; fi
         echo "Установка уже есть. Сохранены настройки и ключи."
         /usr/local/sbin/alphactl status
         return
