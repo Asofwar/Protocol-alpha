@@ -19,6 +19,8 @@ use zeroize::Zeroizing;
 mod agent;
 #[path = "delivery.rs"]
 mod delivery;
+#[path = "failover.rs"]
+mod failover;
 #[path = "links.rs"]
 mod links;
 #[path = "metrics.rs"]
@@ -50,6 +52,13 @@ struct Cli {
 enum Mode {
     /// Create a new node in the empty, root-only state directory.
     Init(node::Options),
+    /// Observe primary and reserve exits and apply the operator's policy.
+    WatchExits,
+    /// Pin an available exit or enable automatic failover.
+    ChooseExit {
+        #[arg(value_enum)]
+        mode: failover::Choice,
+    },
     /// Serve the optional, peer-bound relay control socket.
     Links,
     /// Coordinate a transport change with a directly attached peer.
@@ -96,6 +105,8 @@ pub(super) fn run() -> Result<()> {
             Ok(())
         }
         Mode::LinkRequest { operation } => links::send(dir, operation),
+        Mode::WatchExits => failover::watch(dir),
+        Mode::ChooseExit { mode } => failover::choose(dir, mode),
         Mode::Links => links::serve(dir),
         Mode::Observe => observer::serve(),
         Mode::Doctor => observer::doctor(dir),
