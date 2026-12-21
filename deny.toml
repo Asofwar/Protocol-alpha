@@ -33,6 +33,16 @@ allow = [
 ]
 confidence-threshold = 0.9
 
+# The in-process TCP stack used by the opt-in mobile exit check, and its
+# storage helper. Recheck both LICENSE files before accepting a new release.
+[[licenses.exceptions]]
+crate = "smoltcp@0.14.0"
+allow = ["0BSD"]
+
+[[licenses.exceptions]]
+crate = "managed@0.8.0"
+allow = ["0BSD"]
+
 [[licenses.clarify]]
 crate = "alpha-core-fuzz"
 expression = "MIT OR Apache-2.0"

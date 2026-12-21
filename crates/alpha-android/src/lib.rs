@@ -9,6 +9,8 @@
 //! The crate holds no protocol logic: the tunnel itself is the `alpha-cli`
 //! client running on `alpha-core`.
 
+#[cfg(unix)]
+pub mod egress;
 pub mod jni_api;
 // Profiles are shared with the desktop service (`ROADMAP.md` T-20).
 pub use alpha_cli::profile;
