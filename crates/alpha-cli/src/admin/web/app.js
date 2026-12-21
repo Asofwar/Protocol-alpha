@@ -1,3 +1,4 @@
+import {securityView, enrollmentView, factorRequest, loginBody} from "./security.mjs";
 import {sessionsView, confirmRevoke} from "./access.mjs";
 import {installPanel, instructions} from "./install.mjs";
 import {clientLink} from "./invite.mjs";
@@ -20,6 +21,13 @@ const messages = {
   exit:"Режим изменился или выход недоступен. Проверьте оба пути и повторите попытку.",
   transport:"Состояние участка изменилось. Обновите схему и проверьте доступ к узлам.",
   invite:"Приглашение уже использовано или удалено. Проверьте состояние узла.",
+  security:"Панель не может прочитать или сохранить настройки входа. Проверьте службу alpha-web на сервере.",
+  verify:"Проверьте ключ администратора.",
+  already_enabled:"Проверка уже включена. Откройте настройки заново.",
+  enrollment:"Настройка истекла или открыта в другом сеансе. Запросите QR-код заново.",
+  code_required:"Введите шестизначный код из приложения.",
+  code:"Дождитесь нового кода и введите его. Проверьте время на устройстве.",
+  attempts:"Слишком много попыток. Подождите минуту и введите новый код.",
   session_gone:"Этот сеанс уже завершён. Откройте список заново.",
   login:"Проверьте ключ. Получить его можно на сервере командой sudo alphactl login.",
   conflict:"Список клиентов изменился. Закройте окно и проверьте данные ещё раз.",
@@ -79,7 +87,17 @@ function save(name, text, type) {
   setTimeout(() => URL.revokeObjectURL(a.href),3000);
 }
 
+let enrollmentTimer;
+function showLoginCode(visible) {
+  const code = $("login-code");
+  code.value = "";
+  code.disabled = !visible;
+  code.required = visible;
+  $("login-second").hidden = !visible;
+}
+
 function clearSheet() {
+  clearTimeout(enrollmentTimer);
   delete sheet.dataset.nodeCode;
   clearTimeout(codeTimer);
   delete sheet.dataset.hop;
@@ -104,6 +122,7 @@ function locked(reason = "") {
   $("shell").hidden = $("boot").hidden = true;
   $("gate").hidden = false;
   $("token").value = "";
+  showLoginCode(false);
   $("token").type = "password";
   $("reveal").setAttribute("aria-pressed","false");
   $("reveal").setAttribute("aria-label","Показать ключ");
@@ -132,7 +151,7 @@ async function request(url, data) {
       locked(state ? "Сеанс завершён. Войдите ещё раз." : "");
       return null;
     }
-    if (!response.ok) throw new Error(messages[result.error] || messages.unknown);
+    if (!response.ok) throw Object.assign(new Error(messages[result.error] || messages.unknown),{code:result.error});
     return result;
   } catch (e) {
     if (e.name === "AbortError" || e instanceof TypeError) throw new Error(messages.network);
@@ -884,6 +903,47 @@ function create() {
   edit("create");
 }
 
+async function manageCodes(form) {
+  if (!state || pending) return;
+  const op = form?.dataset.security;
+  if (!form) openSheet("Двухфакторный вход",'<p class="foot" role="status">Проверяю настройки…</p>');
+  const submit = form?.querySelector("button");
+  if (submit) submit.disabled = true;
+  pending = true;
+  message($("sheet-error"),"");
+  try {
+    const data = form && factorRequest(op,$("factor-key")?.value,$("factor-code")?.value);
+    const result = await request("/security",data);
+    if (!result || !sheet.open) return;
+    if (op === "begin") {
+      openSheet("Настройка кодов",enrollmentView(result));
+      enrollmentTimer = setTimeout(() => {
+        if (sheet.open && sheet.querySelector('[data-security="confirm"]')) {
+          openSheet("Время вышло",'<p>Запросите новый QR-код. Старый больше не подходит.</p><button class="wide primary" id="again-code">Начать заново</button>');
+        }
+      },300000);
+    } else if (op) {
+      sheet.close();
+      clearSheet();
+      toast(result.totp ? "Проверка по коду включена" : "Проверка по коду отключена");
+    } else {
+      openSheet("Двухфакторный вход",securityView(result));
+    }
+  } catch (error) {
+    if (!sheet.open) return;
+    if (!form) $("sheet-inner").replaceChildren();
+    if (error.code === "enrollment" || error.code === "already_enabled") {
+      openSheet("Двухфакторный вход",'<button class="wide soft" id="again-code">Открыть настройки</button>');
+    }
+    message($("sheet-error"),error.message);
+    const input = error.code === "verify" ? $("factor-key") : $("factor-code");
+    if (input) { input.value = ""; input.focus(); }
+  } finally {
+    if (submit) submit.disabled = false;
+    pending = false;
+  }
+}
+
 async function sessions(target) {
   if (!state || pending) return;
   pending = true;
@@ -915,15 +975,21 @@ $("signin").addEventListener("submit",async event => {
   btn.disabled = true;
   message($("login-error"),"");
   try {
-    const result = await request("/login",$("token").value.trim());
+    const result = await request("/login",loginBody($("token").value,$("login-code").value));
     $("token").value = "";
+    showLoginCode(false);
     if (result) await refresh();
   } catch (error) {
     message($("login-error"),error.message);
-    $("token").focus();
-    $("token").select();
+    const second = ["code_required","code","attempts"].includes(error.code);
+    showLoginCode(second);
+    if (second && $("token").type === "text") $("reveal").click();
+    const input = $(second ? "login-code" : "token");
+    input.focus();
+    input.select();
   } finally { btn.disabled = false; }
 });
+$("token").oninput = () => showLoginCode(false);
 $("reveal").onclick = () => {
   const hidden = $("token").type === "password";
   $("token").type = hidden ? "text" : "password";
@@ -947,12 +1013,17 @@ $("logout").onclick = $("logout-mobile").onclick = signOut;
 $("close-sheet").onclick = () => { if (!pending) sheet.close(); };
 sheet.addEventListener("cancel",event => { if (pending) event.preventDefault(); });
 sheet.addEventListener("close",clearSheet);
-sheet.addEventListener("submit",event => {event.preventDefault();submit(event.target);});
+sheet.addEventListener("submit",event => {
+  event.preventDefault();
+  if (event.target.dataset.security) manageCodes(event.target);
+  else submit(event.target);
+});
 $("export").onclick = () => save("alpha-traffic.csv",csv(state),"text/csv;charset=utf-8");
 document.addEventListener("click",event => {
   const button = event.target.closest("button");
   if (!button || pending) return;
   const key = button.dataset;
+  if (button.id === "codes" || button.id === "again-code") { manageCodes(); return; }
   if (button.id === "sessions" || button.id === "keep-session") { sessions(); return; }
   if (key.revoke) { openSheet(...confirmRevoke(key.revoke)); return; }
   if (key.end) { sessions(key.end); return; }
@@ -1003,7 +1074,8 @@ window.addEventListener("resize",() => {
   if (state && page === "usage") graph(state.history.filter(p => state.at - p.at <= 300));
 });
 window.addEventListener("pagehide",() => {
-  if (issued || sheet.dataset.nodeCode) {sheet.close();clearSheet();}
+  if (issued || sheet.dataset.nodeCode || sheet.querySelector("[data-security]")) {sheet.close();clearSheet();}
+  showLoginCode(false);
   $("token").value = "";
 });
 document.addEventListener("visibilitychange",() => {
