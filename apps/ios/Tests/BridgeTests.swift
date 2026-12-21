@@ -4,19 +4,21 @@ import XCTest
 
 final class BridgeTests: XCTestCase {
     // Fixture keys are generated per test. No session starts and the endpoint is never contacted.
-    private func profile(extra: String = "") throws -> ProfileBytes {
+    private func profile(extra: String = "", ipv4Only: Bool = false) throws -> ProfileBytes {
         func key() -> String {
             Data((0..<32).map { _ in UInt8.random(in: 0...255) }).base64EncodedString()
         }
+        let addresses = ipv4Only ? #"["10.1.0.2/32"]"# : #"["10.1.0.2/32", "fd00::2/128"]"#
+        let routes = ipv4Only ? #"["0.0.0.0/0"]"# : #"["0.0.0.0/0", "::/0"]"#
         return try ProfileBytes(Data("""
         [interface]
-        address = ["10.1.0.2/32", "fd00::2/128"]
+        address = \(addresses)
         private_key = "\(key())"
         \(extra)
         [[peer]]
         public_key = "\(key())"
         psk = "\(key())"
-        allowed_ips = ["0.0.0.0/0", "::/0"]
+        allowed_ips = \(routes)
         endpoint = "[2001:db8::1]:4040"
         https_endpoint = "alpha.example.com"
         https_path = "/\(UUID().uuidString)"
@@ -39,6 +41,41 @@ final class BridgeTests: XCTestCase {
         XCTAssertEqual(try CoreLink.inspect(source).transport, .auto)
         source.erase()
         XCTAssertTrue(source.data.isEmpty)
+    }
+
+    func testEditRejectsMalformedRoutesAndMissingAddressFamily() throws {
+        let source = try profile(ipv4Only: true)
+        defer { source.erase() }
+        let original = try CoreLink.inspect(source).settings
+        var edit = original
+        for routes in [[], ["192.0.2.0/33"], ["192.0.2.0/24", "invalid"]] {
+            edit.allowedIPs = routes
+            XCTAssertThrowsError(try CoreLink.updated(source, settings: edit)) { error in
+                XCTAssertEqual(error as? AlphaError, .input)
+            }
+        }
+        edit.allowedIPs = ["::/0"]
+        XCTAssertThrowsError(try CoreLink.updated(source, settings: edit)) { error in
+            XCTAssertEqual(error as? AlphaError, .route)
+        }
+        XCTAssertEqual(try CoreLink.inspect(source).settings, original)
+    }
+
+    func testEditRejectsInvalidDNSButAllowsClearingResolvers() throws {
+        let source = try profile(extra: #"dns = ["192.0.2.53"]"#)
+        defer { source.erase() }
+        let original = try CoreLink.inspect(source).settings
+        XCTAssertEqual(original.dns, ["192.0.2.53"])
+        var edit = original
+        edit.dns = ["192.0.2.53", "invalid"]
+        XCTAssertThrowsError(try CoreLink.updated(source, settings: edit)) { error in
+            XCTAssertEqual(error as? AlphaError, .input)
+        }
+        edit.dns = []
+        let cleared = try CoreLink.updated(source, settings: edit)
+        defer { cleared.erase() }
+        XCTAssertEqual(try CoreLink.inspect(cleared).settings, edit)
+        XCTAssertEqual(try CoreLink.inspect(source).settings, original)
     }
 
     func testRejectTruncationOversizeAndAndroidRules() throws {
