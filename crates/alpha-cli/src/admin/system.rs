@@ -41,6 +41,8 @@ mod policy;
 mod recovery;
 #[path = "request.rs"]
 mod request;
+#[path = "speed.rs"]
+mod speed;
 #[path = "web.rs"]
 mod web;
 
@@ -73,6 +75,11 @@ enum Mode {
     },
     /// Collect link samples outside the HTTP and forwarding processes.
     Observe,
+    /// Measure traffic to the next tunnel peer only.
+    Speedtest {
+        #[arg(long)]
+        reserve: bool,
+    },
     /// Check local and downstream status.
     Doctor,
     /// Run the local command socket. No TCP listener or HTTP parsing.
@@ -125,6 +132,7 @@ pub(super) fn run() -> Result<()> {
         Mode::ChooseExit { mode } => failover::choose(dir, mode, None),
         Mode::Links => links::serve(dir),
         Mode::Observe => observer::serve(),
+        Mode::Speedtest { reserve } => speed::command(dir, reserve),
         Mode::Doctor => observer::doctor(dir),
         Mode::Agent => agent::serve(dir),
         Mode::Web => unreachable!(),

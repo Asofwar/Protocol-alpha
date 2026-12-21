@@ -305,6 +305,7 @@ pub(super) fn serve() -> Result<()> {
     let config = fs::read_to_string(dir.join("probe"))?;
     let cache = Cache::default();
     if index != 0 {
+        thread::spawn(move || super::speed::serve(index));
         let tx = cache.clone();
         thread::spawn(move || loop {
             let _ = listen(index, tx.clone());

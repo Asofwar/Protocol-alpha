@@ -4,6 +4,17 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
+/// Whole payload blocks used by a bounded diagnostic transfer.
+pub const BLOCK: usize = 32 * 1024;
+/// Maximum payload in one direction, excluding the final marker.
+pub const LIMIT: usize = 64 * 1024 * 1024;
+
+/// Accept an EOF only after at least one complete block and its marker.
+pub fn complete(total: usize, last: u8) -> Option<usize> {
+    let bytes = total.checked_sub(1)?;
+    (last == 0xff && bytes > 0 && bytes <= LIMIT && bytes.is_multiple_of(BLOCK)).then_some(bytes)
+}
+
 pub const MAX: usize = 8192;
 /// Reserved transit subnet for a separate, single-hop exit.
 pub const RESERVE: u8 = 9;

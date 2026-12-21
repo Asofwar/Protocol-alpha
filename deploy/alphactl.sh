@@ -96,6 +96,28 @@ case "${1:-status}" in
         fi
         if [[ -e $conf/domain ]]; then panel; fi
         ;;
+    speedtest)
+        (( $# <= 2 )) || fail 'Укажите primary, reserve или allow.'
+        case "${2:-primary}" in
+            allow)
+                ((previous > 0)) || fail 'У этого узла нет предыдущего соседа.'
+                touch /run/alpha-speedtest.allow
+                echo 'Предыдущий узел может начать замер в течение двух минут.'
+                ;;
+            primary|reserve)
+                flags=()
+                if [[ ${2:-} == reserve ]]; then
+                    [[ -s $conf/reserve/pa-down.toml ]] || fail 'Резервный выход не настроен.'
+                    flags+=(--reserve)
+                else
+                    [[ -s $conf/pa-down.toml ]] || fail 'К этому узлу не подключён следующий сервер.'
+                fi
+                "$lib/alpha-admin" speedtest "${flags[@]}" ||
+                    fail 'Проверьте связь и версию узлов. На соседнем узле без управления выполните sudo alphactl speedtest allow. Между замерами нужна минута.'
+                ;;
+            *) fail 'Укажите primary, reserve или allow.' ;;
+        esac
+        ;;
     doctor)
         for item in "${services[@]}"; do
             systemctl is-active --quiet "$item.service" || fail "Не работает служба $item."
@@ -202,5 +224,5 @@ case "${1:-status}" in
         rm -f /usr/local/sbin/alphactl
         echo "Управляемые службы удалены."
         ;;
-    *) fail 'Команды — status, doctor, exit, transport, probe, login, metrics-key, reset-tokens, invite, forget-invite, routes, backup, verify, restore, update, rollback, backup-recipient, remove.' ;;
+    *) fail 'Команды — status, doctor, speedtest, exit, transport, probe, login, metrics-key, reset-tokens, invite, forget-invite, routes, backup, verify, restore, update, rollback, backup-recipient, remove.' ;;
 esac

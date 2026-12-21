@@ -93,6 +93,7 @@ ip link add pa-users type dummy
 ip address add 10.84.0.1/24 dev pa-users
 ip -6 address add fd61:6c70:6861:a54::1/80 dev pa-users nodad
 ip link set pa-users up
+nft list chain inet pa_console input | grep 'iifname "pa-spare".*10.253.9.2.*10.253.9.1.*tcp sport .*41087.*ct state established' >/dev/null
 ip link add pa-spare type dummy
 ip link set pa-spare up
 bash network.sh ready pa-spare
@@ -112,5 +113,9 @@ nft list chain inet pa_console route_exit | grep '0x20000000' >/dev/null
 ip link del pa-users
 bash network.sh stop
 test "$(ip -4 rule show)" = "$before"
+printf 'exit 10.84.0.0/24 fd61:6c70:6861:a54::/80 2 0 0\n' >network
+bash network.sh start
+nft list chain inet pa_console input | grep 'iifname "pa-up".*10.253.2.1.*10.253.2.2.*tcp dport .*41087' >/dev/null
+bash network.sh stop
 echo "IPv4/IPv6 policy, default route, fail-closed link and cleanup OK"
 LAB
