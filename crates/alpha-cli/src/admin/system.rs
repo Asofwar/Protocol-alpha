@@ -37,7 +37,7 @@ mod node;
 mod observation;
 #[path = "observer.rs"]
 mod observer;
-#[cfg(all(test, feature = "panel-passkeys-tests"))]
+#[cfg(feature = "panel-passkeys")]
 #[path = "passkeys.rs"]
 mod passkeys;
 #[path = "policy.rs"]
@@ -160,6 +160,8 @@ pub(super) fn run() -> Result<()> {
         Mode::Agent => agent::serve(dir),
         Mode::WebCapabilities => {
             writeln!(io::stdout().lock(), "state-v1\ntotp-v1")?;
+            #[cfg(feature = "panel-passkeys")]
+            writeln!(io::stdout().lock(), "passkeys-v1")?;
             Ok(())
         }
         Mode::Web => unreachable!(),

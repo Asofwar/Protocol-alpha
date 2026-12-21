@@ -27,8 +27,17 @@ fn denied() -> Reply {
 }
 
 impl Access {
-    pub(in crate::system::web) fn open(dir: &Path) -> Result<Self> {
+    pub(in crate::system::web) fn open(dir: &Path, domain: &str) -> Result<Self> {
+        if domain.is_empty() || !cfg!(feature = "panel-passkeys") {
+            super::super::require_absent(&dir.join("passkeys.json"))?;
+        }
         Ok(Self {
+            #[cfg(feature = "panel-passkeys")]
+            keys: if domain.is_empty() {
+                None
+            } else {
+                Some(crate::system::passkeys::Passkeys::open(dir, domain)?)
+            },
             sessions: VecDeque::new(),
             totp: Totp::open(dir)?,
             failures: VecDeque::new(),
