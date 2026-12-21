@@ -44,6 +44,11 @@ jobs:
           cargo clippy --locked -p alpha-cli --all-targets --features panel-passkeys-tests -- -D warnings
           cargo test --locked -p alpha-cli --bin alpha-admin --features panel-passkeys-tests
           cargo run --locked -p alpha-cli --bin alpha-admin --features panel-passkeys -- web-licenses | cmp - docs/panel-licenses.txt
+      - name: Check OpenWrt without native 64-bit atomics
+        if: steps.cargo.outputs.present == 'true'
+        run: |
+          rustup target add armv5te-unknown-linux-musleabi
+          CC_armv5te_unknown_linux_musleabi=clang cargo check --locked -p alpha-cli --features openwrt --bin alpha --target armv5te-unknown-linux-musleabi
       - name: Check OpenWrt and LuCI integration
         if: steps.cargo.outputs.present == 'true'
         run: |
