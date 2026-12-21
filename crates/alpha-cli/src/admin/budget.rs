@@ -83,6 +83,53 @@ pub(super) fn rules(
     Ok(text)
 }
 
+pub(super) type Rates = std::collections::BTreeSet<String>;
+
+pub(super) fn valid_rate(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("tx").or_else(|| name.strip_prefix("rx")) else {
+        return false;
+    };
+    let Some((id, rate)) = rest.split_once('_') else {
+        return false;
+    };
+    id.parse::<u64>().is_ok_and(|id| id > 0)
+        && rate
+            .parse::<u16>()
+            .is_ok_and(|r| (1..=super::request::MAX_RATE).contains(&r))
+        && rest.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+}
+
+pub(super) fn speeds(node: &Node, clients: &[Client], live: &Rates) -> String {
+    let mut text = String::from("flush chain inet pa_usage speed\n");
+    let mut wanted = Rates::new();
+    let name = |c: &Client, out: bool| {
+        let (direction, rate) = if out {
+            ("tx", c.up_mbps)
+        } else {
+            ("rx", c.down_mbps)
+        };
+        (rate > 0).then(|| format!("{direction}{}_{rate}", c.id))
+    };
+    for c in clients {
+        for (out, mbps) in [(true, c.up_mbps), (false, c.down_mbps)] {
+            if let Some(key) = name(c, out) {
+                if !live.contains(&key) {
+                    // Add 125 ms or one large frame to nft's one-second bucket.
+                    let rate = u64::from(mbps) * 125_000;
+                    let burst = (rate / 8).max(65_536);
+                    writeln!(text,"add limit inet pa_usage {key} {{ rate over {rate} bytes/second burst {burst} bytes; }}").unwrap();
+                }
+                wanted.insert(key);
+            }
+        }
+    }
+    for key in live.difference(&wanted) {
+        writeln!(text, "delete limit inet pa_usage {key}").unwrap();
+    }
+    dispatch(&mut text, node, clients, "speed", "limit", name);
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{
@@ -91,6 +138,22 @@ mod tests {
         tests::Temp,
     };
     use super::*;
+
+    #[test]
+    fn accepts_only_managed_limit_names() {
+        assert!(valid_rate("tx1_2") && valid_rate("rx1249_10000"));
+        for invalid in [
+            "tx1_0",
+            "rx0_10",
+            "tx1_2\n",
+            "uplink",
+            "rx1_2;",
+            "rx1_+3",
+            "tx3_10001",
+        ] {
+            assert!(!valid_rate(invalid));
+        }
+    }
 
     #[test]
     fn keeps_live_quota_and_only_restores_new_counters_from_storage() {

@@ -94,6 +94,7 @@ pub(super) fn grants(dir: &std::path::Path) -> Result<super::budget::Usage> {
 
 pub(super) struct Reading {
     traffic: BTreeMap<IpAddr, Bytes>,
+    pub(super) rates: super::budget::Rates,
     pub(super) grants: super::budget::Usage,
 }
 
@@ -111,10 +112,18 @@ pub(super) struct Meter {
 
 fn counters(bytes: &[u8]) -> Result<Reading> {
     let doc: Value = serde_json::from_slice(bytes)?;
+    let mut rates = super::budget::Rates::new();
     let mut grants = BTreeMap::new();
     let mut result = BTreeMap::<IpAddr, Bytes>::new();
     let mut found = 0;
     for item in doc["nftables"].as_array().ok_or("missing table")? {
+        if let Some(rate) = item.get("limit") {
+            let name = rate["name"].as_str().ok_or("unexpected limit")?;
+            if !super::budget::valid_rate(name) || rate["inv"] != true {
+                return Err("invalid client rate".into());
+            }
+            rates.insert(name.to_owned());
+        }
         if let Some(q) = item.get("quota") {
             let serial: u64 = q["name"]
                 .as_str()
@@ -161,6 +170,7 @@ fn counters(bytes: &[u8]) -> Result<Reading> {
         return Err("missing counter sets".into());
     }
     Ok(Reading {
+        rates,
         traffic: result,
         grants,
     })
@@ -454,6 +464,8 @@ impl Meter {
                     suspended: !c.enabled,
                     group: &c.group,
                     expired: c.expired,
+                    up_mbps: c.up_mbps,
+                    down_mbps: c.down_mbps,
                     quota_mib: c.quota.map_or(0, |q| q.mib),
                     used_bytes: c.quota.map_or(0, |q| {
                         self.accounts
@@ -559,6 +571,8 @@ struct Row<'a> {
     name: &'a str,
     group: &'a str,
     expired: bool,
+    up_mbps: u16,
+    down_mbps: u16,
     quota_mib: u32,
     used_bytes: u64,
     route: super::request::Route,
@@ -615,6 +629,8 @@ impl Snapshot<'_> {
             );
         }
         for (s, kind) in [
+            ("upload_limit_bps", "gauge"),
+            ("download_limit_bps", "gauge"),
             ("quota_bytes", "gauge"),
             ("quota_used_bytes", "gauge"),
             ("enabled", "gauge"),
@@ -626,6 +642,8 @@ impl Snapshot<'_> {
             for client in &self.clients {
                 let t = client.traffic;
                 let value = match s {
+                    "upload_limit_bps" => u64::from(client.up_mbps) * 1_000_000,
+                    "download_limit_bps" => u64::from(client.down_mbps) * 1_000_000,
                     "quota_bytes" => u64::from(client.quota_mib) * 1_048_576,
                     "quota_used_bytes" => client.used_bytes,
                     "enabled" => u64::from(client.enabled),
