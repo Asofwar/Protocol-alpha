@@ -276,7 +276,7 @@ pub(super) fn run_up(
         .map(read_pq_private_key_file)
         .transpose()?;
     let pq_keys = peer_pq_public_keys(&config)?;
-    let mtu = config.interface.effective_mtu();
+    let mtu = alpha_cli::udp_family::tunnel_mtu(&config);
     let role = if config.interface.listen_port.is_some() {
         EndpointRole::Responder
     } else {

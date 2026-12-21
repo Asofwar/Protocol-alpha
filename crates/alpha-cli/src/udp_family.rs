@@ -9,6 +9,11 @@
 //! mapped form with [`for_socket`] before sending. A host without IPv6
 //! gets an IPv4 socket instead ([`bind_udp`]).
 
+#[cfg(target_os = "linux")]
+mod mtu;
+#[cfg(target_os = "linux")]
+pub use mtu::tunnel_mtu;
+
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 

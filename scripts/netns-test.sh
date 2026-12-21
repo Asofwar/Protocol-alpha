@@ -34,12 +34,10 @@ SLEEP_PID=""
 
 cleanup() {
     set +e
-    [[ -n "$SLEEP_PID" ]] && kill -TERM "$SLEEP_PID" 2>/dev/null || true
-    [[ -n "$CLI4_PID" ]] && kill -TERM "$CLI4_PID" 2>/dev/null || true
-    [[ -n "$CLI3_PID" ]] && kill -TERM "$CLI3_PID" 2>/dev/null || true
-    [[ -n "$CLI2_PID" ]] && kill -TERM "$CLI2_PID" 2>/dev/null || true
-    [[ -n "$CLI_PID" ]] && kill -TERM "$CLI_PID" 2>/dev/null || true
-    [[ -n "$SRV_PID" ]] && kill -TERM "$SRV_PID" 2>/dev/null || true
+    local pid
+    for pid in "$SLEEP_PID" "$CLI4_PID" "$CLI3_PID" "$CLI2_PID" "$CLI_PID" "$SRV_PID"; do
+        if [[ -n "$pid" ]]; then kill -TERM "$pid" 2>/dev/null; fi
+    done
     wait 2>/dev/null || true
     rm -f /run/alpha-alpha-c3.pid
     ip netns del "$NS_CLI" 2>/dev/null || true
@@ -144,7 +142,6 @@ cat > "$WORKDIR/cli2.toml" <<EOF
 [interface]
 private_key_file = "$WORKDIR/cli2.key"
 address = ["10.77.0.3/32"]
-mtu = 1380
 padding = "bucket"
 
 [[peer]]
@@ -217,10 +214,14 @@ fi
 kill -TERM "$CLI_PID"
 wait "$CLI_PID" 2>/dev/null || true
 CLI_PID=""
+# Exactly 1400 bytes of UDP payload. Both families must leave 1370
+# bytes for the inner packet when the client omits its MTU.
+ip -n "$NS_CLI" link set veth-cli mtu 1428
 ip netns exec "$NS_CLI" "$ALPHA_BIN" up "$WORKDIR/cli2.toml" --interface alpha-c2 &
 CLI2_PID=$!
 sleep 1.0
 
+ip -n "$NS_CLI" -o link show dev alpha-c2 | grep -q ' mtu 1370 '
 echo "Running ping through the classic tunnel (handshake v0.1)..."
 ip netns exec "$NS_CLI" ping -c 5 -W 2 10.77.0.1
 
@@ -233,9 +234,11 @@ if [[ "$HAVE_IPV6" -eq 1 ]]; then
     sed 's/^endpoint = .*/endpoint = "[2001:db8:77::1]:51820"/' "$WORKDIR/cli2.toml" \
         > "$WORKDIR/cli4.toml"
     "$ALPHA_BIN" check-config "$WORKDIR/cli4.toml"
+    ip -n "$NS_CLI" link set veth-cli mtu 1448
     ip netns exec "$NS_CLI" "$ALPHA_BIN" up "$WORKDIR/cli4.toml" --interface alpha-c4 &
     CLI4_PID=$!
     sleep 1.0
+    ip -n "$NS_CLI" -o link show dev alpha-c4 | grep -q ' mtu 1370 '
     echo "Running ping through a tunnel to the server's IPv6 address..."
     ip netns exec "$NS_CLI" ping -c 5 -W 2 10.77.0.1
     kill -TERM "$CLI4_PID"
@@ -251,6 +254,8 @@ if [[ -n "$CLI2_PID" ]]; then
     wait "$CLI2_PID" 2>/dev/null || true
     CLI2_PID=""
 fi
+
+ip -n "$NS_CLI" link set veth-cli mtu 1500
 
 # A PID file left by a killed `alpha up` names a process that is not alpha
 # (here `sleep`): `alpha down` must not signal it, and `alpha up` takes the

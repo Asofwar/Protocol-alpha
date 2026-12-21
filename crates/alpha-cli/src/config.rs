@@ -25,7 +25,7 @@ use crate::keys::{
 use alpha_core::PqPublicKey;
 
 /// Minimum accepted tunnel MTU in configuration.
-const MIN_TUN_MTU: u16 = 576;
+pub(crate) const MIN_TUN_MTU: u16 = 576;
 
 /// Largest UDP payload over IPv4 (65535 - 20 - 8 bytes).
 const MAX_UDP_PAYLOAD: usize = 65_507;
