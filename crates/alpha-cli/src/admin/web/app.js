@@ -1,3 +1,4 @@
+import {auditView} from "./audit.mjs";
 import {keysView, keyForm, keyRequest, deviceFlow} from "./keys.mjs";
 import {supported, register, authenticate} from "./passkeys.mjs";
 import {securityView, enrollmentView, factorRequest, loginBody} from "./security.mjs";
@@ -101,6 +102,7 @@ function showLoginCode(visible) {
 }
 
 function clearSheet() {
+  auditReport = null;
   currentKeys = null;
   devicePrompt?.abort();
   clearTimeout(enrollmentTimer);
@@ -1064,6 +1066,45 @@ async function manageCodes(form) {
   }
 }
 
+let auditReport = null;
+let auditCategory = "all";
+let auditLimit = 20;
+
+function displayAudit(filter = "all", more = false) {
+  if (!auditReport || !sheet.open) return;
+  const oldLimit = auditLimit;
+  auditCategory = filter;
+  auditLimit = more ? oldLimit + 20 : 20;
+  const html = auditView(auditReport,filter,auditLimit);
+  if (!more) {
+    openSheet("Журнал действий",html);
+    sheet.querySelector('.audit-filters [aria-pressed="true"]').focus({preventScroll:true});
+  } else {
+    $("sheet-inner").innerHTML = html;
+    const first = sheet.querySelectorAll('[role="listitem"]')[oldLimit];
+    if (first) { first.tabIndex = -1; first.focus(); }
+  }
+}
+
+async function loadAudit(filter = "all") {
+  if (!state || pending) return;
+  pending = true;
+  openSheet("Журнал действий",'<p class="foot" role="status">Загружаю записи…</p>');
+  try {
+    const report = await request("/audit");
+    if (report && sheet.open) {
+      auditReport = report;
+      displayAudit(filter);
+    }
+  } catch (error) {
+    if (sheet.open) {
+      auditCategory = filter;
+      openSheet("Журнал действий",'<button class="wide soft" id="update-audit">Загрузить ещё раз</button>');
+      message($("sheet-error"),error.message);
+    }
+  } finally { pending = false; }
+}
+
 async function sessions(target) {
   if (!state || pending) return;
   pending = true;
@@ -1151,6 +1192,10 @@ document.addEventListener("click",event => {
   const button = event.target.closest("button");
   if (!button || pending) return;
   const key = button.dataset;
+  if (button.id === "activity") { loadAudit(); return; }
+  if (button.id === "update-audit") { loadAudit(auditCategory); return; }
+  if (button.id === "more-audit") { displayAudit(auditCategory,true); return; }
+  if (key.auditFilter) { displayAudit(key.auditFilter); return; }
   if (button.id === "device-keys" || button.id === "back-keys") { manageKeys(); return; }
   if (currentKeys && (button.id === "add-passkey" || key.unlink)) {
     try { openSheet(...keyForm(currentKeys,key.unlink)); }
@@ -1209,7 +1254,7 @@ window.addEventListener("resize",() => {
 });
 window.addEventListener("pagehide",() => {
   devicePrompt?.abort();
-  if (issued || currentKeys || sheet.dataset.nodeCode || sheet.querySelector("[data-security]")) {sheet.close();clearSheet();}
+  if (issued || auditReport || currentKeys || sheet.dataset.nodeCode || sheet.querySelector("[data-security]")) {sheet.close();clearSheet();}
   showLoginCode(needsCode);
   $("token").value = "";
 });

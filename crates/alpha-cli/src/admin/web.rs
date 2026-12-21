@@ -326,6 +326,12 @@ where
                 include_str!("web/manifest.webmanifest"),
             )
         }
+        (&Method::GET, "/audit.mjs") => {
+            return asset(
+                "text/javascript; charset=utf-8",
+                include_str!("web/audit.mjs"),
+            )
+        }
         (&Method::GET, "/keys.mjs") => {
             return asset(
                 "text/javascript; charset=utf-8",
