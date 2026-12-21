@@ -216,7 +216,14 @@ pub(super) fn serve() -> Result<()> {
         env::var_os("CREDENTIALS_DIRECTORY").ok_or("missing credentials")?,
     );
     let node: Node = read_json(&dir.join("node"))?;
-    let index: u8 = fs::read_to_string(dir.join("network"))?
+    let network = fs::read_to_string(dir.join("network"))?;
+    let tcp = network
+        .split_whitespace()
+        .nth(4)
+        .ok_or("missing port")?
+        .parse::<u16>()?
+        != 0;
+    let index: u8 = network
         .split_whitespace()
         .nth(3)
         .ok_or("missing hop")?
@@ -257,8 +264,7 @@ pub(super) fn serve() -> Result<()> {
             let mut window = Window::default();
             loop {
                 let (next, mut peers) = if node.next.is_some() {
-                    let (link, peers) =
-                        window.measure(index + 1, node.link == super::node::Link::Https);
+                    let (link, peers) = window.measure(index + 1, tcp);
                     (Some(link), peers)
                 } else {
                     (None, Vec::new())

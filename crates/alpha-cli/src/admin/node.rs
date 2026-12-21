@@ -57,6 +57,9 @@ pub(super) struct Options {
     next: Option<SocketAddr>,
     #[arg(long, value_enum, default_value = "https")]
     link: Link,
+    /// Reserve a TLS listener alongside an initially UDP link.
+    #[arg(long)]
+    dual: bool,
     #[arg(long, default_value = "10.84.0.0/24")]
     pool: Ipv4Net,
     #[arg(long, default_value = "1.1.1.1")]
@@ -114,6 +117,8 @@ struct Invitation {
     server: Public,
     key: Zeroizing<String>,
     pq: Zeroizing<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    start_udp: bool,
     ca: Option<String>,
 }
 
@@ -181,7 +186,8 @@ fn read_invitation(input: impl Read) -> Result<Invitation> {
             .map_err(|_| "invalid invitation")?,
     );
     let item: Invitation = serde_json::from_slice(&json).map_err(|_| "invalid invitation")?;
-    if !valid_pool(item.pool)
+    if (item.start_udp && item.ca.is_none())
+        || !valid_pool(item.pool)
         || !(1..=MAX_HOP).contains(&item.hop)
         || !endpoint_ok(item.endpoint)
         || matches!(item.endpoint.ip(),IpAddr::V4(ip) if item.pool.contains(&ip) || ip.octets().starts_with(&[10,253]))
@@ -246,15 +252,22 @@ fn upstream(dir: &Path, node: &Node, from: &Invitation) -> Result<()> {
     );
     let endpoint = from.endpoint;
     body += "keepalive = 20\n";
+    let udp = format!("{body}transport = \"udp\"\nendpoint = \"{endpoint}\"\n");
+    tunnel(dir, "pa-up-udp", &udp)?;
     if let Some(ca) = &from.ca {
         let path = dir.join("upstream.pem");
         atomic(&path, ca.as_bytes())?;
         body += &format!("transport = \"https\"\nhttps_endpoint = \"{endpoint}\"\nhttps_ca_file = \"{}\"\nhttps_framing = \"h2\"\n",path.display());
-    } else {
-        body += &format!("transport = \"udp\"\nendpoint = \"{endpoint}\"\n");
+        tunnel(dir, "pa-up-tcp", &body)?;
     }
-    tunnel(dir, "pa-up", &body)
+    let selected = if from.start_udp || from.ca.is_none() {
+        &udp
+    } else {
+        &body
+    };
+    tunnel(dir, "pa-up", selected)
 }
+
 // The disposable CA signs just this link's IP certificate. Only its public
 // certificate travels with the invitation. No public DNS or ACME needed.
 fn link_certificate(dir: &Path, ip: IpAddr) -> Result<String> {
@@ -321,7 +334,13 @@ fn link_certificate(dir: &Path, ip: IpAddr) -> Result<String> {
     Ok(fs::read_to_string(dir.join("link-ca.pem"))?)
 }
 
-fn downstream(dir: &Path, node: &Node, endpoint: SocketAddr, hop: u8) -> Result<Zeroizing<String>> {
+fn downstream(
+    dir: &Path,
+    node: &Node,
+    endpoint: SocketAddr,
+    hop: u8,
+    dual: bool,
+) -> Result<Zeroizing<String>> {
     let server = pair(dir, "pa-down")?;
     let key = keys::generate_private_key_b64();
     let pq = keys::generate_pq_private_key_b64();
@@ -335,7 +354,7 @@ fn downstream(dir: &Path, node: &Node, endpoint: SocketAddr, hop: u8) -> Result<
         &format!("\"10.253.{hop}.1/30\""),
         Some(endpoint.port()),
     );
-    let ca = if node.link == Link::Https {
+    let ca = if node.link == Link::Https || dual {
         let pem = link_certificate(dir, endpoint.ip())?;
         let root = dir.display();
         let any = if endpoint.is_ipv4() {
@@ -359,6 +378,7 @@ fn downstream(dir: &Path, node: &Node, endpoint: SocketAddr, hop: u8) -> Result<
         server,
         key,
         pq,
+        start_udp: dual && node.link == Link::Udp,
         ca,
     };
     let json = Zeroizing::new(serde_json::to_vec(&invite)?);
@@ -381,6 +401,7 @@ pub(super) fn create(
         endpoint,
         next,
         link,
+        dual,
         pool,
         dns,
         domain,
@@ -425,7 +446,7 @@ pub(super) fn create(
         upstream(dir, &node, i)?;
     }
     let invitation = next
-        .map(|addr| downstream(dir, &node, addr, hop))
+        .map(|addr| downstream(dir, &node, addr, hop, dual))
         .transpose()?;
     save_json(&dir.join("node.json"), &node)?;
     if role.users() {
@@ -451,9 +472,14 @@ pub(super) fn create(
     let prev = parent.as_ref().map_or(0, |p| p.hop);
     let port = next.map_or(0, |n| n.port());
     let blocked_udp = if link == Link::Https { port } else { 0 };
+    let blocked_tcp = if dual && link == Link::Udp { port } else { 0 };
     atomic(
         &dir.join("network"),
-        format!("{mode} {pool} {} {prev} {blocked_udp}\n", node.subnet6()).as_bytes(),
+        format!(
+            "{mode} {pool} {} {prev} {blocked_udp} {blocked_tcp}\n",
+            node.subnet6()
+        )
+        .as_bytes(),
     )?;
     atomic(&dir.join("probe"), b"off\n")?;
     atomic(&dir.join("direct.nft"), sets(&[], &[]).as_bytes())?;
@@ -572,6 +598,7 @@ pub(super) fn sample(role: Role) -> Options {
         next: role
             .downstream()
             .then(|| "[2001:db8::1]:8443".parse().unwrap()),
+        dual: false,
         link: Link::Udp,
         pool: "10.84.0.0/24".parse().unwrap(),
         dns: Ipv4Addr::new(1, 1, 1, 1),
@@ -681,6 +708,30 @@ mod tests {
         );
         assert!(prefixes(&ranges[..80]).is_err());
         assert!(allocation(Ipv4Addr::BROADCAST, 5).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires the OpenSSL CLI on the provisioner"]
+    fn initial_udp_keeps_the_pinned_tcp_profile_but_blocks_its_port() {
+        let entry = Temp::new();
+        let exit = Temp::new();
+        let mut opts = sample(Role::Entry);
+        opts.dual = true;
+        let invite = create(&entry.0, opts, &[][..]).unwrap().unwrap();
+        assert!(invite.len() <= MAX_INVITE);
+        assert!(fs::read_to_string(entry.0.join("network"))
+            .unwrap()
+            .ends_with(" 0 8443\n"));
+        create(&exit.0, sample(Role::Exit), invite.as_bytes()).unwrap();
+        let load = |name: &str| config::load_and_check_config(&exit.0.join(name)).unwrap();
+        let tcp = load("pa-up-tcp.toml");
+        let udp = load("pa-up-udp.toml");
+        let active = load("pa-up.toml");
+        assert!(tcp.peers[0].https_ca_file.is_some());
+        assert!(tcp.peers[0].endpoint.is_none());
+        assert!(active.peers[0].endpoint.is_some());
+        assert_eq!(active.peers[0].endpoint, udp.peers[0].endpoint);
+        assert_eq!(tcp.peers[0].allowed_ips, udp.peers[0].allowed_ips);
     }
 
     #[test]

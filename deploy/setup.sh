@@ -188,7 +188,7 @@ check() {
     fi
     if [[ -n $next ]]; then
         port_free u "${next##*:}"
-        if [[ $link == https ]]; then port_free t "${next##*:}"; fi
+        port_free t "${next##*:}"
     fi
     if [[ -n $domain ]]; then
         port_free t 80; port_free t 443; port_free u 443
@@ -236,12 +236,12 @@ provision() {
     local f unit
     local args=(init --role "$role" --pool "$pool" --dns "$dns" --link "$link")
     if [[ -n $endpoint ]]; then args+=(--endpoint "$endpoint"); fi
-    if [[ -n $next ]]; then args+=(--next "$next"); fi
+    if [[ -n $next ]]; then args+=(--next "$next" --dual); fi
     if [[ -n $domain ]]; then args+=(--domain "$domain"); fi
     mkdir -m 700 "$conf"
     started=true
     install -d -m 755 "$lib"
-    install -m 755 "$bundle"/{alpha,alpha-admin,network.sh} "$lib/"
+    install -m 755 "$bundle"/{alpha,alpha-admin,network.sh,transport.sh} "$lib/"
     install -m 755 "$bundle/alphactl.sh" "$ctl"
     printf '%s' "$invite" | "$lib/alpha-admin" "${args[@]}" >"$temp/invite"
     unset invite

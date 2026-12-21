@@ -90,6 +90,14 @@ case "${1:-status}" in
         done
         "$lib/alpha-admin" doctor
         ;;
+    transport)
+        case "${2:-}" in tcp|udp) ;; *) fail "Укажите tcp или udp." ;; esac
+        [[ -s $conf/pa-down.toml ]] || fail 'К этому узлу не подключён следующий сервер.'
+        if ! systemctl start "alpha-transport@down-$2.service"; then
+            fail 'Переключить транспорт не удалось. Проверьте командой sudo alphactl doctor.'
+        fi
+        echo "Транспорт до следующего узла — ${2^^}."
+        ;;
     probe)
         exec 8>/run/lock/alpha-probe.lock
         flock -n 8 || fail "Проверку уже настраивают."
@@ -140,12 +148,12 @@ case "${1:-status}" in
         confirm "Остановить и удалить управляемые службы и конфигурацию этого узла? Резервная копия останется в /var/backups."
         backup
         for ((i=${#services[@]}-1;i>=0;i--)); do systemctl disable --now "${services[i]}.service"; done
-        rm -f /etc/systemd/system/alpha-{agent,web,tls,network,managed@,observer,echo,links}.service
+        rm -f /etc/systemd/system/alpha-{agent,web,tls,network,managed@,observer,echo,links,transport@}.service
         systemctl daemon-reload
         if [[ -e $conf/domain ]]; then groupdel alpha-console; fi
         rm -rf --one-file-system "$conf" "$lib"
         rm -f /usr/local/sbin/alphactl
         echo "Управляемые службы удалены."
         ;;
-    *) fail 'Команды — status, doctor, probe, login, metrics-key, reset-tokens, invite, forget-invite, routes, backup, remove.' ;;
+    *) fail 'Команды — status, doctor, transport, probe, login, metrics-key, reset-tokens, invite, forget-invite, routes, backup, remove.' ;;
 esac

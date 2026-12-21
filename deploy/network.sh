@@ -10,7 +10,7 @@ table=41084
 pref=11884
 mark=0x20000000
 if [[ $1 == echo ]]; then conf=$CREDENTIALS_DIRECTORY; fi
-read -r role pool subnet6 previous blocked_udp <"$conf/network"
+read -r role pool subnet6 previous blocked_udp blocked_tcp <"$conf/network"
 case "$role" in
     server|entry) incoming=pa-users ;;
     relay|exit) incoming=pa-up ;;
@@ -34,10 +34,16 @@ rules() {
     cat <<NFT
 table inet pa_console {
     $(cat "$conf/direct.nft")
-    chain input {
-        type filter hook input priority -5; policy accept;
+    chain link_filter {
 NFT
     if ((blocked_udp)); then echo "        udp dport $blocked_udp drop"; fi
+    if ((blocked_tcp)); then echo "        tcp dport $blocked_tcp drop"; fi
+    cat <<NFT
+    }
+    chain input {
+        type filter hook input priority -5; policy accept;
+        jump link_filter
+NFT
     if ((previous)); then
         echo "        iifname \"pa-up\" ip saddr 10.253.$previous.1 ip daddr 10.253.$previous.2 icmp type { echo-request, echo-reply } accept"
         echo "        iifname \"pa-up\" ip saddr 10.253.$previous.1 ip daddr 10.253.$previous.2 tcp dport 41085 accept"
@@ -255,7 +261,11 @@ case "$1" in
     run)
         case "$2" in
             pa-users) exec /usr/local/lib/alpha-console/alpha managed-clients ;;
-            pa-up|pa-down) exec /usr/local/lib/alpha-console/alpha up "$conf/$2.toml" --interface "$2" ;;
+            pa-up|pa-down)
+                profile="$conf/$2.toml"
+                if [[ $2 == pa-up && -s $run/pa-up.toml ]]; then profile="$run/pa-up.toml"; fi
+                exec /usr/local/lib/alpha-console/alpha up "$profile" --interface "$2"
+                ;;
             *) exit 1 ;;
         esac
         ;;

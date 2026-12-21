@@ -41,9 +41,25 @@ pub fn valid_target(here: u8, target: u8) -> bool {
 }
 
 /// A fixed operation and an absolute hop. No opaque payload or routing input.
-pub fn decode_link(here: u8, frame: &[u8]) -> Option<u8> {
+#[derive(Debug, PartialEq)]
+pub enum LinkOp {
+    /// Fetch a one-time invitation, forwarding toward the target if needed.
+    Take(u8),
+    /// Try the other transport on the directly attached upstream only.
+    Prepare { tcp: bool },
+    /// Commit only once the new tunnel itself carries this request.
+    Confirm { tcp: bool },
+}
+
+/// Only a direct neighbour can change the transport of its own link.
+pub fn decode_link(here: u8, frame: &[u8]) -> Option<LinkOp> {
+    if !(1..=8).contains(&here) {
+        return None;
+    }
     match frame {
-        [1, target] if here > 0 && valid_target(here, *target) => Some(*target),
+        [1, target] if valid_target(here, *target) => Some(LinkOp::Take(*target)),
+        [code @ 2..=3, target] if *target == here => Some(LinkOp::Prepare { tcp: *code == 2 }),
+        [code @ 4..=5, target] if *target == here => Some(LinkOp::Confirm { tcp: *code == 4 }),
         _ => None,
     }
 }
@@ -83,8 +99,23 @@ mod tests {
 
     #[test]
     fn cannot_turn_around_or_request_arbitrary_frames() {
-        assert_eq!(decode_link(1, &[1, 7]), Some(7));
-        for bad in [&[][..], &[1], &[1, 1], &[1, 8], &[2, 2], &[1, 2, 0]] {
+        assert_eq!(decode_link(1, &[1, 7]), Some(LinkOp::Take(7)));
+        for here in 1..=8 {
+            assert_eq!(
+                decode_link(here, &[2, here]),
+                Some(LinkOp::Prepare { tcp: true })
+            );
+            assert_eq!(
+                decode_link(here, &[5, here]),
+                Some(LinkOp::Confirm { tcp: false })
+            );
+            for op in 2..=5 {
+                assert!(decode_link(here, &[op, here + 1]).is_none());
+                assert!(decode_link(here, &[op, here - 1]).is_none());
+            }
+        }
+        assert!(decode_link(9, &[2, 9]).is_none());
+        for bad in [&[][..], &[1], &[1, 1], &[1, 8], &[6, 2], &[1, 2, 0]] {
             assert!(decode_link(2, bad).is_none());
         }
         assert!(decode_link(0, &[1, 7]).is_none());
