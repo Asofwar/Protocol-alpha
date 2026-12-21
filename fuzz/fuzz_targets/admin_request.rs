@@ -7,6 +7,7 @@ mod request;
 
 fuzz_target!(|data: &[u8]| {
     let _ = request::decode_link(1, data);
+    let _ = request::session_target(data);
     let _ = request::delivery_hop(data);
     if let Some(action) = request::parse(data) {
         let canonical = serde_json::to_vec(&action).unwrap();

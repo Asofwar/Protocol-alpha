@@ -1,7 +1,6 @@
 //! Loopback-only HTTP gateway. Runs without root or permission to read node
 //! state. In domain mode only the configured HTTPS origin can sign in.
 use std::{
-    collections::VecDeque,
     convert::Infallible,
     fs,
     io::Write,
@@ -40,17 +39,16 @@ type Reply = Response<Full<Bytes>>;
 const SESSION: u64 = 8 * 60 * 60;
 const JSON: &str = "application/json";
 
-struct Session {
-    id: Zeroizing<String>,
-    until: Instant,
-}
+#[path = "web/access.rs"]
+mod access;
+
 struct State {
     admin: Zeroizing<String>,
     metrics: Zeroizing<String>,
     domain: String,
     codes: Mutex<super::delivery::Codes>,
     delivery: Mutex<super::delivery::Delivery>,
-    sessions: Mutex<VecDeque<Session>>,
+    access: Mutex<access::Access>,
 }
 
 fn eq(a: &str, b: &str) -> bool {
@@ -103,49 +101,6 @@ impl State {
         } else {
             "__Host-alpha"
         }
-    }
-    fn authorize(&self, headers: &HeaderMap, logout: bool) -> bool {
-        let Some(key) = value(headers, "cookie")
-            .split(';')
-            .filter_map(|item| item.trim().split_once('='))
-            .find(|(name, _)| *name == self.cookie())
-            .map(|(_, v)| v)
-        else {
-            return false;
-        };
-        let Ok(mut sessions) = self.sessions.lock() else {
-            return false;
-        };
-        let mut valid = false;
-        sessions.retain(|s| {
-            if s.until <= Instant::now() {
-                return false;
-            }
-            if eq(&s.id, key) {
-                valid = true;
-                return !logout;
-            }
-            true
-        });
-        valid
-    }
-    fn sign_in(&self, key: &str) -> Reply {
-        if !eq(&self.admin, key.trim()) {
-            return fail(StatusCode::UNAUTHORIZED, "login");
-        }
-        let Ok(mut sessions) = self.sessions.lock() else {
-            return fail(StatusCode::SERVICE_UNAVAILABLE, "session");
-        };
-        if sessions.len() >= 16 {
-            sessions.pop_front();
-        }
-        let id = random_token();
-        let response = self.set_cookie(&id, SESSION);
-        sessions.push_back(Session {
-            id,
-            until: Instant::now() + Duration::from_secs(SESSION),
-        });
-        response
     }
     fn set_cookie(&self, id: &str, ttl: u64) -> Reply {
         let suffix = if self.domain.is_empty() {
@@ -293,12 +248,13 @@ async fn rpc(action: Action, app: &State) -> Result<Reply> {
 }
 
 async fn route(req: Request<Incoming>, app: &State) -> Reply {
-    let h = req.headers();
-    let write = req.method() == Method::POST;
-    let path = req.uri().path();
-    if req.method() == Method::GET
+    let (head, stream) = req.into_parts();
+    let h = &head.headers;
+    let write = head.method == Method::POST;
+    let path = head.uri.path();
+    if head.method == Method::GET
         && path == "/invite"
-        && req.uri().query().is_none()
+        && head.uri.query().is_none()
         && app.invite_page(h)
     {
         return respond(
@@ -307,13 +263,13 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
             include_str!("web/invite.html"),
         );
     }
-    if !app.trusted(h, write) || req.uri().query().is_some() {
+    if !app.trusted(h, write) || head.uri.query().is_some() {
         return fail(StatusCode::FORBIDDEN, "origin");
     }
     let auth = || fail(StatusCode::UNAUTHORIZED, "login");
     let invalid = || fail(StatusCode::BAD_REQUEST, "invalid");
     let asset = |kind, contents: &'static str| respond(StatusCode::OK, kind, contents);
-    let action = match (req.method(), path) {
+    let action = match (&head.method, path) {
         (&Method::GET, "/") => {
             return asset("text/html; charset=utf-8", include_str!("web/index.html"))
         }
@@ -359,6 +315,12 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
                 include_str!("web/manifest.webmanifest"),
             )
         }
+        (&Method::GET, "/access.mjs") => {
+            return asset(
+                "text/javascript; charset=utf-8",
+                include_str!("web/access.mjs"),
+            )
+        }
         (&Method::GET, "/install.mjs") => {
             return asset(
                 "text/javascript; charset=utf-8",
@@ -396,11 +358,12 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
             }
             Action::Metrics {}
         }
+        (&Method::GET, "/sessions") => return app.sessions(h, None),
         (&Method::GET, "/api") if app.authorize(h, false) => Action::Snapshot {},
         (&Method::GET, "/api") => return auth(),
         (
             &Method::POST,
-            "/login" | "/api" | "/logout" | "/issue" | "/cancel" | "/join" | "/claim",
+            "/login" | "/sessions" | "/api" | "/logout" | "/issue" | "/cancel" | "/join" | "/claim",
         ) => {
             let login = path == "/login";
             let claim = path == "/claim";
@@ -416,22 +379,31 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
             if value(h, "content-type").split(';').next() != Some(kind) {
                 return invalid();
             }
-            if !login && !join && !claim && !app.authorize(h, path == "/logout") {
-                return auth();
-            }
             let (issue, cancel) = (path == "/issue", path == "/cancel");
             if path == "/logout" {
+                if !app.authorize(h, true) {
+                    return auth();
+                }
                 return app.set_cookie("", 0);
             }
             let Ok(Ok(body)) = timeout(
                 Duration::from_secs(5),
-                Limited::new(req.into_body(), request::LIMIT).collect(),
+                Limited::new(stream, request::LIMIT).collect(),
             )
             .await
             else {
                 return fail(StatusCode::PAYLOAD_TOO_LARGE, "invalid");
             };
             let bytes = body.to_bytes();
+            if path == "/sessions" {
+                let Some(target) = request::session_target(&bytes) else {
+                    return invalid();
+                };
+                return app.sessions(h, Some(target));
+            }
+            if !login && !join && !claim && !app.authorize(h, false) {
+                return auth();
+            }
             if issue || cancel {
                 let Ok(mut delivery) = app.delivery.lock() else {
                     return fail(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
@@ -452,7 +424,7 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
                 return respond(StatusCode::OK, JSON, Bytes::from_owner(result));
             }
             if login {
-                return app.sign_in(std::str::from_utf8(&bytes).unwrap_or_default());
+                return app.sign_in(h, std::str::from_utf8(&bytes).unwrap_or_default());
             }
             if claim {
                 let Some((id, grant)) = app
@@ -505,7 +477,7 @@ pub(super) async fn serve() -> Result<()> {
         domain: read("domain")?,
         delivery: Mutex::default(),
         codes: Mutex::default(),
-        sessions: Mutex::default(),
+        access: Mutex::default(),
     });
     if app.admin.len() != 43 || app.metrics.len() != 43 || !node::valid_domain(&app.domain) {
         return Err("invalid credentials".into());
@@ -545,7 +517,7 @@ mod tests {
             domain: domain.into(),
             delivery: Mutex::default(),
             codes: Mutex::default(),
-            sessions: Mutex::default(),
+            access: Mutex::default(),
         }
     }
 
@@ -598,9 +570,15 @@ mod tests {
     #[test]
     fn separate_credentials_cookie_and_logout() {
         let app = fixture("admin.example.org");
-        assert_eq!(app.sign_in(&app.metrics).status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(app.sign_in("").status(), StatusCode::UNAUTHORIZED);
-        let response = app.sign_in(&app.admin);
+        assert_eq!(
+            app.sign_in(&HeaderMap::new(), &app.metrics).status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            app.sign_in(&HeaderMap::new(), "").status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let response = app.sign_in(&HeaderMap::new(), &app.admin);
         let cookie = value(response.headers(), "set-cookie");
         assert!(
             cookie.contains("HttpOnly")

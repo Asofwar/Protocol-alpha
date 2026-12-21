@@ -5,6 +5,20 @@ use serde::{Deserialize, Serialize};
 /// Limit each command before attempting JSON decoding.
 pub const LIMIT: usize = 1024;
 
+/// Session commands never enter the privileged socket.
+pub fn session_target(input: &[u8]) -> Option<&str> {
+    if input.len() > LIMIT {
+        return None;
+    }
+    let id: &str = serde_json::from_slice(input).ok()?;
+    (id == "others"
+        || (id.len() == 43
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))))
+    .then_some(id)
+}
+
 /// Upper bound for a single administrative grant, 100 TiB.
 pub const MAX_MIB: u32 = 104_857_600;
 
@@ -243,6 +257,26 @@ pub fn parse(input: &[u8]) -> Option<Request> {
         }
     }
     Some(cmd)
+}
+
+#[test]
+fn session_targets_are_explicit_and_bounded() {
+    assert_eq!(session_target(br#""others""#), Some("others"));
+    assert_eq!(
+        session_target(format!("\"{}\"", "X".repeat(43)).as_bytes())
+            .unwrap()
+            .len(),
+        43
+    );
+    for bad in [
+        br#""all""#.as_slice(),
+        b"{}",
+        b"others",
+        br#""others"0"#,
+        &[b'a'; LIMIT + 1],
+    ] {
+        assert!(session_target(bad).is_none());
+    }
 }
 
 #[cfg(test)]

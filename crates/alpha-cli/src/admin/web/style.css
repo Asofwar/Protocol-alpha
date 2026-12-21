@@ -424,6 +424,15 @@ body:has(dialog[open]) { overflow:hidden; }
 .speed-result small { color:var(--muted); text-align:right; }
 .speed-result .line { flex-wrap:wrap; }
 #sheet-inner .speed-result + .foot { margin-block:16px 22px; }
+.session div { min-width:0; }
+.session small { display:block; color:var(--muted); margin-top:3px; font-size:.86rem; }
+.session small.live { color:var(--good); }
+.session button { padding-inline:2px; flex-shrink:0; }
+#security .line { color:var(--ink); }
+#security .line svg:first-child { color:var(--accent); width:22px; height:22px; }
+@media (max-width:359px) {
+  #sheet-inner .session { align-items:flex-start; flex-direction:column; gap:0; }
+}
 .install-panel {
   display:flex; width:100%; text-align:left; justify-content:flex-start; gap:13px;
   background:var(--panel); border-radius:16px; padding:14px 16px; margin-bottom:20px;
