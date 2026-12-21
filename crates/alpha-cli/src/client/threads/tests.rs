@@ -357,13 +357,15 @@ async fn a_burst_arrives_whole_and_in_order() {
         assert_eq!(&next_packet(&mut server_ends).await, packet);
     }
     let sent: usize = burst.iter().chain(&equal).map(Vec::len).sum::<usize>() + first.len();
-    assert_eq!(client_ctl.stats().tx_bytes, sent as u64);
-    assert_eq!(server_ctl.stats().rx_bytes, sent as u64);
 
+    // ChannelTun::send wakes the reader before deliver() can count the
+    // successful write. Join both workers before reading the final counters.
     client_ctl.stop();
     server_ctl.stop();
     assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
     assert_eq!(timeout(WAIT, server).await.unwrap().unwrap(), Ok(()));
+    assert_eq!(client_ctl.stats().tx_bytes, sent as u64);
+    assert_eq!(server_ctl.stats().rx_bytes, sent as u64);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
