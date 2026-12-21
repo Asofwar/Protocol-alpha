@@ -398,6 +398,7 @@ keepalive = 25
 Задача делится на PR:
 
 - `[T-21.1]` Модуль профиля переезжает в `alpha_cli::profile` без изменений поведения; `alpha-android` его реэкспортирует, fuzz-цель `app_profile` смотрит туда же.
+  - `[T-21.1]` Импорт и редактор отклоняют профиль с выбранным UDP, если у сервера указан только адрес HTTPS. Готово.
 - `[T-21.2]` Ключи ML-KEM в профиле, JSON-виде и JNI (`generatePqPrivateKey`, `pqPublicKeyOf`, зерно в `parseProfile`, `toToml`, `startTunnel`), запуск через `TunnelSetup::from_config_with_pq`, поля в `:tunnel-api` и `:tunnel`, тесты и `docs/android.md`.
 
 **Проверка:** тесты профиля (круговой путь с ключами ML-KEM, ключ сервера без своего зерна, неверные длины), туннель на петле с рукопожатием v0.2, fuzz-цель профиля, тесты JVM модуля `:tunnel`.
