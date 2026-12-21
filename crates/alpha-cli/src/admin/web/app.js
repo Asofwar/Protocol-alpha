@@ -1,9 +1,11 @@
 import {active, activity, matching, escape as esc, initials, size, total, date, csv} from "./model.mjs";
 
+import {checkRoute, routeMap, exits, hopDetails, changes} from "./topology.mjs";
+
 const $ = id => document.getElementById(id);
 const sheet = $("sheet");
 const icon = (name, css = "") => `<svg aria-hidden="true" class="${css}"><use href="#${name}"/></svg>`;
-const pages = {clients:"Клиенты",usage:"Трафик",host:"Сервер"};
+const pages = {clients:"Клиенты",path:"Сеть",usage:"Трафик",host:"Сервер"};
 const messages = {
   login:"Проверьте ключ. Получить его можно на сервере командой sudo alphactl login.",
   conflict:"Список клиентов изменился. Закройте окно и проверьте данные ещё раз.",
@@ -61,6 +63,7 @@ function save(name, text, type) {
 }
 
 function clearSheet() {
+  delete sheet.dataset.hop;
   issued = selected = null;
   $("sheet-inner").replaceChildren();
   $("sheet-title").textContent = "";
@@ -69,10 +72,12 @@ function clearSheet() {
 
 function locked(reason = "") {
   generation++;
+  alerts = false;
+  transition = changes();
   state = null;
   if (sheet.open) sheet.close();
   clearSheet();
-  for (const id of ["rows","breakdown","chart","rates","details"]) $(id).replaceChildren();
+  for (const id of ["rows","breakdown","chart","rates","details","stations","egress"]) $(id).replaceChildren();
   $("shell").hidden = $("boot").hidden = true;
   $("gate").hidden = false;
   $("token").value = "";
@@ -122,12 +127,13 @@ async function refresh() {
     verified = true;
     $("boot").hidden = $("gate").hidden = true;
     $("shell").hidden = false;
+    observe(checkRoute(next));
     if (opening) navigate("clients",false);
     else render();
   } catch (e) {
     if (scope !== generation) return;
     if (!state) locked(e.message);
-    else {verified = false; render();}
+    else {verified = false; observe("Нет связи с панелью."); render();}
   } finally { updating = false; }
 }
 
@@ -231,13 +237,71 @@ function host() {
       ["Вход для узла",next],
       ["Следующий узел",reach === null ? "Проверка…" : reach ? "Отвечает" : "Нет ответа",reach],
       ["Прямой выход",state.direct ? "Сетей — " + state.direct : "Выключен"]
-    ]) + '<p class="foot">Проверяем связь с соседним узлом каждые 15 секунд.</p>';
+    ]) + '<p class="foot">Задержка и потери по участкам — в разделе «Сеть».</p>';
   }
   html += '<h2>Мониторинг</h2>' + values([["Метрики",state.ok ? "Сбор включён" : "Нет данных",state.ok],
     ["Начало сбора",date(state.since)],["Prometheus","/metrics"]]) +
     '<p class="foot">Для Prometheus нужен отдельный ключ. Выполните на сервере <code>sudo alphactl metrics-key</code>.</p>';
   $("details").innerHTML = html;
 }
+
+let alerts = false;
+let transition = changes();
+function observe(issue) {
+  const note = transition(issue);
+  if (!note) return;
+  toast(note);
+  if (alerts && Notification.permission === "granted") {
+    // Never include addresses or credentials on the lock screen.
+    try {
+      new Notification("Protocol Alpha",{body:note,tag:"alpha-health"});
+    } catch {
+      alerts = false;
+      toast("На этом устройстве доступны сообщения только в панели.");
+    }
+  }
+}
+
+function network() {
+  const target = $("stations");
+  // Keep controls attached while rates change, including during a long press.
+  const draft = document.createElement("template");
+  draft.innerHTML = routeMap(state);
+  const items = [...draft.content.children];
+  items.forEach((item,index) => {
+    const previous = target.children[index];
+    if (!previous) target.append(item);
+    else if (!previous.isEqualNode(item)) {
+      const restore = previous === document.activeElement;
+      previous.replaceWith(item);
+      if (restore) (item.matches("button") ? item : $("title")).focus({preventScroll:true});
+    }
+  });
+  while (target.children.length > items.length) target.lastElementChild.remove();
+  if (sheet.open && sheet.dataset.hop != null) {
+    const [title, html] = hopDetails(state,Number(sheet.dataset.hop),values) ||
+      ["Узел недоступен",'<p>Нет свежего отчёта об этом узле.</p>'];
+    $("sheet-title").textContent = title;
+    $("sheet-inner").innerHTML = html;
+  }
+  $("egress").innerHTML = exits(state,values);
+  const permission = window.Notification?.permission;
+  if (permission !== "granted") alerts = false;
+  $("notify").disabled = !permission || permission === "denied";
+  $("notify").setAttribute("aria-checked",String(alerts));
+  $("notify-note").textContent = !permission ? "Браузер не поддерживает уведомления." :
+    permission === "denied" ? "Уведомления отключены в настройках сайта." :
+    "Пока вкладка открыта, браузер сообщит об обрыве и восстановлении связи.";
+}
+
+$("notify").onclick = async () => {
+  if (!alerts) {
+    try {
+      alerts = await Notification.requestPermission() === "granted" && !!state;
+    } catch { toast("Проверьте разрешения браузера."); }
+  } else alerts = false;
+  if (state) network();
+};
 
 function render() {
   if (!state) return;
@@ -246,7 +310,8 @@ function render() {
   if (!verified) problems.push("Нет связи с панелью. На экране последние полученные данные.");
   else {
     if (!up) problems.push("Один из интерфейсов остановлен. Проверьте раздел «Сервер».");
-    if (state.reachable === false) problems.push("Нет ответа от следующего узла. Проверьте каскад.");
+    const issue = checkRoute(state);
+    if (issue) problems.push(issue);
     if (!state.ok) problems.push("Не удалось прочитать счётчики. Трафик может отображаться с задержкой.");
   }
   message($("problem"),problems.join(" "));
@@ -257,6 +322,7 @@ function render() {
   $("add").disabled = !verified;
   $("export").disabled = !state.clients.length || !verified || !state.ok;
   if (page === "clients") list();
+  if (page === "path") network();
   if (page === "usage") usage();
   if (page === "host") host();
 }
@@ -479,6 +545,11 @@ document.addEventListener("click",event => {
   const key = button.dataset;
   if (key.copy) { copy(key.copy,button); return; }
   if (!state) return;
+  if (key.hop != null) {
+    const info = hopDetails(state,Number(key.hop),values);
+    if (info) {sheet.dataset.hop = key.hop; openSheet(...info);}
+    return;
+  }
   if (key.page) navigate(key.page);
   if (key.filter) {filter = key.filter;list();}
   if (key.view || key.switch) {
@@ -509,5 +580,6 @@ window.addEventListener("pagehide",() => {
 document.addEventListener("visibilitychange",() => {
   if (!document.hidden && state) refresh();
 });
+setInterval(() => { if (document.hidden && state && alerts) refresh(); },15000);
 setInterval(() => { if (!document.hidden && state) refresh(); },3000);
 refresh();
