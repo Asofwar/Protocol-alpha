@@ -258,6 +258,17 @@ impl BlockingTun for FdTun {
 /// background thread.
 #[cfg(unix)]
 pub fn start_tunnel(fd: std::os::fd::OwnedFd, profile: &Profile) -> Result<i64, StartError> {
+    start_resolved(fd, profile).map(|(handle, _)| handle)
+}
+
+/// Report a server IP for the packet tunnel's network settings without a
+/// second DNS lookup. The authenticated endpoint is reported in the stats.
+#[cfg(unix)]
+pub(crate) fn start_resolved(
+    fd: std::os::fd::OwnedFd,
+    profile: &Profile,
+) -> Result<(i64, std::net::IpAddr), StartError> {
+    use alpha_cli::transport::select::TransportMode;
     let config = profile.to_config()?;
     let setup = TunnelSetup::from_config_with_pq(
         &config,
@@ -266,6 +277,14 @@ pub fn start_tunnel(fd: std::os::fd::OwnedFd, profile: &Profile) -> Result<i64, 
         vec![profile.psk()],
     )
     .map_err(|e| StartError::Setup(e.to_string()))?;
+    let remote = config
+        .peers
+        .first()
+        .filter(|peer| peer.effective_transport() != TransportMode::Https)
+        .and_then(|peer| peer.endpoint)
+        .map(|addr| addr.ip())
+        .or_else(|| setup.server_addrs().first().copied())
+        .ok_or_else(|| StartError::Setup("missing server address".into()))?;
     let probe = probe::Probe::new(profile.view()).map(Arc::new);
     let handle = launch(setup, || {
         let mut tun = FdTun::new(fd)?;
@@ -275,7 +294,7 @@ pub fn start_tunnel(fd: std::os::fd::OwnedFd, profile: &Profile) -> Result<i64, 
     if let Some(entry) = tunnels().get_mut(&handle) {
         entry.probe = probe;
     }
-    Ok(handle)
+    Ok((handle, remote))
 }
 
 /// [`start_tunnel`] from the parts `NativeBridge.startTunnel` receives:

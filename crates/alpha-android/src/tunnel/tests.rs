@@ -254,6 +254,7 @@ fn negative_a_failing_device_leaves_nothing_behind() {
 /// second tunnel on loopback is the server.
 #[cfg(unix)]
 mod fd {
+    mod ios;
     use super::*;
 
     use std::net::UdpSocket;
