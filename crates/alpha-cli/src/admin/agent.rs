@@ -265,6 +265,23 @@ fn handle(
     cmd: Request,
 ) -> Outcome<Zeroizing<Vec<u8>>> {
     let result = match cmd {
+        Request::LabelNode {
+            hop,
+            name,
+            expected,
+        } => {
+            if hop == super::observation::RESERVE {
+                if !dir.join("reserve/port").is_file() {
+                    return Err("invalid");
+                }
+            } else if hop != 0
+                && !super::observer::local(0).is_some_and(|items| items.len() > usize::from(hop))
+            {
+                return Err("invalid");
+            }
+            super::directory::set(dir, hop, &expected, name).map_err(|_| "label")?;
+            serde_json::to_vec(&serde_json::json!({"saved":true}))
+        }
         Request::SelectExit { mode, expected } => {
             super::failover::choose(dir, mode, Some(expected)).map_err(|_| "exit")?;
             serde_json::to_vec(&serde_json::json!({"applied":true}))

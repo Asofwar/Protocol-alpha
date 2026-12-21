@@ -225,9 +225,10 @@ async fn rpc(action: Action) -> Result<Reply> {
             "text/plain; version=0.0.4; charset=utf-8",
             serde_json::from_slice::<String>(&bytes)?,
         )),
-        Action::Snapshot {} | Action::Transport { .. } | Action::SelectExit { .. } => {
-            Ok(respond(StatusCode::OK, JSON, Bytes::from_owner(bytes)))
-        }
+        Action::Snapshot {}
+        | Action::Transport { .. }
+        | Action::SelectExit { .. }
+        | Action::LabelNode { .. } => Ok(respond(StatusCode::OK, JSON, Bytes::from_owner(bytes))),
         _ => {
             let mut reply: Changed = serde_json::from_slice(&bytes)?;
             if reply.profile.is_some() {

@@ -276,6 +276,7 @@ impl Meter {
             since: self.start,
             ok: self.ok,
             reserve,
+            labels: super::directory::read(root).unwrap_or_default(),
             reserve_available: exits.as_ref().is_some_and(|s| !s.reserve_connected)
                 && root.join("reserve/next.invite").is_file(),
             exits,
@@ -322,6 +323,7 @@ pub(super) struct Snapshot<'a> {
     since: u64,
     ok: bool,
     reserve: bool,
+    labels: [String; 10],
     reserve_available: bool,
     exits: Option<super::failover::Status>,
     invite_available: bool,

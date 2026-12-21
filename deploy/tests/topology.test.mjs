@@ -96,3 +96,17 @@ test("show the selected egress, notify on transition and deny unusable choices",
   assert.match(routeMap(current),/Резервный выход · выбран/);
   assert.match(checkRoute({...current,exits:{...e,reserve_ok:false}}),/недоступен/);
 });
+test("local node names, resource samples and the separate backup card", () => {
+  const view = {...state,labels:["Вход <b>","Стокгольм"],reserve:true,exits:{at:100,reserve_ok:true},
+    network:[node,{...exit,resources:{cpu:0,memory:33,uptime:93660}}]};
+  view.labels[9] = "<img>";
+  assert.match(routeMap(view),/2. Стокгольм/);
+  assert.doesNotMatch(routeMap(view),/<img>|Вход <b>/);
+  const [title,card] = hopDetails(view,1,JSON.stringify);
+  assert.equal(title,"2. Стокгольм");
+  assert.match(card,/1 дн. 2 ч 1 мин/);
+  assert.match(card,/Процессор","0 %/);
+  assert.match(card,/Занято памяти","33 %/);
+  assert.match(hopDetails(view,9,JSON.stringify)[1],/Изменить название/);
+  assert.equal(hopDetails(state,9,JSON.stringify),null);
+});

@@ -208,6 +208,7 @@ dialog[open] { animation:open-sheet .32s var(--curve); }
 body:has(dialog[open]) { overflow:hidden; }
 .sheet-body { padding:23px 23px 25px; }
 .sheet-head { margin-bottom:21px; }
+#sheet-inner .group+h2 { font-size:1.06rem; margin:22px 6px 10px; }
 .sheet-head h2 { font-size:1.375rem; overflow-wrap:anywhere; }
 #sheet-inner .field { background:var(--panel); }
 #sheet-inner .foot { margin:11px 6px 0; }
@@ -337,6 +338,8 @@ body:has(dialog[open]) { overflow:hidden; }
 .broken::before { border-left:2px dashed var(--danger); }
 .broken::after { display:none; }
 .fork { padding-bottom:12px; }
+.standby { text-align:left; justify-content:flex-start; width:100%; min-height:38px; color:var(--accent); }
+.standby svg { width:14px; height:14px; flex:none; }
 .fork::after { content:""; position:absolute; top:10px; left:calc(var(--inset) + var(--port)/2); border:solid var(--green); border-width:0 0 2px 2px; width:calc(var(--port)/2); height:7px; border-radius:0 0 0 10px; }
 .hop-link { justify-content:space-between; align-items:center; }
 .hop-link b { font-weight:550; }
