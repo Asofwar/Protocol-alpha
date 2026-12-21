@@ -48,6 +48,7 @@ struct State {
     admin: Zeroizing<String>,
     metrics: Zeroizing<String>,
     domain: String,
+    codes: Mutex<super::delivery::Codes>,
     delivery: Mutex<super::delivery::Delivery>,
     sessions: Mutex<VecDeque<Session>>,
 }
@@ -64,6 +65,14 @@ fn value<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
 }
 
 impl State {
+    // Only the static, unauthenticated landing page can be opened from a
+    // cross-site messenger. It cannot issue a profile with a GET request.
+    fn invite_page(&self, headers: &HeaderMap) -> bool {
+        !self.domain.is_empty()
+            && value(headers, "host").eq_ignore_ascii_case(&self.domain)
+            && value(headers, "x-forwarded-proto") == "https"
+    }
+
     fn trusted(&self, h: &HeaderMap, write: bool) -> bool {
         let host = value(h, "host");
         let origin = value(h, "origin");
@@ -198,7 +207,7 @@ fn qr(profile: &str) -> Option<Zeroizing<String>> {
     Some(Zeroizing::new(STANDARD.encode(png.as_slice())))
 }
 
-async fn rpc(action: Action) -> Result<Reply> {
+async fn rpc(action: Action, app: &State) -> Result<Reply> {
     let mut socket = UnixStream::connect(SOCKET).await?;
     socket.write_all(&serde_json::to_vec(&action)?).await?;
     socket.shutdown().await?;
@@ -225,9 +234,47 @@ async fn rpc(action: Action) -> Result<Reply> {
             "text/plain; version=0.0.4; charset=utf-8",
             serde_json::from_slice::<String>(&bytes)?,
         )),
-        Action::Snapshot {} => Ok(respond(StatusCode::OK, JSON, Bytes::from_owner(bytes))),
+        Action::Snapshot {}
+        | Action::History { .. }
+        | Action::Transport { .. }
+        | Action::SelectExit { .. }
+        | Action::LabelNode { .. } => Ok(respond(StatusCode::OK, JSON, Bytes::from_owner(bytes))),
         _ => {
             let mut reply: Changed = serde_json::from_slice(&bytes)?;
+            if matches!(action, Action::Offer { enable: true, .. }) {
+                let mut codes = app.codes.lock().map_err(|_| "code storage")?;
+                let token = codes
+                    .issue(reply.id, reply.revision, Instant::now())
+                    .ok_or("code rejected")?;
+                let result = Zeroizing::new(format!(
+                    "{{\"id\":{},\"revision\":{},\"code\":\"{}\",\"ttl\":{}}}",
+                    reply.id,
+                    reply.revision,
+                    token.as_str(),
+                    super::delivery::LIFETIME.as_secs()
+                ));
+                return Ok(respond(StatusCode::OK, JSON, Bytes::from_owner(result)));
+            }
+            if matches!(
+                action,
+                Action::Delete { .. }
+                    | Action::Reissue { .. }
+                    | Action::Access { enabled: false, .. }
+                    | Action::Offer { enable: false, .. }
+            ) {
+                app.codes
+                    .lock()
+                    .map_err(|_| "code storage")?
+                    .invalidate(reply.id, reply.revision);
+            }
+            if matches!(action, Action::Claim { .. }) {
+                let profile = reply.profile.ok_or("missing profile")?;
+                return Ok(respond(
+                    StatusCode::OK,
+                    "application/toml",
+                    Bytes::from_owner(Zeroizing::new(profile.as_bytes().to_vec())),
+                ));
+            }
             if reply.profile.is_some() {
                 reply = tokio::task::spawn_blocking(move || {
                     reply.qr = reply.profile.as_deref().and_then(|p| qr(p));
@@ -248,6 +295,17 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
     let h = req.headers();
     let write = req.method() == Method::POST;
     let path = req.uri().path();
+    if req.method() == Method::GET
+        && path == "/invite"
+        && req.uri().query().is_none()
+        && app.invite_page(h)
+    {
+        return respond(
+            StatusCode::OK,
+            "text/html; charset=utf-8",
+            include_str!("web/invite.html"),
+        );
+    }
     if !app.trusted(h, write) || req.uri().query().is_some() {
         return fail(StatusCode::FORBIDDEN, "origin");
     }
@@ -265,6 +323,24 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
             return asset(
                 "text/javascript; charset=utf-8",
                 include_str!("web/topology.mjs"),
+            )
+        }
+        (&Method::GET, "/invite.mjs") => {
+            return asset(
+                "text/javascript; charset=utf-8",
+                include_str!("web/invite.mjs"),
+            )
+        }
+        (&Method::GET, "/limits.mjs") => {
+            return asset(
+                "text/javascript; charset=utf-8",
+                include_str!("web/limits.mjs"),
+            )
+        }
+        (&Method::GET, "/history.mjs") => {
+            return asset(
+                "text/javascript; charset=utf-8",
+                include_str!("web/history.mjs"),
             )
         }
         (&Method::GET, "/model.mjs") => {
@@ -293,14 +369,25 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
         }
         (&Method::GET, "/api") if app.authorize(h, false) => Action::Snapshot {},
         (&Method::GET, "/api") => return auth(),
-        (&Method::POST, "/login" | "/api" | "/logout" | "/issue" | "/cancel" | "/join") => {
+        (
+            &Method::POST,
+            "/login" | "/api" | "/logout" | "/issue" | "/cancel" | "/join" | "/claim",
+        ) => {
             let login = path == "/login";
+            let claim = path == "/claim";
+            if claim && app.domain.is_empty() {
+                return invalid();
+            }
             let join = path == "/join";
-            let kind = if login || join { "text/plain" } else { JSON };
+            let kind = if login || join || claim {
+                "text/plain"
+            } else {
+                JSON
+            };
             if value(h, "content-type").split(';').next() != Some(kind) {
                 return invalid();
             }
-            if !login && !join && !app.authorize(h, path == "/logout") {
+            if !login && !join && !claim && !app.authorize(h, path == "/logout") {
                 return auth();
             }
             let (issue, cancel) = (path == "/issue", path == "/cancel");
@@ -338,7 +425,17 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
             if login {
                 return app.sign_in(std::str::from_utf8(&bytes).unwrap_or_default());
             }
-            if join {
+            if claim {
+                let Some((id, grant)) = app
+                    .codes
+                    .lock()
+                    .ok()
+                    .and_then(|mut v| v.claim(&bytes, Instant::now()))
+                else {
+                    return fail(StatusCode::GONE, "invite");
+                };
+                Action::Claim { id, grant }
+            } else if join {
                 let Some(hop) = app
                     .delivery
                     .lock()
@@ -351,16 +448,20 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
             } else {
                 match request::parse(&bytes) {
                     None
-                    | Some(Action::Snapshot {} | Action::Metrics {} | Action::TakeInvite { .. }) => {
-                        return invalid()
-                    }
+                    | Some(
+                        Action::Snapshot {}
+                        | Action::Metrics {}
+                        | Action::TakeInvite { .. }
+                        | Action::Claim { .. },
+                    ) => return invalid(),
+                    Some(Action::Offer { .. }) if app.domain.is_empty() => return invalid(),
                     Some(cmd) => cmd,
                 }
             }
         }
         _ => return fail(StatusCode::NOT_FOUND, "unknown"),
     };
-    match timeout(Duration::from_secs(45), rpc(action)).await {
+    match timeout(Duration::from_secs(45), rpc(action, app)).await {
         Ok(Ok(reply)) => reply,
         _ => fail(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
     }
@@ -374,6 +475,7 @@ pub(super) async fn serve() -> Result<()> {
         metrics: Zeroizing::new(read("metrics")?),
         domain: read("domain")?,
         delivery: Mutex::default(),
+        codes: Mutex::default(),
         sessions: Mutex::default(),
     });
     if app.admin.len() != 43 || app.metrics.len() != 43 || !node::valid_domain(&app.domain) {
@@ -413,6 +515,7 @@ mod tests {
             metrics: random_token(),
             domain: domain.into(),
             delivery: Mutex::default(),
+            codes: Mutex::default(),
             sessions: Mutex::default(),
         }
     }
@@ -447,6 +550,20 @@ mod tests {
         assert!(!prod.trusted(&headers, true));
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
         assert!(prod.trusted(&headers, true));
+    }
+
+    #[test]
+    fn messenger_may_open_only_the_public_tls_page() {
+        let h = &mut HeaderMap::new();
+        h.insert("host", HeaderValue::from_static("alpha.example"));
+        h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        let app = fixture("alpha.example");
+        assert!(!app.invite_page(h));
+        h.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert!(app.invite_page(h));
+        assert!(!app.trusted(h, false) && !app.trusted(h, true));
+        assert!(!fixture("").invite_page(h));
+        assert!(!fixture("other.example").invite_page(h));
     }
 
     #[test]

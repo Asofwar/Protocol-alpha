@@ -33,7 +33,7 @@ impl Role {
     pub(super) fn users(self) -> bool {
         matches!(self, Self::Server | Self::Entry)
     }
-    fn downstream(self) -> bool {
+    pub(super) fn downstream(self) -> bool {
         matches!(self, Self::Entry | Self::Relay)
     }
 }
@@ -57,6 +57,9 @@ pub(super) struct Options {
     next: Option<SocketAddr>,
     #[arg(long, value_enum, default_value = "https")]
     link: Link,
+    /// A distinct entry listener for an optional direct backup exit.
+    #[arg(long)]
+    reserve: Option<SocketAddr>,
     /// Reserve a TLS listener alongside an initially UDP link.
     #[arg(long)]
     dual: bool,
@@ -103,7 +106,7 @@ impl Node {
             u16::from(slot),
         )
     }
-    fn subnet6(&self) -> String {
+    pub(super) fn subnet6(&self) -> String {
         format!("{}/80", self.ipv6(0))
     }
 }
@@ -122,7 +125,7 @@ struct Invitation {
     ca: Option<String>,
 }
 
-fn endpoint_ok(addr: SocketAddr) -> bool {
+pub(super) fn endpoint_ok(addr: SocketAddr) -> bool {
     let ip = addr.ip();
     addr.port() >= 1024
         && !ip.is_unspecified()
@@ -150,7 +153,7 @@ pub(super) fn valid_domain(name: &str) -> bool {
             }))
 }
 
-fn valid_pool(pool: Ipv4Net) -> bool {
+pub(super) fn valid_pool(pool: Ipv4Net) -> bool {
     pool.addr() == pool.network()
         && pool.prefix_len() == 24
         && pool.addr().is_private()
@@ -188,7 +191,8 @@ fn read_invitation(input: impl Read) -> Result<Invitation> {
     let item: Invitation = serde_json::from_slice(&json).map_err(|_| "invalid invitation")?;
     if (item.start_udp && item.ca.is_none())
         || !valid_pool(item.pool)
-        || !(1..=MAX_HOP).contains(&item.hop)
+        || (!(1..=MAX_HOP).contains(&item.hop)
+            && !(item.hop == super::observation::RESERVE && item.ca.is_some() && !item.start_udp))
         || !endpoint_ok(item.endpoint)
         || matches!(item.endpoint.ip(),IpAddr::V4(ip) if item.pool.contains(&ip) || ip.octets().starts_with(&[10,253]))
         || keys::parse_private_key_b64(&item.key).is_err()
@@ -354,7 +358,8 @@ fn downstream(
         &format!("\"10.253.{hop}.1/30\""),
         Some(endpoint.port()),
     );
-    let ca = if node.link == Link::Https || dual {
+    let standby = hop == super::observation::RESERVE;
+    let ca = if node.link == Link::Https || dual || standby {
         let pem = link_certificate(dir, endpoint.ip())?;
         let root = dir.display();
         let any = if endpoint.is_ipv4() {
@@ -401,6 +406,7 @@ pub(super) fn create(
         endpoint,
         next,
         link,
+        reserve,
         dual,
         pool,
         dns,
@@ -420,9 +426,10 @@ pub(super) fn create(
         || !valid_domain(&domain) || (!role.users() && !domain.is_empty())
         || !valid_pool(pool) || pool.contains(&dns) || dns.is_unspecified() || dns.is_loopback()
         || dns.is_multicast() || dns.is_broadcast() || dns.is_link_local() || dns.is_private()
-        || [endpoint,next].into_iter().flatten().any(|ep| !endpoint_ok(ep)
+        || [endpoint,next,reserve].into_iter().flatten().any(|ep| !endpoint_ok(ep)
             || matches!(ep.ip(), IpAddr::V4(ip) if pool.contains(&ip) || ip.octets().starts_with(&[10,253]))
             || ep.port() == PORT)
+        || reserve.is_some_and(|r|role!=Role::Entry || [endpoint,next].into_iter().flatten().any(|ep|ep.port()==r.port()))
         || endpoint.zip(next).is_some_and(|(a,b)| a.port()==b.port())
         || (next.is_some() && hop > MAX_HOP) {
         return Err("invalid role, endpoint, subnet, DNS or domain".into());
@@ -448,6 +455,13 @@ pub(super) fn create(
     let invitation = next
         .map(|addr| downstream(dir, &node, addr, hop, dual))
         .transpose()?;
+    if let Some(addr) = reserve {
+        let root = dir.join("reserve");
+        fs::create_dir(&root)?;
+        let ticket = downstream(&root, &node, addr, super::observation::RESERVE, false)?;
+        atomic(&root.join("next.invite"), ticket.as_bytes())?;
+        atomic(&root.join("port"), format!("{}\n", addr.port()).as_bytes())?;
+    }
     save_json(&dir.join("node.json"), &node)?;
     if role.users() {
         tokens(dir)?;
@@ -598,6 +612,7 @@ pub(super) fn sample(role: Role) -> Options {
         next: role
             .downstream()
             .then(|| "[2001:db8::1]:8443".parse().unwrap()),
+        reserve: None,
         dual: false,
         link: Link::Udp,
         pool: "10.84.0.0/24".parse().unwrap(),
@@ -662,6 +677,31 @@ mod tests {
     }
 
     #[test]
+    fn reserve_is_a_separate_tls_exit_and_never_an_extra_hop() {
+        let entry = Temp::new();
+        let mut opts = sample(Role::Entry);
+        opts.reserve = Some("[2001:db8::1]:8443".parse().unwrap());
+        assert!(create(&entry.0, opts, &[][..]).is_err());
+        let mut opts = sample(Role::Entry);
+        opts.reserve = Some("[2001:db8::1]:9443".parse().unwrap());
+        let primary = create(&entry.0, opts, &[][..]).unwrap().unwrap();
+        let dir = entry.0.join("reserve");
+        let ticket = take_invite(&dir).unwrap();
+        let standby = read_invitation(&ticket[..]).unwrap();
+        let normal = read_invitation(primary.as_bytes()).unwrap();
+        assert_ne!(normal.server.key, standby.server.key);
+        assert_eq!(standby.hop, super::super::observation::RESERVE);
+        let exit = Temp::new();
+        assert!(create(&exit.0, sample(Role::Relay), &ticket[..]).is_err());
+        create(&exit.0, sample(Role::Exit), &ticket[..]).unwrap();
+        let up = config::load_and_check_config(&exit.0.join("pa-up.toml")).unwrap();
+        assert!(up.peers[0].https_ca_file.is_some());
+        assert!(fs::read_to_string(dir.join("pa-down.toml"))
+            .unwrap()
+            .contains("10.253.9.1/30"));
+    }
+
+    #[test]
     fn domain_endpoints_and_pool_cannot_inject_config() {
         for invalid in [
             "*.example.org",
@@ -711,7 +751,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the OpenSSL CLI on the provisioner"]
     fn initial_udp_keeps_the_pinned_tcp_profile_but_blocks_its_port() {
         let entry = Temp::new();
         let exit = Temp::new();
@@ -735,7 +774,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the OpenSSL CLI on the provisioner"]
     fn https_link_over_ipv6() {
         let entry = Temp::new();
         let exit = Temp::new();

@@ -13,6 +13,7 @@ role=
 domain=
 endpoint=
 next=
+reserve=
 pool=10.84.0.0/24
 dns=1.1.1.1
 link=https
@@ -21,6 +22,9 @@ managed=no
 join=
 code_file=
 direct=
+archive=
+identity=
+copy=
 interactive=false
 services=(alpha-network)
 installed=()
@@ -79,6 +83,9 @@ MENU
         next=$(ask 'Адрес этого узла для следующего сервера, например [2001:db8::5]:8443' "")
         link=$(ask 'Транспорт между серверами, https (HTTP/2 поверх TCP) или udp' https)
     fi
+    if [[ $role == entry ]]; then
+        reserve=$(ask 'Адрес входа с отдельным портом для резервного выхода. Если резерв не нужен, нажмите Enter' "")
+    fi
     echo "Режим $role. Будет включена пересылка IP и добавлены отдельные правила nftables." >/dev/tty
     if [[ -n $domain ]]; then echo "Панель будет доступна по HTTPS на домене $domain. Понадобятся порты 80 и 443." >/dev/tty; fi
     case "$(ask 'Установить? [да/нет]' да)" in да|y|yes) ;; *) exit 0 ;; esac
@@ -86,6 +93,13 @@ MENU
 
 options() {
     if (($#==0)); then dialog; return; fi
+    if [[ $1 == --restore ]]; then
+        [[ ${2:-} == /* && ( $# == 2 || ( $# == 4 && $3 == --identity && $4 == /* ) ) ]] ||
+            fail 'Укажите --restore /путь/к/архиву и при необходимости --identity /путь/к/ключу.'
+        archive=$2
+        identity=${4:-}
+        return
+    fi
     while (($#)); do
         (($#>=2)) || fail "Нужно значение параметра $1."
         case "$1" in
@@ -94,6 +108,7 @@ options() {
             --pool) pool=$2 ;;
             --dns) dns=$2 ;;
             --domain) domain=${2,,} ;;
+            --reserve) reserve=$2 ;;
             --next) next=$2 ;;
             --link) link=$2 ;;
             --direct) direct=$2 ;;
@@ -145,7 +160,7 @@ port_free() {
 }
 
 packages() {
-    local tools=(curl ca-certificates iproute2 iputils-ping nftables openssl) missing=() p
+    local tools=(curl ca-certificates iproute2 iputils-ping nftables openssl age) missing=() p
     if [[ -n $endpoint ]]; then tools+=(qrencode); fi
     for p in "${tools[@]}"; do
         if ! dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -qx 'install ok installed'; then missing+=("$p"); fi
@@ -159,6 +174,23 @@ packages() {
         # replacing a system-wide Caddy service or its configuration.
         (cd "$temp" && apt-get download caddy && dpkg-deb -x ./caddy_*.deb ./pkg)
     fi
+}
+
+from_archive() {
+    local a b
+    copy=$(mktemp -d /run/alpha-recover.XXXXXXXXXX)
+    "$bundle/archive.sh" stage "$archive" "$identity" "$copy"
+    cmp -s "$copy/version" "$bundle/version" || fail 'Установите ту же версию, в которой сделана копия.'
+    "$bundle/alpha-admin" check-archive "$copy" --ports >"$temp/ports"
+    read -r a b <"$temp/ports"
+    read -r role _ <"$copy/network"
+    if [[ $a != 0 ]]; then
+        endpoint=":$a"
+        domain=$(<"$copy/domain")
+    fi
+    if [[ $b != 0 ]]; then next=":$b"; fi
+    if [[ -e $copy/reserve/port ]]; then reserve=":$(<"$copy/reserve/port")"; fi
+    if [[ -e $copy/delegated ]]; then managed=yes; fi
 }
 
 check() {
@@ -177,9 +209,14 @@ check() {
     fi
     case "$role" in
         server|entry) [[ -n $endpoint && -z $invite ]] || fail "Укажите адрес для клиентов." ;;
-        relay|exit) [[ ( -n $invite || -n $join ) && -z $endpoint && -z $domain ]] || fail "Нужно приглашение с предыдущего узла." ;;
+        relay|exit) [[ ( -n $invite || -n $join || -n $copy ) && -z $endpoint && -z $domain ]] || fail "Нужно приглашение с предыдущего узла." ;;
         *) fail "Неизвестный режим." ;;
     esac
+    if [[ -n $reserve ]]; then
+        [[ $role == entry ]] || fail "Резервный выход можно добавить только на входе."
+        port_free u "${reserve##*:}"
+        port_free t "${reserve##*:}"
+    fi
     [[ -z $direct || $role == entry ]] || fail "Прямые маршруты задают на входе в каскад."
     if [[ -n $endpoint ]]; then
         port_free u "${endpoint##*:}"
@@ -217,6 +254,7 @@ cleanup() {
             rm -f -- "$recovery"
         fi
     fi
+    if [[ $copy == /run/alpha-recover.?????????? && ! -L $copy ]]; then rm -rf --one-file-system -- "$copy"; fi
     if [[ $temp == /var/tmp/alpha-setup.?????????? && ! -L $temp ]]; then rm -rf --one-file-system -- "$temp"; fi
 }
 
@@ -236,19 +274,26 @@ provision() {
     local f unit
     local args=(init --role "$role" --pool "$pool" --dns "$dns" --link "$link")
     if [[ -n $endpoint ]]; then args+=(--endpoint "$endpoint"); fi
+    if [[ -n $reserve ]]; then args+=(--reserve "$reserve"); fi
     if [[ -n $next ]]; then args+=(--next "$next" --dual); fi
     if [[ -n $domain ]]; then args+=(--domain "$domain"); fi
     mkdir -m 700 "$conf"
     started=true
     install -d -m 755 "$lib"
-    install -m 755 "$bundle"/{alpha,alpha-admin,network.sh,transport.sh} "$lib/"
+    install -m 755 "$bundle"/{alpha,alpha-admin,install.sh,network.sh,transport.sh,archive.sh,restore.sh,runtime.sh,upgrade.sh} "$lib/"
     install -m 755 "$bundle/alphactl.sh" "$ctl"
-    printf '%s' "$invite" | "$lib/alpha-admin" "${args[@]}" >"$temp/invite"
-    unset invite
+    if [[ -n $copy ]]; then
+        cp -a -- "$copy/." "$conf/"
+        if [[ -n $endpoint ]]; then "$lib/alpha-admin" reset-tokens; fi
+    else
+        printf '%s' "$invite" | "$lib/alpha-admin" "${args[@]}" >"$temp/invite"
+        unset invite
+        if [[ -n $next ]]; then install -m 600 "$temp/invite" "$conf/next.invite"; fi
+    fi
     if [[ -n $next ]]; then
-        install -m 600 "$temp/invite" "$conf/next.invite"
         services+=(alpha-managed@pa-down alpha-echo)
     fi
+    if [[ -n $reserve ]]; then services+=(alpha-managed@pa-spare); fi
     if [[ -n $direct ]]; then
         if [[ $direct == ru ]]; then
             curl -fSsL --proto '=https' --max-time 120 --retry 2 --max-filesize 33554432 \
@@ -268,11 +313,12 @@ provision() {
         "$lib/caddy" validate --config "$conf/Caddyfile" --adapter caddyfile >/dev/null
         services+=(alpha-tls)
     fi
-    if [[ $managed == yes ]]; then
+    if [[ $managed == yes ]] && [[ $(awk '{print $4}' "$conf/network") != 9 ]]; then
         touch "$conf/delegated"
         services+=(alpha-links)
     fi
     services+=(alpha-observer)
+    if [[ -n $reserve ]]; then services+=(alpha-exit); fi
     for f in "$bundle"/units/*.service; do
         unit=$units/${f##*/}
         install -m 644 "$f" "$unit"
@@ -302,7 +348,12 @@ provision() {
         echo "Первый вход и ключ администратора — sudo alphactl login"
         if $interactive; then "$ctl" login >/dev/tty; fi
     fi
+    if [[ -n $copy ]]; then
+        echo 'Узел восстановлен. Проверьте отключённых после копирования клиентов и выполните sudo alphactl doctor.'
+        return
+    fi
     if [[ $role == entry ]]; then
+        if [[ -n $reserve ]]; then echo "Для резервного выхода выполните sudo alphactl invite reserve."; fi
         echo 'Откройте «Сеть» → «Подключить узел» в панели или выполните sudo alphactl invite.'
     elif [[ $role == relay ]]; then
         echo 'Выполните sudo alphactl invite и передайте приглашение следующему узлу.'
@@ -313,12 +364,20 @@ provision() {
 [[ -d /run/systemd/system && -c /dev/net/tun && -d /proc/sys/net/ipv6 ]] || fail "Нужны systemd, TUN и поддержка IPv6 в ядре Linux."
 exec 9>/run/lock/alpha-console.lock
 flock -n 9 || fail "Установка уже запущена."
-if [[ -f $conf/version && -x $ctl ]]; then "$ctl" status; exit 0; fi
+if [[ -f $conf/version && -x $ctl ]]; then
+    [[ ${1:-} != --restore ]] || fail 'Установка уже есть. Используйте sudo alphactl restore.'
+    "$ctl" status
+    exit 0
+fi
 (cd "$bundle" && sha256sum --check --quiet SHA256SUMS)
 options "$@"
 temp=$(mktemp -d /var/tmp/alpha-setup.XXXXXXXXXX)
 trap cleanup EXIT
 packages
+if [[ -n $archive ]]; then
+    from_archive
+    packages
+fi
 check
 if [[ -n $join ]]; then redeem; fi
 provision

@@ -75,13 +75,17 @@
     <div id="problem" hidden role="alert"></div>
     <section id="clients" aria-label="Клиенты">
       <div class="toolbar">
-        <label class="field search">
-          <svg aria-hidden="true"><use href="#search"/></svg>
-          <input type="search" id="query" autocomplete="off" placeholder="Поиск по имени или IP" aria-label="Поиск по имени или IP">
-        </label>
+        <div class="client-search">
+          <label class="field search">
+            <svg aria-hidden="true"><use href="#search"/></svg>
+            <input type="search" id="query" autocomplete="off" placeholder="Поиск" aria-label="Имя, IP или группа">
+          </label>
+          <select id="groups" aria-label="Группа клиентов" hidden><option value="">Все группы</option></select>
+        </div>
         <div class="segments" role="group" aria-label="Фильтр клиентов">
           <button data-filter="all" aria-pressed="true">Все</button>
           <button data-filter="active" aria-pressed="false">Активные</button>
+          <button data-filter="expired" aria-pressed="false">Срок истёк</button>
           <button data-filter="paused" aria-pressed="false">На паузе</button>
         </div>
       </div>
@@ -100,9 +104,20 @@
       <div>
         <h2>Маршрут</h2>
         <div id="stations" class="group"></div>
+        <p id="transport-state" role="status" class="foot" hidden></p>
         <p class="foot">Выберите узел, чтобы увидеть задержку, потери и скорость передачи.</p>
       </div>
       <div>
+        <div id="path-choice" hidden>
+          <h2>Выбор выхода</h2>
+          <div class="segments" role="group" aria-label="Выбор выхода">
+            <button data-route="auto">Авто</button>
+            <button data-route="primary">Основной</button>
+            <button data-route="reserve">Резерв</button>
+          </div>
+          <div id="path-status" aria-live="polite"></div>
+          <button id="add-reserve" class="wide soft" hidden>Подключить резерв</button>
+        </div>
         <h2>Выход в интернет</h2>
         <div id="egress"></div>
         <h2>Уведомления</h2>

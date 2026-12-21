@@ -17,8 +17,14 @@ use zeroize::Zeroizing;
 
 #[path = "agent.rs"]
 mod agent;
+#[path = "budget.rs"]
+mod budget;
 #[path = "delivery.rs"]
 mod delivery;
+#[path = "directory.rs"]
+mod directory;
+#[path = "failover.rs"]
+mod failover;
 #[path = "links.rs"]
 mod links;
 #[path = "metrics.rs"]
@@ -29,6 +35,10 @@ mod node;
 mod observation;
 #[path = "observer.rs"]
 mod observer;
+#[path = "policy.rs"]
+mod policy;
+#[path = "recovery.rs"]
+mod recovery;
 #[path = "request.rs"]
 mod request;
 #[path = "web.rs"]
@@ -50,6 +60,10 @@ struct Cli {
 enum Mode {
     /// Create a new node in the empty, root-only state directory.
     Init(node::Options),
+    /// Observe primary and reserve exits and apply the operator's policy.
+    WatchExits,
+    /// Pin an available exit or enable automatic failover.
+    ChooseExit { mode: failover::Choice },
     /// Serve the optional, peer-bound relay control socket.
     Links,
     /// Coordinate a transport change with a directly attached peer.
@@ -69,6 +83,17 @@ enum Mode {
     ResetTokens,
     /// Render a checked tunnel configuration from the committed registry.
     Render,
+    /// Inspect an isolated copy before it can replace the working configuration.
+    CheckArchive {
+        path: std::path::PathBuf,
+        #[arg(long)]
+        tokens: bool,
+        #[arg(long)]
+        ports: bool,
+    },
+    /// Swap two managed directory trees as one Linux filesystem operation.
+    #[cfg(target_env = "gnu")]
+    SwapArchive { path: std::path::PathBuf },
     /// Validate and normalize an IPv4/IPv6 prefix list for the entry node.
     Prefixes {
         /// Prepare empty sets for a full cascade.
@@ -96,6 +121,8 @@ pub(super) fn run() -> Result<()> {
             Ok(())
         }
         Mode::LinkRequest { operation } => links::send(dir, operation),
+        Mode::WatchExits => failover::watch(dir),
+        Mode::ChooseExit { mode } => failover::choose(dir, mode, None),
         Mode::Links => links::serve(dir),
         Mode::Observe => observer::serve(),
         Mode::Doctor => observer::doctor(dir),
@@ -103,6 +130,31 @@ pub(super) fn run() -> Result<()> {
         Mode::Web => unreachable!(),
         Mode::ResetTokens => tokens(dir),
         Mode::Render => agent::restore(dir),
+        #[cfg(target_env = "gnu")]
+        Mode::SwapArchive { path } => recovery::swap(dir, &path),
+        Mode::CheckArchive {
+            path,
+            tokens: rotate,
+            ports,
+        } => {
+            recovery::check(&path)
+                .map_err(|_| "Архив не прошёл проверку конфигурации и ключей.")?;
+            if ports {
+                let node: node::Node = read_json(&path.join("node.json"))?;
+                println!(
+                    "{} {}",
+                    node.endpoint.map_or(0, |e| e.port()),
+                    node.next.map_or(0, |e| e.port())
+                );
+            }
+            if rotate {
+                if path.join("admin.token").exists() || path.join("metrics.token").exists() {
+                    return Err("Ключи уже существуют.".into());
+                }
+                tokens(&path)?;
+            }
+            Ok(())
+        }
         Mode::Prefixes { empty } => {
             let list = if empty {
                 node::sets(&[], &[])

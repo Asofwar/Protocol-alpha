@@ -7,6 +7,13 @@ conf=/etc/alpha-console
 lib=/usr/local/lib/alpha-console
 fail() { echo "$*" >&2; exit 1; }
 ((EUID==0)) || fail 'Запустите через sudo.'
+case ${1:-status} in
+    status|doctor|login|metrics-key|restore|update|rollback) ;;
+    *)
+        exec 7>/run/lock/alpha-console.lock
+        if [[ $1 == remove ]]; then flock -n 7; else flock -sn 7; fi || fail 'Узел уже обновляется.'
+        ;;
+esac
 read -r role pool _ previous _ <"$conf/network"
 mapfile -t services <"$conf/services"
 
@@ -63,10 +70,14 @@ routes() (
     echo 'Прямые маршруты обновлены.'
 )
 backup() {
-    local file
-    file=$(mktemp /var/backups/alpha-console-XXXXXXXXXX.tar.gz)
-    tar -czf "$file" -C /etc alpha-console
-    echo "Резервная копия с секретами — $file"
+    "$lib/archive.sh" seal
+}
+ticket() {
+    case "$1" in
+        "") file=$conf/next.invite ;;
+        reserve) file=$conf/reserve/next.invite ;;
+        *) fail 'Для резервного выхода укажите reserve.' ;;
+    esac
 }
 case "${1:-status}" in
     status)
@@ -75,6 +86,7 @@ case "${1:-status}" in
             printf '%-28s ' "$item"
             systemctl is-active "$item.service" || :
         done
+        if [[ -e /run/alpha-network/exit ]]; then echo "Текущий маршрут — $(</run/alpha-network/exit)"; fi
         if ((previous)); then
             if ping -q -I pa-up -c 2 -W 2 "10.253.$previous.1" >/dev/null; then
                 echo 'Предыдущий узел отвечает через Alpha.'
@@ -89,6 +101,11 @@ case "${1:-status}" in
             systemctl is-active --quiet "$item.service" || fail "Не работает служба $item."
         done
         "$lib/alpha-admin" doctor
+        ;;
+    exit)
+        case "${2:-}" in primary|reserve|auto) ;; *) fail "Укажите primary, reserve или auto." ;; esac
+        "$lib/alpha-admin" choose-exit "$2"
+        echo "Режим $2. Прямые сети по-прежнему выходят здесь."
         ;;
     transport)
         case "${2:-}" in tcp|udp) ;; *) fail "Укажите tcp или udp." ;; esac
@@ -132,28 +149,58 @@ case "${1:-status}" in
         ;;
     invite)
         terminal
-        [[ -s $conf/next.invite ]] || fail 'Приглашения нет или копия уже удалена.'
+        ticket "${2:-}"
+        [[ -s $file ]] || fail 'Приглашения нет или копия уже удалена.'
         echo 'Скопируйте строку целиком. Она содержит закрытый ключ следующего узла.'
-        cat "$conf/next.invite"
-        echo 'Когда узел подключится, удалите эту копию командой sudo alphactl forget-invite.'
+        cat "$file"
+        echo
+        echo "Когда узел подключится, удалите эту копию командой sudo alphactl forget-invite ${2:-}."
         ;;
     forget-invite)
         confirm "Копия приглашения будет удалена. Действующее соединение сохранится."
-        rm -f /run/alpha-links/available
-        rm -f "$conf/next.invite"
+        ticket "${2:-}"
+        if [[ -z ${2:-} ]]; then rm -f /run/alpha-links/available; fi
+        rm -f "$file"
         ;;
     routes) routes "${2:-}" ;;
+    update|rollback)
+        if [[ $1 == update && $# == 2 && $2 =~ ^[a-f0-9]{40}$ ]]; then
+            [[ -x $lib/install.sh ]] || fail 'Для этой установки используйте deploy/install.sh с полным SHA и параметром --update.'
+            if [[ $(<"$conf/version") == "$2" ]]; then echo 'Эта версия уже установлена.'; exit 0; fi
+            confirm "Собрать и установить коммит $2 с GitHub? Будут выполнены код сборки и программы из этого коммита. При обновлении туннеля связь ненадолго прервётся."
+            systemd-run --quiet --wait --pipe --collect --unit=alpha-build "$lib/install.sh" "$2" --update
+            exit
+        fi
+        [[ ( $1 == rollback && $# == 1 ) || ( $1 == update && $# == 2 && $2 == /* ) ]] ||
+            fail 'Укажите полный SHA, путь к доверенному пакету или выполните rollback без параметров.'
+        confirm 'Сохранить копию и сменить версию Alpha? При обновлении туннеля связь ненадолго прервётся.'
+        systemd-run --quiet --wait --pipe --collect --unit=alpha-upgrade "$lib/upgrade.sh" "$@"
+        ;;
+    restore)
+        [[ ${2:-} == /* && $# -le 3 ]] || fail 'Укажите полный путь к архиву и при необходимости путь к ключу.'
+        confirm 'На время восстановления соединения прервутся. Доступ получат все клиенты, активные на дату копии, даже если их позже отключили. Ключи входа и метрик изменятся.'
+        systemd-run --quiet --wait --pipe --collect --unit=alpha-restore "$lib/restore.sh" "$2" "${3:-}"
+        ;;
+    verify)
+        [[ -n ${2:-} ]] || fail 'Укажите полный путь к архиву.'
+        "$lib/archive.sh" verify "$2" "${3:-}"
+        ;;
+    backup-recipient) "$lib/archive.sh" recipient "${2:-}" ;;
     backup) backup ;;
     remove)
+        [[ ! -e /var/lib/alpha-releases/pending ]] || fail 'Прервано обновление. Выполните sudo alphactl rollback.'
         confirm "Остановить и удалить управляемые службы и конфигурацию этого узла? Резервная копия останется в /var/backups."
         backup
         for ((i=${#services[@]}-1;i>=0;i--)); do systemctl disable --now "${services[i]}.service"; done
-        rm -f /etc/systemd/system/alpha-{agent,web,tls,network,managed@,observer,echo,links,transport@}.service
+        rm -f /etc/systemd/system/alpha-{agent,web,tls,network,managed@,observer,echo,links,transport@,exit}.service
         systemctl daemon-reload
         if [[ -e $conf/domain ]]; then groupdel alpha-console; fi
         rm -rf --one-file-system "$conf" "$lib"
+        if [[ -d /var/lib/alpha-releases && ! -L /var/lib/alpha-releases && -f /var/lib/alpha-releases/previous/SHA256SUMS ]]; then
+            rm -rf --one-file-system -- /var/lib/alpha-releases/previous
+        fi
         rm -f /usr/local/sbin/alphactl
         echo "Управляемые службы удалены."
         ;;
-    *) fail 'Команды — status, doctor, transport, probe, login, metrics-key, reset-tokens, invite, forget-invite, routes, backup, remove.' ;;
+    *) fail 'Команды — status, doctor, exit, transport, probe, login, metrics-key, reset-tokens, invite, forget-invite, routes, backup, verify, restore, update, rollback, backup-recipient, remove.' ;;
 esac

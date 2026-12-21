@@ -1,0 +1,28 @@
+[Unit]
+Description=Protocol Alpha automatic exit selection
+Requires=alpha-network.service
+After=alpha-network.service alpha-observer.service alpha-managed@pa-spare.service
+PartOf=alpha-network.service
+ConditionPathExists=/etc/alpha-console/reserve/port
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/lib/alpha-console/alpha-admin watch-exits
+Restart=on-failure
+RestartSec=4
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/run/alpha-network
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK
+IPAddressDeny=any
+IPAddressAllow=10.253.9.2/32
+CapabilityBoundingSet=CAP_NET_ADMIN
+UMask=0077
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

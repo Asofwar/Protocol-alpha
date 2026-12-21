@@ -1,12 +1,20 @@
-import {active, activity, matching, escape as esc, initials, size, total, date, csv} from "./model.mjs";
+import {clientLink} from "./invite.mjs";
+import {fieldsFor, limitSummary, limitView} from "./limits.mjs";
+import {active, activity, exhausted, matching, groups, termNote, escape as esc, initials, size, total, date, csv} from "./model.mjs";
 
-import {commandFor, pendingLink, checkRoute, routeMap, exits, hopDetails, changes} from "./topology.mjs";
+import {exitNames, selectAllowed, exitRows, pathChange, canSwitch, switchResult, commandFor, pendingLink, checkRoute, routeMap, exits, hopDetails, changes} from "./topology.mjs";
+
+import {summarize, dailyCsv, historyView} from "./history.mjs";
 
 const $ = id => document.getElementById(id);
 const sheet = $("sheet");
 const icon = (name, css = "") => `<svg aria-hidden="true" class="${css}"><use href="#${name}"/></svg>`;
 const pages = {clients:"Клиенты",path:"Сеть",usage:"Трафик",host:"Сервер"};
 const messages = {
+  expired:"Срок доступа истёк. Продлите его в карточке клиента.",
+  label:"Название уже изменилось или его не удалось сохранить. Откройте карточку заново.",
+  exit:"Режим изменился или выход недоступен. Проверьте оба пути и повторите попытку.",
+  transport:"Состояние участка изменилось. Обновите схему и проверьте доступ к узлам.",
   invite:"Приглашение уже использовано или удалено. Проверьте состояние узла.",
   login:"Проверьте ключ. Получить его можно на сервере командой sudo alphactl login.",
   conflict:"Список клиентов изменился. Закройте окно и проверьте данные ещё раз.",
@@ -30,6 +38,7 @@ let issued = null;
 let selected = null;
 let codeTimer;
 let toastTimer;
+let transportJob = null;
 let verified = true;
 
 function message(el,text) {
@@ -68,6 +77,7 @@ function clearSheet() {
   delete sheet.dataset.nodeCode;
   clearTimeout(codeTimer);
   delete sheet.dataset.hop;
+  dailyReport = null;
   issued = selected = null;
   $("sheet-inner").replaceChildren();
   $("sheet-title").textContent = "";
@@ -75,13 +85,15 @@ function clearSheet() {
 }
 
 function locked(reason = "") {
+  transportJob = null;
+  message($("transport-state"),"");
   generation++;
   alerts = false;
   transition = changes();
   state = null;
   if (sheet.open) sheet.close();
   clearSheet();
-  for (const id of ["rows","breakdown","chart","rates","details","stations","egress"]) $(id).replaceChildren();
+  for (const id of ["rows","breakdown","chart","rates","details","stations","egress","path-status"]) $(id).replaceChildren();
   $("shell").hidden = $("boot").hidden = true;
   $("gate").hidden = false;
   $("token").value = "";
@@ -90,6 +102,8 @@ function locked(reason = "") {
   $("reveal").setAttribute("aria-label","Показать ключ");
   $("query").value = "";
   filter = "all";
+  $("groups").replaceChildren(new Option("Все группы",""));
+  $("groups").hidden = true;
   page = "clients";
   document.title = "Protocol Alpha";
   message($("login-error"),reason);
@@ -127,10 +141,17 @@ async function refresh() {
     const next = await request("/api");
     if (!next || scope !== generation) return;
     const opening = !state;
+    const notice = pathChange(state?.exits,next.exits);
+    if (notice) announce(notice,"alpha-path");
     state = next;
     verified = true;
     $("boot").hidden = $("gate").hidden = true;
     $("shell").hidden = false;
+    if (transportJob) {
+      const progress = switchResult(state,transportJob,Date.now());
+      if (progress.done) { transportJob = null; toast(progress.message); }
+      message($("transport-state"),progress.message);
+    }
     observe(checkRoute(next));
     if (opening) navigate("clients",false);
     else render();
@@ -160,13 +181,21 @@ function navigate(key, focus = true) {
 function person(c) {
   return `<span class="person">
     <span aria-hidden="true" class="avatar h${(c.id - 1) % 6}">${esc(initials(c.name))}</span>
-    <span class="name"><strong>${esc(c.name)}</strong><small>${esc(c.ip)}</small></span>
+    <span class="name"><strong>${esc(c.name)}</strong><small>${esc(c.ip)}</small>${termNote(c) ? `<small class="client-term">${esc(termNote(c))}</small>` : ""}</span>
   </span>`;
 }
 
 function list() {
   const all = state.clients;
-  const items = matching(state,filter,$("query").value);
+  const group = $("groups");
+  const names = groups(all);
+  if (JSON.stringify([...group.options].slice(1).map(o => o.value)) !== JSON.stringify(names)) {
+    const prev = group.value;
+    group.replaceChildren(new Option("Все группы",""),...names.map(v => new Option(v,v)));
+    if (names.includes(prev)) group.value = prev;
+  }
+  group.hidden = !names.length;
+  const items = matching(state,filter,$("query").value,group.value);
   for (const item of document.querySelectorAll("[data-filter]")) {
     item.setAttribute("aria-pressed",String(item.dataset.filter === filter));
   }
@@ -189,8 +218,9 @@ function list() {
     row.classList.toggle("paused",!c.enabled);
     const [details,toggle] = row.querySelectorAll("button");
     const who = details.querySelector(".identity");
-    if (who.dataset.name !== c.name) {
-      who.dataset.name = c.name;
+    const identity = JSON.stringify([c.name,c.ip,termNote(c)]);
+    if (who.dataset.identity !== identity) {
+      who.dataset.identity = identity;
       who.innerHTML = person(c);
     }
     const time = details.querySelector(".active-time");
@@ -198,9 +228,10 @@ function list() {
     time.classList.toggle("live",live);
     time.innerHTML = (live ? '<span class="indicator"></span>' : "") + activity(c,state.at,state.ok && verified);
     details.querySelector(".total").textContent = c.traffic ? size(total(c)) : "—";
-    toggle.setAttribute("aria-label","Доступ для " + c.name);
+    toggle.setAttribute("aria-label","Доступ для " + c.name + (exhausted(c) ? ". Нужно пополнить лимит" : ""));
     toggle.setAttribute("aria-checked",String(c.enabled));
-    toggle.disabled = !verified;
+    toggle.disabled = !verified || !!c.expired;
+    row.classList.toggle("expired",!!c.expired || exhausted(c));
   }
   for (const orphan of previous.values()) orphan.remove();
   $("client-list").hidden = !items.length;
@@ -211,7 +242,7 @@ function list() {
     $("empty").querySelector("p").textContent = empty ? "Добавьте клиента и передайте ему профиль файлом или через QR-код." : "Измените запрос или сбросьте фильтр.";
     $("empty-action").textContent = empty ? "Добавить клиента" : "Показать всех";
   }
-  const enabled = all.filter(c => c.enabled).length;
+  const enabled = all.filter(c => c.enabled && !exhausted(c)).length;
   const live = all.filter(c => active(c,state.at)).length;
   const summary = "С доступом " + enabled + " из " + all.length +
     (verified && state.ok ? " · Активных за минуту — " + live : "");
@@ -253,17 +284,114 @@ let alerts = false;
 let transition = changes();
 function observe(issue) {
   const note = transition(issue);
-  if (!note) return;
+  if (note) announce(note,"alpha-health");
+}
+function announce(note,tag) {
   toast(note);
   if (alerts && Notification.permission === "granted") {
     // Never include addresses or credentials on the lock screen.
     try {
-      new Notification("Protocol Alpha",{body:note,tag:"alpha-health"});
+      new Notification("Protocol Alpha",{body:note,tag});
     } catch {
       alerts = false;
       toast("На этом устройстве доступны сообщения только в панели.");
     }
   }
+}
+
+function chooseLink(target) {
+  const hop = Number(sheet.dataset.hop);
+  if (!verified || transportJob || !canSwitch(state,hop)) return;
+  delete sheet.dataset.hop;
+  const tcp = target === "tcp";
+  const label = tcp ? "TCP" : "UDP";
+  openSheet("Перейти на "+label+"?",`
+    <p>Между узлами ${hop+1} и ${hop+2} ненадолго прервётся связь. Если новый канал не заработает, узлы вернутся на прежний транспорт.</p>
+    <button class="wide primary" id="apply-transport">Перейти на ${label}</button>
+    <button class="wide plain" id="cancel">Отмена</button>`);
+  $("apply-transport").onclick = async () => {
+    if (pending || transportJob) return;
+    if (!verified || !canSwitch(state,hop) || state.network[hop].next.tcp === tcp) {
+      message($("sheet-error"),messages.transport);
+      return;
+    }
+    const scope = ++generation;
+    pending = true;
+    for (const b of sheet.querySelectorAll("button")) b.disabled = true;
+    try {
+      const reply = await request("/api",{action:"transport",hop,tcp});
+      if (!reply?.queued || generation !== scope) return;
+      transportJob = {hop,tcp,until:Date.now()+45000};
+      message($("transport-state"),switchResult(state,transportJob,Date.now()).message);
+      sheet.close();
+    } catch (e) {
+      message($("sheet-error"),e.message);
+    } finally {
+      pending = false;
+      for (const b of sheet.querySelectorAll("button")) b.disabled = false;
+      refresh();
+    }
+  };
+}
+
+function editNode() {
+  if (!verified) { message($("sheet-error"),messages.network); return; }
+  const hop = Number(sheet.dataset.hop);
+  const expected = state.labels?.[hop] || "";
+  delete sheet.dataset.hop;
+  openSheet("Название узла",`<form data-action="label_node">
+    <label for="node-name">Название на схеме</label>
+    <div class="field"><input id="node-name" maxlength="48" autocomplete="off" value="${esc(expected)}" placeholder="Например, Стокгольм"></div>
+    <p class="foot">Название хранится на входном сервере. Чтобы вернуть подпись по умолчанию, очистите поле.</p>
+    <button class="wide primary">Сохранить</button>
+    <button class="plain wide" type="button" id="cancel">Отмена</button></form>`);
+  $("node-name").form.onsubmit = async event => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (pending || !verified) return;
+    const name = $("node-name").value.trim();
+    const scope = ++generation;
+    pending = true;
+    for (const b of sheet.querySelectorAll("input,button,select")) b.disabled = true;
+    try {
+      const reply = await request("/api",{action:"label_node",hop,expected,name});
+      if (reply?.saved && scope === generation) sheet.close();
+    } catch (e) {message($("sheet-error"),e.message);}
+    finally {
+      pending = false;
+      for (const b of sheet.querySelectorAll("input,button,select")) b.disabled = false;
+      if (state) refresh();
+    }
+  };
+}
+
+function chooseExit(mode) {
+  if (!verified || !selectAllowed(state,mode)) return;
+  const expected = state.exits.mode;
+  const note = mode === "auto" ? "Если основной путь перестанет отвечать, клиенты перейдут на доступный резерв. После восстановления они вернутся обратно." :
+    "Панель закрепит этот путь и отключит автоматический выбор. Если адрес выхода изменится, часть соединений прервётся.";
+  openSheet(exitNames[mode],`<p>${note} Прямые сети останутся на входе.</p>
+    <button class="wide primary" id="apply-exit">Применить</button>
+    <button class="wide plain" id="cancel">Отмена</button>`);
+  $("apply-exit").onclick = async () => {
+    if (pending) return;
+    if (!verified || expected !== state.exits?.mode || !selectAllowed(state,mode)) {
+      message($("sheet-error"),messages.exit);
+      return;
+    }
+    pending = true;
+    const scope = ++generation;
+    for (const b of sheet.querySelectorAll("button")) b.disabled = true;
+    try {
+      const answer = await request("/api",{action:"select_exit",mode,expected});
+      if (answer?.applied && scope === generation) sheet.close();
+    } catch (e) { message($("sheet-error"),e.message); }
+    finally {
+      pending = false;
+      for (const b of sheet.querySelectorAll("button")) b.disabled = false;
+      if (state) refresh();
+    }
+  };
 }
 
 function network() {
@@ -285,8 +413,24 @@ function network() {
   if (sheet.open && sheet.dataset.hop != null) {
     const [title, html] = hopDetails(state,Number(sheet.dataset.hop),values) ||
       ["Узел недоступен",'<p>Нет свежего отчёта об этом узле.</p>'];
+    const restore = ["change-link","name-node"].find(id => document.activeElement?.id === id);
     $("sheet-title").textContent = title;
     $("sheet-inner").innerHTML = html;
+    if ($("change-link")) $("change-link").disabled = !!transportJob || !verified;
+    if (restore) ($(restore) || $("close-sheet")).focus({preventScroll:true});
+  }
+  $("path-choice").hidden = !state.reserve;
+  if (state.reserve) {
+    for (const button of document.querySelectorAll("[data-route]")) {
+      const mode = button.dataset.route;
+      const selected = mode === state.exits?.mode;
+      button.setAttribute("aria-pressed",String(selected));
+      button.disabled = !verified || (!selected && !selectAllowed(state,mode));
+    }
+    const report = values(exitRows(state));
+    if ($("path-status").innerHTML !== report) $("path-status").innerHTML = report;
+    $("add-reserve").hidden = !state.reserve_available;
+    $("add-reserve").disabled = !verified;
   }
   $("egress").innerHTML = exits(state,values);
   const permission = window.Notification?.permission;
@@ -295,7 +439,7 @@ function network() {
   $("notify").setAttribute("aria-checked",String(alerts));
   $("notify-note").textContent = !permission ? "Браузер не поддерживает уведомления." :
     permission === "denied" ? "Уведомления отключены в настройках сайта." :
-    "Пока вкладка открыта, браузер сообщит об обрыве и восстановлении связи.";
+    "Пока вкладка открыта, браузер сообщит об обрыве, восстановлении связи и смене выхода.";
 }
 
 $("notify").onclick = async () => {
@@ -316,6 +460,7 @@ function render() {
     if (!up) problems.push("Один из интерфейсов остановлен. Проверьте раздел «Сервер».");
     const issue = checkRoute(state);
     if (issue) problems.push(issue);
+    if (state.storage_ok === false) problems.push("Не удалось записать историю трафика. Проверьте место на сервере.");
     if (!state.ok) problems.push("Не удалось прочитать счётчики. Трафик может отображаться с задержкой.");
   }
   message($("problem"),problems.join(" "));
@@ -325,7 +470,7 @@ function render() {
   $("health").textContent = problems.length ? "Есть проблемы" : "Сервер доступен";
   $("invite-node").hidden = page !== "path" || pendingLink(state) === null;
   $("invite-node").disabled = !verified;
-  if (sheet.dataset.nodeCode && Number(sheet.dataset.nodeCode) !== pendingLink(state)) {
+  if (sheet.dataset.nodeCode && Number(sheet.dataset.nodeCode) !== pendingLink(state,sheet.dataset.nodeCode === "9")) {
     sheet.close();
     toast("Приглашение больше не действует");
   }
@@ -385,7 +530,7 @@ function usage() {
     <span class="bytes tx">${icon("up")}<span class="sr">Отправлено </span>${size(c.traffic?.sent || 0)}</span></button>`).join("") ||
       '<p class="empty">Здесь появится трафик клиентов.</p>';
   if (focusId) $("breakdown").querySelector('[data-view="'+focusId+'"]')?.focus({preventScroll:true});
-  $("period").textContent = "Данные с " + date(state.since) + ". При перезапуске службы сбора счётчики обнуляются.";
+  $("period").textContent = "Данные с " + date(state.since) + ". График показывает последние 100 замеров.";
 }
 
 function openSheet(title,html) {
@@ -406,7 +551,9 @@ function button(action,label,symbol,danger = false) {
 function details(c) {
   selected = {...c, revision:state.revision};
   const rows = [
-    ["Доступ",c.enabled ? "Разрешён" : "На паузе",c.enabled],
+    ["Доступ",c.expired ? "Срок истёк" : !c.enabled ? "На паузе" : exhausted(c) ? "Лимит исчерпан" : "Разрешён",c.enabled && !exhausted(c)],
+    ["Срок",c.expires_at ? date(c.expires_at) : "Бессрочно"],
+    ["Группа",c.group || "Без группы"],
     ["IPv4",c.ip], ["IPv6",c.ipv6],
     ["Профиль выдан",date(c.issued)],
     ["Активность",c.traffic?.last ? date(c.traffic.last) : "Нет данных"],
@@ -414,16 +561,108 @@ function details(c) {
     ["Отправлено",size(c.traffic?.sent || 0)]
   ];
   openSheet(c.name,values(rows) + '<div class="group">' +
+    button("limits",state.role === "entry" ? "Маршрут и лимиты" : "Лимиты","network") +
+    button("history","История трафика","traffic") +
+    (state.domain && c.enabled ? button("offer",c.offered_until ? "Управлять ссылкой" : "Пригласить по ссылке","key") : "") +
     button("rename","Переименовать","edit") +
-    button("access",c.enabled ? "Приостановить доступ" : "Возобновить доступ",c.enabled ? "pause" : "check") +
+    button("terms",c.expired ? "Продлить доступ" : "Группа и срок доступа","clock") +
+    (c.expired ? "" : button("access",c.enabled ? "Приостановить доступ" : "Возобновить доступ",c.enabled ? "pause" : "check")) +
     button("reissue","Выдать новый профиль","key") +
     button("delete","Удалить клиента","trash",true) + "</div>");
 }
 
+let dailyReport = null;
+function showPeriod(period) {
+  if (!dailyReport || !selected || !$("daily-report")) return;
+  for (const item of sheet.querySelectorAll("[data-period]")) {
+    item.setAttribute("aria-pressed",String(Number(item.dataset.period) === period));
+  }
+  const current = selected;
+  $("daily-report").innerHTML = historyView(dailyReport,period,current.created);
+  if ($("daily-export")) $("daily-export").onclick = () => {
+    save("alpha-"+current.id+"-"+period+"d.csv",dailyCsv(summarize(dailyReport,period,current.created).rows),"text/csv;charset=utf-8");
+  };
+}
+
+async function historyPage(c) {
+  dailyReport = null;
+  openSheet(c.name,'<p class="foot" role="status">Загружаю историю…</p>');
+  try {
+    const result = await request("/api",{action:"history",id:c.id});
+    if (!result || !sheet.open || selected !== c) return;
+    dailyReport = result;
+    openSheet(c.name,`<div class="segments" role="group" aria-label="Период">
+      <button data-period="1">Сегодня</button><button data-period="7">7 дней</button>
+      <button data-period="30">30 дней</button></div>
+      <div id="daily-report"></div>`);
+    showPeriod(7);
+  } catch (error) {
+    if (sheet.open && selected === c) {
+      $("sheet-inner").replaceChildren();
+      message($("sheet-error"),error.message);
+    }
+  }
+}
+
+function termFields(c,create) {
+  const options = groups(state.clients).map(group => `<option value="${esc(group)}"></option>`).join("");
+  return `<div class="term-fields">
+    <label for="client-group">Группа</label>
+    <div class="field"><input id="client-group" list="group-names" maxlength="32" placeholder="Без группы" value="${esc(c.group || "")}" autocomplete="off"></div>
+    <datalist id="group-names">${options}</datalist>
+    <label for="client-term">Срок доступа</label>
+    <select id="client-term">
+      ${create ? "" : `<option value="keep">${c.expired ? "Оставить без доступа" : c.expires_at ? "До " + date(c.expires_at) : "Оставить бессрочно"}</option>`}
+      ${create || c.expires_at ? '<option value="unlimited">Бессрочно</option>' : ""}
+      <option value="day">${!create && !c.expired && c.expires_at ? "Продлить на сутки" : "На сутки"}</option>
+      <option value="month">${!create && !c.expired && c.expires_at ? "Продлить на 30 дней" : "На 30 дней"}</option>
+    </select></div>`;
+}
+
 const reconnect = "Соединения других клиентов сохранятся.";
+function offer(c) {
+  const note = c.offered_until ? `Приглашение выдано до ${esc(date(c.offered_until))}. Новая ссылка отменит прежнюю.` :
+    "Ссылка на одно устройство действует 10 минут.";
+  openSheet("Приглашение",`<p>${esc(c.name)}</p><p>${note}</p>
+    <p class="foot">Когда получатель заберёт настройки, прежний профиль отключится. До этого им можно пользоваться.</p>
+    <form data-action="offer" data-enable="yes">
+      <button class="wide primary">${c.offered_until ? "Заменить ссылку" : "Создать ссылку"}</button>
+    </form>${c.offered_until ? withdraw() : ""}`);
+}
+function withdraw() {
+  return '<form data-action="offer" data-enable="no"><button class="wide red">Отозвать ссылку</button></form>';
+}
+function offered(reply) {
+  const address=clientLink(state.domain,reply.code);
+  selected.revision=reply.revision;
+  openSheet("Одноразовая ссылка",`<p>Передайте её владельцу устройства «${esc(selected.name)}» в личном сообщении.</p>
+    <label for="client-url">Ссылка для получения профиля</label>
+    <textarea rows="4" id="client-url" class="client-code" readonly spellcheck="false">${esc(address)}</textarea>
+    <p class="foot">Действует 10 минут. После закрытия окна скопировать ссылку повторно не получится.</p>
+    <button class="wide primary" id="copy-url">${icon("copy")}Скопировать ссылку</button>${withdraw()}`);
+  clearTimeout(codeTimer);
+  codeTimer=setTimeout(()=>{
+    if ($("client-url")) {sheet.close();toast("Срок действия ссылки истёк");}
+  },reply.ttl*1000);
+}
+
+const policy = {rate:"Скорость",quota:"Лимит трафика",client_path:"Маршрут"};
 function edit(action) {
   const c = selected;
+  if (action === "offer") { issued = null; offer(c); return; }
+  if (action === "limits") { openSheet(c.name, limitSummary(c,state)); return; }
+  if (Object.hasOwn(policy,action)) { openSheet(policy[action],limitView(action,c,state)); return; }
+  if (action === "history") { historyPage(c); return; }
   const name = esc(c?.name || "");
+  if (action === "terms") {
+    const note = c.suspended ? "Профиль останется на паузе. После продления разрешите доступ отдельно." :
+      c.expired ? "Чтобы вернуть доступ по прежнему профилю, выберите новый срок." :
+      c.expires_at ? "Дополнительные дни отсчитываются от конца срока." : "Срок начнётся после сохранения.";
+    openSheet(c.name,`<form data-action="terms">${termFields(c,false)}
+      <p class="foot">${note}</p>
+      <button class="wide primary">Сохранить</button></form>`);
+    return;
+  }
   if (action === "create" || action === "rename") {
     const create = action === "create";
     const label = create ? "Выдать профиль" : "Сохранить";
@@ -432,6 +671,7 @@ function edit(action) {
       `<form data-action="${action}">
         <label for="client-name">Имя клиента</label>
         <div class="field"><input id="client-name" required maxlength="48" value="${name}" placeholder="Например, телефон Анны" autocomplete="off"></div>
+        ${create ? termFields(c,true) : ""}
         <p class="foot">${hint}</p>
         <button class="wide primary">${label}</button>
       </form>`);
@@ -458,7 +698,9 @@ function newProfile(reply, name) {
   openSheet("Профиль готов",`<div class="profile"><p>${esc(name)}</p>${image}
     <p class="foot">${text} После закрытия окна получить ключ повторно нельзя.</p>
     <button class="wide primary" id="download">${icon("save")}Скачать профиль</button>
-    <button class="wide plain" id="copy-profile">${icon("copy")}Скопировать настройки</button></div>`);
+    <button class="wide plain" id="copy-profile">${icon("copy")}Скопировать настройки</button>
+    ${state.domain && selected?.enabled !== false ? '<button class="wide plain" data-edit="offer">Пригласить по ссылке</button>' : ""}</div>`);
+  selected={id:reply.id,revision:reply.revision,name};
 }
 
 async function submit(form) {
@@ -466,6 +708,16 @@ async function submit(form) {
   const action = form.dataset.action;
   const data = {action,revision:selected.revision};
   if (action !== "create") data.id = selected.id;
+  if (action === "offer") data.enable = form.dataset.enable === "yes";
+  if (Object.hasOwn(policy,action)) {
+    try {
+      Object.assign(data,fieldsFor(action,Object.fromEntries(new FormData(form)),state));
+    } catch (e) { message($("sheet-error"),e.message); return; }
+  }
+  if (action === "terms" || action === "create") {
+    data.group = $("client-group").value.trim();
+    data.term = $("client-term").value;
+  }
   if (action === "access") data.enabled = !selected.enabled;
   if (action === "create" || action === "rename") {
     data.name = $("client-name").value.trim();
@@ -474,35 +726,40 @@ async function submit(form) {
   message($("sheet-error"),"");
   pending = true;
   generation++;
-  for (const control of sheet.querySelectorAll("input,button")) control.disabled = true;
+  for (const control of sheet.querySelectorAll("input,button,select")) control.disabled = true;
   try {
     const result = await request("/api",data);
     if (!result) return;
+    if (action === "offer") {
+      if (data.enable) offered(result);
+      else {sheet.close();toast("Ссылка отозвана");}
+      return;
+    }
     if (result.profile) {
-      if (action === "create") { filter = "all"; $("query").value = ""; }
+      if (action === "create") { $("groups").value = ""; filter = "all"; $("query").value = ""; }
       newProfile(result,data.name || selected.name);
     } else {
       sheet.close();
-      toast(action === "delete" ? "Клиент удалён" : action === "access" ?
+      toast(Object.hasOwn(policy,action) ? "Настройки профиля сохранены" : action === "terms" ? "Условия доступа сохранены" : action === "delete" ? "Клиент удалён" : action === "access" ?
         (data.enabled ? "Доступ разрешён" : "Доступ на паузе") : "Имя сохранено");
     }
   } catch (e) {
-    const note = e.message === messages.network || e.message === messages.unavailable ?
+    const note = ["create","reissue"].includes(action) && (e.message === messages.network || e.message === messages.unavailable) ?
       " Проверьте список клиентов. Если файл не сохранился, перевыпустите профиль." : "";
     message($("sheet-error"),e.message+note);
   } finally {
     pending = false;
-    for (const control of sheet.querySelectorAll("input,button")) control.disabled = false;
+    for (const control of sheet.querySelectorAll("input,button,select")) control.disabled = false;
     if (state) await refresh();
   }
 }
-function invitation() {
-  const hop = pendingLink(state);
+function invitation(reserve = false) {
+  const hop = pendingLink(state,reserve);
   if (hop === null || !verified) return;
   const tunnel = state.domain ? "" :
     '<p>На новом сервере откройте SSH-туннель к панели. Подставьте логин и адрес входного сервера.</p><code>ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 user@server</code>';
-  openSheet("Добавить узел "+(hop+2),`<div class="join-steps">
-    <div id="join-settings" class="group">
+  openSheet(reserve ? "Подключить резерв" : "Добавить узел "+(hop+2),`<div class="join-steps">
+    <div id="join-settings" class="group" ${reserve ? "hidden" : ""}>
       <label class="line">Роль<select id="join-role"><option value="exit">Выход</option>
         ${hop<7 ? '<option value="relay">Промежуточный</option>' : ""}</select></label>
       <label class="line" id="relay-transport" hidden>Дальше по<select id="join-link">
@@ -511,7 +768,7 @@ function invitation() {
         <input type="text" id="next-address" maxlength="60" autocomplete="off" spellcheck="false"
           placeholder="[2001:db8:21::2]:8443"></label>
     </div>
-    <p>Панель сможет управлять этим участком через предыдущий сервер.</p>${tunnel}
+    <p>${reserve ? "Установите резервный выход на отдельном сервере." : "Панель сможет управлять этим участком через предыдущий сервер."}</p>${tunnel}
     <p>Запустите установку и дождитесь запроса кода.</p>
     <code id="join-command"></code>
     <button class="soft" id="copy-join">${icon("copy")}Скопировать команду</button>
@@ -520,16 +777,16 @@ function invitation() {
   const update = () => {
     const relay = $("join-role").value === "relay";
     $("relay-transport").hidden = $("relay-endpoint").hidden = !relay;
-    const command = commandFor(state,$("join-role").value,$("next-address").value.trim(),$("join-link").value);
+    const command = commandFor(state,$("join-role").value,$("next-address").value.trim(),$("join-link").value,reserve);
     $("join-command").textContent = command || "Введите IP и порт от 1024 до 65535.";
     $("copy-join").disabled = $("issue-code").disabled = !command;
     $("copy-join").dataset.copy = command;
   };
   $("join-settings").oninput = update;
   update();
-  $("join-role").focus();
+  $(reserve ? "copy-join" : "join-role").focus();
   $("issue-code").onclick = async () => {
-    if (pendingLink(state) !== hop || !verified) {
+    if (pendingLink(state,reserve) !== hop || !verified) {
       message($("sheet-error"),"Состояние каскада изменилось. Проверьте маршрут.");
       return;
     }
@@ -562,7 +819,8 @@ function invitation() {
     }
   };
 }
-$("invite-node").onclick = invitation;
+$("invite-node").onclick = () => invitation();
+$("add-reserve").onclick = () => invitation(true);
 
 function create() {
   if (!state || !verified) return;
@@ -606,10 +864,12 @@ $("reveal").onclick = () => {
 $("add").onclick = create;
 $("empty-action").onclick = () => {
   if (!state.clients.length) { create(); return; }
+  $("groups").value = "";
   $("query").value = "";
   filter = "all";
   list();
 };
+$("groups").onchange = list;
 $("query").oninput = list;
 $("logout").onclick = $("logout-mobile").onclick = signOut;
 $("close-sheet").onclick = () => { if (!pending) sheet.close(); };
@@ -623,9 +883,23 @@ document.addEventListener("click",event => {
   const key = button.dataset;
   if (key.copy) { copy(key.copy,button); return; }
   if (!state) return;
+  if (button.id === "name-node") { editNode(); return; }
+  if (button.id === "daily-back") {
+    const latest = state.clients.find(item => item.id === selected?.id);
+    if (latest) details(latest);
+    else sheet.close();
+    return;
+  }
+  if (key.period) { showPeriod(Number(key.period)); return; }
+  if (key.route) { chooseExit(key.route); return; }
+  if (key.transport) { chooseLink(key.transport); return; }
   if (key.hop != null) {
     const info = hopDetails(state,Number(key.hop),values);
-    if (info) {sheet.dataset.hop = key.hop; openSheet(...info);}
+    if (info) {
+      sheet.dataset.hop = key.hop;
+      openSheet(...info);
+      if ($("change-link")) $("change-link").disabled = !!transportJob || !verified;
+    }
     return;
   }
   if (key.page) navigate(key.page);
@@ -641,6 +915,7 @@ document.addEventListener("click",event => {
   }
   if (key.edit) edit(key.edit);
   if (button.id === "cancel") sheet.close();
+  if (button.id === "copy-url") copy($("client-url").value,button);
   if (button.id === "copy-profile" && issued) copy(issued.profile,button);
   if (button.id === "download" && issued) {
     save("alpha-"+issued.id+".toml",issued.profile,"application/toml");

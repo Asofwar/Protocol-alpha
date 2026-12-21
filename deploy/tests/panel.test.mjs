@@ -1,7 +1,7 @@
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
-import { activity, active, matching, escape, initials, size, total, csv } from "../../crates/alpha-cli/src/admin/web/model.mjs";
+import { activity, active, matching, groups, termNote, escape, initials, size, total, csv } from "../../crates/alpha-cli/src/admin/web/model.mjs";
 
 test("each panel control has a unique target, distinct from SVG symbols", () => {
   const html = readFileSync(new URL("../../crates/alpha-cli/src/admin/web/index.html",import.meta.url),"utf8");
@@ -50,4 +50,19 @@ test("names cannot create HTML or spreadsheet formulas", () => {
   assert.ok(text.startsWith("\uFEFF"));
   assert.ok(text.includes('"\u0027=cmd;""test"""'));
   assert.equal(text.trim().split("\r\n").length,2);
+});
+
+test("groups, deadlines and manual pauses are separate", () => {
+  const grouped = {...client,group:"Семья",expires_at:10000};
+  const other = {...client,id:3,group:"Семья офиса",expired:true,enabled:false};
+  const snapshot = {...data,clients:[grouped,data.clients[1],other]};
+  assert.deepEqual(groups([...snapshot.clients,grouped]),["Семья","Семья офиса"]);
+  assert.deepEqual(matching(snapshot,"expired","оФиС"),[other]);
+  assert.deepEqual(matching(snapshot,"all","","Семья"),[grouped]);
+  assert.deepEqual(matching(snapshot,"paused",""),[data.clients[1]]);
+  assert.equal(activity(other,1500,true),"Срок истёк");
+  assert.match(termNote(grouped),/^до .+ · Семья$/);
+  assert.equal(termNote(other),"Семья офиса");
+  assert.equal(termNote(client),"");
+  assert.ok(csv({...data,clients:[{...grouped,group:"=formula"}]}).includes("\"'=formula\""));
 });
