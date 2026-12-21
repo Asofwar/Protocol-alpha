@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {canSwitch, switchResult, bits, commandFor, pendingLink, checkRoute, routeMap, exits, hopDetails, changes} from "../../crates/alpha-cli/src/admin/web/topology.mjs";
+import {exitRows, pathChange, selectAllowed, canSwitch, switchResult, bits, commandFor, pendingLink, checkRoute, routeMap, exits, hopDetails, changes} from "../../crates/alpha-cli/src/admin/web/topology.mjs";
 
 const node = {index:0, at:99, next:{tcp:true,reached:true,rtt_us:2300,attempts:10,missed:1,tx_bps:1200000,rx_bps:null}};
 const exit = {index:1,at:93,next:null,internet:{check6:true,ipv6:"2001:db8::80",at:87}};
@@ -67,4 +67,32 @@ test("transport control requires consent along the entire path", () => {
   assert.match(switchResult(route,job,470).message,/работает по UDP/);
   middle.managed = false;
   assert.equal(canSwitch(route,1),false);
+});
+test("backup enrollment has a separate target and no relay role", () => {
+  const entry = {...state,reserve:true,reserve_available:true};
+  assert.equal(pendingLink(entry,true),9);
+  assert.equal(pendingLink(entry,false),null);
+  assert.equal(commandFor(entry,"relay","[2001:db8::1]:9443","https",true),"");
+  assert.match(commandFor(entry,"exit","","https",true),/--role exit --join 127.0.0.1:8787$/);
+  assert.equal(commandFor(state,"exit","","https",true),"");
+});
+
+test("show the selected egress, notify on transition and deny unusable choices", () => {
+  const e = {mode:"auto",active:"reserve",primary_ok:false,reserve_connected:true,reserve_ok:true,
+    reserve_exit:{check6:true,ipv6:"2001:db8::4",at:88}};
+  const current = {...state,reserve:true,exits:e};
+  assert.equal(selectAllowed(current,"auto"),false);
+  assert.equal(selectAllowed(current,"primary"),false);
+  assert.equal(selectAllowed(current,"reserve"),true);
+  assert.equal(selectAllowed(current,"other"),false);
+  assert.deepEqual(exitRows(current)[1],["Резерв","Используется",true]);
+  assert.equal(pathChange(null,e),"");
+  assert.equal(pathChange(e,e),"");
+  assert.match(pathChange({active:"primary"},e),/резерв/);
+  assert.match(pathChange(e,{active:"primary"}),/основной/);
+  assert.match(exits(current,JSON.stringify),/2001:db8::4/);
+  assert.doesNotMatch(exits(current,JSON.stringify),/2001:db8::80|Узел 10/);
+  assert.doesNotMatch(exits({...current,exits:null},JSON.stringify),/2001:db8/);
+  assert.match(routeMap(current),/Резервный выход · выбран/);
+  assert.match(checkRoute({...current,exits:{...e,reserve_ok:false}}),/недоступен/);
 });

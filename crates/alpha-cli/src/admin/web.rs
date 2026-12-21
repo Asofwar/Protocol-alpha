@@ -225,7 +225,7 @@ async fn rpc(action: Action) -> Result<Reply> {
             "text/plain; version=0.0.4; charset=utf-8",
             serde_json::from_slice::<String>(&bytes)?,
         )),
-        Action::Snapshot {} | Action::Transport { .. } => {
+        Action::Snapshot {} | Action::Transport { .. } | Action::SelectExit { .. } => {
             Ok(respond(StatusCode::OK, JSON, Bytes::from_owner(bytes)))
         }
         _ => {

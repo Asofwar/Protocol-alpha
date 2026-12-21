@@ -1,12 +1,13 @@
 import {active, activity, matching, escape as esc, initials, size, total, date, csv} from "./model.mjs";
 
-import {canSwitch, switchResult, commandFor, pendingLink, checkRoute, routeMap, exits, hopDetails, changes} from "./topology.mjs";
+import {exitNames, selectAllowed, exitRows, pathChange, canSwitch, switchResult, commandFor, pendingLink, checkRoute, routeMap, exits, hopDetails, changes} from "./topology.mjs";
 
 const $ = id => document.getElementById(id);
 const sheet = $("sheet");
 const icon = (name, css = "") => `<svg aria-hidden="true" class="${css}"><use href="#${name}"/></svg>`;
 const pages = {clients:"Клиенты",path:"Сеть",usage:"Трафик",host:"Сервер"};
 const messages = {
+  exit:"Режим изменился или выход недоступен. Проверьте оба пути и повторите попытку.",
   transport:"Состояние участка изменилось. Обновите схему и проверьте доступ к узлам.",
   invite:"Приглашение уже использовано или удалено. Проверьте состояние узла.",
   login:"Проверьте ключ. Получить его можно на сервере командой sudo alphactl login.",
@@ -85,7 +86,7 @@ function locked(reason = "") {
   state = null;
   if (sheet.open) sheet.close();
   clearSheet();
-  for (const id of ["rows","breakdown","chart","rates","details","stations","egress"]) $(id).replaceChildren();
+  for (const id of ["rows","breakdown","chart","rates","details","stations","egress","path-status"]) $(id).replaceChildren();
   $("shell").hidden = $("boot").hidden = true;
   $("gate").hidden = false;
   $("token").value = "";
@@ -131,6 +132,8 @@ async function refresh() {
     const next = await request("/api");
     if (!next || scope !== generation) return;
     const opening = !state;
+    const notice = pathChange(state?.exits,next.exits);
+    if (notice) announce(notice,"alpha-path");
     state = next;
     verified = true;
     $("boot").hidden = $("gate").hidden = true;
@@ -262,12 +265,14 @@ let alerts = false;
 let transition = changes();
 function observe(issue) {
   const note = transition(issue);
-  if (!note) return;
+  if (note) announce(note,"alpha-health");
+}
+function announce(note,tag) {
   toast(note);
   if (alerts && Notification.permission === "granted") {
     // Never include addresses or credentials on the lock screen.
     try {
-      new Notification("Protocol Alpha",{body:note,tag:"alpha-health"});
+      new Notification("Protocol Alpha",{body:note,tag});
     } catch {
       alerts = false;
       toast("На этом устройстве доступны сообщения только в панели.");
@@ -310,6 +315,35 @@ function chooseLink(target) {
   };
 }
 
+function chooseExit(mode) {
+  if (!verified || !selectAllowed(state,mode)) return;
+  const expected = state.exits.mode;
+  const note = mode === "auto" ? "Если основной путь перестанет отвечать, клиенты перейдут на доступный резерв. После восстановления они вернутся обратно." :
+    "Панель закрепит этот путь и отключит автоматический выбор. Если адрес выхода изменится, часть соединений прервётся.";
+  openSheet(exitNames[mode],`<p>${note} Прямые сети останутся на входе.</p>
+    <button class="wide primary" id="apply-exit">Применить</button>
+    <button class="wide plain" id="cancel">Отмена</button>`);
+  $("apply-exit").onclick = async () => {
+    if (pending) return;
+    if (!verified || expected !== state.exits?.mode || !selectAllowed(state,mode)) {
+      message($("sheet-error"),messages.exit);
+      return;
+    }
+    pending = true;
+    const scope = ++generation;
+    for (const b of sheet.querySelectorAll("button")) b.disabled = true;
+    try {
+      const answer = await request("/api",{action:"select_exit",mode,expected});
+      if (answer?.applied && scope === generation) sheet.close();
+    } catch (e) { message($("sheet-error"),e.message); }
+    finally {
+      pending = false;
+      for (const b of sheet.querySelectorAll("button")) b.disabled = false;
+      if (state) refresh();
+    }
+  };
+}
+
 function network() {
   const target = $("stations");
   // Keep controls attached while rates change, including during a long press.
@@ -335,6 +369,19 @@ function network() {
     if ($("change-link")) $("change-link").disabled = !!transportJob || !verified;
     if (restore) ($("change-link") || $("close-sheet")).focus({preventScroll:true});
   }
+  $("path-choice").hidden = !state.reserve;
+  if (state.reserve) {
+    for (const button of document.querySelectorAll("[data-route]")) {
+      const mode = button.dataset.route;
+      const selected = mode === state.exits?.mode;
+      button.setAttribute("aria-pressed",String(selected));
+      button.disabled = !verified || (!selected && !selectAllowed(state,mode));
+    }
+    const report = values(exitRows(state));
+    if ($("path-status").innerHTML !== report) $("path-status").innerHTML = report;
+    $("add-reserve").hidden = !state.reserve_available;
+    $("add-reserve").disabled = !verified;
+  }
   $("egress").innerHTML = exits(state,values);
   const permission = window.Notification?.permission;
   if (permission !== "granted") alerts = false;
@@ -342,7 +389,7 @@ function network() {
   $("notify").setAttribute("aria-checked",String(alerts));
   $("notify-note").textContent = !permission ? "Браузер не поддерживает уведомления." :
     permission === "denied" ? "Уведомления отключены в настройках сайта." :
-    "Пока вкладка открыта, браузер сообщит об обрыве и восстановлении связи.";
+    "Пока вкладка открыта, браузер сообщит об обрыве, восстановлении связи и смене выхода.";
 }
 
 $("notify").onclick = async () => {
@@ -372,7 +419,7 @@ function render() {
   $("health").textContent = problems.length ? "Есть проблемы" : "Сервер доступен";
   $("invite-node").hidden = page !== "path" || pendingLink(state) === null;
   $("invite-node").disabled = !verified;
-  if (sheet.dataset.nodeCode && Number(sheet.dataset.nodeCode) !== pendingLink(state)) {
+  if (sheet.dataset.nodeCode && Number(sheet.dataset.nodeCode) !== pendingLink(state,sheet.dataset.nodeCode === "9")) {
     sheet.close();
     toast("Приглашение больше не действует");
   }
@@ -543,13 +590,13 @@ async function submit(form) {
     if (state) await refresh();
   }
 }
-function invitation() {
-  const hop = pendingLink(state);
+function invitation(reserve = false) {
+  const hop = pendingLink(state,reserve);
   if (hop === null || !verified) return;
   const tunnel = state.domain ? "" :
     '<p>На новом сервере откройте SSH-туннель к панели. Подставьте логин и адрес входного сервера.</p><code>ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 user@server</code>';
-  openSheet("Добавить узел "+(hop+2),`<div class="join-steps">
-    <div id="join-settings" class="group">
+  openSheet(reserve ? "Подключить резерв" : "Добавить узел "+(hop+2),`<div class="join-steps">
+    <div id="join-settings" class="group" ${reserve ? "hidden" : ""}>
       <label class="line">Роль<select id="join-role"><option value="exit">Выход</option>
         ${hop<7 ? '<option value="relay">Промежуточный</option>' : ""}</select></label>
       <label class="line" id="relay-transport" hidden>Дальше по<select id="join-link">
@@ -558,7 +605,7 @@ function invitation() {
         <input type="text" id="next-address" maxlength="60" autocomplete="off" spellcheck="false"
           placeholder="[2001:db8:21::2]:8443"></label>
     </div>
-    <p>Панель сможет управлять этим участком через предыдущий сервер.</p>${tunnel}
+    <p>${reserve ? "Установите резервный выход на отдельном сервере." : "Панель сможет управлять этим участком через предыдущий сервер."}</p>${tunnel}
     <p>Запустите установку и дождитесь запроса кода.</p>
     <code id="join-command"></code>
     <button class="soft" id="copy-join">${icon("copy")}Скопировать команду</button>
@@ -567,16 +614,16 @@ function invitation() {
   const update = () => {
     const relay = $("join-role").value === "relay";
     $("relay-transport").hidden = $("relay-endpoint").hidden = !relay;
-    const command = commandFor(state,$("join-role").value,$("next-address").value.trim(),$("join-link").value);
+    const command = commandFor(state,$("join-role").value,$("next-address").value.trim(),$("join-link").value,reserve);
     $("join-command").textContent = command || "Введите IP и порт от 1024 до 65535.";
     $("copy-join").disabled = $("issue-code").disabled = !command;
     $("copy-join").dataset.copy = command;
   };
   $("join-settings").oninput = update;
   update();
-  $("join-role").focus();
+  $(reserve ? "copy-join" : "join-role").focus();
   $("issue-code").onclick = async () => {
-    if (pendingLink(state) !== hop || !verified) {
+    if (pendingLink(state,reserve) !== hop || !verified) {
       message($("sheet-error"),"Состояние каскада изменилось. Проверьте маршрут.");
       return;
     }
@@ -609,7 +656,8 @@ function invitation() {
     }
   };
 }
-$("invite-node").onclick = invitation;
+$("invite-node").onclick = () => invitation();
+$("add-reserve").onclick = () => invitation(true);
 
 function create() {
   if (!state || !verified) return;
@@ -670,6 +718,7 @@ document.addEventListener("click",event => {
   const key = button.dataset;
   if (key.copy) { copy(key.copy,button); return; }
   if (!state) return;
+  if (key.route) { chooseExit(key.route); return; }
   if (key.transport) { chooseLink(key.transport); return; }
   if (key.hop != null) {
     const info = hopDetails(state,Number(key.hop),values);
