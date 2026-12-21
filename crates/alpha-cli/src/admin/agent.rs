@@ -409,6 +409,14 @@ fn handle(
         Request::TakeInvite { hop } => {
             return super::links::collect(dir, node, 0, hop).map_err(|_| "invite")
         }
+        Request::History { id } => {
+            let c = state
+                .clients
+                .iter()
+                .find(|c| c.id == id)
+                .ok_or("conflict")?;
+            return meter.days(c).map(Zeroizing::new).map_err(|_| "storage");
+        }
         Request::Snapshot {} => {
             serde_json::to_vec(&meter.snapshot(node, &state.clients, state.revision))
         }
@@ -418,12 +426,19 @@ fn handle(
                 .prometheus(),
         ),
         cmd => {
+            let deleted = matches!(cmd, Request::Delete { .. });
             let created = matches!(cmd, Request::Create { .. });
             let (new, reply) = commit(dir, node, state, cmd, || reload_clients(dir))?;
             if created {
                 if let Some(client) = new.clients.last() {
                     meter.register(node, client);
                 }
+            }
+            if deleted {
+                meter.forget(reply.id);
+            }
+            if (created || deleted) && meter.flush(dir, true).is_err() {
+                eprintln!("usage checkpoint failed");
             }
             *state = new;
             serde_json::to_vec(&reply)
@@ -483,7 +498,16 @@ pub(super) fn serve(dir: &Path) -> Result<()> {
     // A crash after committing clients.json but before the acknowledgement
     // must not leave revoked clients online until the next change.
     reload_clients(dir)?;
-    let mut meter = Meter::new();
+    let mut meter = Meter::resume(dir, Path::new("/run/alpha-network"))?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_io()
+        .build()?;
+    let _entered = runtime.enter();
+    let mut signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let exit = runtime.spawn(async move {
+        signal.recv().await;
+    });
     if node.next.is_some() {
         meter.watch_routes(dir);
     }
@@ -499,7 +523,13 @@ pub(super) fn serve(dir: &Path) -> Result<()> {
             let _ = checked(Command::new("systemctl").args(["stop", SERVICE]));
             return Err(err);
         }
+        if exit.is_finished() {
+            return meter.finish(dir, &node, &state.clients);
+        }
         meter.sample(&node, &state.clients);
+        if meter.flush(dir, false).is_err() {
+            eprintln!("usage checkpoint failed");
+        }
         match listener.accept() {
             Ok((conn, _)) => {
                 if connection(dir, &node, &mut state, &mut meter, conn).is_err() {

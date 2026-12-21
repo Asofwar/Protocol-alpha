@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use super::{agent::Client, node::Node, now, Result};
 
-#[derive(Default, Copy, Clone)]
+#[derive(Default, Copy, Clone, Serialize, Deserialize)]
 struct Bytes {
     sent: u64,
     received: u64,
@@ -28,14 +28,17 @@ pub(super) struct Traffic {
     sent: u64,
     received: u64,
     last: Option<u64>,
+    #[serde(skip_deserializing)]
     tx: u64,
+    #[serde(skip_deserializing)]
     rx: u64,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct Slot {
     id: u64,
     before: Bytes,
+    days: BTreeMap<u64, Bytes>,
     totals: Traffic,
 }
 
@@ -46,9 +49,43 @@ pub(super) struct Point {
     rx: u64,
 }
 
-pub(super) struct Meter {
-    slots: BTreeMap<u8, Slot>,
+const DAY: u64 = 86_400;
+const JOURNAL: &str = "usage.json";
+
+#[derive(Serialize, Deserialize)]
+struct Accounts {
+    epoch: u64,
     start: u64,
+    slots: BTreeMap<u8, Slot>,
+}
+impl Accounts {
+    fn load(dir: &std::path::Path) -> Result<Option<Self>> {
+        let file = dir.join(JOURNAL);
+        if !file.try_exists()? {
+            return Ok(None);
+        }
+        let data: Self = super::read_json(&file)?;
+        if data.slots.iter().any(|(addr, slot)| {
+            !(2..=254).contains(addr)
+                || slot.id == 0
+                || slot.days.len() > 30
+                || slot.days.keys().any(|day| *day > 253_402_300_799 / DAY)
+        }) {
+            return Err("invalid usage history".into());
+        }
+        Ok(Some(data))
+    }
+}
+
+pub(super) fn check(dir: &std::path::Path) -> Result<()> {
+    Accounts::load(dir).map(|_| ())
+}
+
+pub(super) struct Meter {
+    accounts: Accounts,
+    dirty: bool,
+    flushed: Option<Instant>,
+    storage_ok: bool,
     attempted: Option<Instant>,
     sampled: Option<Instant>,
     history: VecDeque<Point>,
@@ -124,14 +161,91 @@ fn delta(value: u64, prev: u64) -> u64 {
 impl Meter {
     pub(super) fn new() -> Self {
         Self {
-            slots: BTreeMap::new(),
-            start: now(),
+            accounts: Accounts {
+                epoch: 0,
+                slots: BTreeMap::new(),
+                start: now(),
+            },
+            dirty: false,
+            flushed: None,
+            storage_ok: true,
             attempted: None,
             sampled: None,
             history: VecDeque::new(),
             ok: false,
             direct: Arc::default(),
         }
+    }
+
+    pub(super) fn resume(dir: &std::path::Path, runtime: &std::path::Path) -> Result<Self> {
+        use rand_core::{OsRng, RngCore};
+        // The runtime directory belongs to alpha-network, not alpha-agent.
+        // Its lifetime matches the nft counter sets, including after reboot.
+        let generation = runtime.join("usage-epoch");
+        let epoch = if generation.try_exists()? {
+            super::read_json(&generation)?
+        } else {
+            let id = OsRng.next_u64();
+            super::save_json(&generation, &id)?;
+            id
+        };
+        let mut meter = Self::new();
+        if let Some(mut data) = Accounts::load(dir)? {
+            if data.epoch != epoch {
+                for slot in data.slots.values_mut() {
+                    slot.before = Bytes::default();
+                }
+                meter.dirty = true;
+            }
+            meter.accounts = data;
+        }
+        meter.accounts.epoch = epoch;
+        Ok(meter)
+    }
+
+    pub(super) fn flush(&mut self, dir: &std::path::Path, force: bool) -> Result<()> {
+        if !self.dirty
+            || (!force
+                && self
+                    .flushed
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(30)))
+        {
+            return Ok(());
+        }
+        self.flushed = Some(Instant::now());
+        self.storage_ok = false;
+        super::save_json(&dir.join(JOURNAL), &self.accounts)?;
+        self.storage_ok = true;
+        self.dirty = false;
+        Ok(())
+    }
+
+    pub(super) fn days(&self, client: &Client) -> Result<Vec<u8>> {
+        let days = self
+            .accounts
+            .slots
+            .get(&client.slot)
+            .filter(|s| s.id == client.id)
+            .map(|s| &s.days);
+        Ok(serde_json::to_vec(
+            &serde_json::json!({"at":now(),"since":self.accounts.start,"days":days}),
+        )?)
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        dir: &std::path::Path,
+        node: &Node,
+        clients: &[Client],
+    ) -> Result<()> {
+        self.attempted = None;
+        self.sample(node, clients);
+        self.flush(dir, true)
+    }
+
+    pub(super) fn forget(&mut self, id: u64) {
+        self.accounts.slots.retain(|_, slot| slot.id != id);
+        self.dirty = true;
     }
 
     pub(super) fn watch_routes(&mut self, dir: &std::path::Path) {
@@ -156,7 +270,8 @@ impl Meter {
     }
 
     fn baseline(&mut self, node: &Node, client: &Client, reading: &BTreeMap<IpAddr, Bytes>) {
-        self.slots.insert(
+        self.dirty = true;
+        self.accounts.slots.insert(
             client.slot,
             Slot {
                 id: client.id,
@@ -194,10 +309,15 @@ impl Meter {
             instant.saturating_duration_since(t).as_millis() as u64
         });
         let mut point = Point { at, tx: 0, rx: 0 };
-        self.slots
-            .retain(|slot, _| clients.iter().any(|c| c.slot == *slot));
+        let count = self.accounts.slots.len();
+        self.accounts
+            .slots
+            .retain(|slot, v| clients.iter().any(|c| c.slot == *slot && c.id == v.id));
+        self.dirty |= self.accounts.slots.len() != count;
+        let day = at / DAY;
         for client in clients {
             let Some(state) = self
+                .accounts
                 .slots
                 .get_mut(&client.slot)
                 .filter(|s| s.id == client.id)
@@ -209,14 +329,23 @@ impl Meter {
             let tx = delta(current.sent, state.before.sent);
             let rx = delta(current.received, state.before.received);
             state.before = current;
+            let days = state.days.len();
+            state.days.retain(|&key, _| key <= day && day - key < 30);
+            self.dirty |= state.days.len() != days;
+            if tx > 0 || rx > 0 {
+                self.dirty = true;
+                let d = state.days.entry(day).or_default();
+                d.sent = d.sent.saturating_add(tx);
+                d.received = d.received.saturating_add(rx);
+            }
             let stats = &mut state.totals;
             stats.sent = stats.sent.saturating_add(tx);
             stats.received = stats.received.saturating_add(rx);
             if tx > 0 || rx > 0 {
                 stats.last = Some(at);
             }
-            stats.tx = tx.saturating_mul(1000) / ms.max(1);
-            stats.rx = rx.saturating_mul(1000) / ms.max(1);
+            stats.tx = tx.saturating_mul(1000).checked_div(ms).unwrap_or(0);
+            stats.rx = rx.saturating_mul(1000).checked_div(ms).unwrap_or(0);
             point.tx = point.tx.saturating_add(stats.tx);
             point.rx = point.rx.saturating_add(stats.rx);
         }
@@ -253,6 +382,7 @@ impl Meter {
             .iter()
             .map(|c| {
                 let traffic = self
+                    .accounts
                     .slots
                     .get(&c.slot)
                     .filter(|s| s.id == c.id)
@@ -277,7 +407,8 @@ impl Meter {
         Snapshot {
             revision,
             at: now(),
-            since: self.start,
+            since: self.accounts.start,
+            storage_ok: self.storage_ok,
             ok: self.ok,
             reserve,
             labels: super::directory::read(root).unwrap_or_default(),
@@ -325,6 +456,7 @@ pub(super) struct Snapshot<'a> {
     revision: u64,
     at: u64,
     since: u64,
+    storage_ok: bool,
     ok: bool,
     reserve: bool,
     labels: [String; 10],
@@ -441,6 +573,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restored_meter_distinguishes_a_service_restart_from_new_counters() {
+        let t = Temp::new();
+        node::create(&t.0, node::sample(Role::Server), &[][..]).unwrap();
+        let node: Node = read_json(&t.0.join("node.json")).unwrap();
+        let run = Temp::new();
+        let client:Client=serde_json::from_str(r#"{"id":1,"slot":2,"name":"Private","enabled":true,"created":1,"issued":1,"keys":{"key":"test","pq":"test"}}"#).unwrap();
+        let record = |meter: &mut Meter, bytes, day| {
+            let sample = BTreeMap::from([(
+                node.ipv4(2).into(),
+                Bytes {
+                    sent: bytes,
+                    received: 0,
+                },
+            )]);
+            meter.record(
+                &node,
+                std::slice::from_ref(&client),
+                &sample,
+                Instant::now(),
+                day * DAY,
+            );
+        };
+        let mut meter = Meter::resume(&t.0, &run.0).unwrap();
+        for day in 1..=32u64 {
+            record(&mut meter, day * 10, day);
+        }
+        meter.flush(&t.0, true).unwrap();
+        let mut same = Meter::resume(&t.0, &run.0).unwrap();
+        record(&mut same, 340, 32);
+        let traffic = &same.accounts.slots[&2];
+        assert_eq!(traffic.totals.sent, 330);
+        assert_eq!(traffic.totals.tx, 0);
+        assert_eq!(traffic.days.len(), 30);
+        assert_eq!(traffic.days[&32].sent, 30);
+        assert!(!traffic.days.contains_key(&2));
+        let text = String::from_utf8(same.days(&client).unwrap()).unwrap();
+        assert!(!text.contains("Private"));
+        same.flush(&t.0, true).unwrap();
+        let run = Temp::new();
+        let mut fresh = Meter::resume(&t.0, &run.0).unwrap();
+        // The new counter can already exceed the previous value.
+        record(&mut fresh, 800, 33);
+        assert_eq!(fresh.accounts.slots[&2].totals.sent, 1130);
+        fresh.forget(1);
+        fresh.flush(&t.0, true).unwrap();
+        assert!(Meter::resume(&t.0, &run.0)
+            .unwrap()
+            .accounts
+            .slots
+            .is_empty());
+        std::fs::write(t.0.join(JOURNAL), b"{}").unwrap();
+        assert!(check(&t.0).is_err());
+    }
+
+    #[test]
     fn nft_traffic_is_additive_and_reassigning_a_slot_starts_at_zero() {
         let data=br#"{"nftables":[
             {"set":{"name":"tx4","elem":[{"elem":{"val":"10.84.0.2","counter":{"packets":5,"bytes":600}}}]}},
@@ -490,7 +677,7 @@ mod tests {
             first + Duration::from_secs(6),
             7,
         );
-        let new = &meter.slots[&2].totals;
+        let new = &meter.accounts.slots[&2].totals;
         assert_eq!((new.sent, new.received, new.last), (0, 0, None));
         client.id = 5;
         meter.baseline(&node, &client, &reading);
@@ -502,7 +689,7 @@ mod tests {
             first + Duration::from_secs(9),
             10,
         );
-        let first_sample = &meter.slots[&2].totals;
+        let first_sample = &meter.accounts.slots[&2].totals;
         assert_eq!(
             (first_sample.sent, first_sample.received, first_sample.last),
             (0, 2048, Some(10))

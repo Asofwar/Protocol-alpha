@@ -455,6 +455,7 @@ function render() {
     if (!up) problems.push("Один из интерфейсов остановлен. Проверьте раздел «Сервер».");
     const issue = checkRoute(state);
     if (issue) problems.push(issue);
+    if (state.storage_ok === false) problems.push("Не удалось записать историю трафика. Проверьте место на сервере.");
     if (!state.ok) problems.push("Не удалось прочитать счётчики. Трафик может отображаться с задержкой.");
   }
   message($("problem"),problems.join(" "));
@@ -524,7 +525,7 @@ function usage() {
     <span class="bytes tx">${icon("up")}<span class="sr">Отправлено </span>${size(c.traffic?.sent || 0)}</span></button>`).join("") ||
       '<p class="empty">Здесь появится трафик клиентов.</p>';
   if (focusId) $("breakdown").querySelector('[data-view="'+focusId+'"]')?.focus({preventScroll:true});
-  $("period").textContent = "Данные с " + date(state.since) + ". При перезапуске службы сбора счётчики обнуляются.";
+  $("period").textContent = "Данные с " + date(state.since) + ". График показывает последние 100 замеров.";
 }
 
 function openSheet(title,html) {
