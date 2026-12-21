@@ -17,6 +17,30 @@ pub enum Choice {
     Auto,
 }
 
+/// Subscription changes are relative to the server clock or a later deadline.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Term {
+    /// Do not change the existing deadline.
+    Keep,
+    /// No automatic expiration.
+    #[default]
+    Unlimited,
+    /// Extend service by 24 hours.
+    Day,
+    /// Extend service by 30 days.
+    Month,
+}
+
+/// Validate the optional display group in commands and saved registries.
+pub fn valid_group(group: &str) -> bool {
+    group.chars().count() <= 32 && !group.chars().any(invisible)
+}
+
+fn invisible(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 /// Mutations carry the generation the operator saw to prevent stale edits.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields, tag = "action", rename_all = "snake_case")]
@@ -38,7 +62,21 @@ pub enum Request {
     /// Switch the outgoing link of the selected node.
     Transport { hop: u8, tcp: bool },
     /// Allocate an address and issue new keys.
-    Create { revision: u64, name: String },
+    Create {
+        revision: u64,
+        name: String,
+        #[serde(default)]
+        group: String,
+        #[serde(default)]
+        term: Term,
+    },
+    /// Change a group and subscription without rotating the peer keys.
+    Terms {
+        revision: u64,
+        id: u64,
+        group: String,
+        term: Term,
+    },
     /// Change the descriptive label only.
     Rename {
         revision: u64,
@@ -111,6 +149,21 @@ pub fn parse(input: &[u8]) -> Option<Request> {
     if matches!(cmd, Request::Transport { hop: 8.., .. }) {
         return None;
     }
+    if matches!(
+        cmd,
+        Request::Create {
+            term: Term::Keep,
+            ..
+        }
+    ) {
+        return None;
+    }
+    if let Request::Create { group, .. } | Request::Terms { group, .. } = &mut cmd {
+        if !valid_group(group) {
+            return None;
+        }
+        *group = group.trim().to_owned();
+    }
     let label = matches!(cmd, Request::LabelNode { .. });
     if let Request::LabelNode { hop, expected, .. } = &cmd {
         if *hop > 9 || expected.chars().count() > 48 {
@@ -121,9 +174,7 @@ pub fn parse(input: &[u8]) -> Option<Request> {
     | Request::Rename { name, .. }
     | Request::LabelNode { name, .. } = &mut cmd
     {
-        if name.chars().any(|c| {
-            c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        }) {
+        if name.chars().any(invisible) {
             return None;
         }
         *name = name.trim().to_owned();
@@ -137,6 +188,23 @@ pub fn parse(input: &[u8]) -> Option<Request> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terms_allow_legacy_create_and_reject_custom_deadlines() {
+        assert!(
+            matches!(parse(br#"{"action":"create","revision":1,"name":"old"}"#),Some(Request::Create{term:Term::Unlimited,group,..}) if group.is_empty())
+        );
+        assert!(
+            matches!(parse(br#"{"action":"terms","revision":1,"id":2,"group":"  Test  ","term":"day"}"#),Some(Request::Terms{term:Term::Day,group,..}) if group=="Test")
+        );
+        for raw in [
+            br#"{"action":"create","revision":1,"name":"test","term":"keep"}"#.as_slice(),
+            br#"{"action":"create","revision":1,"name":"test","term":"week"}"#,
+            br#"{"action":"terms","revision":1,"id":2,"group":"a\nb","term":"keep"}"#,
+            br#"{"action":"terms","revision":1,"id":2,"group":"a","term":"day","expires":55}"#,
+            br#"{"action":"terms","revision":1,"id":2,"group":"123456789012345678901234567890123","term":"keep"}"#,
+        ]{assert!(parse(raw).is_none());}
+    }
 
     #[test]
     fn labels_may_be_cleared_but_never_escape_the_node_list() {

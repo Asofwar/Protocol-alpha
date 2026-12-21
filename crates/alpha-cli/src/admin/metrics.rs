@@ -260,7 +260,11 @@ impl Meter {
                 Row {
                     id: c.id,
                     name: &c.name,
-                    enabled: c.enabled,
+                    enabled: c.active(),
+                    suspended: !c.enabled,
+                    group: &c.group,
+                    expired: c.expired,
+                    expires_at: c.expires_at,
                     created: c.created,
                     issued: c.issued,
                     ip: node.ipv4(c.slot).into(),
@@ -352,6 +356,10 @@ struct Interface<'a> {
 struct Row<'a> {
     id: u64,
     name: &'a str,
+    group: &'a str,
+    expired: bool,
+    expires_at: Option<u64>,
+    suspended: bool,
     enabled: bool,
     ip: IpAddr,
     ipv6: IpAddr,

@@ -25,7 +25,7 @@ use super::{
     metrics::Meter,
     node::{self, Node, Public},
     now, read_json,
-    request::{self, Request},
+    request::{self, Request, Term},
     save_json, Result, SOCKET, USERS,
 };
 
@@ -40,13 +40,64 @@ pub(super) struct Client {
     pub(super) enabled: bool,
     pub(super) created: u64,
     pub(super) issued: u64,
+    #[serde(default)]
+    pub(super) group: String,
+    #[serde(default)]
+    pub(super) expires_at: Option<u64>,
+    #[serde(default)]
+    pub(super) expired: bool,
     keys: Public,
+}
+
+impl Client {
+    pub(super) fn active(&self) -> bool {
+        self.enabled && !self.expired
+    }
+}
+
+fn deadline(term: Term, old: Option<u64>, at: u64) -> Outcome<Option<u64>> {
+    let days = match term {
+        Term::Keep => return Ok(old),
+        Term::Unlimited => return Ok(None),
+        Term::Day => 1,
+        Term::Month => 30,
+    };
+    old.unwrap_or(at)
+        .max(at)
+        .checked_add(days * 86_400)
+        .filter(|stamp| *stamp <= 253_402_300_799)
+        .map(Some)
+        .ok_or("invalid")
 }
 
 #[derive(Default, Serialize, Deserialize)]
 struct Registry {
     revision: u64,
     clients: Vec<Client>,
+}
+
+impl Registry {
+    fn has_terms(&self) -> bool {
+        self.clients
+            .iter()
+            .any(|client| client.expires_at.is_some() || !client.group.is_empty())
+    }
+
+    // Persist the transition so winding the clock back cannot reopen access.
+    // Manual suspension remains independent from expiration.
+    fn expire(&mut self, at: u64) -> Result<bool> {
+        let mut changed = false;
+        for client in &mut self.clients {
+            if !client.expired && client.expires_at.is_some_and(|end| end <= at) {
+                client.expired = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.revision = self.revision.checked_add(1).ok_or("registry full")?;
+        }
+        Ok(changed)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -104,7 +155,12 @@ fn config_text(dir: &Path, node: &Node, registry: &Registry) -> Result<String> {
         &format!("\"{}/24\", \"{}/80\"", node.ipv4(1), node.ipv6(1)),
         Some(port),
     );
-    for c in registry.clients.iter().filter(|c| c.enabled) {
+    // Older releases compare the generated profile with the saved one on
+    // rollback. Do not let them silently ignore an active subscription.
+    if registry.has_terms() {
+        body.push_str("# client-terms-v1\n");
+    }
+    for c in registry.clients.iter().filter(|c| c.active()) {
         body += &node::peer(
             &c.keys,
             &format!(
@@ -130,6 +186,9 @@ pub(super) fn check_registry(dir: &Path, node: &Node) -> Result<()> {
     let mut ids = std::collections::HashSet::new();
     for c in &state.clients {
         if !(2..=254).contains(&c.slot)
+            || !request::valid_group(&c.group)
+            || c.expires_at.is_some_and(|t| t > 253_402_300_799)
+            || (c.expired && c.expires_at.is_none())
             || !slots.insert(c.slot)
             || !ids.insert(c.id)
             || c.id == 0
@@ -149,7 +208,8 @@ pub(super) fn check_registry(dir: &Path, node: &Node) -> Result<()> {
 
 pub(super) fn restore(dir: &Path) -> Result<()> {
     let node = read_json(&dir.join("node.json"))?;
-    let state = read_json(&dir.join(REGISTRY))?;
+    let mut state: Registry = read_json(&dir.join(REGISTRY))?;
+    state.expire(now())?;
     node::tunnel(dir, USERS, &config_text(dir, &node, &state)?)
 }
 
@@ -180,6 +240,8 @@ fn apply(
         Request::Create {
             revision: rev,
             name,
+            group,
+            term,
         } => {
             valid(rev)?;
             let slot = (2..=254)
@@ -194,10 +256,30 @@ fn apply(
                 keys,
                 enabled: true,
                 created: timestamp,
+                expires_at: deadline(term, None, timestamp)?,
+                expired: false,
+                group,
                 issued: timestamp,
             });
             change.profile = Some(profile);
             change.id = revision;
+        }
+        Request::Terms {
+            revision: rev,
+            id,
+            group,
+            term,
+        } => {
+            valid(rev)?;
+            let client = clients.iter_mut().find(|c| c.id == id).ok_or("conflict")?;
+            let was_active = client.active();
+            client.group = group;
+            if term != Term::Keep {
+                client.expires_at = deadline(term, client.expires_at, now())?;
+                client.expired = false;
+            }
+            restart = was_active != client.active();
+            change.id = id;
         }
         Request::Rename {
             revision: rev,
@@ -217,6 +299,9 @@ fn apply(
         } => {
             valid(rev)?;
             let client = clients.iter_mut().find(|c| c.id == id).ok_or("conflict")?;
+            if enabled && client.expired {
+                return Err("expired");
+            }
             restart = client.enabled != enabled;
             client.enabled = enabled;
             change.id = id;
@@ -260,7 +345,7 @@ fn commit(
     let (changed, restart) = apply(node, &mut candidate, cmd)?;
     config_text(dir, node, &candidate).map_err(|_| "invalid")?;
     save_json(&path, &candidate).map_err(|_| "storage")?;
-    if restart && reload().is_err() {
+    if (restart || previous.has_terms() != candidate.has_terms()) && reload().is_err() {
         save_json(&path, previous).map_err(|_| "rollback")?;
         reload().map_err(|_| "rollback")?;
         return Err("reload");
@@ -373,12 +458,28 @@ fn connection(
     Ok(())
 }
 
+fn enforce_terms(
+    dir: &Path,
+    registry: &mut Registry,
+    at: u64,
+    mut reload: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    if registry.expire(at)? {
+        save_json(&dir.join(REGISTRY), registry)?;
+        reload()?;
+    }
+    Ok(())
+}
+
 pub(super) fn serve(dir: &Path) -> Result<()> {
     let node: Node = read_json(&dir.join("node.json"))?;
     if !node.role.users() {
         return Err("node has no clients".into());
     }
     let mut state: Registry = read_json(&dir.join(REGISTRY))?;
+    if state.expire(now())? {
+        save_json(&dir.join(REGISTRY), &state)?;
+    }
     // A crash after committing clients.json but before the acknowledgement
     // must not leave revoked clients online until the next change.
     reload_clients(dir)?;
@@ -394,6 +495,10 @@ pub(super) fn serve(dir: &Path) -> Result<()> {
     fs::set_permissions(path, Permissions::from_mode(0o660))?;
     listener.set_nonblocking(true)?;
     loop {
+        if let Err(err) = enforce_terms(dir, &mut state, now(), || reload_clients(dir)) {
+            let _ = checked(Command::new("systemctl").args(["stop", SERVICE]));
+            return Err(err);
+        }
         meter.sample(&node, &state.clients);
         match listener.accept() {
             Ok((conn, _)) => {
@@ -423,8 +528,117 @@ mod tests {
     fn add() -> Request {
         Request::Create {
             revision: 0,
+            group: String::new(),
+            term: Term::Unlimited,
             name: "Телефон".into(),
         }
+    }
+
+    #[test]
+    fn terms_extend_without_reissue_and_expire_only_once() {
+        let (tmp, node, state) = fixture();
+        let cmd = Request::Create {
+            revision: 0,
+            name: "Phone".into(),
+            group: "Family".into(),
+            term: Term::Day,
+        };
+        let (mut state, change) = commit(&tmp.0, &node, &state, cmd, || restore(&tmp.0)).unwrap();
+        let client = &state.clients[0];
+        let first = client.expires_at.unwrap();
+        assert_eq!(first, client.created + 86_400);
+        assert_eq!(client.group, "Family");
+        let public = client.keys.key.clone();
+        assert_eq!(
+            deadline(Term::Month, Some(first), first - 10).unwrap(),
+            Some(first + 30 * 86_400)
+        );
+        assert_eq!(
+            deadline(Term::Month, Some(first), first + 10).unwrap(),
+            Some(first + 10 + 30 * 86_400)
+        );
+        assert!(deadline(Term::Day, Some(u64::MAX), 0).is_err());
+        assert!(change.profile.is_some());
+        let mut calls = 0;
+        for time in [first - 1, first, first + 1, first - 20] {
+            enforce_terms(&tmp.0, &mut state, time, || {
+                calls += 1;
+                restore(&tmp.0)
+            })
+            .unwrap();
+        }
+        assert_eq!(calls, 1);
+        let stored: Registry = read_json(&tmp.0.join(REGISTRY)).unwrap();
+        assert_eq!(stored.revision, 2);
+        assert!(stored.clients[0].expired && !stored.clients[0].active());
+        let cfg = || fs::read_to_string(tmp.0.join("pa-users.toml")).unwrap();
+        assert!(!cfg().contains(&public));
+        assert_eq!(
+            apply(
+                &node,
+                &mut state,
+                Request::Access {
+                    revision: 2,
+                    id: 1,
+                    enabled: true
+                }
+            )
+            .err(),
+            Some("expired")
+        );
+        let cmd = Request::Terms {
+            revision: 2,
+            id: 1,
+            group: String::new(),
+            term: Term::Unlimited,
+        };
+        let (state, change) = commit(&tmp.0, &node, &state, cmd, || restore(&tmp.0)).unwrap();
+        assert!(change.profile.is_none());
+        assert!(state.clients[0].active());
+        assert!(cfg().contains(&public));
+        assert!(!cfg().contains("# client-terms"));
+    }
+
+    #[test]
+    fn renew_never_cancels_a_manual_block_or_replays_a_stale_change() {
+        let (_tmp, node, mut state) = fixture();
+        apply(&node, &mut state, add()).unwrap();
+        apply(
+            &node,
+            &mut state,
+            Request::Access {
+                revision: 1,
+                id: 1,
+                enabled: false,
+            },
+        )
+        .unwrap();
+        let terms = || Request::Terms {
+            revision: 2,
+            id: 1,
+            group: "Team".into(),
+            term: Term::Month,
+        };
+        apply(&node, &mut state, terms()).unwrap();
+        assert_eq!(apply(&node, &mut state, terms()).err(), Some("conflict"));
+        assert!(!state.clients[0].active());
+        assert!(state.clients[0].expires_at.is_some());
+        assert_eq!(state.clients[0].group, "Team");
+    }
+
+    #[test]
+    fn overdue_keys_are_excluded_before_the_agent_starts() {
+        let (tmp, node, mut state) = fixture();
+        apply(&node, &mut state, add()).unwrap();
+        state.clients[0].expires_at = Some(1);
+        save_json(&tmp.0.join(REGISTRY), &state).unwrap();
+        restore(&tmp.0).unwrap();
+        assert!(!fs::read_to_string(tmp.0.join("pa-users.toml"))
+            .unwrap()
+            .contains("[[peer]]"));
+        assert!(enforce_terms(&tmp.0, &mut state, 2, || Err("offline".into())).is_err());
+        let stored: Registry = read_json(&tmp.0.join(REGISTRY)).unwrap();
+        assert!(stored.clients[0].expired);
     }
 
     #[test]
@@ -520,6 +734,8 @@ mod tests {
             &state,
             Request::Create {
                 revision: 6,
+                group: String::new(),
+                term: Term::Unlimited,
                 name: "Office".into(),
             },
             reload,
