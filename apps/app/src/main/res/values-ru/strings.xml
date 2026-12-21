@@ -18,4 +18,7 @@
     <string name="qr_camera_denied">Чтобы сканировать QR-код, нужен доступ к камере</string>
     <string name="qr_camera_failed">Не удалось открыть камеру</string>
     <string name="qr_close">Закрыть</string>
+    <string name="widget_start">Подключить</string>
+    <string name="widget_stop">Отключить</string>
+    <string name="widget_open">Открыть</string>
 </resources>

@@ -2,4 +2,7 @@
 <!-- Taken from the colour schemes of :ui (Theme.kt). -->
 <resources>
     <color name="window_background">#FFF4FBFA</color>
+    <color name="widget_surface">#F7F8FC</color>
+    <color name="widget_ink">#18181B</color>
+    <color name="widget_detail">#55565F</color>
 </resources>

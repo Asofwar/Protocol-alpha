@@ -66,6 +66,7 @@ class AlphaApplication : Application() {
         // the tile), auto-tunneling runs while it is on. Without the VPN
         // consent this starts nothing and asks nothing.
         AutoTunnelService.sync(this, settings.settings.value.autoTunnel.enabled)
+        TunnelWidget.observe(this)
     }
 
     /** Brings the app to the front, as its launcher icon does; for notifications and the tile. */
