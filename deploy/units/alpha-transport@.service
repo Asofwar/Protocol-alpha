@@ -1,0 +1,25 @@
+[Unit]
+Description=Protocol Alpha link transport %i
+Requires=alpha-network.service
+After=alpha-network.service
+PartOf=alpha-network.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/alpha-console/transport.sh %i
+ExecStopPost=/usr/local/lib/alpha-console/transport.sh %i cleanup
+TimeoutStartSec=65
+TimeoutStopSec=12
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/alpha-console /run/alpha-network
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK
+IPAddressDeny=any
+IPAddressAllow=10.253.0.0/16
+CapabilityBoundingSet=CAP_NET_ADMIN
+UMask=0077
+LimitCORE=0

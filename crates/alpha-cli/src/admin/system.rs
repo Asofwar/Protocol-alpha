@@ -52,6 +52,11 @@ enum Mode {
     Init(node::Options),
     /// Serve the optional, peer-bound relay control socket.
     Links,
+    /// Coordinate a transport change with a directly attached peer.
+    LinkRequest {
+        #[arg(value_enum)]
+        operation: links::Operation,
+    },
     /// Collect link samples outside the HTTP and forwarding processes.
     Observe,
     /// Check local and downstream status.
@@ -90,6 +95,7 @@ pub(super) fn run() -> Result<()> {
             }
             Ok(())
         }
+        Mode::LinkRequest { operation } => links::send(dir, operation),
         Mode::Links => links::serve(dir),
         Mode::Observe => observer::serve(),
         Mode::Doctor => observer::doctor(dir),

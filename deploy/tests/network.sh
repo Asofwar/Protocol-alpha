@@ -30,6 +30,7 @@ for net in 10.84.0.0/25 10.252.0.0/15 fd61:6c70:6861::/48; do
     if nft list table inet pa_console 2>/dev/null; then exit 1; fi
 done
 bash network.sh start
+nft list chain inet pa_console link_filter | grep 'udp dport 8443 drop' >/dev/null
 ip link add pa-users type dummy
 ip address add 10.84.0.1/24 dev pa-users
 ip -6 address add fd61:6c70:6861:a54::1/80 dev pa-users nodad
@@ -54,5 +55,10 @@ test "$(cat /proc/sys/net/ipv4/ip_forward)" = "$forward"
 nft list table inet unrelated >/dev/null
 if nft list table inet pa_console 2>/dev/null; then exit 1; fi
 if nft list table inet pa_usage 2>/dev/null; then exit 1; fi
+printf 'entry 10.84.0.0/24 fd61:6c70:6861:a54::/80 0 0 8443\n' >network
+bash network.sh start
+nft list chain inet pa_console link_filter | grep 'tcp dport 8443 drop' >/dev/null
+if nft list chain inet pa_console link_filter | grep 'udp dport' >/dev/null; then exit 1; fi
+bash network.sh stop
 echo "IPv4/IPv6 policy, default route, fail-closed link and cleanup OK"
 LAB

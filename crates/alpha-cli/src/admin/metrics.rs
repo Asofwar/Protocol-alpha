@@ -280,7 +280,16 @@ impl Meter {
             endpoint: node.endpoint,
             domain: &node.domain,
             next: node.next,
-            link: node.link,
+            link: network
+                .first()
+                .and_then(|hop| hop.next.as_ref())
+                .map_or(node.link, |link| {
+                    if link.tcp {
+                        super::node::Link::Https
+                    } else {
+                        super::node::Link::Udp
+                    }
+                }),
             pool: node.pool,
             direct: self.direct.load(Ordering::Relaxed),
             reachable: network
