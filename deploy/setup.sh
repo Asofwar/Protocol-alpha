@@ -22,6 +22,9 @@ managed=no
 join=
 code_file=
 direct=
+archive=
+identity=
+copy=
 interactive=false
 services=(alpha-network)
 installed=()
@@ -90,6 +93,13 @@ MENU
 
 options() {
     if (($#==0)); then dialog; return; fi
+    if [[ $1 == --restore ]]; then
+        [[ ${2:-} == /* && ( $# == 2 || ( $# == 4 && $3 == --identity && $4 == /* ) ) ]] ||
+            fail 'Укажите --restore /путь/к/архиву и при необходимости --identity /путь/к/ключу.'
+        archive=$2
+        identity=${4:-}
+        return
+    fi
     while (($#)); do
         (($#>=2)) || fail "Нужно значение параметра $1."
         case "$1" in
@@ -166,6 +176,23 @@ packages() {
     fi
 }
 
+from_archive() {
+    local a b
+    copy=$(mktemp -d /run/alpha-recover.XXXXXXXXXX)
+    "$bundle/archive.sh" stage "$archive" "$identity" "$copy"
+    cmp -s "$copy/version" "$bundle/version" || fail 'Установите ту же версию, в которой сделана копия.'
+    "$bundle/alpha-admin" check-archive "$copy" --ports >"$temp/ports"
+    read -r a b <"$temp/ports"
+    read -r role _ <"$copy/network"
+    if [[ $a != 0 ]]; then
+        endpoint=":$a"
+        domain=$(<"$copy/domain")
+    fi
+    if [[ $b != 0 ]]; then next=":$b"; fi
+    if [[ -e $copy/reserve/port ]]; then reserve=":$(<"$copy/reserve/port")"; fi
+    if [[ -e $copy/delegated ]]; then managed=yes; fi
+}
+
 check() {
     local f
     [[ ! -e $lib && ! -L $lib && ! -e $conf && ! -L $conf && ! -e $ctl && ! -L $ctl ]] ||
@@ -182,7 +209,7 @@ check() {
     fi
     case "$role" in
         server|entry) [[ -n $endpoint && -z $invite ]] || fail "Укажите адрес для клиентов." ;;
-        relay|exit) [[ ( -n $invite || -n $join ) && -z $endpoint && -z $domain ]] || fail "Нужно приглашение с предыдущего узла." ;;
+        relay|exit) [[ ( -n $invite || -n $join || -n $copy ) && -z $endpoint && -z $domain ]] || fail "Нужно приглашение с предыдущего узла." ;;
         *) fail "Неизвестный режим." ;;
     esac
     if [[ -n $reserve ]]; then
@@ -227,6 +254,7 @@ cleanup() {
             rm -f -- "$recovery"
         fi
     fi
+    if [[ $copy == /run/alpha-recover.?????????? && ! -L $copy ]]; then rm -rf --one-file-system -- "$copy"; fi
     if [[ $temp == /var/tmp/alpha-setup.?????????? && ! -L $temp ]]; then rm -rf --one-file-system -- "$temp"; fi
 }
 
@@ -254,10 +282,15 @@ provision() {
     install -d -m 755 "$lib"
     install -m 755 "$bundle"/{alpha,alpha-admin,network.sh,transport.sh,archive.sh,restore.sh} "$lib/"
     install -m 755 "$bundle/alphactl.sh" "$ctl"
-    printf '%s' "$invite" | "$lib/alpha-admin" "${args[@]}" >"$temp/invite"
-    unset invite
+    if [[ -n $copy ]]; then
+        cp -a -- "$copy/." "$conf/"
+        if [[ -n $endpoint ]]; then "$lib/alpha-admin" reset-tokens; fi
+    else
+        printf '%s' "$invite" | "$lib/alpha-admin" "${args[@]}" >"$temp/invite"
+        unset invite
+        if [[ -n $next ]]; then install -m 600 "$temp/invite" "$conf/next.invite"; fi
+    fi
     if [[ -n $next ]]; then
-        install -m 600 "$temp/invite" "$conf/next.invite"
         services+=(alpha-managed@pa-down alpha-echo)
     fi
     if [[ -n $reserve ]]; then services+=(alpha-managed@pa-spare); fi
@@ -315,6 +348,10 @@ provision() {
         echo "Первый вход и ключ администратора — sudo alphactl login"
         if $interactive; then "$ctl" login >/dev/tty; fi
     fi
+    if [[ -n $copy ]]; then
+        echo 'Узел восстановлен. Проверьте отключённых после копирования клиентов и выполните sudo alphactl doctor.'
+        return
+    fi
     if [[ $role == entry ]]; then
         if [[ -n $reserve ]]; then echo "Для резервного выхода выполните sudo alphactl invite reserve."; fi
         echo 'Откройте «Сеть» → «Подключить узел» в панели или выполните sudo alphactl invite.'
@@ -327,12 +364,20 @@ provision() {
 [[ -d /run/systemd/system && -c /dev/net/tun && -d /proc/sys/net/ipv6 ]] || fail "Нужны systemd, TUN и поддержка IPv6 в ядре Linux."
 exec 9>/run/lock/alpha-console.lock
 flock -n 9 || fail "Установка уже запущена."
-if [[ -f $conf/version && -x $ctl ]]; then "$ctl" status; exit 0; fi
+if [[ -f $conf/version && -x $ctl ]]; then
+    [[ ${1:-} != --restore ]] || fail 'Установка уже есть. Используйте sudo alphactl restore.'
+    "$ctl" status
+    exit 0
+fi
 (cd "$bundle" && sha256sum --check --quiet SHA256SUMS)
 options "$@"
 temp=$(mktemp -d /var/tmp/alpha-setup.XXXXXXXXXX)
 trap cleanup EXIT
 packages
+if [[ -n $archive ]]; then
+    from_archive
+    packages
+fi
 check
 if [[ -n $join ]]; then redeem; fi
 provision

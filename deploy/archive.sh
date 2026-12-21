@@ -42,7 +42,7 @@ recipient() {
     check_recipient "$public"
 }
 
-admin=/usr/local/lib/alpha-console/alpha-admin
+admin=$(cd "$(dirname "$0")" && pwd -P)/alpha-admin
 allowed=(node.json network version services clients.json labels.json domain Caddyfile \
         direct.nft probe exit delegated upstream.pem link-ca.pem link.pem link.key \
         pa-up{,-tcp,-udp}.toml pa-{up,down,users}.{key,pq} pa-{users,down}.toml \
