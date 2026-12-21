@@ -1,0 +1,424 @@
+//! Loopback-only HTTP gateway. Runs without root or permission to read node
+//! state. In domain mode only the configured HTTPS origin can sign in.
+use std::{
+    collections::VecDeque,
+    convert::Infallible,
+    fs,
+    io::Write,
+    net::Ipv4Addr,
+    path::Path,
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use base64::{engine::general_purpose::STANDARD, Engine};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{
+    body::Incoming, header, http::HeaderValue, server::conn::http1, service::service_fn, HeaderMap,
+    Method, Request, Response, StatusCode,
+};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use subtle::ConstantTimeEq;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, UnixStream},
+    sync::Semaphore,
+    time::timeout,
+};
+use zeroize::Zeroizing;
+
+use super::{
+    agent::Changed,
+    node, random_token,
+    request::{self, Request as Action},
+    Result, PORT, SOCKET,
+};
+
+type Reply = Response<Full<Bytes>>;
+const SESSION: u64 = 8 * 60 * 60;
+const JSON: &str = "application/json";
+
+struct Session {
+    id: Zeroizing<String>,
+    until: Instant,
+}
+struct State {
+    admin: Zeroizing<String>,
+    metrics: Zeroizing<String>,
+    domain: String,
+    sessions: Mutex<VecDeque<Session>>,
+}
+
+fn eq(a: &str, b: &str) -> bool {
+    bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+}
+
+fn value<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+}
+
+impl State {
+    fn trusted(&self, h: &HeaderMap, write: bool) -> bool {
+        let host = value(h, "host");
+        let origin = value(h, "origin");
+        let local = self.domain.is_empty();
+        if local {
+            // SSH clients may forward the panel to another local port.
+            if !host.split_once(':').is_some_and(|(name, port)| {
+                matches!(name, "127.0.0.1" | "localhost")
+                    && port
+                        .parse::<u16>()
+                        .is_ok_and(|p| p > 0 && p.to_string() == port)
+            }) {
+                return false;
+            }
+        } else if !host.eq_ignore_ascii_case(&self.domain)
+            || value(h, "x-forwarded-proto") != "https"
+        {
+            return false;
+        }
+        let scheme = if local { "http" } else { "https" };
+        (!write && origin.is_empty() || origin == format!("{scheme}://{host}"))
+            && value(h, "sec-fetch-site") != "cross-site"
+    }
+
+    fn cookie(&self) -> &'static str {
+        if self.domain.is_empty() {
+            "alpha_local"
+        } else {
+            "__Host-alpha"
+        }
+    }
+    fn authorize(&self, headers: &HeaderMap, logout: bool) -> bool {
+        let Some(key) = value(headers, "cookie")
+            .split(';')
+            .filter_map(|item| item.trim().split_once('='))
+            .find(|(name, _)| *name == self.cookie())
+            .map(|(_, v)| v)
+        else {
+            return false;
+        };
+        let Ok(mut sessions) = self.sessions.lock() else {
+            return false;
+        };
+        let mut valid = false;
+        sessions.retain(|s| {
+            if s.until <= Instant::now() {
+                return false;
+            }
+            if eq(&s.id, key) {
+                valid = true;
+                return !logout;
+            }
+            true
+        });
+        valid
+    }
+    fn sign_in(&self, key: &str) -> Reply {
+        if !eq(&self.admin, key.trim()) {
+            return fail(StatusCode::UNAUTHORIZED, "login");
+        }
+        let Ok(mut sessions) = self.sessions.lock() else {
+            return fail(StatusCode::SERVICE_UNAVAILABLE, "session");
+        };
+        if sessions.len() >= 16 {
+            sessions.pop_front();
+        }
+        let id = random_token();
+        let response = self.set_cookie(&id, SESSION);
+        sessions.push_back(Session {
+            id,
+            until: Instant::now() + Duration::from_secs(SESSION),
+        });
+        response
+    }
+    fn set_cookie(&self, id: &str, ttl: u64) -> Reply {
+        let suffix = if self.domain.is_empty() {
+            ""
+        } else {
+            "; Secure"
+        };
+        let cookie = Zeroizing::new(format!(
+            "{}={id}; Path=/; HttpOnly; SameSite=Strict; Max-Age={ttl}{suffix}",
+            self.cookie()
+        ));
+        let Ok(mut header) = HeaderValue::from_str(&cookie) else {
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, "cookie");
+        };
+        header.set_sensitive(true);
+        let mut reply = respond(StatusCode::OK, JSON, "{}");
+        reply.headers_mut().insert(header::SET_COOKIE, header);
+        reply
+    }
+}
+
+fn respond(status: StatusCode, kind: &'static str, body: impl Into<Bytes>) -> Reply {
+    let mut reply = Response::new(Full::new(body.into()));
+    *reply.status_mut() = status;
+    for (k,v) in [
+        ("content-type",kind), ("cache-control","no-store"), ("referrer-policy","no-referrer"),
+        ("x-content-type-options","nosniff"),("x-frame-options","DENY"),
+        ("permissions-policy","camera=(), microphone=(), geolocation=()"),
+        ("content-security-policy","default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"),
+    ] {reply.headers_mut().insert(k,HeaderValue::from_static(v));}
+    reply
+}
+
+fn fail(status: StatusCode, reason: &str) -> Reply {
+    respond(
+        status,
+        JSON,
+        serde_json::json!({"error":reason}).to_string(),
+    )
+}
+
+// Transfer the one-time profile on stdin, never via a command line, a
+// public QR service or a file. A missing encoder must not lose the TOML.
+fn qr(profile: &str) -> Option<Zeroizing<String>> {
+    let mut child = Command::new("qrencode")
+        .args(["-l", "L", "-t", "PNG", "-s", "5", "-m", "4", "-o", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let written = child.stdin.take()?.write_all(profile.as_bytes());
+    let output = child.wait_with_output().ok()?;
+    written.ok()?;
+    let png = Zeroizing::new(output.stdout);
+    if !output.status.success() || !png.starts_with(b"\x89PNG") {
+        return None;
+    }
+    Some(Zeroizing::new(STANDARD.encode(png.as_slice())))
+}
+
+async fn rpc(action: Action) -> Result<Reply> {
+    let mut socket = UnixStream::connect(SOCKET).await?;
+    socket.write_all(&serde_json::to_vec(&action)?).await?;
+    socket.shutdown().await?;
+    let mut bytes = Zeroizing::new(Vec::new());
+    socket.take(524289).read_to_end(&mut bytes).await?;
+    if bytes.is_empty() || bytes.len() > 524288 {
+        return Err("invalid reply".into());
+    }
+    if bytes.starts_with(b"{\"error\":") {
+        return Ok(respond(
+            StatusCode::CONFLICT,
+            JSON,
+            Bytes::from_owner(bytes),
+        ));
+    }
+    match action {
+        Action::Metrics {} => Ok(respond(
+            StatusCode::OK,
+            "text/plain; version=0.0.4; charset=utf-8",
+            serde_json::from_slice::<String>(&bytes)?,
+        )),
+        Action::Snapshot {} => Ok(respond(StatusCode::OK, JSON, Bytes::from_owner(bytes))),
+        _ => {
+            let mut reply: Changed = serde_json::from_slice(&bytes)?;
+            if reply.profile.is_some() {
+                reply = tokio::task::spawn_blocking(move || {
+                    reply.qr = reply.profile.as_deref().and_then(|p| qr(p));
+                    reply
+                })
+                .await?;
+            }
+            Ok(respond(
+                StatusCode::OK,
+                JSON,
+                Bytes::from_owner(Zeroizing::new(serde_json::to_vec(&reply)?)),
+            ))
+        }
+    }
+}
+
+async fn route(req: Request<Incoming>, app: &State) -> Reply {
+    let h = req.headers();
+    let write = req.method() == Method::POST;
+    let path = req.uri().path();
+    if !app.trusted(h, write) || req.uri().query().is_some() {
+        return fail(StatusCode::FORBIDDEN, "origin");
+    }
+    let auth = || fail(StatusCode::UNAUTHORIZED, "login");
+    let invalid = || fail(StatusCode::BAD_REQUEST, "invalid");
+    let asset = |kind, contents: &'static str| respond(StatusCode::OK, kind, contents);
+    let action = match (req.method(), path) {
+        (&Method::GET, "/") => {
+            return asset("text/html; charset=utf-8", include_str!("web/index.html"))
+        }
+        (&Method::GET, "/style.css") => {
+            return asset("text/css; charset=utf-8", include_str!("web/style.css"))
+        }
+        (&Method::GET, "/model.mjs") => {
+            return asset(
+                "text/javascript; charset=utf-8",
+                include_str!("web/model.mjs"),
+            )
+        }
+        (&Method::GET, "/app.js") => {
+            return asset("text/javascript; charset=utf-8", include_str!("web/app.js"))
+        }
+        (&Method::GET, "/icon.svg") => {
+            return asset(
+                "image/svg+xml",
+                include_str!("../../../../apps/desktop/icons/protocol-alpha.svg"),
+            )
+        }
+        (&Method::GET, "/metrics") => {
+            if !value(h, "authorization")
+                .strip_prefix("Bearer ")
+                .is_some_and(|v| eq(v, &app.metrics))
+            {
+                return auth();
+            }
+            Action::Metrics {}
+        }
+        (&Method::GET, "/api") if app.authorize(h, false) => Action::Snapshot {},
+        (&Method::GET, "/api") => return auth(),
+        (&Method::POST, "/login" | "/api" | "/logout") => {
+            let login = path == "/login";
+            let kind = if login { "text/plain" } else { JSON };
+            if value(h, "content-type").split(';').next() != Some(kind) {
+                return invalid();
+            }
+            if !login && !app.authorize(h, path == "/logout") {
+                return auth();
+            }
+            if path == "/logout" {
+                return app.set_cookie("", 0);
+            }
+            let Ok(Ok(body)) = timeout(
+                Duration::from_secs(5),
+                Limited::new(req.into_body(), request::LIMIT).collect(),
+            )
+            .await
+            else {
+                return fail(StatusCode::PAYLOAD_TOO_LARGE, "invalid");
+            };
+            let bytes = body.to_bytes();
+            if login {
+                return app.sign_in(std::str::from_utf8(&bytes).unwrap_or_default());
+            }
+            match request::parse(&bytes) {
+                None | Some(Action::Snapshot {} | Action::Metrics {}) => return invalid(),
+                Some(cmd) => cmd,
+            }
+        }
+        _ => return fail(StatusCode::NOT_FOUND, "unknown"),
+    };
+    match timeout(Duration::from_secs(45), rpc(action)).await {
+        Ok(Ok(reply)) => reply,
+        _ => fail(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+    }
+}
+
+pub(super) async fn serve() -> Result<()> {
+    let cred = std::env::var_os("CREDENTIALS_DIRECTORY").ok_or("systemd credentials required")?;
+    let read = |name: &str| fs::read_to_string(Path::new(&cred).join(name));
+    let app = Arc::new(State {
+        admin: Zeroizing::new(read("admin")?),
+        metrics: Zeroizing::new(read("metrics")?),
+        domain: read("domain")?,
+        sessions: Mutex::default(),
+    });
+    if app.admin.len() != 43 || app.metrics.len() != 43 || !node::valid_domain(&app.domain) {
+        return Err("invalid credentials".into());
+    }
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, PORT)).await?;
+    let limit = Arc::new(Semaphore::new(48));
+    loop {
+        let permit = limit.clone().acquire_owned().await?;
+        let (stream, _) = listener.accept().await?;
+        let app = app.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let service = service_fn(move |req| {
+                let app = app.clone();
+                async move { Ok::<_, Infallible>(route(req, &app).await) }
+            });
+            let mut http = http1::Builder::new();
+            http.max_buf_size(16384)
+                .max_headers(48)
+                .timer(TokioTimer::new())
+                .header_read_timeout(Duration::from_secs(8));
+            let _ = timeout(
+                Duration::from_secs(90),
+                http.serve_connection(TokioIo::new(stream), service),
+            )
+            .await;
+        });
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture(domain: &str) -> State {
+        State {
+            admin: random_token(),
+            metrics: random_token(),
+            domain: domain.into(),
+            sessions: Mutex::default(),
+        }
+    }
+
+    #[test]
+    fn origin_must_match_host_and_tls_mode() {
+        let mut headers = HeaderMap::new();
+        let app = fixture("");
+        headers.insert("host", HeaderValue::from_static("127.0.0.1:8787"));
+        assert!(app.trusted(&headers, false));
+        assert!(!app.trusted(&headers, true));
+        headers.insert(
+            "origin",
+            HeaderValue::from_static("https://foreign.example"),
+        );
+        assert!(!app.trusted(&headers, true));
+        headers.insert("origin", HeaderValue::from_static("http://127.0.0.1:8787"));
+        assert!(app.trusted(&headers, true));
+        headers.insert("host", HeaderValue::from_static("127.0.0.1:18787"));
+        assert!(!app.trusted(&headers, true));
+        headers.insert("origin", HeaderValue::from_static("http://127.0.0.1:18787"));
+        assert!(app.trusted(&headers, true));
+        headers.insert("host", HeaderValue::from_static("localhost.invalid:18787"));
+        assert!(!app.trusted(&headers, false));
+        let prod = fixture("admin.example.org");
+        assert!(!prod.trusted(&headers, true));
+        headers.insert("host", HeaderValue::from_static("admin.example.org"));
+        headers.insert(
+            "origin",
+            HeaderValue::from_static("https://admin.example.org"),
+        );
+        assert!(!prod.trusted(&headers, true));
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert!(prod.trusted(&headers, true));
+    }
+
+    #[test]
+    fn separate_credentials_cookie_and_logout() {
+        let app = fixture("admin.example.org");
+        assert_eq!(app.sign_in(&app.metrics).status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(app.sign_in("").status(), StatusCode::UNAUTHORIZED);
+        let response = app.sign_in(&app.admin);
+        let cookie = value(response.headers(), "set-cookie");
+        assert!(
+            cookie.contains("HttpOnly")
+                && cookie.contains("SameSite=Strict")
+                && cookie.contains("Secure")
+        );
+        let mut h = HeaderMap::new();
+        assert!(!app.authorize(&h, false));
+        h.insert(
+            "cookie",
+            HeaderValue::from_str(cookie.split(';').next().unwrap()).unwrap(),
+        );
+        assert!(app.authorize(&h, false));
+        assert!(app.authorize(&h, true));
+        assert!(!app.authorize(&h, false));
+    }
+}

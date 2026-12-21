@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+# Provision a clean VPS from the verified local bundle.
+set -euo pipefail
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
+bundle=$(cd "$(dirname "$0")" && pwd -P)
+lib=/usr/local/lib/alpha-console
+ctl=/usr/local/sbin/alphactl
+conf=/etc/alpha-console
+units=/etc/systemd/system
+role=
+domain=
+endpoint=
+next=
+pool=10.84.0.0/24
+dns=1.1.1.1
+link=https
+invite=
+direct=
+interactive=false
+services=(alpha-network)
+installed=()
+made_group=false
+started=false
+temp=
+fail() { echo "$*" >&2; exit 1; }
+
+ask() {
+    local prompt=$1 default=$2 reply
+    printf '%s [%s] ' "$prompt" "$default" >/dev/tty
+    IFS= read -r reply </dev/tty
+    printf '%s' "${reply:-$default}"
+}
+
+dialog() {
+    interactive=true
+    cat >/dev/tty <<'MENU'
+
+Protocol Alpha
+  1  Сервер. Клиенты выходят в интернет здесь.
+  2  Вход в каскад. Здесь выдают профили и выбирают маршруты.
+  3  Промежуточный узел. Пересылает трафик следующему серверу.
+  4  Выход из каскада. Выпускает трафик в интернет.
+
+MENU
+    case "$(ask 'Режим' 1)" in
+        1) role=server ;;
+        2) role=entry ;;
+        3) role=relay ;;
+        4) role='exit' ;;
+        *) fail "Выберите режим от 1 до 4." ;;
+    esac
+    if [[ $role == server || $role == entry ]]; then
+        endpoint=$(ask "Внешний IP и порт для клиентов, например 203.0.113.5:51830 или [2001:db8::5]:51830" "")
+        pool=$(ask 'Свободная частная подсеть /24' "$pool")
+        dns=$(ask 'Публичный DNS для профилей' "$dns")
+        domain=$(ask 'Домен панели без https://. Оставьте пустым для входа через SSH' "")
+        domain=${domain,,}
+        if [[ $role == entry ]]; then
+            echo "Прямой выход через этот сервер для отдельных сетей IPv4 и IPv6" >/dev/tty
+            case "$(ask '1 — выключить, 2 — сети RU по данным RIPE, 3 — файл со списком CIDR' 1)" in
+                1) ;;
+                2) direct=ru ;;
+                3) direct=$(ask 'Полный путь к файлу' ''); [[ -n $direct ]] || fail 'Укажите путь к файлу.' ;;
+                *) fail "Выберите вариант от 1 до 3." ;;
+            esac
+        fi
+    else
+        echo "Вставьте приглашение с предыдущего узла и нажмите Enter. Ввод скрыт." >/dev/tty
+        IFS= read -rs invite </dev/tty
+        echo >/dev/tty
+    fi
+    if [[ $role == entry || $role == relay ]]; then
+        next=$(ask 'Адрес этого узла для следующего сервера, например [2001:db8::5]:8443' "")
+        link=$(ask 'Транспорт между серверами, https (HTTP/2 поверх TCP) или udp' https)
+    fi
+    echo "Режим $role. Будет включена пересылка IP и добавлены отдельные правила nftables." >/dev/tty
+    if [[ -n $domain ]]; then echo "Панель будет доступна по HTTPS на домене $domain. Понадобятся порты 80 и 443." >/dev/tty; fi
+    case "$(ask 'Установить? [да/нет]' да)" in да|y|yes) ;; *) exit 0 ;; esac
+}
+
+options() {
+    if (($#==0)); then dialog; return; fi
+    while (($#)); do
+        (($#>=2)) || fail "Нужно значение параметра $1."
+        case "$1" in
+            --role) role=$2 ;;
+            --endpoint) endpoint=$2 ;;
+            --pool) pool=$2 ;;
+            --dns) dns=$2 ;;
+            --domain) domain=${2,,} ;;
+            --next) next=$2 ;;
+            --link) link=$2 ;;
+            --direct) direct=$2 ;;
+            --invite-file)
+                [[ -f $2 && ! -L $2 && $(stat -c %s "$2") -le 4002 && $(stat -c %a "$2") =~ ^[46]00$ ]] || fail "Закройте доступ к приглашению командой chmod 600."
+                invite=$(<"$2")
+                ;;
+            *) fail "Неизвестный параметр $1." ;;
+        esac
+        shift 2
+    done
+}
+
+port_free() {
+    local proto=$1 port=$2
+    [[ $port =~ ^[1-9][0-9]{0,4}$ && $port -lt 65536 ]] || fail "Проверьте порт."
+    if [[ -n $(ss -H -ln"$proto" "sport = :$port") ]]; then fail "Порт $port уже занят."; fi
+}
+
+packages() {
+    local tools=(curl ca-certificates iproute2 iputils-ping nftables openssl) missing=() p
+    if [[ -n $endpoint ]]; then tools+=(qrencode); fi
+    for p in "${tools[@]}"; do
+        if ! dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -qx 'install ok installed'; then missing+=("$p"); fi
+    done
+    if ((${#missing[@]})) || [[ -n $domain ]]; then
+        apt-get -o Acquire::Retries=3 update
+        if ((${#missing[@]})); then apt-get install -y --no-install-recommends "${missing[@]}"; fi
+    fi
+    if [[ -n $domain ]]; then
+        # Extract the signed distribution package without enabling or
+        # replacing a system-wide Caddy service or its configuration.
+        (cd "$temp" && apt-get download caddy && dpkg-deb -x ./caddy_*.deb ./pkg)
+    fi
+}
+
+check() {
+    local f
+    [[ ! -e $lib && ! -L $lib && ! -e $conf && ! -L $conf && ! -e $ctl && ! -L $ctl ]] ||
+        fail "Найдены файлы другой установки. Проверьте /etc/alpha-console и /usr/local/lib/alpha-console."
+    for f in "$bundle"/units/*.service; do
+        f=${f##*/}
+        if [[ -e $units/$f || -L $units/$f ]] || systemctl cat "$f" &>/dev/null; then fail "Уже есть служба $f."; fi
+    done
+    case "$role" in
+        server|entry) [[ -n $endpoint && -z $invite ]] || fail "Укажите адрес для клиентов." ;;
+        relay|exit) [[ -n $invite && -z $endpoint && -z $domain ]] || fail "Нужно приглашение с предыдущего узла." ;;
+        *) fail "Неизвестный режим." ;;
+    esac
+    [[ -z $direct || $role == entry ]] || fail "Прямые маршруты задают на входе в каскад."
+    if [[ -n $endpoint ]]; then
+        port_free u "${endpoint##*:}"
+        port_free t 8787
+        if getent group alpha-console >/dev/null || getent passwd alpha-panel >/dev/null; then fail "Имя alpha-console или alpha-panel занято."; fi
+    fi
+    if [[ -n $next ]]; then
+        port_free u "${next##*:}"
+        if [[ $link == https ]]; then port_free t "${next##*:}"; fi
+    fi
+    if [[ -n $domain ]]; then
+        port_free t 80; port_free t 443; port_free u 443
+        if getent passwd alpha-tls >/dev/null; then fail "Имя alpha-tls занято."; fi
+    fi
+}
+
+cleanup() {
+    local status=$? f
+    set +e
+    if ((status!=0)) && $started; then
+        echo "Установка прервана. Останавливаю созданные службы и возвращаю настройки сети." >&2
+        for ((i=${#services[@]}-1;i>=0;i--)); do
+            systemctl disable --now "${services[i]}.service" >/dev/null 2>&1
+        done
+        for f in "${installed[@]}"; do rm -f -- "$f"; done
+        systemctl daemon-reload
+        if $made_group; then groupdel alpha-console; fi
+        rm -f -- "$ctl"
+        rm -rf --one-file-system -- "$conf" "$lib"
+    fi
+    if [[ $temp == /var/tmp/alpha-setup.?????????? && ! -L $temp ]]; then rm -rf --one-file-system -- "$temp"; fi
+}
+
+provision() {
+    local f unit
+    local args=(init --role "$role" --pool "$pool" --dns "$dns" --link "$link")
+    if [[ -n $endpoint ]]; then args+=(--endpoint "$endpoint"); fi
+    if [[ -n $next ]]; then args+=(--next "$next"); fi
+    if [[ -n $domain ]]; then args+=(--domain "$domain"); fi
+    mkdir -m 700 "$conf"
+    started=true
+    install -d -m 755 "$lib"
+    install -m 755 "$bundle"/{alpha,alpha-admin,network.sh} "$lib/"
+    install -m 755 "$bundle/alphactl.sh" "$ctl"
+    printf '%s' "$invite" | "$lib/alpha-admin" "${args[@]}" >"$temp/invite"
+    unset invite
+    if [[ -n $next ]]; then
+        install -m 600 "$temp/invite" "$conf/next.invite"
+        services+=(alpha-managed@pa-down)
+    fi
+    if [[ -n $direct ]]; then
+        if [[ $direct == ru ]]; then
+            curl -fSsL --proto '=https' --max-time 120 --retry 2 --max-filesize 33554432 \
+                https://ftp.ripe.net/pub/stats/ripencc/delegated-ripencc-latest -o "$temp/ripe"
+            direct=$temp/ripe
+        fi
+        "$lib/alpha-admin" prefixes <"$direct" >"$conf/direct.nft"
+    fi
+    if [[ -e $conf/pa-up.toml ]]; then services+=(alpha-managed@pa-up); fi
+    if [[ -n $endpoint ]]; then
+        groupadd --system alpha-console
+        made_group=true
+        services+=(alpha-managed@pa-users alpha-agent alpha-web)
+    fi
+    if [[ -n $domain ]]; then
+        install -m 755 "$temp/pkg/usr/bin/caddy" "$lib/caddy"
+        "$lib/caddy" validate --config "$conf/Caddyfile" --adapter caddyfile >/dev/null
+        services+=(alpha-tls)
+    fi
+    for f in "$bundle"/units/*.service; do
+        unit=$units/${f##*/}
+        install -m 644 "$f" "$unit"
+        installed+=("$unit")
+    done
+    systemctl daemon-reload
+    for unit in "${services[@]}"; do
+        systemctl enable --now "$unit.service"
+    done
+    if [[ -n $endpoint ]]; then
+        local headers=()
+        if [[ -n $domain ]]; then headers=(-H "Host: $domain" -H "X-Forwarded-Proto: https"); fi
+        curl -fsS --noproxy '*' --retry 8 --retry-delay 1 --retry-connrefused "${headers[@]}" http://127.0.0.1:8787/ >/dev/null
+    fi
+    for unit in "${services[@]}"; do systemctl is-active --quiet "$unit.service" || fail "Не запустилась служба $unit."; done
+    printf '%s\n' "${services[@]}" >"$conf/services"
+    install -m 600 "$bundle/version" "$conf/version"
+    started=false
+    "$ctl" status
+    if [[ -n $endpoint ]]; then
+        echo "Первый вход и ключ администратора — sudo alphactl login"
+        if $interactive; then "$ctl" login >/dev/tty; fi
+    fi
+    if [[ -n $next ]]; then echo "На этом сервере выполните sudo alphactl invite и передайте приглашение следующему узлу."; fi
+}
+
+((EUID==0)) || fail "Запустите через sudo."
+[[ -d /run/systemd/system && -c /dev/net/tun && -d /proc/sys/net/ipv6 ]] || fail "Нужны systemd, TUN и поддержка IPv6 в ядре Linux."
+exec 9>/run/lock/alpha-console.lock
+flock -n 9 || fail "Установка уже запущена."
+if [[ -f $conf/version && -x $ctl ]]; then "$ctl" status; exit 0; fi
+(cd "$bundle" && sha256sum --check --quiet SHA256SUMS)
+options "$@"
+temp=$(mktemp -d /var/tmp/alpha-setup.XXXXXXXXXX)
+trap cleanup EXIT
+packages
+check
+provision

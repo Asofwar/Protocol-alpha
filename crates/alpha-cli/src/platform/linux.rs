@@ -257,6 +257,7 @@ pub fn down(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
 /// The owner of the interface addresses, routes and process lifetime.
 pub(super) enum Network {
     Standalone,
+    Managed(super::managed::Pool),
     #[cfg(feature = "openwrt")]
     Netifd(super::openwrt::Link),
 }
@@ -301,7 +302,9 @@ pub(super) fn run_up(
         }
         if let Some(mut settings) = https_client_settings(peer, &public_key)? {
             settings.addrs = match &network {
-                Network::Standalone => client::standalone_https_addresses(settings.addrs),
+                Network::Standalone | Network::Managed(_) => {
+                    client::standalone_https_addresses(settings.addrs)
+                }
                 #[cfg(feature = "openwrt")]
                 Network::Netifd(link) => link.https_addresses(settings.addrs),
             };
@@ -349,7 +352,14 @@ pub(super) fn run_up(
     if pq_peers > 0 {
         info!(peers = pq_peers, "post-quantum handshake v0.2 enabled");
     }
-    let routing = RoutingTable::new(allowed_lists.clone());
+    let routing = if let Network::Managed(pool) = &network {
+        if !endpoint.replace_responder_peers(pool.slots(&config)?) {
+            return Err("invalid managed client registry".into());
+        }
+        RoutingTable::new(pool.routes())
+    } else {
+        RoutingTable::new(allowed_lists)
+    };
 
     let bind_addr = alpha_cli::client::udp_bind_addr(&config);
     let udps = match role {
@@ -393,7 +403,7 @@ pub(super) fn run_up(
     let _pid_guard;
     let mut installed = InstalledRoutes::new();
     match &network {
-        Network::Standalone => {
+        Network::Standalone | Network::Managed(_) => {
             for addr in &config.interface.address {
                 run_ip_cmd(
                     &["addr".to_owned(), "add".to_owned()],
@@ -424,10 +434,13 @@ pub(super) fn run_up(
     let shared = Arc::new(dataplane::Shared::new(
         endpoint, queues, https_side, routing, mtu,
     )?);
+    if let Network::Managed(pool) = &network {
+        pool.clone().listen(Arc::clone(&shared))?;
+    }
     let stopped = dataplane::spawn(Arc::clone(&shared), https_inbound, supervisor)?;
     #[cfg(feature = "openwrt")]
     let _status = match network {
-        Network::Standalone => None,
+        Network::Standalone | Network::Managed(_) => None,
         Network::Netifd(link) => {
             Some(link.ready(ifname, &config, &server_endpoints, Arc::clone(&shared))?)
         }

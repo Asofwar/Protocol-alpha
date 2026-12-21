@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+# Run only by the managed units. Never flush an existing ruleset, change the
+# default route or send locally originated (including SSH) packets down a link.
+set -euo pipefail
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+conf=/etc/alpha-console
+run=/run/alpha-network
+table=41084
+pref=11884
+mark=0x20000000
+read -r role pool subnet6 previous blocked_udp <"$conf/network"
+case "$role" in
+    server|entry) incoming=pa-users ;;
+    relay|exit) incoming=pa-up ;;
+    *) exit 1 ;;
+esac
+chain=false
+if [[ $role == entry || $role == relay ]]; then chain=true; fi
+fail() { echo "$*" >&2; exit 1; }
+
+wan() {
+    ip "-$1" route show default | awk 'NR==1 {for (i=1;i<NF;i++) if ($i=="dev") print $(i+1)}'
+}
+
+# Generate the whole nftables transaction before activating any policy.
+rules() {
+    local wan4 wan6
+    wan4=$(wan 4)
+    wan6=$(wan 6)
+    [[ $wan4 =~ ^[[:alnum:]_.-]+$ ]] || fail "Не найден внешний интерфейс IPv4."
+    [[ -z $wan6 || $wan6 =~ ^[[:alnum:]_.-]+$ ]] || fail "Не удалось определить внешний интерфейс IPv6."
+    cat <<NFT
+table inet pa_console {
+    $(cat "$conf/direct.nft")
+    chain input {
+        type filter hook input priority -5; policy accept;
+NFT
+    if ((blocked_udp)); then echo "        udp dport $blocked_udp drop"; fi
+    if ((previous)); then
+        echo "        iifname \"pa-up\" ip saddr 10.253.$previous.1 ip daddr 10.253.$previous.2 icmp type { echo-request, echo-reply } accept"
+    fi
+    if $chain; then
+        local next=$((previous + 1))
+        echo "        iifname \"pa-down\" ip saddr 10.253.$next.2 ip daddr 10.253.$next.1 icmp type { echo-request, echo-reply } accept"
+    fi
+    cat <<NFT
+        iifname { "pa-users", "pa-up", "pa-down" } drop
+    }
+NFT
+    if $chain; then
+        cat <<NFT
+    chain select_next {
+        type filter hook prerouting priority -145; policy accept;
+        iifname "$incoming" ip daddr @direct4 return
+        iifname "$incoming" ip6 daddr @direct6 return
+        iifname "$incoming" meta mark set meta mark | $mark
+    }
+NFT
+    fi
+    cat <<NFT
+    chain forward {
+        type filter hook forward priority -5; policy accept;
+        iifname "$incoming" ip saddr != $pool drop
+        iifname "$incoming" ip6 saddr != $subnet6 drop
+        iifname "$incoming" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } drop
+        iifname "$incoming" ip6 daddr != 2000::/3 drop
+NFT
+    if $chain; then
+        cat <<NFT
+        iifname "$incoming" oifname "pa-down" accept
+        iifname "$incoming" oifname "$wan4" ip daddr @direct4 accept
+        iifname "pa-down" oifname "$incoming" ct state established,related accept
+NFT
+        if [[ -n $wan6 ]]; then
+            echo "        iifname \"$incoming\" oifname \"$wan6\" ip6 daddr @direct6 accept"
+        fi
+    else
+        echo "        iifname \"$incoming\" oifname \"$wan4\" ip saddr $pool accept"
+        if [[ -n $wan6 ]]; then
+            echo "        iifname \"$incoming\" oifname \"$wan6\" ip6 saddr $subnet6 accept"
+        fi
+    fi
+    cat <<NFT
+        iifname { "pa-up", "pa-users", "pa-down" } drop
+        oifname "$incoming" ct state established,related accept
+        oifname { "pa-up", "pa-users", "pa-down" } drop
+    }
+    chain nat {
+        type nat hook postrouting priority srcnat; policy accept;
+        iifname "$incoming" oifname "$wan4" ip saddr $pool masquerade
+NFT
+    if [[ -n $wan6 ]]; then
+        echo "        iifname \"$incoming\" oifname \"$wan6\" ip6 saddr $subnet6 masquerade"
+    fi
+    echo '    }'
+    echo '}'
+    if [[ $incoming == pa-users ]]; then
+        cat <<'NFT'
+table inet pa_usage {
+    set tx4 { type ipv4_addr; flags dynamic; size 256; counter; }
+    set rx4 { type ipv4_addr; flags dynamic; size 256; counter; }
+    set tx6 { type ipv6_addr; flags dynamic; size 256; counter; }
+    set rx6 { type ipv6_addr; flags dynamic; size 256; counter; }
+    chain sent {
+        type filter hook prerouting priority -151; policy accept;
+        iifname "pa-users" update @tx4 { ip saddr counter }
+        iifname "pa-users" update @tx6 { ip6 saddr counter }
+    }
+    chain received {
+        type filter hook postrouting priority 110; policy accept;
+        oifname "pa-users" update @rx4 { ip daddr counter }
+        oifname "pa-users" update @rx6 { ip6 daddr counter }
+    }
+}
+NFT
+    fi
+}
+
+preflight() {
+    local family device
+    for device in pa-users pa-up pa-down; do
+        if ip link show dev "$device" &>/dev/null; then fail "Интерфейс $device уже существует."; fi
+    done
+    for device in pa_console pa_usage; do
+        if nft list table inet "$device" &>/dev/null; then fail "Таблица $device уже существует."; fi
+    done
+    if [[ -n $(ip -4 route show table main match "$pool" | awk '$1!="default"') ||
+        -n $(ip -4 route show table main root "$pool") ||
+        -n $(ip -6 route show table main match "$subnet6" | awk '$1!="default"') ||
+        -n $(ip -6 route show table main root "$subnet6") ]]; then fail "Подсеть клиентов уже занята."; fi
+    if ((previous)) || $chain; then
+        if [[ -n $(ip -4 route show table main match 10.253.0.0/16 | awk '$1!="default"') ||
+            -n $(ip -4 route show table main root 10.253.0.0/16) ]]; then
+            fail "Занята транзитная сеть 10.253.0.0/16."
+        fi
+    fi
+    if $chain; then
+        for family in -4 -6; do
+            if [[ -n $(ip "$family" route show table "$table" 2>/dev/null || :) ]] ||
+                ip "$family" rule show | grep -E "^$pref:|lookup $table([[:space:]]|$)" >/dev/null; then
+                fail "Занята таблица $table или правило $pref."
+            fi
+        done
+    fi
+    rules >"$run/rules.nft"
+    nft --check --file "$run/rules.nft"
+}
+
+set_forward() {
+    local path=$1 value=$2 old
+    read -r old <"$path"
+    if [[ $old != "$value" ]]; then
+        printf '%s %s %s\n' "$path" "$old" "$value" >>"$run/restore"
+        echo "$value" >"$path"
+    fi
+}
+
+stop() {
+    local family path old value
+    for family in -4 -6; do
+        if [[ -e $run/rule$family ]]; then
+            ip "$family" rule del pref "$pref" iif "$incoming" fwmark "$mark/$mark" table "$table" 2>/dev/null || :
+            ip "$family" route del unreachable default metric 32767 table "$table" 2>/dev/null || :
+        fi
+    done
+    if [[ -f $run/restore ]]; then
+        while read -r path old value; do
+            if [[ -f $path && $(<"$path") == "$value" ]]; then echo "$old" >"$path"; fi
+        done < <(tac "$run/restore")
+    fi
+    if [[ -e $run/installed ]]; then
+        nft delete table inet pa_console 2>/dev/null || :
+        if [[ $incoming == pa-users ]]; then nft delete table inet pa_usage 2>/dev/null || :; fi
+    fi
+    rm -f "$run/installed" "$run/rule-4" "$run/rule-6" "$run/restore" "$run/rules.nft"
+}
+
+start() {
+    local family v6dev
+    preflight
+    trap stop EXIT
+    nft --file "$run/rules.nft"
+    touch "$run/installed"
+    if $chain; then
+        for family in -4 -6; do
+            ip "$family" route add unreachable default metric 32767 table "$table"
+            touch "$run/rule$family"
+            ip "$family" rule add pref "$pref" iif "$incoming" fwmark "$mark/$mark" table "$table"
+        done
+    fi
+    set_forward /proc/sys/net/ipv4/ip_forward 1
+    v6dev=$(wan 6)
+    if [[ -n $v6dev && $(<"/proc/sys/net/ipv6/conf/$v6dev/accept_ra") == 1 ]]; then
+        set_forward "/proc/sys/net/ipv6/conf/$v6dev/accept_ra" 2
+    fi
+    if [[ -n $v6dev ]] || $chain; then set_forward /proc/sys/net/ipv6/conf/all/forwarding 1; fi
+    trap - EXIT
+}
+
+ready() {
+    local dev=$1
+    case "$dev" in pa-up|pa-down|pa-users) ;; *) exit 1 ;; esac
+    for _ in {1..100}; do
+        if ip -o link show up dev "$dev" 2>/dev/null | grep -q .; then break; fi
+        sleep 0.1
+    done
+    ip -o link show up dev "$dev" | grep -q . || fail "Интерфейс $dev не запустился."
+    if [[ $dev == pa-down ]]; then
+        echo 2 >"/proc/sys/net/ipv4/conf/$dev/rp_filter"
+        ip -4 route replace default dev "$dev" metric 100 table "$table"
+        ip -6 route replace default dev "$dev" metric 100 table "$table"
+    elif [[ $dev == pa-users ]]; then
+        for _ in {1..50}; do
+            if [[ -S $run/clients.sock ]]; then return; fi
+            sleep 0.1
+        done
+        fail "Служба управления клиентами не запустилась."
+    elif [[ $dev == pa-up ]]; then
+        # Trigger a handshake even before the first forwarded packet.
+        ping -c 1 -W 1 -I "$dev" "10.253.$previous.1" >/dev/null || :
+    fi
+}
+
+case "$1" in
+    start) start ;;
+    stop) stop ;;
+    run)
+        case "$2" in
+            pa-users) exec /usr/local/lib/alpha-console/alpha managed-clients ;;
+            pa-up|pa-down) exec /usr/local/lib/alpha-console/alpha up "$conf/$2.toml" --interface "$2" ;;
+            *) exit 1 ;;
+        esac
+        ;;
+    prepare)
+        case "$2" in
+            pa-users) /usr/local/lib/alpha-console/alpha-admin render ;;
+            pa-up|pa-down) test -s "$conf/$2.toml" ;;
+            *) exit 1 ;;
+        esac
+        ;;
+    ready) ready "$2" ;;
+    *) exit 1 ;;
+esac

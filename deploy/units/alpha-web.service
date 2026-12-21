@@ -1,0 +1,29 @@
+[Unit]
+Description=Protocol Alpha local control panel
+Wants=alpha-agent.service
+After=alpha-agent.service
+
+[Service]
+DynamicUser=yes
+User=alpha-panel
+SupplementaryGroups=alpha-console
+LoadCredential=admin:/etc/alpha-console/admin.token
+LoadCredential=metrics:/etc/alpha-console/metrics.token
+LoadCredential=domain:/etc/alpha-console/domain
+ExecStart=/usr/local/lib/alpha-console/alpha-admin web
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+UMask=0077
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

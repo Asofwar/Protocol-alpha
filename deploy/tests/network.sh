@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# A Linux-only policy test. All sysctl writes and route changes occur in
+# this new network namespace, no control-plane service or external host.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/../.."
+bin=${ALPHA_ADMIN:-target/debug/alpha-admin}
+test -x "$bin" || { echo 'Build alpha-admin first.' >&2; exit 1; }
+input=$(mktemp -d /tmp/alpha-policy.XXXXXXXXXX)
+trap 'rm -rf --one-file-system -- "$input"' EXIT
+sed -e "s|^conf=.*|conf=$input|" -e "s|^run=.*|run=$input|" deploy/network.sh >"$input/network.sh"
+printf 'entry 10.84.0.0/24 fd61:6c70:6861:a54::/80 0 8443\n' >"$input/network"
+printf '198.51.100.0/24\n2001:db8::/48\n' | "$bin" prefixes >"$input/direct.nft"
+unshare --net -- bash -euo pipefail -s -- "$input" "$(readlink /proc/self/ns/net)" <<'LAB'
+test "$(readlink /proc/self/ns/net)" != "$2"
+cd "$1"
+ip link set lo up
+ip link add wan type dummy
+ip link set wan up
+ip route add default dev wan
+ip -6 route add default dev wan
+before=$(ip -4 rule show)
+forward=$(cat /proc/sys/net/ipv4/ip_forward)
+nft add table inet unrelated
+for net in 10.84.0.0/25 10.252.0.0/15 fd61:6c70:6861::/48; do
+    ip route add "$net" dev wan
+    if bash network.sh start >/dev/null 2>&1; then echo "Missed conflict: $net" >&2; exit 1; fi
+    ip route del "$net" dev wan
+    test "$(ip -4 rule show)" = "$before"
+    if nft list table inet pa_console 2>/dev/null; then exit 1; fi
+done
+bash network.sh start
+ip link add pa-users type dummy
+ip address add 10.84.0.1/24 dev pa-users
+ip -6 address add fd61:6c70:6861:a54::1/80 dev pa-users nodad
+ip link set pa-users up
+for family in -4 -6; do
+    ip "$family" rule show | grep 'iif pa-users.*41084' >/dev/null
+    ip "$family" route show table 41084 | grep '^unreachable default' >/dev/null
+done
+ip link add pa-down type dummy
+ip link set pa-down up
+bash network.sh ready pa-down
+ip -4 route get 203.0.113.8 from 10.84.0.2 iif pa-users mark 0x20000000 | grep 'dev pa-down' >/dev/null
+ip -6 route get 2001:db8:12::8 from fd61:6c70:6861:a54::2 iif pa-users mark 0x20000000 | grep 'dev pa-down' >/dev/null
+ip -4 route get 198.51.100.8 from 10.84.0.2 iif pa-users | grep 'dev wan' >/dev/null
+ip -4 route get 203.0.113.8 mark 0x20000000 | grep 'dev wan' >/dev/null
+ip link del pa-down
+if ip route get 203.0.113.8 from 10.84.0.2 iif pa-users mark 0x20000000 2>/dev/null; then exit 1; fi
+ip link del pa-users
+bash network.sh stop
+test "$(ip -4 rule show)" = "$before"
+test "$(cat /proc/sys/net/ipv4/ip_forward)" = "$forward"
+nft list table inet unrelated >/dev/null
+if nft list table inet pa_console 2>/dev/null; then exit 1; fi
+if nft list table inet pa_usage 2>/dev/null; then exit 1; fi
+echo "IPv4/IPv6 policy, default route, fail-closed link and cleanup OK"
+LAB

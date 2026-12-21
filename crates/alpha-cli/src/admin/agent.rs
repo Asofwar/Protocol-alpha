@@ -1,0 +1,494 @@
+//! Single writer. The registry contains public peer data only and is the
+//! source of truth for ExecStartPre after a restart or interrupted write.
+use std::{
+    fs::{self, Permissions},
+    io::{self, Read, Write},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
+    path::Path,
+    process::Command,
+    thread,
+    time::Duration,
+};
+
+use alpha_cli::{
+    config,
+    profile::{self, PeerView, Profile, ProfileView},
+};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use super::{
+    bounded, checked,
+    metrics::Meter,
+    node::{self, Node, Public},
+    now, read_json,
+    request::{self, Request},
+    save_json, Result, SOCKET, USERS,
+};
+
+const REGISTRY: &str = "clients.json";
+const SERVICE: &str = "alpha-managed@pa-users.service";
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Client {
+    pub(super) id: u64,
+    pub(super) name: String,
+    pub(super) slot: u8,
+    pub(super) enabled: bool,
+    pub(super) created: u64,
+    pub(super) issued: u64,
+    keys: Public,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Registry {
+    revision: u64,
+    clients: Vec<Client>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Changed {
+    pub(super) id: u64,
+    pub(super) revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) profile: Option<Zeroizing<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) qr: Option<Zeroizing<String>>,
+}
+
+fn issue(node: &Node, slot: u8) -> Result<(Public, Zeroizing<String>)> {
+    let server = node.server.as_ref().ok_or("not a client listener")?;
+    let key = profile::generate_private_key();
+    let pq = profile::generate_pq_private_key();
+    let public = Public {
+        key: profile::public_key_of(&*key)?,
+        pq: profile::pq_public_key_of(pq.as_bytes())?,
+    };
+    let profile = Profile::new(
+        ProfileView {
+            addresses: vec![
+                std::net::IpAddr::from(node.ipv4(slot)).into(),
+                std::net::IpAddr::from(node.ipv6(slot)).into(),
+            ],
+            dns: vec![node.dns.into()],
+            mtu: Some(1380),
+            padding: Some("bucket".into()),
+            included_apps: vec![],
+            excluded_apps: vec![],
+            peer: PeerView {
+                public_key: server.key.clone(),
+                pq_public_key: Some(server.pq.clone()),
+                endpoint: node.endpoint,
+                https_endpoint: None,
+                https_path: None,
+                transport: Some("udp".into()),
+                allowed_ips: vec!["0.0.0.0/0".parse()?, "::/0".parse()?],
+                keepalive: Some(25),
+            },
+        },
+        &*key,
+        None,
+        Some(pq.as_bytes()),
+    )?;
+    Ok((public, profile.to_toml()?))
+}
+
+fn config_text(dir: &Path, node: &Node, registry: &Registry) -> Result<String> {
+    let port = node.endpoint.ok_or("no client port")?.port();
+    let mut body = node::interface(
+        dir,
+        USERS,
+        &format!("\"{}/24\", \"{}/80\"", node.ipv4(1), node.ipv6(1)),
+        Some(port),
+    );
+    for c in registry.clients.iter().filter(|c| c.enabled) {
+        body += &node::peer(
+            &c.keys,
+            &format!(
+                "\"{}/32\", \"{}/128\"",
+                node.ipv4(c.slot),
+                node.ipv6(c.slot)
+            ),
+        );
+    }
+    config::parse_and_validate_config(&body)?;
+    Ok(body)
+}
+
+pub(super) fn initialize(dir: &Path, node: &Node) -> Result<()> {
+    let state = Registry::default();
+    save_json(&dir.join(REGISTRY), &state)?;
+    node::tunnel(dir, USERS, &config_text(dir, node, &state)?)
+}
+
+pub(super) fn restore(dir: &Path) -> Result<()> {
+    let node = read_json(&dir.join("node.json"))?;
+    let state = read_json(&dir.join(REGISTRY))?;
+    node::tunnel(dir, USERS, &config_text(dir, &node, &state)?)
+}
+
+// A stale request cannot silently edit a different person using a freed IP.
+// IDs use the monotonic revision, never the slot number.
+fn apply(
+    node: &Node,
+    state: &mut Registry,
+    cmd: Request,
+) -> std::result::Result<(Changed, bool), &'static str> {
+    let revision = state.revision.checked_add(1).ok_or("full")?;
+    let clients = &mut state.clients;
+    let valid = |rev: u64| {
+        if rev == state.revision {
+            Ok(())
+        } else {
+            Err("conflict")
+        }
+    };
+    let mut change = Changed {
+        id: 0,
+        revision,
+        profile: None,
+        qr: None,
+    };
+    let mut restart = true;
+    match cmd {
+        Request::Create {
+            revision: rev,
+            name,
+        } => {
+            valid(rev)?;
+            let slot = (2..=254)
+                .find(|n| !clients.iter().any(|c| c.slot == *n))
+                .ok_or("full")?;
+            let (keys, profile) = issue(node, slot).map_err(|_| "issue")?;
+            let timestamp = now();
+            clients.push(Client {
+                id: revision,
+                name,
+                slot,
+                keys,
+                enabled: true,
+                created: timestamp,
+                issued: timestamp,
+            });
+            change.profile = Some(profile);
+            change.id = revision;
+        }
+        Request::Rename {
+            revision: rev,
+            id,
+            name,
+        } => {
+            valid(rev)?;
+            let client = clients.iter_mut().find(|c| c.id == id).ok_or("conflict")?;
+            client.name = name;
+            change.id = id;
+            restart = false;
+        }
+        Request::Access {
+            revision: rev,
+            id,
+            enabled,
+        } => {
+            valid(rev)?;
+            let client = clients.iter_mut().find(|c| c.id == id).ok_or("conflict")?;
+            restart = client.enabled != enabled;
+            client.enabled = enabled;
+            change.id = id;
+        }
+        Request::Reissue { revision: rev, id } => {
+            valid(rev)?;
+            let client = clients.iter_mut().find(|c| c.id == id).ok_or("conflict")?;
+            let (keys, profile) = issue(node, client.slot).map_err(|_| "issue")?;
+            client.keys = keys;
+            client.issued = now();
+            change.id = id;
+            change.profile = Some(profile);
+            restart = client.enabled;
+        }
+        Request::Delete { revision: rev, id } => {
+            valid(rev)?;
+            let idx = clients.iter().position(|c| c.id == id).ok_or("conflict")?;
+            restart = clients.remove(idx).enabled;
+            change.id = id;
+        }
+        _ => return Err("invalid"),
+    }
+    state.revision = revision;
+    Ok((change, restart))
+}
+
+type Outcome<T> = std::result::Result<T, &'static str>;
+
+fn commit(
+    dir: &Path,
+    node: &Node,
+    previous: &Registry,
+    cmd: Request,
+    mut reload: impl FnMut() -> Result<()>,
+) -> Outcome<(Registry, Changed)> {
+    let path = dir.join(REGISTRY);
+    let mut candidate: Registry = read_json(&path).map_err(|_| "storage")?;
+    if previous.revision != candidate.revision {
+        return Err("conflict");
+    }
+    let (changed, restart) = apply(node, &mut candidate, cmd)?;
+    config_text(dir, node, &candidate).map_err(|_| "invalid")?;
+    save_json(&path, &candidate).map_err(|_| "storage")?;
+    if restart && reload().is_err() {
+        save_json(&path, previous).map_err(|_| "rollback")?;
+        reload().map_err(|_| "rollback")?;
+        return Err("reload");
+    }
+    Ok((candidate, changed))
+}
+
+fn reload_clients(dir: &Path) -> Result<()> {
+    restore(dir)?;
+    let mut socket = UnixStream::connect("/run/alpha-network/clients.sock")?;
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut answer = [0];
+    socket.read_exact(&mut answer)?;
+    if answer != [1] {
+        return Err("client reload failed".into());
+    }
+    Ok(())
+}
+
+fn handle(
+    dir: &Path,
+    node: &Node,
+    state: &mut Registry,
+    meter: &mut Meter,
+    cmd: Request,
+) -> Outcome<Zeroizing<Vec<u8>>> {
+    let result = match cmd {
+        Request::Snapshot {} => {
+            serde_json::to_vec(&meter.snapshot(node, &state.clients, state.revision))
+        }
+        Request::Metrics {} => serde_json::to_vec(
+            &meter
+                .snapshot(node, &state.clients, state.revision)
+                .prometheus(),
+        ),
+        cmd => {
+            let created = matches!(cmd, Request::Create { .. });
+            let (new, reply) = commit(dir, node, state, cmd, || reload_clients(dir))?;
+            if created {
+                if let Some(client) = new.clients.last() {
+                    meter.register(node, client);
+                }
+            }
+            *state = new;
+            serde_json::to_vec(&reply)
+        }
+    };
+    result.map(Zeroizing::new).map_err(|_| "storage")
+}
+
+fn connection(
+    dir: &Path,
+    node: &Node,
+    state: &mut Registry,
+    meter: &mut Meter,
+    mut conn: UnixStream,
+) -> Result<()> {
+    conn.set_read_timeout(Some(Duration::from_secs(2)))?;
+    conn.set_write_timeout(Some(Duration::from_secs(3)))?;
+    let bytes = bounded(&conn, request::LIMIT)?;
+    let result = request::parse(&bytes)
+        .ok_or("invalid")
+        .and_then(|cmd| handle(dir, node, state, meter, cmd));
+    match result {
+        Ok(reply) => conn.write_all(&reply)?,
+        Err(reason) => {
+            if reason == "rollback" {
+                let _ = checked(Command::new("systemctl").args(["stop", SERVICE]));
+                eprintln!("client restore failed; check the client service");
+            }
+            conn.write_all(&serde_json::to_vec(&serde_json::json!({"error":reason}))?)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn serve(dir: &Path) -> Result<()> {
+    let node: Node = read_json(&dir.join("node.json"))?;
+    if !node.role.users() {
+        return Err("node has no clients".into());
+    }
+    let mut state: Registry = read_json(&dir.join(REGISTRY))?;
+    // A crash after committing clients.json but before the acknowledgement
+    // must not leave revoked clients online until the next change.
+    reload_clients(dir)?;
+    let mut meter = Meter::new();
+    if node.next.is_some() {
+        meter.watch_link(dir);
+    }
+    let path = Path::new(SOCKET);
+    if path.try_exists()? {
+        fs::remove_file(path)?;
+    }
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, Permissions::from_mode(0o660))?;
+    listener.set_nonblocking(true)?;
+    loop {
+        meter.sample(&node, &state.clients);
+        match listener.accept() {
+            Ok((conn, _)) => {
+                if connection(dir, &node, &mut state, &mut meter, conn).is_err() {
+                    eprintln!("admin RPC interrupted");
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(50))
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::super::{node::Role, tests::Temp};
+    use super::*;
+
+    fn fixture() -> (Temp, Node, Registry) {
+        let tmp = Temp::new();
+        node::create(&tmp.0, node::sample(Role::Server), &[][..]).unwrap();
+        let node = read_json(&tmp.0.join("node.json")).unwrap();
+        (tmp, node, Registry::default())
+    }
+
+    fn add() -> Request {
+        Request::Create {
+            revision: 0,
+            name: "Телефон".into(),
+        }
+    }
+
+    #[test]
+    fn full_client_lifecycle_and_no_private_key_at_rest() {
+        let (tmp, node, state) = fixture();
+        let dir = &tmp.0;
+        let reload = || restore(dir);
+        let (state, change) = commit(dir, &node, &state, add(), reload).unwrap();
+        let profile = Profile::from_toml(change.profile.as_ref().unwrap()).unwrap();
+        assert!(change.profile.as_ref().unwrap().len() < 2953);
+        assert_eq!(profile.view().addresses.len(), 2);
+        assert!(profile.pq_private_key_bytes().is_some());
+        let active = || {
+            config::load_and_check_config(&dir.join("pa-users.toml"))
+                .unwrap()
+                .peers
+        };
+        assert_eq!(active().len(), 1);
+        assert!(active()[0].pq_public_key.is_some());
+        assert_eq!(
+            profile::public_key_of(profile.private_key_bytes()).unwrap(),
+            active()[0].public_key
+        );
+        let persisted = fs::read_to_string(dir.join(REGISTRY)).unwrap();
+        assert!(!persisted.contains("private") && !persisted.contains("profile"));
+        assert!(matches!(
+            commit(dir, &node, &state, add(), reload),
+            Err("conflict")
+        ));
+        let (state, _) = commit(
+            dir,
+            &node,
+            &state,
+            Request::Rename {
+                revision: 1,
+                id: 1,
+                name: "Ноутбук".into(),
+            },
+            || panic!("unnecessary restart"),
+        )
+        .unwrap();
+        let (state, _) = commit(
+            dir,
+            &node,
+            &state,
+            Request::Access {
+                revision: 2,
+                id: 1,
+                enabled: false,
+            },
+            reload,
+        )
+        .unwrap();
+        assert!(active().is_empty());
+        let (state, new) = commit(
+            dir,
+            &node,
+            &state,
+            Request::Reissue { revision: 3, id: 1 },
+            reload,
+        )
+        .unwrap();
+        assert!(new.profile.is_some());
+        assert!(active().is_empty());
+        let (state, _) = commit(
+            dir,
+            &node,
+            &state,
+            Request::Access {
+                revision: 4,
+                id: 1,
+                enabled: true,
+            },
+            reload,
+        )
+        .unwrap();
+        assert_ne!(
+            profile::public_key_of(profile.private_key_bytes()).unwrap(),
+            active()[0].public_key
+        );
+        let (state, _) = commit(
+            dir,
+            &node,
+            &state,
+            Request::Delete { revision: 5, id: 1 },
+            reload,
+        )
+        .unwrap();
+        assert!(state.clients.is_empty() && active().is_empty());
+        let (state, reply) = commit(
+            dir,
+            &node,
+            &state,
+            Request::Create {
+                revision: 6,
+                name: "Office".into(),
+            },
+            reload,
+        )
+        .unwrap();
+        assert_eq!(reply.id, 7);
+        assert_eq!(state.clients[0].slot, 2);
+    }
+
+    #[test]
+    fn failed_reload_restores_the_previous_generation() {
+        let (tmp, node, state) = fixture();
+        let mut tries = 0;
+        let result = commit(&tmp.0, &node, &state, add(), || {
+            tries += 1;
+            restore(&tmp.0)?;
+            if tries == 1 {
+                return Err("testing".into());
+            }
+            Ok(())
+        });
+        assert!(matches!(result, Err("reload")));
+        assert_eq!(tries, 2);
+        let restored: Registry = read_json(&tmp.0.join(REGISTRY)).unwrap();
+        assert!(restored.clients.is_empty());
+        assert!(config::load_and_check_config(&tmp.0.join("pa-users.toml"))
+            .unwrap()
+            .peers
+            .is_empty());
+    }
+}

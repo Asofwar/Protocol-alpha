@@ -1,0 +1,662 @@
+//! Provisioning and typed, single-link invitations. One listener per trust
+//! boundary. The exit dials its predecessor and only installs client routes.
+use std::{
+    fs,
+    io::Read,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::Path,
+    process::Command,
+};
+
+use alpha_cli::{config, keys};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use clap::{Args, ValueEnum};
+use ipnet::Ipv4Net;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use super::{agent, atomic, bounded, checked, save_json, tokens, Result, PORT};
+
+const MAX_INVITE: usize = 4000;
+const MAX_HOP: u8 = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Role {
+    Server,
+    Entry,
+    Relay,
+    Exit,
+}
+
+impl Role {
+    pub(super) fn users(self) -> bool {
+        matches!(self, Self::Server | Self::Entry)
+    }
+    fn downstream(self) -> bool {
+        matches!(self, Self::Entry | Self::Relay)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Link {
+    Https,
+    Udp,
+}
+
+#[derive(Args)]
+pub(super) struct Options {
+    #[arg(long)]
+    role: Role,
+    /// Public numeric endpoint for apps, UDP.
+    #[arg(long)]
+    endpoint: Option<SocketAddr>,
+    /// Public numeric endpoint dialled by the following node.
+    #[arg(long)]
+    next: Option<SocketAddr>,
+    #[arg(long, value_enum, default_value = "https")]
+    link: Link,
+    #[arg(long, default_value = "10.84.0.0/24")]
+    pool: Ipv4Net,
+    #[arg(long, default_value = "1.1.1.1")]
+    dns: Ipv4Addr,
+    #[arg(long, default_value = "")]
+    domain: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Public {
+    pub(super) key: String,
+    pub(super) pq: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Node {
+    pub(super) role: Role,
+    pub(super) pool: Ipv4Net,
+    pub(super) dns: Ipv4Addr,
+    pub(super) endpoint: Option<SocketAddr>,
+    pub(super) server: Option<Public>,
+    pub(super) next: Option<SocketAddr>,
+    pub(super) link: Link,
+    pub(super) domain: String,
+}
+
+impl Node {
+    pub(super) fn ipv4(&self, slot: u8) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(self.pool.network()) + u32::from(slot))
+    }
+    pub(super) fn ipv6(&self, slot: u8) -> Ipv6Addr {
+        let [a, b, c, _] = self.pool.network().octets();
+        Ipv6Addr::new(
+            0xfd61,
+            0x6c70,
+            0x6861,
+            u16::from_be_bytes([a, b]),
+            u16::from(c),
+            0,
+            0,
+            u16::from(slot),
+        )
+    }
+    fn subnet6(&self) -> String {
+        format!("{}/80", self.ipv6(0))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Invitation {
+    endpoint: SocketAddr,
+    pool: Ipv4Net,
+    hop: u8,
+    server: Public,
+    key: Zeroizing<String>,
+    pq: Zeroizing<String>,
+    ca: Option<String>,
+}
+
+fn endpoint_ok(addr: SocketAddr) -> bool {
+    let ip = addr.ip();
+    addr.port() >= 1024
+        && !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_multicast()
+        && !matches!(addr, SocketAddr::V6(v) if v.scope_id() != 0 || v.ip().to_ipv4_mapped().is_some() || v.ip().is_unicast_link_local())
+        && !matches!(ip, IpAddr::V4(v) if v.is_broadcast() || v.is_link_local())
+}
+
+pub(super) fn valid_domain(name: &str) -> bool {
+    name.is_empty()
+        || (name.len() <= 253
+            && name.contains('.')
+            && name
+                .rsplit('.')
+                .next()
+                .is_some_and(|s| s.bytes().any(|b| b.is_ascii_lowercase()))
+            && name.split('.').all(|s| {
+                !s.is_empty()
+                    && s.len() <= 63
+                    && !s.starts_with('-')
+                    && !s.ends_with('-')
+                    && s.bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+            }))
+}
+
+fn valid_pool(pool: Ipv4Net) -> bool {
+    pool.addr() == pool.network()
+        && pool.prefix_len() == 24
+        && pool.addr().is_private()
+        && !pool.addr().octets().starts_with(&[10, 253])
+}
+
+fn read_invitation(input: impl Read) -> Result<Invitation> {
+    let raw = bounded(input, MAX_INVITE + 2)?;
+    let code = std::str::from_utf8(&raw)?
+        .trim()
+        .strip_prefix("pa1.")
+        .ok_or("invalid invitation")?;
+    let json = Zeroizing::new(
+        URL_SAFE_NO_PAD
+            .decode(code)
+            .map_err(|_| "invalid invitation")?,
+    );
+    let item: Invitation = serde_json::from_slice(&json).map_err(|_| "invalid invitation")?;
+    if !valid_pool(item.pool)
+        || !(1..=MAX_HOP).contains(&item.hop)
+        || !endpoint_ok(item.endpoint)
+        || matches!(item.endpoint.ip(),IpAddr::V4(ip) if item.pool.contains(&ip) || ip.octets().starts_with(&[10,253]))
+        || keys::parse_private_key_b64(&item.key).is_err()
+        || keys::parse_pq_private_key_b64(&item.pq).is_err()
+        || keys::parse_public_key_b64(&item.server.key).is_err()
+        || keys::parse_pq_public_key_b64(&item.server.pq).is_err()
+        || item.ca.as_ref().is_some_and(|cert| {
+            !cert.starts_with("-----BEGIN CERTIFICATE-----\n")
+                || !cert.trim_end().ends_with("-----END CERTIFICATE-----")
+                || cert.matches("BEGIN").count() != 1
+        })
+    {
+        return Err("invalid invitation".into());
+    }
+    Ok(item)
+}
+
+fn pair(dir: &Path, name: &str) -> Result<Public> {
+    let key = keys::generate_private_key_b64();
+    let pq = keys::generate_pq_private_key_b64();
+    keys::write_secret_file(&dir.join(format!("{name}.key")), &key)?;
+    keys::write_secret_file(&dir.join(format!("{name}.pq")), &pq)?;
+    Ok(Public {
+        key: keys::derive_public_key_b64(&key)?,
+        pq: keys::derive_pq_public_key_b64(&pq)?,
+    })
+}
+
+pub(super) fn interface(dir: &Path, name: &str, addresses: &str, port: Option<u16>) -> String {
+    let root = dir.display();
+    let listen = port.map_or_else(String::new, |p| format!("listen_port = {p}\n"));
+    format!("[interface]\nprivate_key_file = \"{root}/{name}.key\"\npq_private_key_file = \"{root}/{name}.pq\"\n{listen}address = [{addresses}]\nmtu = 1380\npadding = \"bucket\"\n")
+}
+
+pub(super) fn peer(keys: &Public, prefixes: &str) -> String {
+    format!(
+        "\n[[peer]]\npublic_key = \"{}\"\npq_public_key = \"{}\"\nallowed_ips = [{prefixes}]\n",
+        keys.key.trim(),
+        keys.pq.trim()
+    )
+}
+
+pub(super) fn tunnel(dir: &Path, name: &str, body: &str) -> Result<()> {
+    let cfg = config::parse_and_validate_config(body)?;
+    config::check_config_files(&cfg)?;
+    atomic(&dir.join(format!("{name}.toml")), body.as_bytes())
+}
+
+fn upstream(dir: &Path, node: &Node, from: &Invitation) -> Result<()> {
+    keys::write_secret_file(&dir.join("pa-up.key"), from.key.trim())?;
+    keys::write_secret_file(&dir.join("pa-up.pq"), from.pq.trim())?;
+    let hop = from.hop;
+    let mut body = interface(dir, "pa-up", &format!("\"10.253.{hop}.2/32\""), None);
+    body += &peer(
+        &from.server,
+        &format!(
+            "\"{}\", \"{}\", \"10.253.{hop}.1/32\"",
+            node.pool,
+            node.subnet6()
+        ),
+    );
+    let endpoint = from.endpoint;
+    body += "keepalive = 20\n";
+    if let Some(ca) = &from.ca {
+        let path = dir.join("upstream.pem");
+        atomic(&path, ca.as_bytes())?;
+        body += &format!("transport = \"https\"\nhttps_endpoint = \"{endpoint}\"\nhttps_ca_file = \"{}\"\nhttps_framing = \"h2\"\n",path.display());
+    } else {
+        body += &format!("transport = \"udp\"\nendpoint = \"{endpoint}\"\n");
+    }
+    tunnel(dir, "pa-up", &body)
+}
+// The disposable CA signs just this link's IP certificate. Only its public
+// certificate travels with the invitation. No public DNS or ACME needed.
+fn link_certificate(dir: &Path, ip: IpAddr) -> Result<String> {
+    let openssl = |args: &[&str]| checked(Command::new("openssl").current_dir(dir).args(args));
+    let ca = dir.join("link-ca.key");
+    openssl(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+        "-days",
+        "3651",
+        "-subj",
+        "/CN=Alpha link CA",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign",
+        "-keyout",
+        "link-ca.key",
+        "-out",
+        "link-ca.pem",
+    ])?;
+    openssl(&[
+        "req",
+        "-new",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+        "-subj",
+        "/CN=Alpha link",
+        "-keyout",
+        "link.key",
+        "-out",
+        "link.csr",
+    ])?;
+    atomic(&dir.join("link.ext"),format!("basicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:{ip}\n").as_bytes())?;
+    openssl(&[
+        "x509",
+        "-req",
+        "-in",
+        "link.csr",
+        "-CA",
+        "link-ca.pem",
+        "-CAkey",
+        "link-ca.key",
+        "-set_serial",
+        "1",
+        "-days",
+        "3650",
+        "-extfile",
+        "link.ext",
+        "-out",
+        "link.pem",
+    ])?;
+    fs::remove_file(ca)?;
+    fs::remove_file(dir.join("link.csr"))?;
+    fs::remove_file(dir.join("link.ext"))?;
+    Ok(fs::read_to_string(dir.join("link-ca.pem"))?)
+}
+
+fn downstream(dir: &Path, node: &Node, endpoint: SocketAddr, hop: u8) -> Result<Zeroizing<String>> {
+    let server = pair(dir, "pa-down")?;
+    let key = keys::generate_private_key_b64();
+    let pq = keys::generate_pq_private_key_b64();
+    let client = Public {
+        key: keys::derive_public_key_b64(&key)?,
+        pq: keys::derive_pq_public_key_b64(&pq)?,
+    };
+    let mut body = interface(
+        dir,
+        "pa-down",
+        &format!("\"10.253.{hop}.1/30\""),
+        Some(endpoint.port()),
+    );
+    let ca = if node.link == Link::Https {
+        let pem = link_certificate(dir, endpoint.ip())?;
+        let root = dir.display();
+        let any = if endpoint.is_ipv4() {
+            "0.0.0.0"
+        } else {
+            "[::]"
+        };
+        body += &format!("\n[https]\nlisten = \"{any}:{}\"\ncert_file = \"{root}/link.pem\"\nkey_file = \"{root}/link.key\"\n",endpoint.port());
+        Some(pem)
+    } else {
+        None
+    };
+    // The responder never installs these defaults on the host. Return
+    // packets from the following hop retain their Internet source IPs.
+    body += &peer(&client, "\"0.0.0.0/0\", \"::/0\"");
+    tunnel(dir, "pa-down", &body)?;
+    let invite = Invitation {
+        endpoint,
+        pool: node.pool,
+        hop,
+        server,
+        key,
+        pq,
+        ca,
+    };
+    let json = Zeroizing::new(serde_json::to_vec(&invite)?);
+    let mut token = Zeroizing::new(String::with_capacity(MAX_INVITE));
+    token.push_str("pa1.");
+    URL_SAFE_NO_PAD.encode_string(&json, &mut token);
+    if token.len() > MAX_INVITE {
+        return Err("invitation exceeds terminal capacity".into());
+    }
+    Ok(token)
+}
+
+pub(super) fn create(
+    dir: &Path,
+    opts: Options,
+    input: impl Read,
+) -> Result<Option<Zeroizing<String>>> {
+    let Options {
+        role,
+        endpoint,
+        next,
+        link,
+        pool,
+        dns,
+        domain,
+    } = opts;
+    if dir.read_dir()?.next().is_some() {
+        return Err("node directory must be empty".into());
+    }
+    let parent = if role.users() {
+        None
+    } else {
+        Some(read_invitation(input)?)
+    };
+    let pool = parent.as_ref().map_or(pool, |i| i.pool);
+    let hop = parent.as_ref().map_or(1, |i| i.hop + 1);
+    if role.users() != endpoint.is_some() || role.downstream() != next.is_some()
+        || !valid_domain(&domain) || (!role.users() && !domain.is_empty())
+        || !valid_pool(pool) || pool.contains(&dns) || dns.is_unspecified() || dns.is_loopback()
+        || dns.is_multicast() || dns.is_broadcast() || dns.is_link_local() || dns.is_private()
+        || [endpoint,next].into_iter().flatten().any(|ep| !endpoint_ok(ep)
+            || matches!(ep.ip(), IpAddr::V4(ip) if pool.contains(&ip) || ip.octets().starts_with(&[10,253]))
+            || ep.port() == PORT)
+        || endpoint.zip(next).is_some_and(|(a,b)| a.port()==b.port())
+        || (next.is_some() && hop > MAX_HOP) {
+        return Err("invalid role, endpoint, subnet, DNS or domain".into());
+    }
+    let server = if role.users() {
+        Some(pair(dir, super::USERS)?)
+    } else {
+        None
+    };
+    let node = Node {
+        role,
+        pool,
+        dns,
+        endpoint,
+        server,
+        next,
+        link,
+        domain,
+    };
+    if let Some(i) = &parent {
+        upstream(dir, &node, i)?;
+    }
+    let invitation = next
+        .map(|addr| downstream(dir, &node, addr, hop))
+        .transpose()?;
+    save_json(&dir.join("node.json"), &node)?;
+    if role.users() {
+        tokens(dir)?;
+        agent::initialize(dir, &node)?;
+        atomic(&dir.join("domain"), node.domain.as_bytes())?;
+        if !node.domain.is_empty() {
+            let file = format!(
+                "{{\n\tadmin off\n}}\n{} {{\n\treverse_proxy 127.0.0.1:{PORT}\n}}\n",
+                node.domain
+            );
+            atomic(&dir.join("Caddyfile"), file.as_bytes())?;
+        }
+    }
+    // Only validated scalar values enter the shell helper. Never source a file
+    // containing user names, domains, arbitrary shell words or keys.
+    let mode = match role {
+        Role::Server => "server",
+        Role::Entry => "entry",
+        Role::Relay => "relay",
+        Role::Exit => "exit",
+    };
+    let prev = parent.as_ref().map_or(0, |p| p.hop);
+    let port = next.map_or(0, |n| n.port());
+    let blocked_udp = if link == Link::Https { port } else { 0 };
+    atomic(
+        &dir.join("network"),
+        format!("{mode} {pool} {} {prev} {blocked_udp}\n", node.subnet6()).as_bytes(),
+    )?;
+    atomic(&dir.join("direct.nft"), sets(&[], &[]).as_bytes())?;
+    Ok(invitation)
+}
+
+pub(super) fn sets(v4: &[Ipv4Net], v6: &[ipnet::Ipv6Net]) -> String {
+    fn set(name: &str, kind: &str, networks: &[impl ToString]) -> String {
+        let elements = if networks.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "elements = {{ {} }}",
+                networks
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        format!("set {name} {{\ntype {kind}\nflags interval\nauto-merge\n{elements}\n}}\n")
+    }
+    set("direct4", "ipv4_addr", v4) + &set("direct6", "ipv6_addr", v6)
+}
+
+fn allocation(ip: Ipv4Addr, count: u32) -> Result<ipnet::Ipv4Subnets> {
+    let offset = count.checked_sub(1).ok_or("empty allocation")?;
+    let end = u32::from(ip)
+        .checked_add(offset)
+        .ok_or("allocation overflow")?;
+    Ok(ipnet::Ipv4Subnets::new(ip, Ipv4Addr::from(end), 0))
+}
+
+/// Accept explicit CIDRs or a complete RIPE delegated stats snapshot.
+/// Never interpolate raw source lines in nft. Counts are not always powers of two.
+pub(super) fn prefixes(reader: impl Read) -> Result<String> {
+    let raw = bounded(reader, 32 * 1024 * 1024)?;
+    let text = std::str::from_utf8(&raw)?;
+    let mut rows = text
+        .lines()
+        .map(|s| s.split('#').next().unwrap_or_default().trim())
+        .filter(|line| !line.is_empty())
+        .peekable();
+    let expected = if rows
+        .peek()
+        .is_some_and(|s| s.starts_with("2|ripencc|") || s.starts_with("2.3|ripencc|"))
+    {
+        Some(
+            rows.next()
+                .and_then(|s| s.split('|').nth(3))
+                .ok_or("missing record count")?
+                .parse::<usize>()?,
+        )
+    } else {
+        None
+    };
+    let mut count = 0;
+    let (mut v4, mut v6) = (Vec::<Ipv4Net>::new(), Vec::<ipnet::Ipv6Net>::new());
+    for line in rows {
+        if expected.is_some() {
+            if line.ends_with("|summary") {
+                continue;
+            }
+            count += 1;
+            let fields: Vec<_> = line.split('|').take(7).collect();
+            match fields.as_slice() {
+                ["ripencc", "RU", "ipv4", ip, n, _, "allocated" | "assigned"] => {
+                    v4.extend(allocation(ip.parse()?, n.parse()?)?)
+                }
+                ["ripencc", "RU", "ipv6", ip, n, _, "allocated" | "assigned"] => {
+                    v6.push(ipnet::Ipv6Net::new(ip.parse()?, n.parse()?)?)
+                }
+                ["ripencc", _, _, _, _, _, _] => {}
+                _ => return Err("invalid allocation record".into()),
+            }
+        } else {
+            match line.parse::<ipnet::IpNet>()? {
+                ipnet::IpNet::V4(net) => v4.push(net),
+                ipnet::IpNet::V6(net) => v6.push(net),
+            }
+        }
+        if v4.len() + v6.len() > 65536 {
+            return Err("too many routes".into());
+        }
+    }
+    if (v4.is_empty() && v6.is_empty())
+        || expected.is_some_and(|total| count != total || v4.is_empty() || v6.is_empty())
+    {
+        return Err("empty or incomplete prefix list".into());
+    }
+    if v4.iter().any(|n| {
+        n.prefix_len() < 8
+            || n.addr() != n.network()
+            || n.addr().is_private()
+            || n.addr().is_loopback()
+            || n.addr().is_multicast()
+            || n.addr().is_link_local()
+            || n.addr().is_unspecified()
+            || n.addr().is_broadcast()
+    }) || v6.iter().any(|n| {
+        n.prefix_len() < 8 || n.addr() != n.network() || (n.addr().segments()[0] & 0xe000) != 0x2000
+    }) {
+        return Err("expected public IPv4 or IPv6 CIDRs".into());
+    }
+    Ok(sets(
+        &Ipv4Net::aggregate(&v4),
+        &ipnet::Ipv6Net::aggregate(&v6),
+    ))
+}
+
+#[cfg(test)]
+pub(super) fn sample(role: Role) -> Options {
+    Options {
+        role,
+        endpoint: role.users().then(|| "192.0.2.2:30100".parse().unwrap()),
+        next: role
+            .downstream()
+            .then(|| "[2001:db8::1]:8443".parse().unwrap()),
+        link: Link::Udp,
+        pool: "10.84.0.0/24".parse().unwrap(),
+        dns: Ipv4Addr::new(1, 1, 1, 1),
+        domain: String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::Temp;
+    use super::*;
+
+    #[test]
+    fn invites_only_install_narrow_return_routes() {
+        let entry = Temp::new();
+        let middle = Temp::new();
+        let exit = Temp::new();
+        let invite = create(&entry.0, sample(Role::Entry), &[][..])
+            .unwrap()
+            .unwrap();
+        assert!(create(&middle.0, sample(Role::Relay), &invite.as_bytes()[..250]).is_err());
+        let next = create(&middle.0, sample(Role::Relay), invite.as_bytes())
+            .unwrap()
+            .unwrap();
+        assert!(create(&exit.0, sample(Role::Exit), next.as_bytes())
+            .unwrap()
+            .is_none());
+        for (dir, hop) in [(&middle.0, 1), (&exit.0, 2)] {
+            let up = config::load_and_check_config(&dir.join("pa-up.toml")).unwrap();
+            assert!(up.interface.listen_port.is_none());
+            assert_eq!(up.peers.len(), 1);
+            assert!(up.peers[0].allowed_ips.iter().all(|p| p.prefix_len() >= 24));
+            assert!(up.peers[0]
+                .allowed_ips
+                .iter()
+                .any(|p| p.to_string() == format!("10.253.{hop}.1/32")));
+        }
+        assert!(!exit.0.join("clients.json").exists());
+        assert!(create(&entry.0, sample(Role::Entry), &[][..]).is_err());
+        assert!(read_invitation(&[0u8; MAX_INVITE + 3][..]).is_err());
+    }
+
+    #[test]
+    fn domain_endpoints_and_pool_cannot_inject_config() {
+        for invalid in [
+            "*.example.org",
+            "node",
+            "abc.com/",
+            "1.1.1.1",
+            "x.com {\n}",
+            ".com",
+            "a..org",
+            "x-.org",
+        ] {
+            assert!(!valid_domain(invalid));
+        }
+        assert!(valid_domain("alpha.test.example"));
+        assert!(!endpoint_ok("127.0.0.1:8000".parse().unwrap()));
+        assert!(!endpoint_ok("[::ffff:7f00:1]:8000".parse().unwrap()));
+        assert!(!valid_pool("10.253.1.0/24".parse().unwrap()));
+        assert!(!valid_pool("192.168.1.1/24".parse().unwrap()));
+        assert!(!valid_pool("0.0.0.0/0".parse().unwrap()));
+        assert!(valid_pool("172.31.2.0/24".parse().unwrap()));
+    }
+
+    #[test]
+    fn prefixes_are_data_only() {
+        for invalid in [
+            "1.2.3.0/24 }\nflush ruleset",
+            "",
+            "0.0.0.0/0",
+            "127.0.0.0/8",
+            "10.0.0.0/16",
+            "1.2.3.4/24",
+        ] {
+            assert!(prefixes(invalid.as_bytes()).is_err());
+        }
+        assert!(prefixes(&b"# test\n203.0.113.0/24\n203.0.113.0/24"[..])
+            .unwrap()
+            .contains("elements = { 203.0.113.0/24 }"));
+        let ranges=b"2|ripencc|1|3|a|b|+0100\nripencc|RU|ipv4|62.122.208.0|1280|date|allocated\nripencc|NO|ipv4|192.0.2.0|256|date|assigned\nripencc|RU|ipv6|2001:db8::|32|date|assigned";
+        let out = prefixes(&ranges[..]).unwrap();
+        assert!(
+            out.contains("62.122.208.0/22, 62.122.212.0/24")
+                && out.contains("2001:db8::/32")
+                && !out.contains("192.0.2")
+        );
+        assert!(prefixes(&ranges[..80]).is_err());
+        assert!(allocation(Ipv4Addr::BROADCAST, 5).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires the OpenSSL CLI on the provisioner"]
+    fn https_link_over_ipv6() {
+        let entry = Temp::new();
+        let exit = Temp::new();
+        let mut opts = sample(Role::Entry);
+        opts.link = Link::Https;
+        let token = create(&entry.0, opts, &[][..]).unwrap().unwrap();
+        assert!(token.len() <= MAX_INVITE);
+        create(&exit.0, sample(Role::Exit), token.as_bytes()).unwrap();
+        let cfg = config::load_and_check_config(&exit.0.join("pa-up.toml")).unwrap();
+        assert!(cfg.peers[0].https_ca_file.is_some() && cfg.peers[0].endpoint.is_none());
+        assert!(!entry.0.join("link-ca.key").exists());
+    }
+}

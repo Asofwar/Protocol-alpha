@@ -1,0 +1,22 @@
+[Unit]
+Description=Protocol Alpha managed routing and accounting
+After=network-online.target nftables.service
+Wants=network-online.target
+Before=alpha-managed@pa-users.service alpha-managed@pa-up.service alpha-managed@pa-down.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+RuntimeDirectory=alpha-network
+RuntimeDirectoryMode=0700
+ExecStart=/usr/local/lib/alpha-console/network.sh start
+ExecStop=/usr/local/lib/alpha-console/network.sh stop
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

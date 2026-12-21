@@ -116,6 +116,14 @@ pub struct PeerConfig {
     pub keepalive_secs: Option<u64>,
 }
 
+/// Authorization for one fixed slot of a managed v0.2 responder.
+pub struct ResponderPeer {
+    /// Static X25519 public key.
+    pub public_key: [u8; X25519_KEY_LEN],
+    /// Static ML-KEM public key (SPEC §4.7.4).
+    pub pq_public_key: PqPublicKey,
+}
+
 /// Output action produced by [`Endpoint`] event handlers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -290,6 +298,26 @@ struct Peer {
 }
 
 impl Peer {
+    fn new(pc: PeerConfig, keepalive_secs: u64) -> Self {
+        Self {
+            public_key: pc.public_key,
+            pq_public_key: None,
+            psk: pc.psk,
+            addr: pc.endpoint,
+            keepalive_secs: pc.keepalive_secs.unwrap_or(keepalive_secs),
+            last_timestamp: None,
+            current: None,
+            previous: None,
+            unconfirmed: None,
+            pending_handshake: None,
+            pending_drops: PendingDrops::default(),
+            pending_queue: VecDeque::new(),
+            incoming_stream: None,
+            unanswered_sent_at: None,
+            unanswered_received_at: None,
+        }
+    }
+
     /// What the handshake needs to know about this peer (`SPEC.md` §4.4,
     /// §4.7.4). The ML-KEM key is always passed on: v0.1 `respond` rejects
     /// a peer that has one, v0.2 `respond2` requires it.
@@ -421,23 +449,7 @@ impl Endpoint {
             if let Some(addr) = pc.endpoint {
                 by_addr.entry(addr).or_default().push(id);
             }
-            peers.push(Peer {
-                public_key: pc.public_key,
-                pq_public_key: None,
-                psk: pc.psk,
-                addr: pc.endpoint,
-                keepalive_secs: pc.keepalive_secs.unwrap_or(config.keepalive_secs),
-                last_timestamp: None,
-                current: None,
-                previous: None,
-                unconfirmed: None,
-                pending_handshake: None,
-                pending_drops: PendingDrops::default(),
-                pending_queue: VecDeque::new(),
-                incoming_stream: None,
-                unanswered_sent_at: None,
-                unanswered_received_at: None,
-            });
+            peers.push(Peer::new(pc, config.keepalive_secs));
         }
 
         Self {
@@ -455,6 +467,68 @@ impl Endpoint {
             local_pq: config.local_pq,
             init_assembler: InitAssembler::new(),
         }
+    }
+
+    /// Replace a dedicated v0.2 responder's access list. The caller assigns
+    /// each slot a fixed address pair for the endpoint's lifetime. Missing
+    /// slots have no public-key or address index and no sessions. Unchanged
+    /// slots retain their replay windows, timers and sessions (SPEC §5).
+    /// Returns false without mutation on wrong mode or duplicate keys.
+    #[must_use]
+    pub fn replace_responder_peers(&mut self, slots: Vec<Option<ResponderPeer>>) -> bool {
+        use subtle::ConstantTimeEq;
+        if self.role != EndpointRole::Responder
+            || self.local_pq.is_none()
+            || self.peers.iter().any(|peer| peer.psk.is_some())
+        {
+            return false;
+        }
+        let mut keys = HashMap::new();
+        for (i, slot) in slots.iter().enumerate() {
+            if let Some(key) = slot {
+                if keys.insert(key.public_key, PeerId(i)).is_some() {
+                    return false;
+                }
+            }
+        }
+        let mut previous = std::mem::take(&mut self.peers).into_iter();
+        self.by_addr.clear();
+        self.peers = slots
+            .into_iter()
+            .enumerate()
+            .map(|(i, slot)| {
+                let old = previous.next();
+                if let (Some(peer), Some(credential)) = (old, slot.as_ref()) {
+                    if bool::from(peer.public_key.ct_eq(&credential.public_key))
+                        && peer.pq_public_key.as_ref().is_some_and(|pq| {
+                            bool::from(pq.as_bytes().ct_eq(credential.pq_public_key.as_bytes()))
+                        })
+                    {
+                        if let Some(addr) = peer.addr {
+                            self.by_addr.entry(addr).or_default().push(PeerId(i));
+                        }
+                        return peer;
+                    }
+                }
+                // A vacant slot is never in by_pubkey. Dropping the old peer
+                // invalidates outstanding receive targets (SPEC §5).
+                let mut peer = Peer::new(
+                    PeerConfig {
+                        public_key: slot
+                            .as_ref()
+                            .map_or([0; X25519_KEY_LEN], |key| key.public_key),
+                        psk: None,
+                        endpoint: None,
+                        keepalive_secs: None,
+                    },
+                    KEEPALIVE_SECS,
+                );
+                peer.pq_public_key = slot.map(|key| key.pq_public_key);
+                peer
+            })
+            .collect();
+        self.by_pubkey = keys;
+        true
     }
 
     /// Sets the static ML-KEM-768 public key `P.pub` of `peer_id`, or removes

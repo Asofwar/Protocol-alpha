@@ -57,6 +57,7 @@ pub fn parse_ip_packet_addrs(packet: &[u8]) -> Option<(IpAddr, IpAddr)> {
 /// Cryptokey routing table mapping peers to their `allowed_ips` prefixes.
 pub struct RoutingTable {
     peer_allowed: Vec<Vec<IpNet>>,
+    hosts: Option<std::collections::HashMap<IpAddr, PeerId>>,
     routes: Vec<(IpNet, PeerId)>,
 }
 
@@ -73,9 +74,27 @@ impl RoutingTable {
                 routes.push((prefix, peer_id));
             }
         }
+        // A managed subnet has hundreds of individual /32 and /128
+        // destinations. Avoid a linear scan per packet in host-only tables.
+        if routes.len() >= 64
+            && routes
+                .iter()
+                .all(|(net, _)| net.prefix_len() == net.max_prefix_len())
+        {
+            let mut hosts = std::collections::HashMap::with_capacity(routes.len());
+            for (net, id) in routes {
+                hosts.entry(net.addr()).or_insert(id);
+            }
+            return Self {
+                peer_allowed,
+                hosts: Some(hosts),
+                routes: Vec::new(),
+            };
+        }
         routes.sort_by_key(|(prefix, _)| std::cmp::Reverse(prefix.prefix_len()));
         Self {
             peer_allowed,
+            hosts: None,
             routes,
         }
     }
@@ -98,6 +117,9 @@ impl RoutingTable {
     #[must_use]
     pub fn lookup_destination(&self, packet: &[u8]) -> Option<PeerId> {
         let (_, dst) = parse_ip_packet_addrs(packet)?;
+        if let Some(hosts) = &self.hosts {
+            return hosts.get(&dst).copied();
+        }
         self.routes
             .iter()
             .find(|(prefix, _)| prefix.contains(&dst))
@@ -123,6 +145,24 @@ mod tests {
         pkt[8..24].copy_from_slice(&src.octets());
         pkt[24..40].copy_from_slice(&dst.octets());
         pkt
+    }
+
+    #[test]
+    fn large_host_only_tables_keep_the_first_owner() {
+        let mut rows: Vec<_> = (2..=254)
+            .map(|i| vec![IpAddr::V4(Ipv4Addr::new(10, 84, 0, i)).into()])
+            .collect();
+        rows.push(rows[13].clone());
+        rows.push(vec!["fd00::3/128".parse().unwrap()]);
+        let table = RoutingTable::new(rows);
+        let pkt = ipv4_packet(Ipv4Addr::LOCALHOST, Ipv4Addr::new(10, 84, 0, 15));
+        assert_eq!(table.lookup_destination(&pkt), Some(PeerId(13)));
+        let pkt = ipv6_packet(Ipv6Addr::LOCALHOST, "fd00::3".parse().unwrap());
+        assert_eq!(table.lookup_destination(&pkt), Some(PeerId(254)));
+        assert_eq!(
+            table.lookup_destination(&ipv4_packet(Ipv4Addr::LOCALHOST, Ipv4Addr::BROADCAST)),
+            None
+        );
     }
 
     #[test]
