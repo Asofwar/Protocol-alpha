@@ -10,6 +10,7 @@ pub mod keys;
 pub mod profile;
 pub mod routing;
 pub mod service;
+pub mod trace;
 pub mod transport;
 pub mod udp_family;
 
