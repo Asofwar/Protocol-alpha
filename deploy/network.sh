@@ -74,11 +74,11 @@ NFT
     if $spare; then
         echo "        udp dport $spare_port drop"
         echo '        iifname "pa-spare" ip saddr 10.253.9.2 ip daddr 10.253.9.1 icmp type { echo-request, echo-reply } accept'
-        echo '        iifname "pa-spare" ip saddr 10.253.9.2 ip daddr 10.253.9.1 tcp sport 41085 ct state established accept'
+        echo '        iifname "pa-spare" ip saddr 10.253.9.2 ip daddr 10.253.9.1 tcp sport { 41085, 41087 } ct state established accept'
     fi
     if ((previous)); then
         echo "        iifname \"pa-up\" ip saddr 10.253.$previous.1 ip daddr 10.253.$previous.2 icmp type { echo-request, echo-reply } accept"
-        echo "        iifname \"pa-up\" ip saddr 10.253.$previous.1 ip daddr 10.253.$previous.2 tcp dport 41085 accept"
+        echo "        iifname \"pa-up\" ip saddr 10.253.$previous.1 ip daddr 10.253.$previous.2 tcp dport { 41085, 41087 } accept"
         if [[ -f $conf/delegated ]]; then
             echo "        iifname \"pa-up\" ip saddr 10.253.$previous.1 ip daddr 10.253.$previous.2 tcp dport 41086 accept"
         fi
@@ -86,7 +86,7 @@ NFT
     if $chain; then
         local next=$((previous + 1))
         echo "        iifname \"pa-down\" ip saddr 10.253.$next.2 ip daddr 10.253.$next.1 icmp type { echo-request, echo-reply } accept"
-        echo "        iifname \"pa-down\" ip saddr 10.253.$next.2 ip daddr 10.253.$next.1 tcp sport { 41085, 41086 } ct state established accept"
+        echo "        iifname \"pa-down\" ip saddr 10.253.$next.2 ip daddr 10.253.$next.1 tcp sport { 41085, 41086, 41087 } ct state established accept"
     fi
     cat <<NFT
         iifname { "pa-users", "pa-up", "pa-down", "pa-spare" } drop
