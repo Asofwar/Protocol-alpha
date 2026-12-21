@@ -172,6 +172,18 @@ cleanup() {
     if [[ $temp == /var/tmp/alpha-setup.?????????? && ! -L $temp ]]; then rm -rf --one-file-system -- "$temp"; fi
 }
 
+# Verify the Caddy site locally, before DNS propagation or ACME issuance.
+# Never pass a panel credential to the HTTP listener in a health check.
+check_redirect() {
+    local redirect
+    redirect=$(curl -qfsS --noproxy '*' --resolve "$domain:80:127.0.0.1" \
+        --connect-timeout 2 --max-time 5 --retry 8 --retry-delay 1 --retry-connrefused \
+        --output /dev/null --write-out '%{http_code} %{redirect_url}' "http://$domain/") ||
+        fail "Служба HTTPS не отвечает. Проверьте журнал alpha-tls."
+    [[ $redirect == "308 https://$domain/" && -n $(ss -H -lnt 'sport = :443') ]] ||
+        fail "Проверьте перенаправление на HTTPS и порт 443 в журнале alpha-tls."
+}
+
 provision() {
     local f unit
     local args=(init --role "$role" --pool "$pool" --dns "$dns" --link "$link")
@@ -218,10 +230,16 @@ provision() {
         systemctl enable --now "$unit.service"
     done
     if [[ -n $endpoint ]]; then
+        for _ in {1..80}; do
+            if [[ -S /run/alpha-console/control.sock ]]; then break; fi
+            sleep 0.1
+        done
+        [[ -S /run/alpha-console/control.sock ]] || fail "Не запустилась служба alpha-agent."
         local headers=()
         if [[ -n $domain ]]; then headers=(-H "Host: $domain" -H "X-Forwarded-Proto: https"); fi
-        curl -fsS --noproxy '*' --retry 8 --retry-delay 1 --retry-connrefused "${headers[@]}" http://127.0.0.1:8787/ >/dev/null
+        curl -qfsS --noproxy '*' --connect-timeout 2 --max-time 5 --retry 8 --retry-delay 1 --retry-connrefused "${headers[@]}" http://127.0.0.1:8787/ >/dev/null
     fi
+    if [[ -n $domain ]]; then check_redirect; fi
     for unit in "${services[@]}"; do systemctl is-active --quiet "$unit.service" || fail "Не запустилась служба $unit."; done
     printf '%s\n' "${services[@]}" >"$conf/services"
     install -m 600 "$bundle/version" "$conf/version"

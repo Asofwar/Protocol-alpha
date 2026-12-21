@@ -8,6 +8,7 @@ DynamicUser=yes
 User=alpha-tls
 StateDirectory=alpha-tls
 StateDirectoryMode=0700
+Environment=HOME=/var/lib/alpha-tls
 Environment=XDG_DATA_HOME=/var/lib/alpha-tls
 Environment=XDG_CONFIG_HOME=/var/lib/alpha-tls
 LoadCredential=site:/etc/alpha-console/Caddyfile
