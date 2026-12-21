@@ -1,4 +1,5 @@
-import {active, activity, matching, groups, termNote, escape as esc, initials, size, total, date, csv} from "./model.mjs";
+import {fieldsFor, limitSummary, limitView} from "./limits.mjs";
+import {active, activity, exhausted, matching, groups, termNote, escape as esc, initials, size, total, date, csv} from "./model.mjs";
 
 import {exitNames, selectAllowed, exitRows, pathChange, canSwitch, switchResult, commandFor, pendingLink, checkRoute, routeMap, exits, hopDetails, changes} from "./topology.mjs";
 
@@ -226,10 +227,10 @@ function list() {
     time.classList.toggle("live",live);
     time.innerHTML = (live ? '<span class="indicator"></span>' : "") + activity(c,state.at,state.ok && verified);
     details.querySelector(".total").textContent = c.traffic ? size(total(c)) : "—";
-    toggle.setAttribute("aria-label","Доступ для " + c.name);
+    toggle.setAttribute("aria-label","Доступ для " + c.name + (exhausted(c) ? ". Нужно пополнить лимит" : ""));
     toggle.setAttribute("aria-checked",String(c.enabled));
     toggle.disabled = !verified || !!c.expired;
-    row.classList.toggle("expired",!!c.expired);
+    row.classList.toggle("expired",!!c.expired || exhausted(c));
   }
   for (const orphan of previous.values()) orphan.remove();
   $("client-list").hidden = !items.length;
@@ -240,7 +241,7 @@ function list() {
     $("empty").querySelector("p").textContent = empty ? "Добавьте клиента и передайте ему профиль файлом или через QR-код." : "Измените запрос или сбросьте фильтр.";
     $("empty-action").textContent = empty ? "Добавить клиента" : "Показать всех";
   }
-  const enabled = all.filter(c => c.enabled).length;
+  const enabled = all.filter(c => c.enabled && !exhausted(c)).length;
   const live = all.filter(c => active(c,state.at)).length;
   const summary = "С доступом " + enabled + " из " + all.length +
     (verified && state.ok ? " · Активных за минуту — " + live : "");
@@ -549,7 +550,7 @@ function button(action,label,symbol,danger = false) {
 function details(c) {
   selected = {...c, revision:state.revision};
   const rows = [
-    ["Доступ",c.expired ? "Срок истёк" : c.enabled ? "Разрешён" : "На паузе",c.enabled],
+    ["Доступ",c.expired ? "Срок истёк" : !c.enabled ? "На паузе" : exhausted(c) ? "Лимит исчерпан" : "Разрешён",c.enabled && !exhausted(c)],
     ["Срок",c.expires_at ? date(c.expires_at) : "Бессрочно"],
     ["Группа",c.group || "Без группы"],
     ["IPv4",c.ip], ["IPv6",c.ipv6],
@@ -559,6 +560,7 @@ function details(c) {
     ["Отправлено",size(c.traffic?.sent || 0)]
   ];
   openSheet(c.name,values(rows) + '<div class="group">' +
+    button("limits",state.role === "entry" ? "Маршрут и лимиты" : "Лимиты","network") +
     button("history","История трафика","traffic") +
     button("rename","Переименовать","edit") +
     button("terms",c.expired ? "Продлить доступ" : "Группа и срок доступа","clock") +
@@ -616,8 +618,11 @@ function termFields(c,create) {
 }
 
 const reconnect = "Соединения других клиентов сохранятся.";
+const policy = {rate:"Скорость",quota:"Лимит трафика",client_path:"Маршрут"};
 function edit(action) {
   const c = selected;
+  if (action === "limits") { openSheet(c.name, limitSummary(c,state)); return; }
+  if (Object.hasOwn(policy,action)) { openSheet(policy[action],limitView(action,c,state)); return; }
   if (action === "history") { historyPage(c); return; }
   const name = esc(c?.name || "");
   if (action === "terms") {
@@ -672,6 +677,11 @@ async function submit(form) {
   const action = form.dataset.action;
   const data = {action,revision:selected.revision};
   if (action !== "create") data.id = selected.id;
+  if (Object.hasOwn(policy,action)) {
+    try {
+      Object.assign(data,fieldsFor(action,Object.fromEntries(new FormData(form)),state));
+    } catch (e) { message($("sheet-error"),e.message); return; }
+  }
   if (action === "terms" || action === "create") {
     data.group = $("client-group").value.trim();
     data.term = $("client-term").value;
@@ -693,7 +703,7 @@ async function submit(form) {
       newProfile(result,data.name || selected.name);
     } else {
       sheet.close();
-      toast(action === "terms" ? "Условия доступа сохранены" : action === "delete" ? "Клиент удалён" : action === "access" ?
+      toast(Object.hasOwn(policy,action) ? "Настройки профиля сохранены" : action === "terms" ? "Условия доступа сохранены" : action === "delete" ? "Клиент удалён" : action === "access" ?
         (data.enabled ? "Доступ разрешён" : "Доступ на паузе") : "Имя сохранено");
     }
   } catch (e) {

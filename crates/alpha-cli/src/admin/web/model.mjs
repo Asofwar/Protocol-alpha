@@ -9,14 +9,17 @@ export function size(value, rate = false) {
   return decimal.format(value) + "\u00a0" + ["Б","КБ","МБ","ГБ","ТБ"][index] + (rate ? "/с" : "");
 }
 
+export const exhausted = c => c.quota_mib > 0 && c.used_bytes >= c.quota_mib * 1048576;
+
 export function active(c, at) {
-  return c.enabled && !!c.traffic?.last && at - c.traffic.last < 60;
+  return c.enabled && !exhausted(c) && !!c.traffic?.last && at - c.traffic.last < 60;
 }
 
 export function activity(c, at, ok) {
   if (c.expired) return "Срок истёк";
   if (!c.enabled) return "На паузе";
   if (!ok) return "Нет данных";
+  if (exhausted(c)) return "Лимит исчерпан";
   if (!c.traffic?.last) return "Нет трафика";
   if (active(c, at)) return "Сейчас";
   const delta = at - c.traffic.last;
@@ -63,10 +66,11 @@ function field(value) {
 
 export function csv(data) {
   const iso = value => value ? new Date(value * 1000).toISOString() : "";
-  const rows = [["ID","Клиент","IPv4","IPv6","Доступ","Принято, байт","Отправлено, байт","Последняя активность, UTC","Начало сбора, UTC","Время выгрузки, UTC","Группа","Доступ до, UTC","Срок истёк"]];
+  const rows = [["ID","Клиент","IPv4","IPv6","Доступ","Принято, байт","Отправлено, байт","Последняя активность, UTC","Начало сбора, UTC","Время выгрузки, UTC","Группа","Доступ до, UTC","Срок истёк","Маршрут","Квота в МиБ","Из квоты, байт","Загрузка, Мбит/с","Отправка, Мбит/с"]];
   for (const c of data.clients) {
-    rows.push([c.id, c.name, c.ip, c.ipv6, c.enabled ? "Да" : "Нет", c.traffic?.received ?? "",
-      c.traffic?.sent ?? "", iso(c.traffic?.last), iso(data.since), iso(data.at),c.group || "",iso(c.expires_at),c.expired ? "Да" : "Нет"]);
+    rows.push([c.id, c.name, c.ip, c.ipv6, c.enabled && !exhausted(c) ? "Да" : "Нет", c.traffic?.received ?? "",
+      c.traffic?.sent ?? "", iso(c.traffic?.last), iso(data.since), iso(data.at),c.group || "",iso(c.expires_at),c.expired ? "Да" : "Нет",
+      c.route || "default",c.quota_mib || 0,c.used_bytes || 0,c.down_mbps || 0,c.up_mbps || 0]);
   }
   return "\uFEFF" + rows.map(row => row.map(field).join(";")).join("\r\n") + "\r\n";
 }
