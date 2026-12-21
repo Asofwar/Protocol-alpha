@@ -142,6 +142,14 @@ fun TunnelDetailScreen(controller: AppController, id: String) {
     }
 }
 
+/** A network request is only allowed after the user confirms the origin shown here. */
+@Composable
+fun InvitationDialog(domain: String, onDismiss: () -> Unit, accept: () -> Unit) {
+    ActionDialog(Strings.INVITE_TITLE, domain, Strings.INVITE_BODY, onDismiss) {
+        DialogAction(Strings.INVITE_ACCEPT, "get-profile", onClick = accept)
+    }
+}
+
 @Composable
 private fun ActionDialog(title: String, name: String?, message: String, onDismiss: () -> Unit, actions: @Composable () -> Unit) {
     Dialog(onDismissRequest = onDismiss) {
