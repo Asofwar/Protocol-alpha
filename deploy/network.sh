@@ -20,6 +20,25 @@ chain=false
 if [[ $role == entry || $role == relay ]]; then chain=true; fi
 fail() { echo "$*" >&2; exit 1; }
 
+spare=false
+spare_mark=0x40000000
+spare_pref=11885
+spare_table=41085
+choice=primary
+if [[ $role == entry && -s $conf/reserve/port ]]; then
+    spare=true
+    read -r spare_port <"$conf/reserve/port"
+    [[ $spare_port =~ ^[1-9][0-9]{0,4}$ && $spare_port -lt 65536 ]] || fail 'Проверьте резервный порт.'
+    if [[ -f $conf/exit && $(<"$conf/exit") == reserve ]]; then choice=reserve; fi
+fi
+selector() {
+    if [[ $1 == reserve ]]; then
+        echo "meta mark set meta mark | $spare_mark"
+    else
+        echo "meta mark set meta mark | $mark"
+    fi
+}
+
 wan() {
     ip "-$1" route show default | awk 'NR==1 {for (i=1;i<NF;i++) if ($i=="dev") print $(i+1)}'
 }
@@ -44,6 +63,11 @@ NFT
         type filter hook input priority -5; policy accept;
         jump link_filter
 NFT
+    if $spare; then
+        echo "        udp dport $spare_port drop"
+        echo '        iifname "pa-spare" ip saddr 10.253.9.2 ip daddr 10.253.9.1 icmp type { echo-request, echo-reply } accept'
+        echo '        iifname "pa-spare" ip saddr 10.253.9.2 ip daddr 10.253.9.1 tcp sport 41085 ct state established accept'
+    fi
     if ((previous)); then
         echo "        iifname \"pa-up\" ip saddr 10.253.$previous.1 ip daddr 10.253.$previous.2 icmp type { echo-request, echo-reply } accept"
         echo "        iifname \"pa-up\" ip saddr 10.253.$previous.1 ip daddr 10.253.$previous.2 tcp dport 41085 accept"
@@ -57,16 +81,20 @@ NFT
         echo "        iifname \"pa-down\" ip saddr 10.253.$next.2 ip daddr 10.253.$next.1 tcp sport { 41085, 41086 } ct state established accept"
     fi
     cat <<NFT
-        iifname { "pa-users", "pa-up", "pa-down" } drop
+        iifname { "pa-users", "pa-up", "pa-down", "pa-spare" } drop
     }
 NFT
     if $chain; then
         cat <<NFT
+    chain route_exit {
+        $(selector "$choice")
+    }
     chain select_next {
         type filter hook prerouting priority -145; policy accept;
+        iifname "$incoming" meta mark set meta mark & 0x9fffffff
         iifname "$incoming" ip daddr @direct4 return
         iifname "$incoming" ip6 daddr @direct6 return
-        iifname "$incoming" meta mark set meta mark | $mark
+        iifname "$incoming" jump route_exit
     }
 NFT
     fi
@@ -79,6 +107,10 @@ NFT
         iifname "$incoming" ip6 daddr != 2000::/3 drop
 NFT
     if $chain; then
+        if $spare; then
+            echo '        iifname "pa-users" oifname "pa-spare" accept'
+            echo '        iifname "pa-spare" oifname "pa-users" ct state established,related accept'
+        fi
         cat <<NFT
         iifname "$incoming" oifname "pa-down" accept
         iifname "$incoming" oifname "$wan4" ip daddr @direct4 accept
@@ -94,9 +126,9 @@ NFT
         fi
     fi
     cat <<NFT
-        iifname { "pa-up", "pa-users", "pa-down" } drop
+        iifname { "pa-up", "pa-users", "pa-down", "pa-spare" } drop
         oifname "$incoming" ct state established,related accept
-        oifname { "pa-up", "pa-users", "pa-down" } drop
+        oifname { "pa-up", "pa-users", "pa-down", "pa-spare" } drop
     }
     chain nat {
         type nat hook postrouting priority srcnat; policy accept;
@@ -131,7 +163,7 @@ NFT
 
 preflight() {
     local family device
-    for device in pa-users pa-up pa-down; do
+    for device in pa-users pa-up pa-down pa-spare; do
         if ip link show dev "$device" &>/dev/null; then fail "Интерфейс $device уже существует."; fi
     done
     for device in pa_console pa_usage; do
@@ -149,6 +181,10 @@ preflight() {
     fi
     if $chain; then
         for family in -4 -6; do
+            if $spare && { [[ -n $(ip "$family" route show table "$spare_table" 2>/dev/null || :) ]] ||
+                ip "$family" rule show | grep -E "^$spare_pref:|lookup $spare_table([[:space:]]|$)" >/dev/null; }; then
+                fail "Занята таблица $spare_table или правило $spare_pref."
+            fi
             if [[ -n $(ip "$family" route show table "$table" 2>/dev/null || :) ]] ||
                 ip "$family" rule show | grep -E "^$pref:|lookup $table([[:space:]]|$)" >/dev/null; then
                 fail "Занята таблица $table или правило $pref."
@@ -171,6 +207,11 @@ set_forward() {
 stop() {
     local family path old value
     for family in -4 -6; do
+        if [[ -e $run/spare$family ]]; then
+            ip "$family" rule del pref "$spare_pref" iif "$incoming" fwmark "$spare_mark/$spare_mark" table "$spare_table" 2>/dev/null || :
+            ip "$family" route del unreachable default metric 32767 table "$spare_table" 2>/dev/null || :
+            rm -f "$run/spare$family"
+        fi
         if [[ -e $run/rule$family ]]; then
             ip "$family" rule del pref "$pref" iif "$incoming" fwmark "$mark/$mark" table "$table" 2>/dev/null || :
             ip "$family" route del unreachable default metric 32767 table "$table" 2>/dev/null || :
@@ -196,11 +237,17 @@ start() {
     touch "$run/installed"
     if $chain; then
         for family in -4 -6; do
+            if $spare; then
+                ip "$family" route add unreachable default metric 32767 table "$spare_table"
+                touch "$run/spare$family"
+                ip "$family" rule add pref "$spare_pref" iif "$incoming" fwmark "$spare_mark/$spare_mark" table "$spare_table"
+            fi
             ip "$family" route add unreachable default metric 32767 table "$table"
             touch "$run/rule$family"
             ip "$family" rule add pref "$pref" iif "$incoming" fwmark "$mark/$mark" table "$table"
         done
     fi
+    if $spare; then echo "$choice" >"$run/exit"; fi
     set_forward /proc/sys/net/ipv4/ip_forward 1
     v6dev=$(wan 6)
     if [[ -n $v6dev && $(<"/proc/sys/net/ipv6/conf/$v6dev/accept_ra") == 1 ]]; then
@@ -212,13 +259,17 @@ start() {
 
 ready() {
     local dev=$1
-    case "$dev" in pa-up|pa-down|pa-users) ;; *) exit 1 ;; esac
+    case "$dev" in pa-up|pa-down|pa-users|pa-spare) ;; *) exit 1 ;; esac
     for _ in {1..100}; do
         if ip -o link show up dev "$dev" 2>/dev/null | grep -q .; then break; fi
         sleep 0.1
     done
     ip -o link show up dev "$dev" | grep -q . || fail "Интерфейс $dev не запустился."
-    if [[ $dev == pa-down ]]; then
+    if [[ $dev == pa-down || $dev == pa-spare ]]; then
+        if [[ $dev == pa-spare ]]; then
+            $spare || exit 1
+            table=$spare_table
+        fi
         echo 2 >"/proc/sys/net/ipv4/conf/$dev/rp_filter"
         ip -4 route replace default dev "$dev" metric 100 table "$table"
         ip -6 route replace default dev "$dev" metric 100 table "$table"
@@ -256,11 +307,24 @@ case "$1" in
             sleep 4
         done
         ;;
+    select)
+        $spare || fail 'Резервный выход не настроен.'
+        case "${2:-}" in primary|reserve) ;; *) exit 1 ;; esac
+        exec 8>"$run/select.lock"
+        flock 8
+        nft -f - <<NFT
+flush chain inet pa_console route_exit
+add rule inet pa_console route_exit $(selector "$2")
+NFT
+        echo "$2" >"$run/exit.next"
+        mv -f "$run/exit.next" "$run/exit"
+        ;;
     start) start ;;
     stop) stop ;;
     run)
         case "$2" in
             pa-users) exec /usr/local/lib/alpha-console/alpha managed-clients ;;
+            pa-spare) exec /usr/local/lib/alpha-console/alpha up "$conf/reserve/pa-down.toml" --interface pa-spare ;;
             pa-up|pa-down)
                 profile="$conf/$2.toml"
                 if [[ $2 == pa-up && -s $run/pa-up.toml ]]; then profile="$run/pa-up.toml"; fi
@@ -272,6 +336,7 @@ case "$1" in
     prepare)
         case "$2" in
             pa-users) /usr/local/lib/alpha-console/alpha-admin render ;;
+            pa-spare) $spare && test -s "$conf/reserve/pa-down.toml" ;;
             pa-up|pa-down) test -s "$conf/$2.toml" ;;
             *) exit 1 ;;
         esac

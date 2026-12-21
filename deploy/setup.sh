@@ -13,6 +13,7 @@ role=
 domain=
 endpoint=
 next=
+reserve=
 pool=10.84.0.0/24
 dns=1.1.1.1
 link=https
@@ -79,6 +80,9 @@ MENU
         next=$(ask 'Адрес этого узла для следующего сервера, например [2001:db8::5]:8443' "")
         link=$(ask 'Транспорт между серверами, https (HTTP/2 поверх TCP) или udp' https)
     fi
+    if [[ $role == entry ]]; then
+        reserve=$(ask 'Адрес входа с отдельным портом для резервного выхода. Если резерв не нужен, нажмите Enter' "")
+    fi
     echo "Режим $role. Будет включена пересылка IP и добавлены отдельные правила nftables." >/dev/tty
     if [[ -n $domain ]]; then echo "Панель будет доступна по HTTPS на домене $domain. Понадобятся порты 80 и 443." >/dev/tty; fi
     case "$(ask 'Установить? [да/нет]' да)" in да|y|yes) ;; *) exit 0 ;; esac
@@ -94,6 +98,7 @@ options() {
             --pool) pool=$2 ;;
             --dns) dns=$2 ;;
             --domain) domain=${2,,} ;;
+            --reserve) reserve=$2 ;;
             --next) next=$2 ;;
             --link) link=$2 ;;
             --direct) direct=$2 ;;
@@ -180,6 +185,11 @@ check() {
         relay|exit) [[ ( -n $invite || -n $join ) && -z $endpoint && -z $domain ]] || fail "Нужно приглашение с предыдущего узла." ;;
         *) fail "Неизвестный режим." ;;
     esac
+    if [[ -n $reserve ]]; then
+        [[ $role == entry ]] || fail "Резервный выход можно добавить только на входе."
+        port_free u "${reserve##*:}"
+        port_free t "${reserve##*:}"
+    fi
     [[ -z $direct || $role == entry ]] || fail "Прямые маршруты задают на входе в каскад."
     if [[ -n $endpoint ]]; then
         port_free u "${endpoint##*:}"
@@ -236,6 +246,7 @@ provision() {
     local f unit
     local args=(init --role "$role" --pool "$pool" --dns "$dns" --link "$link")
     if [[ -n $endpoint ]]; then args+=(--endpoint "$endpoint"); fi
+    if [[ -n $reserve ]]; then args+=(--reserve "$reserve"); fi
     if [[ -n $next ]]; then args+=(--next "$next" --dual); fi
     if [[ -n $domain ]]; then args+=(--domain "$domain"); fi
     mkdir -m 700 "$conf"
@@ -249,6 +260,7 @@ provision() {
         install -m 600 "$temp/invite" "$conf/next.invite"
         services+=(alpha-managed@pa-down alpha-echo)
     fi
+    if [[ -n $reserve ]]; then services+=(alpha-managed@pa-spare); fi
     if [[ -n $direct ]]; then
         if [[ $direct == ru ]]; then
             curl -fSsL --proto '=https' --max-time 120 --retry 2 --max-filesize 33554432 \
@@ -268,7 +280,7 @@ provision() {
         "$lib/caddy" validate --config "$conf/Caddyfile" --adapter caddyfile >/dev/null
         services+=(alpha-tls)
     fi
-    if [[ $managed == yes ]]; then
+    if [[ $managed == yes ]] && [[ $(awk '{print $4}' "$conf/network") != 9 ]]; then
         touch "$conf/delegated"
         services+=(alpha-links)
     fi
@@ -303,6 +315,7 @@ provision() {
         if $interactive; then "$ctl" login >/dev/tty; fi
     fi
     if [[ $role == entry ]]; then
+        if [[ -n $reserve ]]; then echo "Для резервного выхода выполните sudo alphactl invite reserve."; fi
         echo 'Откройте «Сеть» → «Подключить узел» в панели или выполните sudo alphactl invite.'
     elif [[ $role == relay ]]; then
         echo 'Выполните sudo alphactl invite и передайте приглашение следующему узлу.'

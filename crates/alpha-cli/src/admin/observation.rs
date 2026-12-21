@@ -5,6 +5,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use serde::{Deserialize, Serialize};
 
 pub const MAX: usize = 8192;
+/// Reserved transit subnet for a separate, single-hop exit.
+pub const RESERVE: u8 = 9;
 const MAX_HOP: u8 = 8;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -54,11 +56,12 @@ impl Internet {
 // A report can end at a live neighbour with an old observer or a broken
 // connection. It cannot skip a hop or continue past a terminal server.
 pub fn parse(bytes: &[u8], first: u8, now: u64) -> Option<Vec<Hop>> {
-    if bytes.len() > MAX || first > MAX_HOP {
+    let last = if first == RESERVE { RESERVE } else { MAX_HOP };
+    if bytes.len() > MAX || first > last {
         return None;
     }
     let route: Vec<Hop> = serde_json::from_slice(bytes).ok()?;
-    if route.is_empty() || route.len() > usize::from(MAX_HOP - first + 1) {
+    if route.is_empty() || route.len() > usize::from(last - first + 1) {
         return None;
     }
     for (i, hop) in route.iter().enumerate() {
@@ -70,7 +73,7 @@ pub fn parse(bytes: &[u8], first: u8, now: u64) -> Option<Vec<Hop>> {
             return None;
         }
         if let Some(link) = &hop.next {
-            if hop.index == MAX_HOP
+            if hop.index >= MAX_HOP
                 || link.attempts > 10
                 || link.missed > link.attempts
                 || (!link.reached && link.rtt_us.is_some())
@@ -136,6 +139,16 @@ mod tests {
         assert!(parse(&bytes[..bytes.len() - 1], 1, 110).is_none());
         assert!(parse(&[b' '; MAX + 1], 1, 99).is_none());
         assert!(parse(b"[]", 1, 99).is_none());
+    }
+    #[test]
+    fn reserve_is_only_valid_as_its_own_terminal_route() {
+        let mut exit = report().pop().unwrap();
+        exit.index = RESERVE;
+        let bytes = serde_json::to_vec(&[&exit]).unwrap();
+        assert!(parse(&bytes, RESERVE, 120).is_some());
+        assert!(parse(&bytes, 8, 120).is_none());
+        exit.next = report().remove(0).next;
+        assert!(parse(&serde_json::to_vec(&[exit]).unwrap(), RESERVE, 120).is_none());
     }
     #[test]
     fn reject_inconsistent_or_stale_hops() {

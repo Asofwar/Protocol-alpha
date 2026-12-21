@@ -228,7 +228,10 @@ pub(super) fn serve() -> Result<()> {
         .nth(3)
         .ok_or("missing hop")?
         .parse()?;
-    if index > 8 || (index == 0) != node.role.users() {
+    if index > super::observation::RESERVE
+        || (index == 0) != node.role.users()
+        || (index >= 8 && node.next.is_some())
+    {
         return Err("invalid hop".into());
     }
     let config = fs::read_to_string(dir.join("probe"))?;
@@ -319,8 +322,12 @@ pub(super) fn doctor(dir: &Path) -> Result<()> {
     let mut ok = true;
     for (i, hop) in route.iter().enumerate() {
         println!(
-            "Узел {} · отчёту {} с",
-            hop.index + 1,
+            "{} · отчёту {} с",
+            if hop.index == super::observation::RESERVE {
+                "Резервный выход".to_string()
+            } else {
+                format!("Узел {}", hop.index + 1)
+            },
             now().saturating_sub(hop.at)
         );
         if let Some(link) = &hop.next {
