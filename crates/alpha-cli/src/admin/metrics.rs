@@ -56,6 +56,8 @@ const JOURNAL: &str = "usage.json";
 struct Accounts {
     epoch: u64,
     start: u64,
+    #[serde(default)]
+    grants: super::budget::Usage,
     slots: BTreeMap<u8, Slot>,
 }
 impl Accounts {
@@ -65,12 +67,15 @@ impl Accounts {
             return Ok(None);
         }
         let data: Self = super::read_json(&file)?;
-        if data.slots.iter().any(|(addr, slot)| {
-            !(2..=254).contains(addr)
-                || slot.id == 0
-                || slot.days.len() > 30
-                || slot.days.keys().any(|day| *day > 253_402_300_799 / DAY)
-        }) {
+        if data.grants.len() > 512
+            || data.grants.contains_key(&0)
+            || data.slots.iter().any(|(addr, slot)| {
+                !(2..=254).contains(addr)
+                    || slot.id == 0
+                    || slot.days.len() > 30
+                    || slot.days.keys().any(|day| *day > 253_402_300_799 / DAY)
+            })
+        {
             return Err("invalid usage history".into());
         }
         Ok(Some(data))
@@ -79,6 +84,17 @@ impl Accounts {
 
 pub(super) fn check(dir: &std::path::Path) -> Result<()> {
     Accounts::load(dir).map(|_| ())
+}
+
+pub(super) fn grants(dir: &std::path::Path) -> Result<super::budget::Usage> {
+    Ok(Accounts::load(dir)?
+        .map(|data| data.grants)
+        .unwrap_or_default())
+}
+
+pub(super) struct Reading {
+    traffic: BTreeMap<IpAddr, Bytes>,
+    pub(super) grants: super::budget::Usage,
 }
 
 pub(super) struct Meter {
@@ -93,11 +109,33 @@ pub(super) struct Meter {
     direct: Arc<AtomicUsize>,
 }
 
-fn counters(bytes: &[u8]) -> Result<BTreeMap<IpAddr, Bytes>> {
+fn counters(bytes: &[u8]) -> Result<Reading> {
     let doc: Value = serde_json::from_slice(bytes)?;
+    let mut grants = BTreeMap::new();
     let mut result = BTreeMap::<IpAddr, Bytes>::new();
     let mut found = 0;
     for item in doc["nftables"].as_array().ok_or("missing table")? {
+        if let Some(q) = item.get("quota") {
+            let serial: u64 = q["name"]
+                .as_str()
+                .and_then(|n| n.strip_prefix('q'))
+                .ok_or("unexpected quota")?
+                .parse()?;
+            if serial == 0
+                || q["inv"] != true
+                || grants
+                    .insert(
+                        serial,
+                        q["used"]
+                            .as_u64()
+                            .ok_or("missing usage")?
+                            .min(q["bytes"].as_u64().ok_or("missing limit")?),
+                    )
+                    .is_some()
+            {
+                return Err("invalid quota".into());
+            }
+        }
         let set = &item["set"];
         let sending = match set["name"].as_str() {
             Some("tx4" | "tx6") => true,
@@ -122,10 +160,13 @@ fn counters(bytes: &[u8]) -> Result<BTreeMap<IpAddr, Bytes>> {
     if found != 4 {
         return Err("missing counter sets".into());
     }
-    Ok(result)
+    Ok(Reading {
+        traffic: result,
+        grants,
+    })
 }
 
-fn read() -> Result<BTreeMap<IpAddr, Bytes>> {
+pub(super) fn read() -> Result<Reading> {
     let output = Command::new("nft")
         .args(["-j", "list", "table", "inet", "pa_usage"])
         .output()?;
@@ -163,6 +204,7 @@ impl Meter {
         Self {
             accounts: Accounts {
                 epoch: 0,
+                grants: BTreeMap::new(),
                 slots: BTreeMap::new(),
                 start: now(),
             },
@@ -263,7 +305,7 @@ impl Meter {
     // when a deleted client's slot is reused between polling intervals.
     pub(super) fn register(&mut self, node: &Node, client: &Client) {
         if let Ok(reading) = read() {
-            self.baseline(node, client, &reading);
+            self.baseline(node, client, &reading.traffic);
         } else {
             self.ok = false;
         }
@@ -281,6 +323,18 @@ impl Meter {
         );
     }
 
+    // Persist the initial allowance before committing the new registry.
+    // A crash before commit only leaves an unreferenced reservation.
+    pub(super) fn prepare(&mut self, dir: &std::path::Path, serial: u64) -> Result<()> {
+        let reading = read()?;
+        self.accounts.grants = reading.grants;
+        self.accounts.grants.insert(serial, 0);
+        self.dirty = true;
+        self.flush(dir, true)?;
+        self.attempted = None;
+        Ok(())
+    }
+
     pub(super) fn sample(&mut self, node: &Node, clients: &[Client]) {
         if self
             .attempted
@@ -290,7 +344,13 @@ impl Meter {
         }
         self.attempted = Some(Instant::now());
         match read() {
-            Ok(reading) => self.record(node, clients, &reading, Instant::now(), now()),
+            Ok(reading) => {
+                if self.accounts.grants != reading.grants {
+                    self.accounts.grants = reading.grants;
+                    self.dirty = true;
+                }
+                self.record(node, clients, &reading.traffic, Instant::now(), now());
+            }
             Err(_) => {
                 self.ok = false;
             }
@@ -394,6 +454,14 @@ impl Meter {
                     suspended: !c.enabled,
                     group: &c.group,
                     expired: c.expired,
+                    quota_mib: c.quota.map_or(0, |q| q.mib),
+                    used_bytes: c.quota.map_or(0, |q| {
+                        self.accounts
+                            .grants
+                            .get(&q.serial)
+                            .copied()
+                            .unwrap_or_else(|| q.bytes())
+                    }),
                     route: c.route,
                     expires_at: c.expires_at,
                     created: c.created,
@@ -491,6 +559,8 @@ struct Row<'a> {
     name: &'a str,
     group: &'a str,
     expired: bool,
+    quota_mib: u32,
+    used_bytes: u64,
     route: super::request::Route,
     expires_at: Option<u64>,
     suspended: bool,
@@ -545,6 +615,8 @@ impl Snapshot<'_> {
             );
         }
         for (s, kind) in [
+            ("quota_bytes", "gauge"),
+            ("quota_used_bytes", "gauge"),
             ("enabled", "gauge"),
             ("sent_bytes_total", "counter"),
             ("received_bytes_total", "counter"),
@@ -554,6 +626,8 @@ impl Snapshot<'_> {
             for client in &self.clients {
                 let t = client.traffic;
                 let value = match s {
+                    "quota_bytes" => u64::from(client.quota_mib) * 1_048_576,
+                    "quota_used_bytes" => client.used_bytes,
                     "enabled" => u64::from(client.enabled),
                     "sent_bytes_total" => t.map_or(0, |t| t.sent),
                     "received_bytes_total" => t.map_or(0, |t| t.received),
@@ -630,6 +704,16 @@ mod tests {
     }
 
     #[test]
+    fn over_quota_attempts_are_capped_and_malformed_counters_rejected() {
+        let data=br#"{"nftables":[{"quota":{"name":"q3","inv":true,"used":4000,"bytes":3000}},{"set":{"name":"tx4"}},{"set":{"name":"tx6"}},{"set":{"name":"rx4"}},{"set":{"name":"rx6"}}]}"#;
+        assert_eq!(counters(data).unwrap().grants[&3], 3000);
+        let corrupted = String::from_utf8(data.to_vec())
+            .unwrap()
+            .replace("q3", "unexpected");
+        assert!(counters(corrupted.as_bytes()).is_err());
+    }
+
+    #[test]
     fn nft_traffic_is_additive_and_reassigning_a_slot_starts_at_zero() {
         let data=br#"{"nftables":[
             {"set":{"name":"tx4","elem":[{"elem":{"val":"10.84.0.2","counter":{"packets":5,"bytes":600}}}]}},
@@ -637,7 +721,7 @@ mod tests {
             {"set":{"name":"tx6"}},{"set":{"name":"rx6"}}
         ]}"#;
         assert!(counters(b"{}").is_err());
-        let mut reading = counters(data).unwrap();
+        let mut reading = counters(data).unwrap().traffic;
         let t = Temp::new();
         node::create(&t.0, node::sample(Role::Server), &[][..]).unwrap();
         let node: Node = read_json(&t.0.join("node.json")).unwrap();
@@ -670,6 +754,7 @@ mod tests {
         assert_eq!((traffic.tx, traffic.rx, traffic.last), (205, 30, Some(4)));
         let scrape = view.prometheus();
         assert!(scrape.contains("alpha_client_received_bytes_total{id=\"1\"} 90"));
+        assert!(scrape.contains("alpha_client_quota_bytes{id=\"1\"} 0"));
         assert!(!scrape.contains("Private"));
         client.id = 3;
         meter.record(

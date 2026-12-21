@@ -30,6 +30,16 @@ for net in 10.84.0.0/25 10.252.0.0/15 fd61:6c70:6861::/48; do
     if nft list table inet pa_console 2>/dev/null; then exit 1; fi
 done
 bash network.sh start
+nft -f - <<'EOF'
+add quota inet pa_usage q2 { over 1048576 bytes used 320 bytes; }
+add rule inet pa_usage budget iifname "pa-users" quota name ip saddr map { 10.84.0.2 : "q2" } drop
+add rule inet pa_usage budget oifname "pa-users" quota name ip6 daddr map { fd61:6c70:6861:a54::2 : "q2" } drop
+EOF
+nft list quota inet pa_usage q2 |grep 'used 320 bytes' >/dev/null
+nft -f - <<'EOF'
+flush chain inet pa_usage budget
+delete quota inet pa_usage q2
+EOF
 nft add element inet pa_console allow4 '{ 10.84.0.2 timeout 86400s }'
 nft add element inet pa_console allow6 '{ fd61:6c70:6861:a54::2 timeout 3s }'
 nft add element inet pa_console main4 '{ 10.84.0.2 }'

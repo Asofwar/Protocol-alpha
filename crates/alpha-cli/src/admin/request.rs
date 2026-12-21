@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 /// Limit each command before attempting JSON decoding.
 pub const LIMIT: usize = 1024;
 
+/// Upper bound for a single administrative grant, 100 TiB.
+pub const MAX_MIB: u32 = 104_857_600;
+
 /// Operator policy for a preconfigured pair of exits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -87,6 +90,8 @@ pub enum Request {
         #[serde(default)]
         term: Term,
     },
+    /// Allocate a fresh allowance. Zero disables the quota.
+    Quota { revision: u64, id: u64, mib: u32 },
     /// Pin one profile to a route configured on this entry.
     ClientPath {
         revision: u64,
@@ -169,6 +174,9 @@ pub fn parse(input: &[u8]) -> Option<Request> {
         return None;
     }
     let mut cmd = serde_json::from_slice(input).ok()?;
+    if matches!(cmd, Request::Quota {mib,..} if mib > MAX_MIB) {
+        return None;
+    }
     if matches!(cmd, Request::Transport { hop: 8.., .. }) {
         return None;
     }
@@ -211,6 +219,20 @@ pub fn parse(input: &[u8]) -> Option<Request> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_commands_reject_fractions_and_unbounded_limits() {
+        let q = |n| format!(r#"{{"action":"quota","id":2,"revision":5,"mib":{n}}}"#);
+        for n in ["0", "1", "102400", "104857600"] {
+            assert!(matches!(
+                parse(q(n).as_bytes()),
+                Some(Request::Quota { .. })
+            ));
+        }
+        for n in ["-1", "0.5", "104857601", "null", "true", r#""1""#] {
+            assert!(parse(q(n).as_bytes()).is_none());
+        }
+    }
 
     #[test]
     fn paths_require_a_fixed_exit_name() {

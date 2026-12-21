@@ -166,13 +166,16 @@ table inet pa_usage {
     set rx4 { type ipv4_addr; flags dynamic; size 256; counter; }
     set tx6 { type ipv6_addr; flags dynamic; size 256; counter; }
     set rx6 { type ipv6_addr; flags dynamic; size 256; counter; }
+    chain budget {
+        type filter hook forward priority -3; policy accept;
+    }
     chain sent {
-        type filter hook prerouting priority -151; policy accept;
+        type filter hook forward priority 10; policy accept;
         iifname "pa-users" update @tx4 { ip saddr counter }
         iifname "pa-users" update @tx6 { ip6 saddr counter }
     }
     chain received {
-        type filter hook postrouting priority 110; policy accept;
+        type filter hook forward priority 10; policy accept;
         oifname "pa-users" update @rx4 { ip daddr counter }
         oifname "pa-users" update @rx6 { ip6 daddr counter }
     }
