@@ -63,10 +63,7 @@ routes() (
     echo 'Прямые маршруты обновлены.'
 )
 backup() {
-    local file
-    file=$(mktemp /var/backups/alpha-console-XXXXXXXXXX.tar.gz)
-    tar -czf "$file" -C /etc alpha-console
-    echo "Резервная копия с секретами — $file"
+    "$lib/archive.sh" seal
 }
 ticket() {
     case "$1" in
@@ -159,6 +156,7 @@ case "${1:-status}" in
         rm -f "$file"
         ;;
     routes) routes "${2:-}" ;;
+    backup-recipient) "$lib/archive.sh" recipient "${2:-}" ;;
     backup) backup ;;
     remove)
         confirm "Остановить и удалить управляемые службы и конфигурацию этого узла? Резервная копия останется в /var/backups."
@@ -171,5 +169,5 @@ case "${1:-status}" in
         rm -f /usr/local/sbin/alphactl
         echo "Управляемые службы удалены."
         ;;
-    *) fail 'Команды — status, doctor, exit, transport, probe, login, metrics-key, reset-tokens, invite, forget-invite, routes, backup, remove.' ;;
+    *) fail 'Команды — status, doctor, exit, transport, probe, login, metrics-key, reset-tokens, invite, forget-invite, routes, backup, backup-recipient, remove.' ;;
 esac

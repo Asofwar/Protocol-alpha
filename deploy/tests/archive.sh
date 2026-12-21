@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Uses a temporary node and ephemeral age identities, no system services.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/../.."
+dir=$(mktemp -d /tmp/alpha-archive.XXXXXXXXXX)
+trap 'rm -rf --one-file-system -- "$dir"' EXIT
+mkdir "$dir/out" "$dir/alpha-console" "$dir/alpha-console/reserve"
+sed -e "s|^conf=.*|conf=$dir/alpha-console|" -e "s|^vault=.*|vault=$dir/vault|" \
+    -e "s|^out=.*|out=$dir/out|" -e '/^export PATH=/d' -e '/^((EUID==0))/d' deploy/archive.sh >"$dir/run"
+cd "$dir"
+for f in network version node.json pa-users.key clients.json reserve/port next.invite admin.token metrics.token; do
+    printf 'test field %s\n' "$f" >"alpha-console/$f"
+done
+one=$(bash run seal)
+[[ $one == "$dir"/out/alpha-console-*.tar.gz.age && $(stat -c %a "$one") == 600 ]]
+[[ $(stat -c %a vault/identity) == 600 ]]
+age -d -i vault/identity "$one" | tar -tzf - >members
+grep -qx 'alpha-console/pa-users.key' members
+grep -qx 'alpha-console/reserve/port' members
+if grep -Eq 'invite|token|identity' members; then exit 1; fi
+age -d -i vault/identity "$one" | tar -xOzf - alpha-console/clients.json | cmp - alpha-console/clients.json
+age-keygen -o offline 2>/dev/null
+bash run recipient "$(age-keygen -y offline)" >/dev/null
+if bash run recipient 'age1invalid' 2>/dev/null; then exit 1; fi
+two=$(bash run seal 2>notice)
+age -d -i offline "$two" | gzip -t
+if age -d -i vault/identity "$two" >/dev/null 2>&1; then exit 1; fi
+bash run recipient local >/dev/null
+ln -s "$dir/offline" alpha-console/link.key
+if bash run seal >/dev/null 2>&1; then exit 1; fi
+test "$(find out -type f | wc -l)" -eq 2
+echo 'Encrypted backups, recipient, local key, file exclusions, invalid input OK'

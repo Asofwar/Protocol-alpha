@@ -150,7 +150,7 @@ port_free() {
 }
 
 packages() {
-    local tools=(curl ca-certificates iproute2 iputils-ping nftables openssl) missing=() p
+    local tools=(curl ca-certificates iproute2 iputils-ping nftables openssl age) missing=() p
     if [[ -n $endpoint ]]; then tools+=(qrencode); fi
     for p in "${tools[@]}"; do
         if ! dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -qx 'install ok installed'; then missing+=("$p"); fi
@@ -252,7 +252,7 @@ provision() {
     mkdir -m 700 "$conf"
     started=true
     install -d -m 755 "$lib"
-    install -m 755 "$bundle"/{alpha,alpha-admin,network.sh,transport.sh} "$lib/"
+    install -m 755 "$bundle"/{alpha,alpha-admin,network.sh,transport.sh,archive.sh} "$lib/"
     install -m 755 "$bundle/alphactl.sh" "$ctl"
     printf '%s' "$invite" | "$lib/alpha-admin" "${args[@]}" >"$temp/invite"
     unset invite
