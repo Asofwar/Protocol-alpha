@@ -2,7 +2,7 @@ import Foundation
 
 enum AlphaError: Error {
     case input, apps, route, mtu, startup, exit
-    case storage, file, unavailable, invitation, camera, name, inUse
+    case storage, file, unavailable, invitation, camera, name, duplicateName, inUse
 
     init(core: String) {
         switch core {
@@ -30,6 +30,16 @@ struct Profile: Identifiable, Hashable {
         self.id = id
         self.name = trimmed
         self.server = server
+    }
+
+    func hasName(_ candidate: String) -> Bool {
+        name.caseInsensitiveCompare(candidate) == .orderedSame
+    }
+
+    func requireUniqueName(in profiles: [Profile]) throws {
+        if profiles.contains(where: { $0.id != id && $0.hasName(name) }) {
+            throw AlphaError.duplicateName
+        }
     }
 }
 

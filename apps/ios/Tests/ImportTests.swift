@@ -9,6 +9,75 @@ final class ImportTests: XCTestCase {
                     endpoint: "192.0.2.1:51820", httpsEndpoint: nil, transport: .udp, pq: false)
     }
 
+    func testNameValidationAndRenamingTheSameProfile() throws {
+        let saved = try Profile(name: "Дом")
+        let edit = try Profile(id: saved.id, name: "  ДОМ  ")
+        XCTAssertEqual(edit.name, "ДОМ")
+        XCTAssertNoThrow(try edit.requireUniqueName(in: [saved]))
+        XCTAssertThrowsError(try edit.requireUniqueName(in: [Profile(name: "дом")])) { error in
+            XCTAssertEqual(error as? AlphaError, .duplicateName)
+        }
+        XCTAssertNoThrow(try Profile(name: String(repeating: "🚀", count: 64)))
+        for invalid in ["  ", "a\nb", String(repeating: "a", count: 65),
+                        String(repeating: "a\u{301}\u{302}", count: 64)] {
+            XCTAssertThrowsError(try Profile(name: invalid)) { error in
+                XCTAssertEqual(error as? AlphaError, .name)
+            }
+        }
+        XCTAssertNotEqual(AlphaError.name.message, AlphaError.duplicateName.message)
+    }
+
+    @MainActor
+    func testRejectedNamesAndKeychainFailurePreserveTheInvitation() async throws {
+        let state = ImportState()
+        state.offer(link)
+        guard case .confirm(let ticket, _) = state.phase else { return XCTFail("Missing confirmation") }
+        let existing = try Profile(name: "Дом")
+        var attempts = 0
+        let download: Invitation.Download = { request in
+            attempts += 1
+            XCTAssertTrue(request.httpBody == Data(repeating: 97, count: 43))
+            return try ProfileBytes(Data([1]))
+        }
+        for (name, issue) in [("  дОМ  ", AlphaError.duplicateName), ("   ", .name), ("New", .storage)] {
+            do {
+                try await state.claim(ticket, name: name, list: {
+                    if issue == .storage { throw AlphaError.storage }
+                    return [existing]
+                }, using: download, preview: preview)
+                XCTFail("Name accepted")
+            } catch {
+                XCTAssertEqual(error as? AlphaError, issue)
+            }
+            guard case .confirm(let offered, false) = state.phase else { return XCTFail("Lost invitation") }
+            XCTAssertTrue(offered === ticket)
+            XCTAssertEqual(attempts, 0)
+        }
+        let name = try await state.claim(ticket, name: "  Работа ", list: { [existing] },
+                                         using: download, preview: preview)
+        XCTAssertEqual(name, "Работа")
+        XCTAssertEqual(attempts, 1)
+        XCTAssertTrue(state.claimed)
+        state.close()
+    }
+
+    @MainActor
+    func testCloseDuringNameCheckDoesNotSendTheCode() async throws {
+        let state = ImportState()
+        state.offer(link)
+        guard case .confirm(let ticket, _) = state.phase else { return XCTFail("Missing confirmation") }
+        let name = try await state.claim(ticket, name: "Test", list: {
+            state.close()
+            return []
+        }, using: { _ in
+            XCTFail("Sent a cancelled invitation")
+            throw URLError(.cancelled)
+        }, preview: preview)
+        XCTAssertNil(name)
+        XCTAssertThrowsError(try ticket.request())
+        guard case .closed = state.phase else { return XCTFail("Reopened closed import") }
+    }
+
     @MainActor
     func testOfflineThenSuccessfulClaimAndLocalSaveRetry() async throws {
         let state = ImportState()
@@ -24,17 +93,17 @@ final class ImportTests: XCTestCase {
             if attempts == 1 { throw URLError(.notConnectedToInternet) }
             return bytes
         }
-        await state.claim(ticket, using: download, preview: preview)
+        try await state.claim(ticket, name: "Test", list: { [] }, using: download, preview: preview)
         guard case .confirm(let retry, true) = state.phase else { return XCTFail("Lost invitation") }
         XCTAssertTrue(retry === ticket)
-        await state.claim(retry, using: download, preview: preview)
+        try await state.claim(retry, name: "Test", list: { [] }, using: download, preview: preview)
         do {
             _ = try await state.save { _ in throw AlphaError.storage }
             XCTFail("Write failure was hidden")
         } catch AlphaError.storage {}
         XCTAssertTrue(state.claimed)
         XCTAssertFalse(bytes.data.isEmpty)
-        await state.claim(ticket, using: download, preview: preview)
+        try await state.claim(ticket, name: "Test", list: { [] }, using: download, preview: preview)
         XCTAssertEqual(attempts, 2)
         XCTAssertThrowsError(try ticket.request())
         let saved = try await state.save { XCTAssertTrue($0 === bytes) }
@@ -49,21 +118,24 @@ final class ImportTests: XCTestCase {
         state.offer(link)
         guard case .confirm(let ticket, _) = state.phase else { return XCTFail("Missing confirmation") }
         let bytes = try ProfileBytes(Data("invalid".utf8))
-        await state.claim(ticket, using: { _ in bytes }) { try CoreLink.inspect($0) }
+        try await state.claim(ticket, name: "Test", list: { [] }, using: { _ in bytes }) { try CoreLink.inspect($0) }
         XCTAssertTrue(bytes.data.isEmpty)
         XCTAssertThrowsError(try ticket.request())
         state.offer(link)
-        await state.claim(ticket, using: { _ in XCTFail("Repeated claim"); return bytes }, preview: preview)
+        try await state.claim(ticket, name: "Test", list: { [] }, using: { _ in
+            XCTFail("Repeated claim")
+            return bytes
+        }, preview: preview)
         guard case .unreadable(.input) = state.phase else { return XCTFail("Lost parse error") }
     }
 
     @MainActor
-    func testExpiredLinkOrInterruptedBodyAfterHeadersIsTerminal() async {
+    func testExpiredLinkOrInterruptedBodyAfterHeadersIsTerminal() async throws {
         for status in [410, 200] {
             let state = ImportState()
             state.offer(link)
             guard case .confirm(let ticket, _) = state.phase else { return XCTFail("Missing confirmation") }
-            await state.claim(ticket, using: { request in
+            try await state.claim(ticket, name: "Test", list: { [] }, using: { request in
                 let url = try XCTUnwrap(request.url)
                 let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
                                                             headerFields: ["Content-Type": "application/toml"]))
@@ -84,7 +156,7 @@ final class ImportTests: XCTestCase {
         let state = ImportState()
         state.offer(link)
         guard case .confirm(let ticket, _) = state.phase else { return XCTFail("Missing confirmation") }
-        await state.claim(ticket, using: { _ in
+        try await state.claim(ticket, name: "Test", list: { [] }, using: { _ in
             state.close()
             throw URLError(.timedOut)
         }, preview: preview)
@@ -94,7 +166,7 @@ final class ImportTests: XCTestCase {
         received.offer(link)
         guard case .confirm(let other, _) = received.phase else { return XCTFail("Missing confirmation") }
         let bytes = try ProfileBytes(Data([1]))
-        await received.claim(other, using: { _ in bytes }) { _ in throw AlphaError.startup }
+        try await received.claim(other, name: "Test", list: { [] }, using: { _ in bytes }) { _ in throw AlphaError.startup }
         XCTAssertTrue(received.claimed)
         await received.retryPreview(preview)
         XCTAssertThrowsError(try other.request())

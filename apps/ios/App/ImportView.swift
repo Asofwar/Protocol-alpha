@@ -210,15 +210,11 @@ struct ImportView: View {
         let candidate = (try? Profile(name: title))?.name ?? "Alpha"
         var result = candidate
         var suffix = 2
-        while duplicate(result) {
+        while model.profiles.contains(where: { $0.hasName(result) }) {
             result = String(candidate.prefix(48)) + " \(suffix)"
             suffix += 1
         }
         return result
-    }
-
-    private func duplicate(_ value: String) -> Bool {
-        model.profiles.contains { $0.name.caseInsensitiveCompare(value) == .orderedSame }
     }
 
     private func preview(_ bytes: ProfileBytes) async throws -> ProfileInfo {
@@ -226,14 +222,12 @@ struct ImportView: View {
     }
 
     private func claim(_ ticket: Invitation) async {
-        guard case .confirm(let offered, _) = state.phase, offered === ticket else { return }
-        guard let profile = try? Profile(name: name), !duplicate(profile.name) else {
-            issue = .name
-            return
-        }
-        name = profile.name
-        await state.claim(ticket, preview: preview)
-        if case .ready = state.phase { await save() }
+        do {
+            guard let accepted = try await state.claim(ticket, name: name, list: { try await model.store.list() },
+                                                       preview: preview) else { return }
+            name = accepted
+            if case .ready = state.phase { await save() }
+        } catch { issue = error as? AlphaError ?? .storage }
     }
 
     private func save() async {

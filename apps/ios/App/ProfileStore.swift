@@ -12,24 +12,18 @@ actor ProfileStore {
     func add(_ bytes: ProfileBytes, name: String) throws -> Profile {
         let info = try CoreLink.inspect(bytes)
         let profile = try Profile(name: name, server: info.server(for: info.transport))
-        try unique(profile)
+        try profile.requireUniqueName(in: list())
         try Vault.add(profile, content: bytes)
         return profile
     }
 
     func update(_ id: UUID, name: String, settings: ProfileSettings) throws {
         let profile = try Profile(id: id, name: name)
-        try unique(profile)
+        try profile.requireUniqueName(in: list())
         try Vault.update(profile, settings: settings)
     }
 
     func remove(_ id: UUID) throws { try Vault.remove(id) }
-
-    private func unique(_ profile: Profile) throws {
-        guard try !Vault.list().contains(where: { existing in
-            existing.id != profile.id && existing.name.caseInsensitiveCompare(profile.name) == .orderedSame
-        }) else { throw AlphaError.name }
-    }
 
     func preview(_ bytes: ProfileBytes) throws -> ProfileInfo {
         try CoreLink.inspect(bytes)
