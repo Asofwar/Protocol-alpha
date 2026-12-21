@@ -15,6 +15,10 @@ fn map_only_mutations_without_request_payloads() {
     }
     for (action, expected) in [
         (
+            Action::Speedtest { hop: 9 },
+            json!({"action":"speedtest","number":9}),
+        ),
+        (
             Action::Rename {
                 revision: 20,
                 id: 3,
@@ -48,27 +52,57 @@ fn map_only_mutations_without_request_payloads() {
 }
 
 #[test]
-fn restart_restores_newest_first_and_writes_privately() {
+fn full_log_with_widest_entries_fits_and_reopens_newest_first() {
     let dir = Temp::new();
-    let path = dir.0.join("audit.json");
-    let mut audit = Audit::default();
-    for id in 0..=LIMIT {
-        audit.record(Event::Rate(id as u64), Outcome::Ok);
+    let mut audit = Audit::open(&dir.0);
+    // client_path is the longest action with a u64 target. Include one extra
+    // record to exercise eviction while retaining full-width numbers.
+    for offset in (0..=LIMIT).rev() {
+        let event = Event::ClientPath(u64::MAX - offset as u64);
+        assert!(audit.record(event, Outcome::Unknown));
     }
-    assert_eq!(audit.entries.len(), LIMIT);
-    audit.path = Some(path.clone());
-    assert!(audit.record(Event::Speedtest(9), Outcome::Unknown));
+    for entry in &mut audit.entries {
+        entry.at = u64::MAX;
+    }
     audit.flush();
+    let file = fs::metadata(dir.0.join("audit.json")).unwrap();
+    assert_eq!(file.mode() & 0o777, 0o600);
+    assert!(file.len() <= MAX_BYTES as u64);
     let report = json!(audit.list());
     assert_eq!(report["warning"], false);
+    let rows = report["entries"].as_array().unwrap();
+    assert_eq!(rows.len(), LIMIT);
     assert_eq!(
-        report["entries"][0]["event"],
-        json!({"action":"speedtest","number":9})
+        rows[0]["event"],
+        json!({"action":"client_path","number":u64::MAX})
     );
-    assert_eq!(report["entries"][0]["outcome"], "unknown");
-    assert_eq!(report["entries"][LIMIT - 1]["event"]["number"], 2);
-    assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(rows[0]["outcome"], "unknown");
+    assert_eq!(
+        rows[LIMIT - 1]["event"]["number"],
+        u64::MAX - (LIMIT - 1) as u64
+    );
     assert_eq!(json!(Audit::open(&dir.0).list()), report);
+}
+
+#[test]
+fn only_bad_admin_tokens_mark_unauthorized_replies() {
+    let marked = |event: Event, status| {
+        event
+            .mark(fail(status, "login"))
+            .extensions()
+            .get::<Event>()
+            .is_some()
+    };
+    assert!(marked(Event::LoginToken, StatusCode::UNAUTHORIZED));
+    for event in [
+        Event::LoginTotp,
+        Event::LoginPasskey,
+        Event::LoginPasskeyTotp,
+        Event::RemovePasskey,
+    ] {
+        assert!(!marked(event, StatusCode::UNAUTHORIZED));
+        assert!(marked(event, StatusCode::FORBIDDEN));
+    }
 }
 
 #[test]
@@ -99,7 +133,7 @@ fn unreadable_or_private_data_is_never_displayed_or_overwritten() {
     for data in [
         b"[".to_vec(),
         br#"[{"at":1,"event":{"action":"logout","cookie":"secret"},"outcome":"ok"}]"#.to_vec(),
-        vec![b' '; 65536].into_iter().chain(*b"[]").collect(),
+        vec![b' '; MAX_BYTES].into_iter().chain(*b"[]").collect(),
     ] {
         fs::write(&path, &data).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -116,6 +150,24 @@ fn unreadable_or_private_data_is_never_displayed_or_overwritten() {
     fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
     symlink(other, &path).unwrap();
     assert!(Audit::open(&dir.0).warning);
+}
+
+#[test]
+fn repairing_an_unreadable_log_requires_reopening_before_writes_resume() {
+    let dir = Temp::new();
+    let path = dir.0.join("audit.json");
+    crate::system::atomic(&path, b"[").unwrap();
+    let mut detached = Audit::open(&dir.0);
+    crate::system::atomic(&path, b"[]").unwrap();
+    assert!(!detached.record(Event::Logout, Outcome::Ok));
+    assert!(detached.warning);
+    assert_eq!(detached.entries.len(), 1);
+    let mut restored = Audit::open(&dir.0);
+    assert!(!restored.warning);
+    assert!(restored.entries.is_empty());
+    assert!(restored.record(Event::LoginToken, Outcome::Ok));
+    restored.flush();
+    assert_eq!(json!(Audit::open(&dir.0).list()), json!(restored.list()));
 }
 
 #[test]
