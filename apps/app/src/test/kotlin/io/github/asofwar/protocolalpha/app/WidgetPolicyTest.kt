@@ -36,6 +36,19 @@ class WidgetPolicyTest {
     }
 
     @Test
+    fun onlyAnInstalledWidgetCanSendAFullySpecifiedAction() {
+        val ids = intArrayOf(3, 7)
+        assertEquals(WidgetButton("b2", false), running.command(7, ids, "b2", false, locked = false))
+        assertNull(running.command(0, ids, "b2", false, locked = false))
+        assertNull(running.command(4, ids, "b2", false, locked = false))
+        assertNull(running.command(3, intArrayOf(), "b2", false, locked = false))
+        assertNull(running.command(3, ids, null, false, locked = false))
+        assertNull(running.command(3, ids, "b2", null, locked = false))
+        assertNull(running.command(3, ids, "b2", false, locked = true))
+        assertNull(down.command(3, ids, "b2", false, locked = false))
+    }
+
+    @Test
     fun refusesStaleButtonsAndLockedDevices() {
         assertTrue(down.accepts("b2", true, locked = false))
         assertTrue(running.accepts("b2", false, locked = false))

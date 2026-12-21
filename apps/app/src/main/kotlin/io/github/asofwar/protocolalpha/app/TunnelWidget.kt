@@ -31,13 +31,14 @@ class TunnelWidget : AppWidgetProvider() {
         val app = context.applicationContext as AlphaApplication
         val manager = AppWidgetManager.getInstance(app)
         val ids = manager.getAppWidgetIds(ComponentName(app, TunnelWidget::class.java))
-        if (intent.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, AppWidgetManager.INVALID_APPWIDGET_ID) !in ids) return
-        val id = intent.getStringExtra(TARGET) ?: return
-        if (!intent.hasExtra(ENABLE)) return
-        val enable = intent.getBooleanExtra(ENABLE, false)
+        val widget = intent.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, AppWidgetManager.INVALID_APPWIDGET_ID)
+        val target = intent.getStringExtra(TARGET)
+        // A missing or mistyped boolean must not become a request to disconnect.
+        val requested = intent.getBooleanExtra(ENABLE, false).takeIf { it == intent.getBooleanExtra(ENABLE, true) }
         val locked = app.getSystemService(KeyguardManager::class.java)?.isDeviceLocked != false
         val model = snapshot(app)
-        if (!model.accepts(id, enable, locked)) {
+        val button = model.command(widget, ids, target, requested, locked)
+        if (button == null) {
             render(app, manager, ids, model)
             return
         }
@@ -47,7 +48,7 @@ class TunnelWidget : AppWidgetProvider() {
             try {
                 val state = app.controller.tunnelState
                 val before = state.value
-                app.controller.setTunnelEnabled(id, enable)
+                app.controller.setTunnelEnabled(button.id, button.enable)
                 withTimeoutOrNull(5_000) { state.first { it != before } }
             } finally {
                 pending.finish()
