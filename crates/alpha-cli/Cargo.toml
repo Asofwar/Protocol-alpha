@@ -31,9 +31,9 @@ serde = { version = "1", features = ["derive"] }
 # control channel of `alpha service` (ROADMAP T-20.4); `raw_value` lets key
 # fields be borrowed from a line without copies.
 serde_json = { version = "1", features = ["raw_value"] }
-# Socket buffer sizes of the portable packet threads (`client::threads`);
-# already in the tree through tokio.
-socket2 = "0.6"
+# Socket buffers in client::threads and TCP_CONGESTION on the Linux HTTPS
+# listener. Tokio already enables socket2's "all" feature.
+socket2 = { version = "0.6", features = ["all"] }
 subtle = "2.6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "io-util", "sync", "fs"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

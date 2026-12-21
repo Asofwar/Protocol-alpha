@@ -249,6 +249,23 @@ impl HttpsClient {
         }
     }
 
+    /// Sends one sealed batch from a dedicated, single-peer TUN reader.
+    /// May briefly block that thread for queue space. Returns the number queued.
+    pub fn send_tun_batch<'a>(
+        &self,
+        remote: SocketAddr,
+        packets: impl ExactSizeIterator<Item = &'a [u8]>,
+    ) -> usize {
+        let tx = {
+            let live = lock(&self.live);
+            if live.remote != Some(remote) {
+                return 0;
+            }
+            live.tx.clone()
+        };
+        tx.map_or(0, |tx| super::send_tun_batch(&tx, packets))
+    }
+
     /// Turns the connection on or off. While enabled the client keeps one
     /// connection up, reconnecting with backoff; disabling closes it. A new
     /// client starts disabled.
@@ -940,6 +957,7 @@ mod tests {
             ws_path: ws_path.clone(),
             site_dir: None,
             http2,
+            tcp_bbr: false,
         };
         let hub = start_server_with_timeouts(settings, tx, timeouts)
             .await
@@ -1111,15 +1129,24 @@ mod tests {
         assert!(!client.send(b"x"));
         assert!(!client.is_connected());
         assert_eq!(client.remote_addr(), None);
+        let packets = [b"a".as_slice(), b"b"];
+        let remote = "127.0.0.1:443".parse().unwrap();
+        assert_eq!(client.send_tun_batch(remote, packets.into_iter()), 0);
 
         // Simulate a live connection whose queue nobody drains.
         let (qtx, mut qrx) = mpsc::channel(WS_SEND_QUEUE);
         *lock(&client.live) = Live {
             tx: Some(qtx),
-            remote: Some("127.0.0.1:443".parse().unwrap()),
+            remote: Some(remote),
             framing: Some(HttpsFraming::H2),
         };
         assert!(client.is_connected());
+        let other = "127.0.0.1:444".parse().unwrap();
+        assert_eq!(client.send_tun_batch(other, packets.into_iter()), 0);
+        assert_eq!(client.send_tun_batch(remote, packets.into_iter()), 2);
+        for packet in packets {
+            assert_eq!(qrx.try_recv().unwrap(), packet);
+        }
         for _ in 0..WS_SEND_QUEUE {
             assert!(client.send(b"m"));
         }

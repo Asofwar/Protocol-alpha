@@ -178,7 +178,20 @@ fn server_uses_enabled_peers_and_rejects_unsafe_files() {
     iface["key_file"] = json!("server.key");
     assert!(settings::from_uci(&vault, &iface, &peers).is_err());
     iface["cert_file"] = json!("server.crt");
-    assert!(settings::from_uci(&vault, &iface, &peers).is_ok());
+    let https = |data: &Value| {
+        settings::from_uci(&vault, data, &peers)
+            .unwrap()
+            .0
+            .https
+            .unwrap()
+    };
+    assert!(!https(&iface).tcp_bbr);
+    iface["tcp_bbr"] = json!("1");
+    assert!(https(&iface).tcp_bbr);
+    iface["tcp_bbr"] = json!("invalid");
+    assert!(settings::from_uci(&vault, &iface, &peers).is_err());
+    iface["tcp_bbr"] = json!("0");
+    assert!(!https(&iface).tcp_bbr);
     iface["key_id"] = json!("../../other");
     assert!(settings::from_uci(&vault, &iface, &peers).is_err());
 }

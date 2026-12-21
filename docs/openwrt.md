@@ -157,6 +157,7 @@ logread | grep -F alpha0 | tail -n 30
 | `public_key`, `pq_public_key`, `allowed_ips`, `keepalive` | Открытые ключи узла, список разрешённых сетей, интервал в секундах |
 | `transport`, `endpoint`, `https_endpoint`, `https_framing`, `ca_file` | `udp` / `https` / `auto`, адреса сервера, `auto` / `h2` / `websocket` и дополнительный CA |
 | `listen_port`, `tls`, `https_listen`, `cert_file`, `key_file`, `http2` | Порты и настройки слушателей сервера |
+| `tcp_bbr` | Включить BBR для HTTPS-сервера (`1`). По умолчанию выключен (`0`). Если ядро не поддерживает BBR, сервер продолжит работу с системным алгоритмом TCP |
 | `tunlink`, `route_allowed_ips`, `defaultroute`, `dns`, `metric` | Внешняя сеть, управление маршрутами, DNS и метрика |
 
 Пример создания локального ключа и чтения его открытой части для ручной настройки

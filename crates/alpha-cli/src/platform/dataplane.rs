@@ -106,6 +106,7 @@ const SUPERVISOR_PERIOD: Duration = Duration::from_secs(1);
 /// State shared by the pipeline threads of one tunnel.
 pub(crate) struct Shared {
     endpoint: Mutex<Endpoint>,
+    single_peer: bool,
     start: Instant,
     /// One TUN queue and UDP socket per pipeline; never empty.
     queues: Vec<Queue>,
@@ -303,6 +304,7 @@ impl Shared {
             read_bufs: ReadBufs::new(),
             stopped_tx,
             stopped_rx: Mutex::new(Some(stopped_rx)),
+            single_peer: endpoint.peer_count() == 1,
             endpoint: Mutex::new(endpoint),
             start: Instant::now(),
             queues,
@@ -436,15 +438,34 @@ impl Shared {
     }
 
     /// Sends messages in order. Runs of equal-size UDP datagrams to one
-    /// address go out with one UDP GSO `sendmsg`; HTTPS messages go one by
-    /// one to their connection's queue.
+    /// address go out with one UDP GSO `sendmsg`. On a dedicated HTTPS link
+    /// the TUN reader reserves queue space for a burst at a time.
     fn send_batch(&self, io: &Queue, queued: &[(PeerAddr, Vec<u8>)]) {
         let mut rest = queued;
         while let Some(((addr, first), _)) = rest.split_first() {
-            let PeerAddr::Udp(dst) = *addr else {
-                self.send_one(io, *addr, first);
-                rest = rest.get(1..).unwrap_or_default();
-                continue;
+            let dst = match *addr {
+                PeerAddr::Udp(dst) => dst,
+                PeerAddr::Https(remote) if self.single_peer => {
+                    let count = rest.iter().take_while(|(a, _)| a == addr).count();
+                    let (batch, later) = rest.split_at(count);
+                    let packets = batch.iter().map(|(_, bytes)| bytes.as_slice());
+                    let sent = match &self.https {
+                        Some(HttpsSide::Server(hub)) => hub.send_tun_batch(remote, packets),
+                        Some(HttpsSide::Client(client)) => client.send_tun_batch(remote, packets),
+                        None => 0,
+                    };
+                    if sent < count {
+                        debug!(%addr, dropped = count - sent, "HTTPS send queue full or closed");
+                    }
+                    rest = later;
+                    continue;
+                }
+                PeerAddr::Https(_) => {
+                    // A stalled peer must not block the other destinations on this queue.
+                    self.send_one(io, *addr, first);
+                    rest = rest.get(1..).unwrap_or_default();
+                    continue;
+                }
             };
             let run = if self.udp_gso.load(Ordering::Relaxed) {
                 gso_run_len(rest, dst, first.len())

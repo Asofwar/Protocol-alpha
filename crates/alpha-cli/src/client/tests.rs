@@ -781,6 +781,7 @@ pub(super) async fn start_https_server() -> HttpsServer {
         ws_path: ws_path(&server_static.public_bytes()),
         site_dir: None,
         http2: false,
+        tcp_bbr: false,
     };
     let (tx, rx) = std::sync::mpsc::sync_channel(64);
     let hub = start_server(settings, tx).await.unwrap();
