@@ -199,7 +199,7 @@ provision() {
     unset invite
     if [[ -n $next ]]; then
         install -m 600 "$temp/invite" "$conf/next.invite"
-        services+=(alpha-managed@pa-down)
+        services+=(alpha-managed@pa-down alpha-echo)
     fi
     if [[ -n $direct ]]; then
         if [[ $direct == ru ]]; then
@@ -220,6 +220,7 @@ provision() {
         "$lib/caddy" validate --config "$conf/Caddyfile" --adapter caddyfile >/dev/null
         services+=(alpha-tls)
     fi
+    services+=(alpha-observer)
     for f in "$bundle"/units/*.service; do
         unit=$units/${f##*/}
         install -m 644 "$f" "$unit"

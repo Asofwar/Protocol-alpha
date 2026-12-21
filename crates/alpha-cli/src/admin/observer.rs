@@ -1,0 +1,380 @@
+//! Unprivileged sampler. Only the adjacent transiting peer can read the
+//! cached public measurements. A request cannot cause an outbound probe.
+use std::{
+    env, fs,
+    io::Write,
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    os::unix::{fs::PermissionsExt, net::UnixStream},
+    path::Path,
+    process::Command,
+    sync::{Arc, RwLock},
+    thread,
+    time::{Duration, Instant},
+};
+
+use socket2::{Domain, Socket, Type};
+
+use super::{
+    bounded,
+    node::Node,
+    now,
+    observation::{parse, Hop, Internet, Link, MAX},
+    read_json, Result,
+};
+
+const PORT: u16 = 41085;
+const IPC: &str = "/run/alpha-observer/status";
+const TIMEOUT: Duration = Duration::from_millis(1200);
+
+pub(super) fn local(first: u8) -> Option<Vec<Hop>> {
+    let stream = UnixStream::connect(IPC).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .ok()?;
+    parse(&bounded(stream, MAX).ok()?, first, now())
+}
+
+fn socket(device: &[u8]) -> Result<Socket> {
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+    socket.bind_device(Some(device))?;
+    Ok(socket)
+}
+
+fn downstream(index: u8) -> Option<Vec<Hop>> {
+    let sock = socket(b"pa-down").ok()?;
+    let addr = SocketAddr::from(([10, 253, index, 2], PORT));
+    sock.connect_timeout(&addr.into(), TIMEOUT).ok()?;
+    let stream: TcpStream = sock.into();
+    stream.set_read_timeout(Some(TIMEOUT)).ok()?;
+    // Enforce an absolute deadline even when a peer trickles data.
+    let expires = Instant::now() + TIMEOUT;
+    let mut bytes = Vec::new();
+    let mut part = [0; 1024];
+    let mut input = &stream;
+    loop {
+        use std::io::Read;
+        stream
+            .set_read_timeout(Some(expires.checked_duration_since(Instant::now())?))
+            .ok()?;
+        let len = input.read(&mut part).ok()?;
+        if len == 0 {
+            return parse(&bytes, index, now());
+        }
+        if bytes.len() + len > MAX {
+            return None;
+        }
+        bytes.extend_from_slice(&part[..len]);
+    }
+}
+
+type Cache = Arc<RwLock<Vec<u8>>>;
+
+fn listen(index: u8, cache: Cache) -> Result<()> {
+    let sock = socket(b"pa-up")?;
+    sock.set_reuse_address(true)?;
+    sock.bind(&SocketAddr::from(([10, 253, index, 2], PORT)).into())?;
+    sock.listen(8)?;
+    sock.set_nonblocking(true)?;
+    let listener: TcpListener = sock.into();
+    let id = || fs::read_to_string("/sys/class/net/pa-up/ifindex");
+    let initial = id()?;
+    while id()? == initial {
+        match listener.accept() {
+            Ok((mut socket, peer)) if peer.ip() == Ipv4Addr::new(10, 253, index, 1) => {
+                socket.set_write_timeout(Some(Duration::from_millis(200)))?;
+                let bytes = cache.read().unwrap().clone();
+                let _ = socket.write_all(&bytes);
+            }
+            Ok(_) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(80));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+// Per-interface bytes, converted to bits/s. A restart invalidates the
+// previous sample even if the new tunnel has already carried more traffic.
+fn counts() -> Option<(u64, u64, u64)> {
+    let read = |suffix: &str| {
+        fs::read_to_string(format!("/sys/class/net/pa-down/{suffix}"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    };
+    Some((
+        read("ifindex")?,
+        read("statistics/tx_bytes")?,
+        read("statistics/rx_bytes")?,
+    ))
+}
+
+fn rate(last: u64, current: u64, elapsed: Duration) -> Option<u64> {
+    let bits = u128::from(current.checked_sub(last)?) * 8_000_000_000;
+    bits.checked_div(elapsed.as_nanos())?.try_into().ok()
+}
+
+fn echo_sample(line: &str, at: u64) -> Option<(bool, Option<u32>, u8, u8)> {
+    let mut words = line.split_whitespace();
+    let stamp: u64 = words.next()?.parse().ok()?;
+    let failed: u16 = words.next()?.parse().ok()?;
+    let samples: u8 = words.next()?.parse().ok()?;
+    if at.abs_diff(stamp) > 8 || !(1..=10).contains(&samples) || failed >= 1 << samples {
+        return None;
+    }
+    let echo = failed & 1 == 0;
+    let rtt = words
+        .next()?
+        .parse::<f64>()
+        .ok()
+        .filter(|ms| echo && (0.0..=60000.).contains(ms))
+        .map(|ms| (ms * 1000.).round() as u32);
+    Some((echo, rtt, samples, failed.count_ones() as u8))
+}
+
+#[derive(Default)]
+struct Window {
+    previous: Option<((u64, u64, u64), Instant)>,
+}
+
+impl Window {
+    fn measure(&mut self, index: u8, tcp: bool) -> (Link, Vec<Hop>) {
+        let (echo, rtt_us, attempts, missed) = fs::read_to_string("/run/alpha-echo/sample")
+            .ok()
+            .and_then(|line| echo_sample(&line, now()))
+            .unwrap_or_default();
+        let peers = downstream(index).unwrap_or_default();
+        let mut link = Link {
+            tcp,
+            rtt_us,
+            reached: echo || !peers.is_empty(),
+            attempts,
+            missed,
+            tx_bps: None,
+            rx_bps: None,
+        };
+        let current = counts().map(|n| (n, Instant::now()));
+        if let (Some(((id, tx, rx), start)), Some(((id2, new_tx, new_rx), end))) =
+            (self.previous, current)
+        {
+            if id == id2 {
+                link.tx_bps = rate(tx, new_tx, end - start);
+                link.rx_bps = rate(rx, new_rx, end - start);
+            }
+        }
+        self.previous = current;
+        (link, peers)
+    }
+}
+
+fn probe<T: std::str::FromStr>(host: &str, family: &str) -> Option<T> {
+    let out = Command::new("/usr/bin/curl")
+        .args([
+            "-qfs",
+            family,
+            "--noproxy",
+            "*",
+            "--proto",
+            "=https",
+            "--max-time",
+            "5",
+            "--max-filesize",
+            "128",
+            "--url",
+            &format!("https://{host}/"),
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    std::str::from_utf8(&out.stdout).ok()?.trim().parse().ok()
+}
+
+fn check(config: &str) -> Option<Internet> {
+    let (mode, host) = config.trim().split_once(' ')?;
+    if !matches!(mode, "v4" | "v6" | "both") || !super::node::valid_domain(host) {
+        return None;
+    }
+    let (check4, check6) = (mode != "v6", mode != "v4");
+    Some(Internet {
+        check4,
+        check6,
+        ipv4: check4.then(|| probe(host, "-4")).flatten(),
+        ipv6: check6.then(|| probe(host, "-6")).flatten(),
+        at: now(),
+    })
+}
+pub(super) fn serve() -> Result<()> {
+    let dir = std::path::PathBuf::from(
+        env::var_os("CREDENTIALS_DIRECTORY").ok_or("missing credentials")?,
+    );
+    let node: Node = read_json(&dir.join("node"))?;
+    let index: u8 = fs::read_to_string(dir.join("network"))?
+        .split_whitespace()
+        .nth(3)
+        .ok_or("missing hop")?
+        .parse()?;
+    if index > 8 || (index == 0) != node.role.users() {
+        return Err("invalid hop".into());
+    }
+    let config = fs::read_to_string(dir.join("probe"))?;
+    let cache = Cache::default();
+    if index != 0 {
+        let tx = cache.clone();
+        thread::spawn(move || loop {
+            let _ = listen(index, tx.clone());
+            thread::sleep(Duration::from_secs(2));
+        });
+    }
+    let result: Arc<RwLock<Option<Internet>>> = Arc::default();
+    if config.trim() != "off" {
+        let tx = result.clone();
+        thread::spawn(move || loop {
+            let sample = check(&config);
+            *tx.write().unwrap() = sample;
+            thread::sleep(Duration::from_secs(30));
+        });
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()?;
+    rt.block_on(async move {
+        if Path::new(IPC).exists() {
+            fs::remove_file(IPC)?;
+        }
+        let socket = tokio::net::UnixListener::bind(IPC)?;
+        fs::set_permissions(IPC, fs::Permissions::from_mode(0o666))?;
+        let dest = cache.clone();
+        thread::spawn(move || {
+            let mut window = Window::default();
+            loop {
+                let (next, mut peers) = if node.next.is_some() {
+                    let (link, peers) =
+                        window.measure(index + 1, node.link == super::node::Link::Https);
+                    (Some(link), peers)
+                } else {
+                    (None, Vec::new())
+                };
+                let internet = result.read().unwrap().clone().filter(|v| v.valid(now()));
+                peers.insert(
+                    0,
+                    Hop {
+                        index,
+                        at: now(),
+                        next,
+                        internet,
+                    },
+                );
+                *dest.write().unwrap() = serde_json::to_vec(&peers).unwrap_or_default();
+                thread::sleep(Duration::from_secs(4));
+            }
+        });
+        loop {
+            let (socket, _) = socket.accept().await?;
+            if socket.peer_cred()?.uid() == 0 {
+                let bytes = cache.read().unwrap().clone();
+                // A local reader must never stall sample publication.
+                if socket.writable().await.is_ok() {
+                    let _ = socket.try_write(&bytes);
+                }
+            }
+        }
+    })
+}
+
+pub(super) fn doctor(dir: &Path) -> Result<()> {
+    let index = fs::read_to_string(dir.join("network"))?
+        .split_whitespace()
+        .nth(3)
+        .ok_or("missing hop")?
+        .parse()?;
+    let route = local(index)
+        .ok_or("Нет свежих данных. Проверьте службу alpha-observer и время на узлах.")?;
+    let mut ok = true;
+    for (i, hop) in route.iter().enumerate() {
+        println!(
+            "Узел {} · отчёту {} с",
+            hop.index + 1,
+            now().saturating_sub(hop.at)
+        );
+        if let Some(link) = &hop.next {
+            let state = if !link.reached {
+                "нет ответа"
+            } else if i + 1 == route.len() {
+                "отвечает без отчёта"
+            } else {
+                "на связи"
+            };
+            ok &= link.reached && i + 1 < route.len();
+            let rtt = link
+                .rtt_us
+                .map_or_else(|| "—".into(), |us| format!("{:.2} мс", us as f64 / 1000.));
+            println!(
+                "  {} → узел {} · {state} · {rtt} · потери ICMP {}/{}",
+                if link.tcp { "TCP" } else { "UDP" },
+                hop.index + 2,
+                link.missed,
+                link.attempts
+            );
+        }
+        if let Some(test) = &hop.internet {
+            for (on, family, ip) in [
+                (test.check4, 4, test.ipv4.map(|v| v.to_string())),
+                (test.check6, 6, test.ipv6.map(|v| v.to_string())),
+            ] {
+                if on {
+                    ok &= ip.is_some();
+                    println!(
+                        "  IPv{family} · {}",
+                        ip.as_deref().unwrap_or("проверка выхода не прошла")
+                    );
+                }
+            }
+        } else {
+            println!("  Внешний IP не проверялся.");
+        }
+    }
+    if !ok {
+        return Err("Часть проверок не прошла.".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ignore_stale_echo_and_keep_loss_window() {
+        assert_eq!(
+            echo_sample("55 6 4 2.03", 56),
+            Some((true, Some(2030), 4, 2))
+        );
+        assert_eq!(echo_sample("55 7 4 -", 56), Some((false, None, 4, 3)));
+        assert_eq!(echo_sample("55 7 4 -", 64), None);
+        assert_eq!(echo_sample("55 7 2 -", 56), None);
+    }
+
+    #[test]
+    fn rate_in_bits_discards_reset_and_zero_time() {
+        assert_eq!(rate(3, 1003, Duration::from_millis(500)), Some(16000));
+        assert_eq!(rate(3, 1, Duration::from_secs(1)), None);
+        assert_eq!(rate(3, 4, Duration::ZERO), None);
+    }
+    #[test]
+    fn no_custom_urls_or_shell_words() {
+        for item in [
+            "off",
+            "v4 ",
+            "v4 host.example:8080",
+            "both test.org/path",
+            "v4 --bad",
+            "v4 x@y.org",
+        ] {
+            assert!(check(item).is_none());
+        }
+    }
+}

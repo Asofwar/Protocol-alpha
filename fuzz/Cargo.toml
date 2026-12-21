@@ -132,3 +132,10 @@ path = "fuzz_targets/admin_request.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "cascade_report"
+path = "fuzz_targets/cascade_report.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,148 @@
+//! The report is a diagnostic hint from a configured neighbour inside the
+//! tunnel. Never interpret it as a route, an address to dial or a command.
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+use serde::{Deserialize, Serialize};
+
+pub const MAX: usize = 8192;
+const MAX_HOP: u8 = 8;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hop {
+    pub index: u8,
+    pub at: u64,
+    pub next: Option<Link>,
+    pub internet: Option<Internet>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Link {
+    pub tcp: bool,
+    pub rtt_us: Option<u32>,
+    pub reached: bool,
+    pub attempts: u8,
+    pub missed: u8,
+    pub tx_bps: Option<u64>,
+    pub rx_bps: Option<u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Internet {
+    pub at: u64,
+    pub check4: bool,
+    pub check6: bool,
+    pub ipv4: Option<Ipv4Addr>,
+    pub ipv6: Option<Ipv6Addr>,
+}
+
+impl Internet {
+    pub fn valid(&self, at: u64) -> bool {
+        (self.check4 || self.check6)
+            && (self.check4 || self.ipv4.is_none())
+            && (self.check6 || self.ipv6.is_none())
+            && self.at.abs_diff(at) <= 90
+    }
+}
+
+// A report can end at a live neighbour with an old observer or a broken
+// connection. It cannot skip a hop or continue past a terminal server.
+pub fn parse(bytes: &[u8], first: u8, now: u64) -> Option<Vec<Hop>> {
+    if bytes.len() > MAX || first > MAX_HOP {
+        return None;
+    }
+    let route: Vec<Hop> = serde_json::from_slice(bytes).ok()?;
+    if route.is_empty() || route.len() > usize::from(MAX_HOP - first + 1) {
+        return None;
+    }
+    for (i, hop) in route.iter().enumerate() {
+        if hop.index != first + i as u8
+            || hop.at > now.saturating_add(5)
+            || now.saturating_sub(hop.at) > 45
+            || hop.internet.as_ref().is_some_and(|v| !v.valid(now))
+        {
+            return None;
+        }
+        if let Some(link) = &hop.next {
+            if hop.index == MAX_HOP
+                || link.attempts > 10
+                || link.missed > link.attempts
+                || (!link.reached && link.rtt_us.is_some())
+                || (link.rtt_us.is_some() && link.attempts == 0)
+            {
+                return None;
+            }
+        }
+        if i + 1 < route.len() && !hop.next.as_ref().is_some_and(|v| v.reached) {
+            return None;
+        }
+    }
+    Some(route)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn report() -> Vec<Hop> {
+        vec![
+            Hop {
+                index: 1,
+                at: 100,
+                next: Some(Link {
+                    tcp: true,
+                    rtt_us: Some(1200),
+                    reached: true,
+                    attempts: 8,
+                    missed: 1,
+                    tx_bps: None,
+                    rx_bps: Some(0),
+                }),
+                internet: None,
+            },
+            Hop {
+                index: 2,
+                at: 98,
+                next: None,
+                internet: Some(Internet {
+                    at: 74,
+                    check4: false,
+                    check6: true,
+                    ipv4: None,
+                    ipv6: None,
+                }),
+            },
+        ]
+    }
+    #[test]
+    fn distinguish_a_failed_check_from_a_failed_link() {
+        let bytes = serde_json::to_vec(&report()).unwrap();
+        let route = parse(&bytes, 1, 120).unwrap();
+        assert!(route[0].next.as_ref().unwrap().reached);
+        assert!(route[0].internet.is_none());
+        assert!(route[1].internet.as_ref().unwrap().ipv6.is_none());
+        for (index, at) in [(2, 120), (1, 145), (1, 92), (255, 120)] {
+            assert!(parse(&bytes, index, at).is_none());
+        }
+        assert!(parse(&bytes[..bytes.len() - 1], 1, 110).is_none());
+        assert!(parse(&[b' '; MAX + 1], 1, 99).is_none());
+        assert!(parse(b"[]", 1, 99).is_none());
+    }
+    #[test]
+    fn reject_inconsistent_or_stale_hops() {
+        let invalid = |r: &[Hop]| assert!(parse(&serde_json::to_vec(r).unwrap(), 1, 105).is_none());
+        let mut r = report();
+        r[1].index = 3;
+        invalid(&r);
+        let mut r = report();
+        r[0].next = None;
+        invalid(&r);
+        let mut r = report();
+        r[0].next.as_mut().unwrap().missed = 9;
+        invalid(&r);
+        let mut r = report();
+        r[1].internet.as_mut().unwrap().at = 0;
+        invalid(&r);
+    }
+}

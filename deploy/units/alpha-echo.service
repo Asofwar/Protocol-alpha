@@ -1,0 +1,30 @@
+[Unit]
+Description=Protocol Alpha adjacent peer ping
+Requires=alpha-network.service
+After=alpha-managed@pa-down.service alpha-network.service
+PartOf=alpha-network.service
+StartLimitIntervalSec=0
+
+[Service]
+DynamicUser=yes
+RuntimeDirectory=alpha-echo
+RuntimeDirectoryMode=0755
+LoadCredential=network:/etc/alpha-console/network
+ExecStart=/usr/local/lib/alpha-console/network.sh echo
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+CapabilityBoundingSet=CAP_NET_RAW
+AmbientCapabilities=CAP_NET_RAW
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+IPAddressDeny=any
+IPAddressAllow=10.253.0.0/16
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

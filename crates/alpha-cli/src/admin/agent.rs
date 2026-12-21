@@ -325,7 +325,7 @@ pub(super) fn serve(dir: &Path) -> Result<()> {
     reload_clients(dir)?;
     let mut meter = Meter::new();
     if node.next.is_some() {
-        meter.watch_link(dir);
+        meter.watch_routes(dir);
     }
     let path = Path::new(SOCKET);
     if path.try_exists()? {

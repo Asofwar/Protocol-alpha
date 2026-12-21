@@ -21,6 +21,10 @@ mod agent;
 mod metrics;
 #[path = "node.rs"]
 mod node;
+#[path = "observation.rs"]
+mod observation;
+#[path = "observer.rs"]
+mod observer;
 #[path = "request.rs"]
 mod request;
 #[path = "web.rs"]
@@ -42,6 +46,10 @@ struct Cli {
 enum Mode {
     /// Create a new node in the empty, root-only state directory.
     Init(node::Options),
+    /// Collect link samples outside the HTTP and forwarding processes.
+    Observe,
+    /// Check local and downstream status.
+    Doctor,
     /// Run the local command socket. No TCP listener or HTTP parsing.
     Agent,
     /// Serve embedded assets and the authenticated API on loopback.
@@ -76,6 +84,8 @@ pub(super) fn run() -> Result<()> {
             }
             Ok(())
         }
+        Mode::Observe => observer::serve(),
+        Mode::Doctor => observer::doctor(dir),
         Mode::Agent => agent::serve(dir),
         Mode::Web => unreachable!(),
         Mode::ResetTokens => tokens(dir),
