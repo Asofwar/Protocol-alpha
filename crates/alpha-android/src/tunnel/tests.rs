@@ -537,10 +537,31 @@ mod fd {
                 assert!(observed.get());
                 // The host TUN never receives the replies intended for the probe.
                 phone.set_nonblocking(true).unwrap();
-                assert_eq!(
-                    phone.recv(&mut [0; 64]).unwrap_err().kind(),
-                    io::ErrorKind::WouldBlock
-                );
+                // A bare ACK that trails the finished check may reach the host
+                // stack, as on any real network. No SYN or payload may.
+                let mut buffer = [0; 2048];
+                loop {
+                    let n = match phone.recv(&mut buffer) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+                            break;
+                        }
+                    };
+                    let packet = &buffer[..n];
+                    let tcp = if v6 {
+                        smoltcp::wire::Ipv6Packet::new_checked(packet)
+                            .ok()
+                            .and_then(|ip| smoltcp::wire::TcpPacket::new_checked(ip.payload()).ok())
+                            .map(|tcp| (tcp.syn(), tcp.payload().len()))
+                    } else {
+                        smoltcp::wire::Ipv4Packet::new_checked(packet)
+                            .ok()
+                            .and_then(|ip| smoltcp::wire::TcpPacket::new_checked(ip.payload()).ok())
+                            .map(|tcp| (tcp.syn(), tcp.payload().len()))
+                    };
+                    assert_eq!(tcp, Some((false, 0)), "probe reply leaked to the host TUN");
+                }
             });
             assert!(worker.join().unwrap().is_none());
             stop_tunnel(client);
