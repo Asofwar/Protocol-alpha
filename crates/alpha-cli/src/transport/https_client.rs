@@ -221,7 +221,7 @@ impl Default for Timing {
 /// The live connection as seen by [`HttpsClient::send`].
 #[derive(Default)]
 struct Live {
-    tx: Option<mpsc::Sender<Bytes>>,
+    tx: Option<Arc<super::SendQueue>>,
     remote: Option<SocketAddr>,
     /// `H2` or `WebSocket` while connected.
     framing: Option<HttpsFraming>,
@@ -244,7 +244,7 @@ impl HttpsClient {
     /// packet.
     pub fn send(&self, msg: &[u8]) -> bool {
         match &lock(&self.live).tx {
-            Some(tx) => tx.try_send(Bytes::copy_from_slice(msg)).is_ok(),
+            Some(tx) => tx.send(msg),
             None => false,
         }
     }
@@ -256,6 +256,16 @@ impl HttpsClient {
         remote: SocketAddr,
         packets: impl ExactSizeIterator<Item = &'a [u8]>,
     ) -> usize {
+        self.send_from_tun(remote, packets, &mut super::TunWriter::dedicated())
+    }
+
+    /// Send one run from the current TUN read, sharing the wait budget.
+    pub fn send_from_tun<'a>(
+        &self,
+        remote: SocketAddr,
+        packets: impl ExactSizeIterator<Item = &'a [u8]>,
+        writer: &mut super::TunWriter,
+    ) -> usize {
         let tx = {
             let live = lock(&self.live);
             if live.remote != Some(remote) {
@@ -263,7 +273,7 @@ impl HttpsClient {
             }
             live.tx.clone()
         };
-        tx.map_or(0, |tx| super::send_tun_batch(&tx, packets))
+        tx.map_or(0, |tx| tx.send_batch(writer, packets))
     }
 
     /// Turns the connection on or off. While enabled the client keeps one
@@ -380,12 +390,18 @@ async fn manager(
     mut enabled: watch::Receiver<bool>,
 ) {
     let mut backoff = timing.backoff_min;
+    let mut first = 0usize;
     loop {
         if !until_enabled(&mut enabled).await {
             return;
         }
 
-        let attempt = tokio::time::timeout(timing.connect_timeout, connect(&settings));
+        let attempt = tokio::time::timeout(
+            timing.connect_timeout,
+            connect(&settings, first, timing.connect_timeout),
+        );
+        // Rotate even if the outer timeout cancels the current attempt.
+        first = first.wrapping_add(1);
         let result = tokio::select! {
             r = attempt => r,
             stop = until_disabled(&mut enabled) => match stop {
@@ -398,18 +414,31 @@ async fn manager(
         };
 
         match result {
-            Ok(Ok((conn, remote))) => {
+            Ok(Ok((conn, remote, local))) => {
+                first = settings
+                    .addrs
+                    .iter()
+                    .position(|a| *a == remote)
+                    .unwrap_or(0);
                 let framing = conn.framing();
                 tracing::debug!(%remote, framing = %framing_name(framing), "https transport connected");
                 let started = Instant::now();
                 let (tx, rx) = mpsc::channel(WS_SEND_QUEUE);
                 {
                     let mut l = lock(&live);
-                    l.tx = Some(tx);
+                    l.tx = Some(super::SendQueue::new(remote, tx));
                     l.remote = Some(remote);
                     l.framing = Some(framing);
                 }
-                let end = run_session(conn, remote, rx, &inbound, &mut enabled).await;
+                let end = tokio::select! {
+                    end = run_session(conn, remote, rx, &inbound, &mut enabled) => end,
+                    () = source_address_lost(local) => {
+                        // Dropping the session also drops the TLS stream / H2 driver.
+                        tracing::debug!("HTTPS source address removed, reconnecting");
+                        backoff = timing.backoff_min;
+                        SessionEnd::Lost
+                    }
+                };
                 // Drops the queue: messages not yet sent are lost, like UDP.
                 *lock(&live) = Live::default();
                 tracing::debug!(%remote, "https transport disconnected");
@@ -450,6 +479,8 @@ enum ConnectError {
     BadHost,
     /// Name resolution failed or returned no address.
     Resolve,
+    /// This address did not complete setup within its share of the deadline.
+    Timeout,
     /// No resolved address accepted a TCP connection in time.
     Tcp,
     /// TLS handshake failed (for example, the certificate is not trusted).
@@ -472,6 +503,7 @@ impl std::fmt::Display for ConnectError {
         match self {
             ConnectError::BadHost => write!(f, "invalid server host name"),
             ConnectError::Resolve => write!(f, "cannot resolve server host"),
+            ConnectError::Timeout => write!(f, "tunnel setup timed out"),
             ConnectError::Tcp => write!(f, "tcp connect failed"),
             ConnectError::Tls(e) => write!(f, "tls handshake failed: {e}"),
             // Only the status line or the error kind; tungstenite does not
@@ -566,10 +598,30 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// A TCP socket can stay established after its source address disappears.
+/// Check local ownership without sending traffic or requiring a route to
+/// the server. Resource limits and permission errors are not link failures.
+async fn source_address_lost(mut local: SocketAddr) {
+    local.set_port(0);
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        if let Err(err) = std::net::UdpSocket::bind(local) {
+            if err.kind() == std::io::ErrorKind::AddrNotAvailable {
+                return;
+            }
+        }
+    }
+}
+
 /// One connection attempt: DNS, TCP, TLS 1.3, then the HTTP/2 tunnel
 /// request or the WebSocket handshake as ALPN picked (`SPEC.md` §12.2,
 /// §12.8).
-async fn connect(settings: &HttpsClientSettings) -> Result<(Conn, SocketAddr), ConnectError> {
+async fn connect(
+    settings: &HttpsClientSettings,
+    first: usize,
+    budget: Duration,
+) -> Result<(Conn, SocketAddr, SocketAddr), ConnectError> {
+    let deadline = Instant::now() + budget;
     let server_name =
         ServerName::try_from(settings.host.clone()).map_err(|_| ConnectError::BadHost)?;
     let addrs: Vec<SocketAddr> = if settings.addrs.is_empty() {
@@ -581,24 +633,43 @@ async fn connect(settings: &HttpsClientSettings) -> Result<(Conn, SocketAddr), C
         settings.addrs.clone()
     };
 
-    let mut found = None;
-    let mut any = false;
-    for addr in addrs {
-        any = true;
-        match tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
-            Ok(Ok(tcp)) => {
-                found = Some((tcp, addr));
-                break;
-            }
-            Ok(Err(e)) => tracing::debug!(%addr, error = %e, "https tcp connect failed"),
-            Err(_) => tracing::debug!(%addr, "https tcp connect timed out"),
-        }
-    }
-    if !any {
+    if addrs.is_empty() {
         return Err(ConnectError::Resolve);
     }
-    let (tcp, remote) = found.ok_or(ConnectError::Tcp)?;
-    // SPEC §12.4: TCP_NODELAY. Failure only costs latency.
+    let mut last = ConnectError::Tcp;
+    let start = first % addrs.len();
+    for (i, &addr) in addrs[start..].iter().chain(&addrs[..start]).enumerate() {
+        // Reserve time for other candidates, even if TCP succeeds but
+        // the TLS handshake or the HTTP response never arrives.
+        let left = deadline.saturating_duration_since(Instant::now());
+        let count = u32::try_from(addrs.len() - i).unwrap_or(u32::MAX);
+        let attempt = connect_address(settings, server_name.clone(), addr);
+        last = match tokio::time::timeout(left / count, attempt).await {
+            Ok(Ok((conn, local))) => return Ok((conn, addr, local)),
+            Ok(Err(err)) => err,
+            Err(_) => ConnectError::Timeout,
+        };
+        tracing::debug!(%addr, error = %last, "https address unavailable");
+    }
+    Err(last)
+}
+
+async fn connect_address(
+    settings: &HttpsClientSettings,
+    server_name: ServerName<'static>,
+    addr: SocketAddr,
+) -> Result<(Conn, SocketAddr), ConnectError> {
+    let tcp = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| ConnectError::Timeout)?
+        .map_err(|_| ConnectError::Tcp)?;
+    let local = tcp.local_addr().map_err(|_| ConnectError::Tcp)?;
+    // A lost path can leave TCP established with a nearly empty write
+    // buffer. Bound unacknowledged data on this socket, including keepalives.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Err(e) = socket2::SockRef::from(&tcp).set_tcp_user_timeout(Some(SEND_STALL_TIMEOUT)) {
+        tracing::debug!(error = %e, "could not set TCP_USER_TIMEOUT");
+    }
     if let Err(e) = tcp.set_nodelay(true) {
         tracing::debug!(error = %e, "set TCP_NODELAY failed");
     }
@@ -614,7 +685,7 @@ async fn connect(settings: &HttpsClientSettings) -> Result<(Conn, SocketAddr), C
     match settings.framing {
         HttpsFraming::Auto | HttpsFraming::H2 if alpn_h2 => {
             let tunnel = connect_h2(tls, settings).await?;
-            return Ok((Conn::H2(tunnel), remote));
+            return Ok((Conn::H2(tunnel), local));
         }
         HttpsFraming::H2 => return Err(ConnectError::NoH2),
         HttpsFraming::Auto | HttpsFraming::WebSocket => {}
@@ -629,7 +700,7 @@ async fn connect(settings: &HttpsClientSettings) -> Result<(Conn, SocketAddr), C
     let (ws, _response) = tokio_tungstenite::client_async_with_config(url, tls, Some(config))
         .await
         .map_err(ConnectError::WebSocket)?;
-    Ok((Conn::WebSocket(Box::new(ws)), remote))
+    Ok((Conn::WebSocket(Box::new(ws)), local))
 }
 
 /// HTTP/2 handshake and the tunnel request (`SPEC.md` §12.4.2): `POST` on
@@ -1136,7 +1207,7 @@ mod tests {
         // Simulate a live connection whose queue nobody drains.
         let (qtx, mut qrx) = mpsc::channel(WS_SEND_QUEUE);
         *lock(&client.live) = Live {
-            tx: Some(qtx),
+            tx: Some(crate::transport::SendQueue::new(remote, qtx)),
             remote: Some(remote),
             framing: Some(HttpsFraming::H2),
         };
@@ -1869,5 +1940,83 @@ mod tests {
         assert!(c.client.is_connected());
         assert_eq!(count.load(Ordering::SeqCst), 1);
         assert!(c.inbound.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn pinned_failover_respects_required_framing_and_start_index() {
+        let first = start_server_with(Timeouts::default(), false).await;
+        let second = start_server_with(Timeouts::default(), true).await;
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(first.cert_der.clone()).unwrap();
+        roots.add(second.cert_der.clone()).unwrap();
+        let mut tls = client_tls_config_with_roots(roots);
+        Arc::make_mut(&mut tls).alpn_protocols = client_alpn(HttpsFraming::H2);
+        let address = second.hub.local_addr();
+        let mut settings = HttpsClientSettings {
+            host: "localhost".into(),
+            port: address.port(),
+            addrs: vec![first.hub.local_addr(), address],
+            ws_path: second.ws_path.clone(),
+            tls,
+            framing: HttpsFraming::H2,
+        };
+        // Both certificates are trusted. The first server only offers HTTP/1.1.
+        let (conn, remote, _) = connect(&settings, 0, CONNECT_TIMEOUT).await.unwrap();
+        assert_eq!(remote, address);
+        assert!(matches!(conn, Conn::H2(_)));
+        // Both can serve Auto. Starting from the second must choose that address.
+        settings.framing = HttpsFraming::Auto;
+        let (_, remote, _) = connect(&settings, 1, CONNECT_TIMEOUT).await.unwrap();
+        assert_eq!(remote, address);
+    }
+
+    // Distinct ports work even on systems with just one IPv4 loopback address.
+    // The first service accepts TCP but cannot complete TLS.
+    async fn tls_failover(stall: bool) {
+        let server = start_server_with(Timeouts::default(), true).await;
+        let good = server.hub.local_addr();
+        let stub = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad = stub.local_addr().unwrap();
+        let (tx, _inbound) = sync_channel(64);
+        let settings = HttpsClientSettings {
+            host: "localhost".into(),
+            port: good.port(),
+            addrs: vec![bad, good],
+            ws_path: server.ws_path.clone(),
+            tls: trusting(&server.cert_der),
+            framing: HttpsFraming::H2,
+        };
+        let timing = Timing {
+            connect_timeout: Duration::from_secs(3),
+            ..fast_timing()
+        };
+        let c = start_client_with_timing(settings, tx, timing);
+        c.set_enabled(true);
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(2), stub.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let held = stall.then_some(stream);
+        // Must reach the second address in this attempt, even if the
+        // first one never responds. Keep its TCP listener open throughout.
+        tokio::time::timeout(
+            Duration::from_millis(2600),
+            wait_for("second address", || c.remote_addr() == Some(good)),
+        )
+        .await
+        .expect("healthy server was never tried");
+        assert_eq!(c.framing(), Some(HttpsFraming::H2));
+        c.set_enabled(false);
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn tls_error_tries_next_pinned_address() {
+        tls_failover(false).await;
+    }
+
+    #[tokio::test]
+    async fn stalled_tls_leaves_time_for_second_address() {
+        tls_failover(true).await;
     }
 }

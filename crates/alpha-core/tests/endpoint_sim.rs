@@ -1071,3 +1071,39 @@ fn timer_deadline_covers_dead_peer_and_passive_keepalive() {
         Some(secs(20 + PASSIVE_KEEPALIVE_SECS))
     );
 }
+
+#[test]
+fn pending_packets_expire_individually_during_handshake() {
+    let c = udp("192.0.2.10:40000");
+    let s = udp("203.0.113.1:51820");
+    let (mut client, mut server, mut rng) = make_pair(c, s, None);
+    let send = |client: &mut Endpoint, t, body: &[u8], rng: &mut TestRng| {
+        client.send_ip_packet(secs(t), unix_at(secs(t)), PeerId(0), body, rng)
+    };
+    send(&mut client, 1, b"expired", &mut rng);
+    send(&mut client, 29, b"recent", &mut rng);
+    let t = secs(31);
+    let init = client.tick(t, unix_at(t), &mut rng);
+    let (resp, _) = deliver_all(c, &mut server, init, t, &mut rng);
+    let (data, _) = deliver_all(s, &mut client, resp, t, &mut rng);
+    let (_, delivered) = deliver_all(c, &mut server, data, t, &mut rng);
+    assert_eq!(delivered, vec![(PeerId(0), b"recent".to_vec())]);
+}
+
+#[test]
+fn incoming_stream_arms_one_deadline_but_a_single_reply_does_not() {
+    let mut link = Link::new();
+    for t in 1..=14 {
+        link.run_until(secs(t));
+        link.server_send(b"stream");
+    }
+    link.cut = true;
+    link.run_until(secs(14 + DEAD_PEER_SECS) - STEP);
+    assert!(link.client_inits.is_empty());
+    link.run_until(secs(14 + DEAD_PEER_SECS));
+    assert_eq!(link.client_inits, vec![secs(14 + DEAD_PEER_SECS)]);
+    let mut idle = Link::new();
+    idle.server_send(b"single");
+    idle.run_until(secs(80));
+    assert!(idle.client_inits.is_empty());
+}

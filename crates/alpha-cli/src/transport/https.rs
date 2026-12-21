@@ -284,7 +284,7 @@ impl Default for Timeouts {
 struct ConnEntry {
     /// Distinguishes a connection from a newer one with the same address.
     id: u64,
-    tx: mpsc::Sender<Bytes>,
+    tx: Arc<super::SendQueue>,
     /// Time of the last valid inbound message, see [`HttpsHub::touch`].
     last_valid: Arc<AtomicU64>,
 }
@@ -301,6 +301,32 @@ pub struct HttpsHub {
     local_addr: SocketAddr,
     /// Origin of the `last_valid` timestamps of all connections.
     epoch: std::time::Instant,
+}
+
+/// Tied to the tunnel future. The HTTP/2 driver can finish first and
+/// cancel that future before its body loop returns (SPEC §12.5).
+#[must_use]
+struct Registration<'a> {
+    hub: &'a HttpsHub,
+    remote: SocketAddr,
+    id: u64,
+    rx: mpsc::Receiver<Bytes>,
+    #[cfg(target_os = "linux")]
+    // A replacement must still close the old receiver. The monitor never owns a sender.
+    queue: std::sync::Weak<super::SendQueue>,
+    last_valid: Arc<AtomicU64>,
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        let mut conns = self.hub.lock();
+        if conns
+            .get(&self.remote)
+            .is_some_and(|entry| entry.id == self.id)
+        {
+            conns.remove(&self.remote);
+        }
+    }
 }
 
 impl HttpsHub {
@@ -354,7 +380,7 @@ impl HttpsHub {
     pub fn send(&self, remote: SocketAddr, msg: &[u8]) -> bool {
         let conns = self.lock();
         match conns.get(&remote) {
-            Some(entry) => entry.tx.try_send(Bytes::copy_from_slice(msg)).is_ok(),
+            Some(entry) => entry.tx.send(msg),
             None => false,
         }
     }
@@ -366,8 +392,18 @@ impl HttpsHub {
         remote: SocketAddr,
         packets: impl ExactSizeIterator<Item = &'a [u8]>,
     ) -> usize {
+        self.send_from_tun(remote, packets, &mut super::TunWriter::dedicated())
+    }
+
+    /// Send one run from the current TUN read, sharing the wait budget.
+    pub fn send_from_tun<'a>(
+        &self,
+        remote: SocketAddr,
+        packets: impl ExactSizeIterator<Item = &'a [u8]>,
+        writer: &mut super::TunWriter,
+    ) -> usize {
         let tx = self.lock().get(&remote).map(|entry| entry.tx.clone());
-        tx.map_or(0, |tx| super::send_tun_batch(&tx, packets))
+        tx.map_or(0, |tx| tx.send_batch(writer, packets))
     }
 
     /// Address the server is listening on.
@@ -381,13 +417,15 @@ impl HttpsHub {
         self.lock().len()
     }
 
-    /// Registers a connection and returns its id, receive side and
-    /// `last_valid` cell. A previous connection with the same address is
-    /// replaced (cannot happen for TCP, but the newer one wins to be safe).
-    fn register(&self, remote: SocketAddr) -> (u64, mpsc::Receiver<Bytes>, Arc<AtomicU64>) {
+    /// Replaces an older connection from this address. Dropping the old
+    /// registration must leave the new one intact.
+    fn register(&self, remote: SocketAddr) -> Registration<'_> {
         let (tx, rx) = mpsc::channel(WS_SEND_QUEUE);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let last_valid = Arc::new(AtomicU64::new(NEVER_VALID));
+        let tx = super::SendQueue::new(remote, tx);
+        #[cfg(target_os = "linux")]
+        let queue = Arc::downgrade(&tx);
         self.lock().insert(
             remote,
             ConnEntry {
@@ -396,15 +434,14 @@ impl HttpsHub {
                 last_valid: Arc::clone(&last_valid),
             },
         );
-        (id, rx, last_valid)
-    }
-
-    /// Removes the connection `id` from `remote`, unless a newer one took
-    /// the address over.
-    fn unregister(&self, remote: SocketAddr, id: u64) {
-        let mut conns = self.lock();
-        if conns.get(&remote).is_some_and(|e| e.id == id) {
-            conns.remove(&remote);
+        Registration {
+            hub: self,
+            #[cfg(target_os = "linux")]
+            queue,
+            remote,
+            id,
+            rx,
+            last_valid,
         }
     }
 
@@ -714,7 +751,7 @@ async fn run_websocket(
         .max_frame_size(Some(MAX_WS_MESSAGE));
     let mut ws =
         WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
-    let (id, mut outbound, last_valid) = shared.hub.register(remote);
+    let mut tunnel = shared.hub.register(remote);
     tracing::debug!(framing = %"websocket", "https tunnel opened");
 
     // Idle rules (SPEC §12.6): only valid inbound messages count, as
@@ -736,7 +773,7 @@ async fn run_websocket(
     let mut deadline = deadline_for(None);
     loop {
         tokio::select! {
-            msg = outbound.recv() => {
+            msg = tunnel.rx.recv() => {
                 let Some(msg) = msg else { break };
                 // A send stalled this long means the client is gone.
                 let stall = shared.timeouts.reject_after;
@@ -769,7 +806,7 @@ async fn run_websocket(
                 None => break,
             },
             _ = tokio::time::sleep_until(deadline) => {
-                deadline = deadline_for(shared.hub.last_valid_at(&last_valid));
+                deadline = deadline_for(shared.hub.last_valid_at(&tunnel.last_valid));
                 if deadline <= Instant::now() {
                     tracing::debug!("websocket idle timeout, closing");
                     break;
@@ -777,7 +814,6 @@ async fn run_websocket(
             }
         }
     }
-    shared.hub.unregister(remote, id);
 }
 
 /// Response body over HTTP/2: a decoy page or the tunnel stream.
@@ -823,7 +859,12 @@ async fn serve_http2(
         .initial_stream_window_size(H2_STREAM_WINDOW)
         .initial_connection_window_size(H2_CONN_WINDOW)
         .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS);
-    let conn = builder.serve_connection(TokioIo::new(tls), service);
+    // The driver borrows the TLS stream. Its socket stays owned by this
+    // future until the driver and its delay monitor have both been dropped.
+    #[cfg(target_os = "linux")]
+    let socket = std::os::fd::AsRawFd::as_raw_fd(tls.get_ref().0);
+    let mut tls = tls;
+    let conn = builder.serve_connection(TokioIo::new(&mut tls), service);
     tokio::pin!(conn);
 
     let start = tokio::select! {
@@ -839,13 +880,16 @@ async fn serve_http2(
             return;
         }
     };
+    let tunnel = shared.hub.register(remote);
+    #[cfg(target_os = "linux")]
+    let conn = super::delay::watch(socket, tunnel.queue.clone(), conn);
     tokio::select! {
-        res = conn.as_mut() => {
+        res = conn => {
             if let Err(e) = res {
                 tracing::debug!(error = %e, "https connection error");
             }
         }
-        () = run_h2_tunnel(start, remote, shared) => {}
+        () = run_h2_tunnel(start, remote, shared, tunnel) => {}
     }
     // Dropping `conn` here closes the TCP connection: no GOAWAY, nothing
     // else is written (SPEC §12.6).
@@ -896,9 +940,13 @@ fn tunnel_response(body_rx: mpsc::Receiver<Bytes>) -> Response<H2Body> {
 /// queued messages from [`HttpsHub::send`] go to the response body as
 /// records (`SPEC.md` §12.4.2, §12.5–12.7). Returns when the tunnel ends for
 /// any reason; the caller then closes the connection.
-async fn run_h2_tunnel(start: TunnelStart, remote: SocketAddr, shared: &Shared) {
+async fn run_h2_tunnel(
+    start: TunnelStart,
+    remote: SocketAddr,
+    shared: &Shared,
+    mut tunnel: Registration<'_>,
+) {
     let TunnelStart { mut body, body_tx } = start;
-    let (id, mut outbound, last_valid) = shared.hub.register(remote);
     tracing::debug!(framing = %"h2", "https tunnel opened");
 
     // Idle rules as for the WebSocket (SPEC §12.6): only messages the data
@@ -923,9 +971,9 @@ async fn run_h2_tunnel(start: TunnelStart, remote: SocketAddr, shared: &Shared) 
         tokio::select! {
             // A new batch only once the previous one was handed to hyper;
             // meanwhile messages wait in the bounded queue (SPEC §12.7).
-            msg = outbound.recv(), if pending.is_none() => {
+            msg = tunnel.rx.recv(), if pending.is_none() => {
                 let Some(first) = msg else { break };
-                let batch = encode_batch(&first, || outbound.try_recv().ok());
+                let batch = encode_batch(&first, || tunnel.rx.try_recv().ok());
                 if batch.is_empty() {
                     continue;
                 }
@@ -978,7 +1026,7 @@ async fn run_h2_tunnel(start: TunnelStart, remote: SocketAddr, shared: &Shared) 
                 }
             },
             () = &mut idle => {
-                let next = deadline_for(shared.hub.last_valid_at(&last_valid));
+                let next = deadline_for(shared.hub.last_valid_at(&tunnel.last_valid));
                 if next <= Instant::now() {
                     tracing::debug!("https tunnel idle timeout, closing");
                     break;
@@ -987,7 +1035,6 @@ async fn run_h2_tunnel(start: TunnelStart, remote: SocketAddr, shared: &Shared) 
             }
         }
     }
-    shared.hub.unregister(remote, id);
 }
 
 /// Answer of the decoy static site (`SPEC.md` §12.6). Every response has the
@@ -1227,6 +1274,10 @@ mod tests {
 
     async fn h2_connect(server: &Server) -> H2Client {
         let (tls, local) = connect_with(server, &server.client_tls_h2).await;
+        h2_over_tls(tls, local).await
+    }
+
+    async fn h2_over_tls(tls: TlsStream<TcpStream>, local: SocketAddr) -> H2Client {
         assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
         let (requests, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
             .handshake::<_, ChannelBody>(TokioIo::new(tls))
@@ -1456,24 +1507,24 @@ mod tests {
         let packets = [b"first".as_slice(), b"second"];
         assert_eq!(hub.send_tun_batch(remote, packets.into_iter()), 0);
 
-        let (id, mut rx, _) = hub.register(remote);
+        let mut first = hub.register(remote);
         assert_eq!(hub.send_tun_batch(remote, packets.into_iter()), 2);
         for packet in packets {
-            assert_eq!(rx.try_recv().unwrap(), packet);
+            assert_eq!(first.rx.try_recv().unwrap(), packet);
         }
         for _ in 0..WS_SEND_QUEUE {
             assert!(hub.send(remote, b"m"));
         }
         assert!(!hub.send(remote, b"overflow"));
-        assert_eq!(rx.recv().await.as_deref(), Some(&b"m"[..]));
+        assert_eq!(first.rx.recv().await.as_deref(), Some(&b"m"[..]));
         assert!(hub.send(remote, b"again"));
 
         // A newer connection on the same address replaces the older one, and
         // the older one's cleanup does not remove it.
-        let (id2, _rx2, _) = hub.register(remote);
-        hub.unregister(remote, id);
+        let second = hub.register(remote);
+        drop(first);
         assert!(hub.send(remote, b"new"));
-        hub.unregister(remote, id2);
+        drop(second);
         assert!(!hub.send(remote, b"gone"));
     }
 
@@ -1700,20 +1751,20 @@ mod tests {
         // Unknown address: ignored, nothing to panic about.
         hub.touch(remote);
 
-        let (_, _rx, cell) = hub.register(remote);
-        assert_eq!(hub.last_valid_at(&cell), None);
+        let first = hub.register(remote);
+        assert_eq!(hub.last_valid_at(&first.last_valid), None);
         hub.touch(other);
-        assert_eq!(hub.last_valid_at(&cell), None);
+        assert_eq!(hub.last_valid_at(&first.last_valid), None);
         let before = Instant::now();
         hub.touch(remote);
-        let at = hub.last_valid_at(&cell).expect("touched");
+        let at = hub.last_valid_at(&first.last_valid).expect("touched");
         // Millisecond resolution: within a few ms of the call.
         assert!(at <= Instant::now() && at + Duration::from_millis(5) >= before);
 
         // A newer connection on the same address gets the touches.
-        let (_, _rx2, cell2) = hub.register(remote);
+        let second = hub.register(remote);
         hub.touch(remote);
-        assert!(hub.last_valid_at(&cell2).is_some());
+        assert!(hub.last_valid_at(&second.last_valid).is_some());
     }
 
     #[tokio::test]
@@ -1987,6 +2038,22 @@ mod tests {
         })
         .await;
         assert!(ok.is_ok(), "hub never held {n} tunnels");
+    }
+
+    #[tokio::test]
+    async fn h2_transport_disconnect_removes_the_tunnel_queue() {
+        let server = start_h2(None, Timeouts::default()).await;
+        let (tls, local) = connect_with(&server, &server.client_tls_h2).await;
+        let socket = socket2::SockRef::from(tls.get_ref().0).try_clone().unwrap();
+        let mut c = h2_over_tls(tls, local).await;
+        let (_down, _up) = c.open_tunnel(&server).await;
+        wait_hub(&server, 1).await;
+
+        // End the TCP connection while the HTTP/2 stream is still open.
+        // The connection driver can finish before the tunnel body task.
+        socket.shutdown(std::net::Shutdown::Both).unwrap();
+        wait_hub(&server, 0).await;
+        assert!(!server.hub.send(c.local, b"after disconnect"));
     }
 
     #[tokio::test]

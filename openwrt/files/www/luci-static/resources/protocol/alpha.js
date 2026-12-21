@@ -13,6 +13,7 @@ const importProfile = rpc.declare({ object: 'luci.alpha', method: 'import', para
 
 network.registerErrorCode('ALPHA_CONFIG', _('Check the Protocol Alpha keys, addresses and peers.'));
 network.registerErrorCode('ALPHA_DEVICE', _('A device with this name already exists. Choose another interface name.'));
+network.registerErrorCode('ALPHA_PORT', _('The server port is in use. Choose another port or free it, then restart the interface.'));
 network.registerErrorCode('ALPHA_START', _('Check the uplink, server address, port and TUN module.'));
 
 function keySize(value, bytes) {

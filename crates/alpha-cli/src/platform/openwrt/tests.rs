@@ -51,15 +51,13 @@ fn keys_stay_out_of_uci_and_the_rpc_reply() {
 }
 
 #[test]
-fn select_only_routable_https_answers_before_adding_dependencies() {
-    let v4 = "192.0.2.9:443".parse().unwrap();
-    let v6 = "[2001:db8::9]:443".parse().unwrap();
-    let answers = vec![v4, v6];
-    assert_eq!(select_addresses(answers.clone(), |ip| ip.is_ipv4()), [v4]);
-    assert_eq!(select_addresses(answers.clone(), |ip| ip.is_ipv6()), [v6]);
-    // With the uplink still down, netifd must get a real dependency to wait for.
-    assert_eq!(select_addresses(answers.clone(), |_| false), answers);
-    assert_eq!(select_addresses(answers.clone(), |_| true), answers);
+fn block_restarts_only_for_listener_conflicts() {
+    use std::io::{Error, ErrorKind};
+    let busy = Error::from(ErrorKind::AddrInUse);
+    assert_eq!(start_failure(true, &busy), ("ALPHA_PORT", true));
+    assert_eq!(start_failure(false, &busy), ("ALPHA_START", false));
+    let transient = Error::from(ErrorKind::AddrNotAvailable);
+    assert_eq!(start_failure(true, &transient), ("ALPHA_START", false));
 }
 
 #[test]

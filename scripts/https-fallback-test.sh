@@ -52,8 +52,8 @@ FAILED=0
 
 cleanup() {
     set +e
-    [[ -n "$CLI_PID" ]] && kill -TERM "$CLI_PID" 2>/dev/null || true
-    [[ -n "$SRV_PID" ]] && kill -TERM "$SRV_PID" 2>/dev/null || true
+    if [[ -n "$CLI_PID" ]]; then kill -TERM "$CLI_PID" 2>/dev/null || true; fi
+    if [[ -n "$SRV_PID" ]]; then kill -TERM "$SRV_PID" 2>/dev/null || true; fi
     wait 2>/dev/null || true
     ip netns del "$NS_CLI" 2>/dev/null || true
     ip netns del "$NS_SRV" 2>/dev/null || true
@@ -168,6 +168,15 @@ check_https_tunnel() {
     else
         fail "client log does not report the move to HTTPS"
     fi
+    # The supervisor reports a confirmed session on its next one-second tick.
+    grep -q 'tunnel interface is up' "$log" || fail "missing TUN setup in client log"
+    for _ in $(seq 1 30); do
+        if grep -q 'tunnel session ready' "$log"; then
+            break
+        fi
+        sleep 0.1
+    done
+    grep -q 'tunnel session ready' "$log" || fail "missing confirmed session in client log"
     # tracing prints the field as framing=h2 or framing="h2".
     local pattern="framing=\"?$framing\"?( |\$)"
     connected="$(grep "https transport connected" "$log" || true)"
@@ -286,10 +295,12 @@ https_ca_file = "$WORKDIR/ca.pem"
 transport = "auto"
 keepalive = 25
 EOF
-# The same client with the WebSocket forced, as for servers before HTTP/2;
-# `[[peer]]` is the last section, so the key lands there.
+# Exercise the WebSocket fallback with two overlapping routes. Linux
+# already adds the TUN subnet. The other prefix includes the outside server.
 {
-    cat "$WORKDIR/cli.toml"
+    sed -e 's|^address = .*|address = ["10.77.0.2/24"]|' \
+        -e 's|^allowed_ips = .*|allowed_ips = ["10.77.0.0/24", "198.51.100.0/26"]|' \
+        "$WORKDIR/cli.toml"
     echo 'https_framing = "websocket"'
 } >"$WORKDIR/cli-ws.toml"
 
@@ -348,6 +359,22 @@ fi
 # `https_framing` defaults to `auto` and the server offers h2: HTTP/2.
 check_https_tunnel "$WORKDIR/cli-h2.log" h2
 
+# Keep the same server and running client, but remove the address bound to
+# the established TCP socket. A fresh connection must use the new uplink.
+echo "== b1. HTTP/2 recovers when the client changes its address"
+prior_connects="$(grep -c 'https transport connected' "$WORKDIR/cli-h2.log" || true)"
+ip -n "$NS_CLI" addr del "$CLI_IP/24" dev veth-hcli
+ip -n "$NS_CLI" addr add 198.51.100.3/24 dev veth-hcli
+if secs="$(wait_for_ping 12)"; then
+    if (($(grep -c 'https transport connected' "$WORKDIR/cli-h2.log" || true) <= prior_connects)); then
+        fail "address changed without a new HTTPS connection"
+    fi
+    pass "HTTPS restored after $secs seconds without a client restart"
+else
+    fatal "tunnel stayed on the previous client address"
+fi
+check_https_tunnel "$WORKDIR/cli-h2.log" h2
+
 echo "== b2. UDP dropped, https_framing = \"websocket\": the client falls back to the WebSocket"
 stop_client
 start_client "$WORKDIR/cli-ws.toml" "$WORKDIR/cli-ws.log"
@@ -357,6 +384,8 @@ else
     fatal "tunnel did not come up over the WebSocket within ${FALLBACK_LIMIT_SECS}s"
 fi
 check_https_tunnel "$WORKDIR/cli-ws.log" websocket
+in_cli ip route get "$SRV_IP" | grep 'dev veth-hcli' || fail "endpoint entered its own tunnel"
+in_cli ip route get 198.51.100.5 | grep 'dev alpha-hc' || fail "split route missing"
 
 echo "== b3. UDP dropped: alpha diagnose finds the HTTPS server in the config"
 # No --https: the HTTPS server, its CA and the framing come from the peer's
@@ -389,7 +418,7 @@ probe() {
 # Header names must be the same for every answer, and nothing may name the
 # protocol or the software behind it.
 header_names() {
-    tail -n +2 "$1" | tr -d '\r' | cut -d: -f1 | tr 'A-Z' 'a-z' | grep -v '^$' | sort
+    tail -n +2 "$1" | tr -d '\r' | cut -d: -f1 | LC_ALL=C tr '[:upper:]' '[:lower:]' | grep -v '^$' | sort
 }
 
 # probe_site VERSION: the decoy checks over HTTP/1.1 or HTTP/2 (ALPN h2).

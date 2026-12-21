@@ -9,7 +9,7 @@ function load(file, globals) {
 }
 
 function protocol(overrides = {}) {
-	const removed = [];
+	const removed = [], errors = {};
 	const modules = {
 		_: s => s,
 		widgets: {},
@@ -24,12 +24,12 @@ function protocol(overrides = {}) {
 			remove: (conf, name) => removed.push(name)
 		},
 		network: {
-			registerErrorCode() {},
+			registerErrorCode(code, message) { errors[code] = message; },
 			getIfnameOf: x => x,
 			registerProtocol: (name, proto) => ({ ...proto, sid: 'test', name, _ubus: () => null })
 		}
 	};
-	return { proto: load('protocol/alpha.js', { ...modules, ...overrides }), removed };
+	return { proto: load('protocol/alpha.js', { ...modules, ...overrides }), removed, errors };
 }
 
 function formFields(proto, props = {}) {
@@ -47,6 +47,13 @@ function formFields(proto, props = {}) {
 	});
 	return { fields, peers };
 }
+
+test('a port conflict explains how to restart the server', () => {
+	const { errors } = protocol();
+	assert.match(errors.ALPHA_PORT, /port.+in use/i);
+	assert.match(errors.ALPHA_PORT, /restart/i);
+	assert.notEqual(errors.ALPHA_PORT, errors.ALPHA_START);
+});
 
 test('virtual interface follows the TUN name and removes only its own peers', () => {
 	const { proto, removed } = protocol();
