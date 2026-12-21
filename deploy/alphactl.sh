@@ -84,6 +84,27 @@ case "${1:-status}" in
         fi
         if [[ -e $conf/domain ]]; then panel; fi
         ;;
+    doctor)
+        for item in "${services[@]}"; do
+            systemctl is-active --quiet "$item.service" || fail "Не работает служба $item."
+        done
+        "$lib/alpha-admin" doctor
+        ;;
+    probe)
+        exec 8>/run/lock/alpha-probe.lock
+        flock -n 8 || fail "Проверку уже настраивают."
+        host=${3:-api64.ipify.org}
+        case "${2:-}" in
+            off) printf "off\n" >"$conf/probe.new" ;;
+            v4|v6|both)
+                [[ ${#host} -le 253 && $host =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] || fail "Укажите домен сервиса без пути и порта."
+                printf "%s %s\n" "$2" "$host" >"$conf/probe.new"
+                ;;
+            *) fail "Укажите v4, v6, both или off. Без домена запросы пойдут к api64.ipify.org." ;;
+        esac
+        mv -f "$conf/probe.new" "$conf/probe"
+        systemctl restart alpha-observer.service
+        ;;
     login)
         terminal
         panel
@@ -118,12 +139,12 @@ case "${1:-status}" in
         confirm "Остановить и удалить управляемые службы и конфигурацию этого узла? Резервная копия останется в /var/backups."
         backup
         for ((i=${#services[@]}-1;i>=0;i--)); do systemctl disable --now "${services[i]}.service"; done
-        rm -f /etc/systemd/system/alpha-{agent,web,tls,network,managed@}.service
+        rm -f /etc/systemd/system/alpha-{agent,web,tls,network,managed@,observer,echo}.service
         systemctl daemon-reload
         if [[ -e $conf/domain ]]; then groupdel alpha-console; fi
         rm -rf --one-file-system "$conf" "$lib"
         rm -f /usr/local/sbin/alphactl
         echo "Управляемые службы удалены."
         ;;
-    *) fail 'Команды — status, login, metrics-key, reset-tokens, invite, forget-invite, routes, backup, remove.' ;;
+    *) fail 'Команды — status, doctor, probe, login, metrics-key, reset-tokens, invite, forget-invite, routes, backup, remove.' ;;
 esac

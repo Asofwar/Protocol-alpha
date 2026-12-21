@@ -18,10 +18,9 @@ PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict
 ReadWritePaths=/etc/alpha-console
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET
 IPAddressDeny=any
-IPAddressAllow=10.253.1.2/32
 UMask=0077
 LimitCORE=0
 

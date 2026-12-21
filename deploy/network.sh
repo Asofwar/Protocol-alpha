@@ -9,6 +9,7 @@ run=/run/alpha-network
 table=41084
 pref=11884
 mark=0x20000000
+if [[ $1 == echo ]]; then conf=$CREDENTIALS_DIRECTORY; fi
 read -r role pool subnet6 previous blocked_udp <"$conf/network"
 case "$role" in
     server|entry) incoming=pa-users ;;
@@ -39,10 +40,12 @@ NFT
     if ((blocked_udp)); then echo "        udp dport $blocked_udp drop"; fi
     if ((previous)); then
         echo "        iifname \"pa-up\" ip saddr 10.253.$previous.1 ip daddr 10.253.$previous.2 icmp type { echo-request, echo-reply } accept"
+        echo "        iifname \"pa-up\" ip saddr 10.253.$previous.1 ip daddr 10.253.$previous.2 tcp dport 41085 accept"
     fi
     if $chain; then
         local next=$((previous + 1))
         echo "        iifname \"pa-down\" ip saddr 10.253.$next.2 ip daddr 10.253.$next.1 icmp type { echo-request, echo-reply } accept"
+        echo "        iifname \"pa-down\" ip saddr 10.253.$next.2 ip daddr 10.253.$next.1 tcp sport 41085 ct state established accept"
     fi
     cat <<NFT
         iifname { "pa-users", "pa-up", "pa-down" } drop
@@ -223,6 +226,27 @@ ready() {
 }
 
 case "$1" in
+    echo)
+        $chain || exit 1
+        # The only task with raw socket access. No HTTP, DNS or report parsing.
+        export LC_ALL=C
+        umask 022
+        failed=0
+        samples=0
+        while true; do
+            code=0
+            reply=$(ping -4 -n -c 1 -W 1 -I pa-down "10.253.$((previous+1)).2" 2>/dev/null) || code=$?
+            if ((code<2)); then
+                failed=$(((failed*2+code)&1023))
+                if ((samples<10)); then samples=$((samples+1)); fi
+                rtt=-
+                if [[ $code == 0 && $reply =~ time=([0-9.]+) ]]; then rtt=${BASH_REMATCH[1]}; fi
+                printf '%s %s %s %s\n' "$(date +%s)" "$failed" "$samples" "$rtt" >/run/alpha-echo/next
+                mv /run/alpha-echo/next /run/alpha-echo/sample
+            fi
+            sleep 4
+        done
+        ;;
     start) start ;;
     stop) stop ;;
     run)

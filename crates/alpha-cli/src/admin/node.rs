@@ -438,6 +438,7 @@ pub(super) fn create(
         &dir.join("network"),
         format!("{mode} {pool} {} {prev} {blocked_udp}\n", node.subnet6()).as_bytes(),
     )?;
+    atomic(&dir.join("probe"), b"off\n")?;
     atomic(&dir.join("direct.nft"), sets(&[], &[]).as_bytes())?;
     Ok(invitation)
 }

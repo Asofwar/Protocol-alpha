@@ -4,9 +4,9 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fmt::Write as _,
     net::IpAddr,
-    process::{Command, Stdio},
+    process::Command,
     sync::{
-        atomic::{AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -53,7 +53,6 @@ pub(super) struct Meter {
     sampled: Option<Instant>,
     history: VecDeque<Point>,
     ok: bool,
-    link: Arc<AtomicU8>,
     direct: Arc<AtomicUsize>,
 }
 
@@ -131,39 +130,17 @@ impl Meter {
             sampled: None,
             history: VecDeque::new(),
             ok: false,
-            link: Arc::default(),
             direct: Arc::default(),
         }
     }
 
-    // The panel can prove reachability of the adjacent hop, never of
-    // its public egress. Keep probes outside the serial request loop.
-    pub(super) fn watch_link(&mut self, dir: &std::path::Path) {
+    pub(super) fn watch_routes(&mut self, dir: &std::path::Path) {
         let direct = self.direct.clone();
         let path = dir.join("direct.nft");
-        let link = self.link.clone();
         std::thread::spawn(move || loop {
             if let Ok(rules) = std::fs::read_to_string(&path) {
                 direct.store(rules.matches('/').count(), Ordering::Relaxed);
             }
-            let up = Command::new("ping")
-                .args([
-                    "-4",
-                    "-n",
-                    "-q",
-                    "-c",
-                    "1",
-                    "-W",
-                    "2",
-                    "-I",
-                    "pa-down",
-                    "10.253.1.2",
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            link.store(if up { 1 } else { 2 }, Ordering::Relaxed);
             std::thread::sleep(Duration::from_secs(15));
         });
     }
@@ -285,6 +262,7 @@ impl Meter {
                 }
             })
             .collect();
+        let network = super::observer::local(0).unwrap_or_default();
         Snapshot {
             revision,
             at: now(),
@@ -297,11 +275,11 @@ impl Meter {
             link: node.link,
             pool: node.pool,
             direct: self.direct.load(Ordering::Relaxed),
-            reachable: match self.link.load(Ordering::Relaxed) {
-                1 => Some(true),
-                2 => Some(false),
-                _ => None,
-            },
+            reachable: network
+                .first()
+                .and_then(|h| h.next.as_ref())
+                .map(|v| v.reached),
+            network,
             interfaces,
             clients,
             history: &self.history,
@@ -322,6 +300,7 @@ pub(super) struct Snapshot<'a> {
     link: super::node::Link,
     pool: ipnet::Ipv4Net,
     direct: usize,
+    network: Vec<super::observation::Hop>,
     reachable: Option<bool>,
     interfaces: Vec<Interface<'a>>,
     clients: Vec<Row<'a>>,
