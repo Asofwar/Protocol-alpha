@@ -75,13 +75,17 @@
     <div id="problem" hidden role="alert"></div>
     <section id="clients" aria-label="Клиенты">
       <div class="toolbar">
-        <label class="field search">
-          <svg aria-hidden="true"><use href="#search"/></svg>
-          <input type="search" id="query" autocomplete="off" placeholder="Поиск по имени или IP" aria-label="Поиск по имени или IP">
-        </label>
+        <div class="client-search">
+          <label class="field search">
+            <svg aria-hidden="true"><use href="#search"/></svg>
+            <input type="search" id="query" autocomplete="off" placeholder="Поиск" aria-label="Имя, IP или группа">
+          </label>
+          <select id="groups" aria-label="Группа клиентов" hidden><option value="">Все группы</option></select>
+        </div>
         <div class="segments" role="group" aria-label="Фильтр клиентов">
           <button data-filter="all" aria-pressed="true">Все</button>
           <button data-filter="active" aria-pressed="false">Активные</button>
+          <button data-filter="expired" aria-pressed="false">Срок истёк</button>
           <button data-filter="paused" aria-pressed="false">На паузе</button>
         </div>
       </div>
