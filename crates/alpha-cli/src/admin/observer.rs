@@ -15,7 +15,7 @@ use std::{
 use socket2::{Domain, Socket, Type};
 
 use super::{
-    bounded,
+    bounded, failover,
     node::Node,
     now,
     observation::{parse, Hop, Internet, Link, MAX},
@@ -394,6 +394,44 @@ pub(super) fn serve() -> Result<()> {
     })
 }
 
+// The controller and the local observer sample independently. Keep the
+// primary summary consistent with the hop list printed by this invocation.
+fn exit_summary(route: &[Hop], state: Option<&failover::Status>, at: u64) -> (String, bool) {
+    let Some(status) = state else {
+        return (
+            "Нет свежих данных о выбранном пути. Проверьте службу alpha-exit.".into(),
+            false,
+        );
+    };
+    let primary = failover::primary_available(route);
+    let label = |ok| {
+        if ok {
+            "доступен"
+        } else {
+            "недоступен"
+        }
+    };
+    let mut summary = format!(
+        "Режим {} · выбран {}\nПо отчётам узлов основной {}\nРезерв {} · проверка alpha-exit {} с назад",
+        status.mode.label(),
+        status.active.label(),
+        label(primary),
+        label(status.reserve_ok),
+        at.saturating_sub(status.at),
+    );
+    if status.primary_ok != primary {
+        summary.push_str(
+            "\nДанные alpha-exit и узлов об основном пути расходятся. Повторите проверку через несколько секунд.",
+        );
+    }
+    let active_ok = match status.active {
+        failover::Choice::Primary => primary,
+        failover::Choice::Reserve => status.reserve_ok,
+        failover::Choice::Auto => false,
+    };
+    (summary, active_ok)
+}
+
 pub(super) fn doctor(dir: &Path) -> Result<()> {
     let index = fs::read_to_string(dir.join("network"))?
         .split_whitespace()
@@ -403,22 +441,10 @@ pub(super) fn doctor(dir: &Path) -> Result<()> {
     let route = local(index)
         .ok_or("Нет свежих данных. Проверьте службу alpha-observer и время на узлах.")?;
     let mut ok = true;
-    if let Some(status) = super::failover::status() {
-        println!(
-            "Режим {} · выбран {} · основной {} · резерв {}",
-            status.mode.label(),
-            status.active.label(),
-            if status.primary_ok {
-                "доступен"
-            } else {
-                "недоступен"
-            },
-            if status.reserve_ok {
-                "доступен"
-            } else {
-                "недоступен"
-            }
-        );
+    if dir.join("reserve/port").try_exists()? {
+        let (summary, active_ok) = exit_summary(&route, failover::status().as_ref(), now());
+        println!("{summary}");
+        ok &= active_ok;
     }
     for (i, hop) in route.iter().enumerate() {
         println!(
@@ -484,6 +510,63 @@ mod tests {
         assert_eq!(percent(u64::MAX, u64::MAX), Some(100));
         assert!(percent(2, 1).is_none() && percent(0, 0).is_none());
     }
+
+    fn full_path() -> Vec<Hop> {
+        serde_json::from_str(
+            r#"[{"index":0,"at":50,"next":{"tcp":true,"rtt_us":30,"reached":true,"attempts":1,"missed":0}},
+                {"index":1,"at":48}]"#,
+        )
+        .unwrap()
+    }
+
+    fn exits() -> failover::Status {
+        failover::Status {
+            at: 47,
+            since: 20,
+            mode: failover::Choice::Auto,
+            active: failover::Choice::Primary,
+            primary_ok: true,
+            reserve_connected: false,
+            reserve_ok: false,
+            reserve_exit: None,
+        }
+    }
+
+    #[test]
+    fn doctor_rejects_a_failed_active_reserve_and_missing_controller() {
+        let path = full_path();
+        let mut state = exits();
+        assert!(!exit_summary(&path, None, 50).1);
+        assert!(exit_summary(&path, Some(&state), 50).1);
+        state.active = failover::Choice::Reserve;
+        assert!(!exit_summary(&path, Some(&state), 50).1);
+        state.mode = failover::Choice::Reserve;
+        assert!(!exit_summary(&path, Some(&state), 50).1);
+        state.reserve_connected = true;
+        assert!(!exit_summary(&path, Some(&state), 50).1);
+        state.reserve_ok = true;
+        assert!(exit_summary(&path, Some(&state), 50).1);
+    }
+
+    #[test]
+    fn doctor_uses_the_same_primary_report_as_the_hop_listing() {
+        let path = full_path();
+        let mut state = exits();
+        let (line, ok) = exit_summary(&path[..1], Some(&state), 50);
+        assert!(!ok);
+        assert!(line.contains("основной недоступен"));
+        state.primary_ok = false;
+        let (line, ok) = exit_summary(&path, Some(&state), 50);
+        assert!(ok);
+        assert!(line.contains("основной доступен"));
+        assert!(line.contains("alpha-exit 3 с назад"));
+        assert!(line.contains("расходятся"));
+        state.primary_ok = true;
+        assert!(!exit_summary(&path, Some(&state), 50)
+            .0
+            .contains("расходятся"));
+    }
+
     #[test]
     fn enabled_probe_requires_a_result() {
         assert!(missing_probe("off", 10).is_none());

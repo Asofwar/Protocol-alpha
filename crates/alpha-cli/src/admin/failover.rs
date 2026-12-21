@@ -112,6 +112,11 @@ fn healthy(path: &[Hop]) -> bool {
     })
 }
 
+/// A primary path must reach an exit beyond the entry node.
+pub(super) fn primary_available(path: &[Hop]) -> bool {
+    path.len() > 1 && healthy(path)
+}
+
 fn lock(run: &Path) -> Result<File> {
     let lock = File::options()
         .write(true)
@@ -187,7 +192,7 @@ pub(super) fn watch(dir: &Path) -> Result<()> {
         // Keep network I/O outside the command lock.
         let main = observer::local(0).unwrap_or_default();
         let spare = observer::downstream(RESERVE).unwrap_or_default();
-        let primary_ok = main.len() > 1 && healthy(&main);
+        let primary_ok = primary_available(&main);
         let reserve_connected = !spare.is_empty();
         let reserve_ok = healthy(&spare);
         let reserve_exit = spare.into_iter().next().and_then(|peer| peer.internet);
