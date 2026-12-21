@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Paired throughput and CPU cost of Protocol Alpha builds and wireguard-go in
+# Paired throughput and CPU cost of Alpha, wireguard-go and amneziawg-go in
 # network namespaces (`ROADMAP.md` T-14.5, method in `docs/benchmarks.md`).
 #
 # Each round runs every build in turn on the same veth pairs, so slow drifts
@@ -8,12 +8,14 @@
 # moved, which depend much less on the machine's noise.
 #
 # Requires root, iproute2, iperf3, python3; for `wg`, wireguard-tools and a
-# wireguard-go binary. Not part of `cargo test`.
+# wireguard-go binary. For `awg`, amneziawg-tools and amneziawg-go.
 #
 # Usage: sudo [ROUNDS=3] [SECS=8] [CLIENTS=1] [PIN=1] [VERIFY_MB=100] \
 #            [THREADS=1] [IPERF_ARGS="-P 4"] [WG_GO_BIN=wireguard-go] \
-#            scripts/bench-pair.sh LABEL=BIN[,CLIENT_BIN] [...] [wg]
+#            scripts/bench-pair.sh LABEL=BIN[,CLIENT_BIN] [...] [wg] [awg]
 #
+#   AWG_BIN      amneziawg-tools executable (default awg)
+#   AWG_GO_BIN   AmneziaWG userspace executable (default amneziawg-go)
 #   BIN          the `alpha` binary of a build; with CLIENT_BIN the clients
 #                run that instead (same `up <config> --interface <name>`
 #                arguments), e.g. `examples/portable_loop` for the loop of
@@ -22,7 +24,7 @@
 #                the server, run iperf3 at the same time (a server with
 #                many clients, T-14.6); the result is their sum
 #   PIN=1        server on CPUs 2,3, clients on CPUs 0,1 (two 2-core hosts)
-#   VERIFY_MB=N  first send N MiB of random bytes through each Alpha build
+#   VERIFY_MB=N  first send N MiB of random bytes through each implementation
 #                in both directions (first client) and compare SHA-256
 #                (iperf3 does not check payload)
 #   THREADS=1    per-thread share of run time and run-queue wait
@@ -46,6 +48,8 @@ SECS="${SECS:-8}"
 CLIENTS="${CLIENTS:-1}"
 VERIFY_MB="${VERIFY_MB:-0}"
 WG_GO_BIN="${WG_GO_BIN:-wireguard-go}"
+AWG_BIN="${AWG_BIN:-awg}"
+AWG_GO_BIN="${AWG_GO_BIN:-amneziawg-go}"
 MTU=1380
 NS_SRV="pair-srv"
 SRV_IP="10.77.0.1"
@@ -53,8 +57,8 @@ WG_SRV_IP="10.78.0.1"
 TS_SRV=()
 TS_CLI=()
 if [[ -n "${PIN:-}" ]]; then
-    TS_SRV=(taskset -c 2,3)
-    TS_CLI=(taskset -c 0,1)
+    TS_SRV=(taskset -c '2,3')
+    TS_CLI=(taskset -c '0,1')
 fi
 if ! [[ "$CLIENTS" =~ ^[1-9][0-9]?$ ]]; then
     echo "error: CLIENTS must be 1..99" >&2
@@ -68,16 +72,18 @@ LABELS=()
 BINS=()
 CLIENT_BINS=()
 for spec in "$@"; do
-    if [[ "$spec" == wg ]]; then
-        for bin in wg "$WG_GO_BIN"; do
+    if [[ "$spec" == wg || "$spec" == awg ]]; then
+        tools=(wg "$WG_GO_BIN")
+        if [[ $spec == awg ]]; then tools=("$AWG_BIN" "$AWG_GO_BIN"); fi
+        for bin in "${tools[@]}"; do
             command -v "$bin" >/dev/null 2>&1 || { echo "error: $bin not found" >&2; exit 1; }
         done
-        LABELS+=(wg-go)
+        LABELS+=("$spec-go")
         BINS+=("")
         CLIENT_BINS+=("")
         continue
     fi
-    [[ "$spec" == *=* ]] || { echo "error: expected LABEL=BIN, got $spec" >&2; exit 1; }
+    [[ "$spec" == *=* ]] || { echo "error: expected LABEL=BIN, wg or awg, got $spec" >&2; exit 1; }
     bins="${spec#*=}"
     server_bin="${bins%%,*}"
     client_bin="${bins#*,}"
@@ -95,6 +101,7 @@ cli_ns() { echo "pair-c$1"; }
 cli_underlay() { echo "198.51.$((100 + $1))"; }
 
 WORKDIR="$(mktemp -d /tmp/alpha-pair-XXXXXX)"
+CREATED_NS=()
 TUNNEL_PIDS=()
 TUNNEL_ROLES=()
 
@@ -109,23 +116,24 @@ stop_tunnel() {
 cleanup() {
     set +e
     stop_tunnel
-    local i ns
-    for ns in "$NS_SRV" $(for i in $(seq 1 "$CLIENTS"); do cli_ns "$i"; done); do
+    local ns
+    for ns in "${CREATED_NS[@]}"; do
         ip netns pids "$ns" 2>/dev/null | xargs -r kill 2>/dev/null
     done
     sleep 0.3
-    for i in $(seq 1 "$CLIENTS"); do ip netns del "$(cli_ns "$i")" 2>/dev/null; done
-    ip netns del "$NS_SRV" 2>/dev/null
+    for ns in "${CREATED_NS[@]}"; do ip netns del "$ns" 2>/dev/null; done
     rm -rf "$WORKDIR"
 }
 trap cleanup EXIT
 
 ip netns add "$NS_SRV"
+CREATED_NS+=("$NS_SRV")
 ip -n "$NS_SRV" link set lo up
 for i in $(seq 1 "$CLIENTS"); do
     ns="$(cli_ns "$i")"
     net="$(cli_underlay "$i")"
     ip netns add "$ns"
+    CREATED_NS+=("$ns")
     ip -n "$ns" link set lo up
     ip link add "veth-ps$i" type veth peer name "veth-pc$i"
     ip link set "veth-ps$i" netns "$NS_SRV"
@@ -200,35 +208,42 @@ start_alpha() {
     done
 }
 
-# start_wg: wireguard-go on every end with fresh keys.
+# start_wg <label>: identical topology and new keys for each userspace daemon.
 start_wg() {
-    local i ns peers=()
-    wg genkey > "$WORKDIR/wg-srv.key"
+    local i ns peers=() opts=() tool=wg daemon="$WG_GO_BIN" dev=wg
+    if [[ $1 == awg-go ]]; then
+        tool="$AWG_BIN"
+        daemon="$AWG_GO_BIN"
+        dev=awg
+        # Fixed padding and packet counts make each AWG run comparable.
+        opts=(jc 4 jmin 40 jmax 80 s1 24 s2 32 s3 16 s4 16)
+    fi
+    "$tool" genkey > "$WORKDIR/wg-srv.key"
     ip netns exec "$NS_SRV" "${TS_SRV[@]}" env WG_PROCESS_FOREGROUND=1 \
-        "$WG_GO_BIN" wg-ps >/dev/null 2>&1 &
+        "$daemon" "$dev-ps" >/dev/null 2>&1 &
     TUNNEL_PIDS+=($!)
     TUNNEL_ROLES+=(srv)
     for i in $(seq 1 "$CLIENTS"); do
-        wg genkey > "$WORKDIR/wg-cli$i.key"
+        "$tool" genkey > "$WORKDIR/wg-cli$i.key"
         ip netns exec "$(cli_ns "$i")" "${TS_CLI[@]}" env WG_PROCESS_FOREGROUND=1 \
-            "$WG_GO_BIN" "wg-pc$i" >/dev/null 2>&1 &
+            "$daemon" "$dev-pc$i" >/dev/null 2>&1 &
         TUNNEL_PIDS+=($!)
         TUNNEL_ROLES+=("cli$i")
-        peers+=(peer "$(wg pubkey < "$WORKDIR/wg-cli$i.key")" allowed-ips "10.78.$i.2/32")
+        peers+=(peer "$("$tool" pubkey < "$WORKDIR/wg-cli$i.key")" allowed-ips "10.78.$i.2/32")
     done
     sleep 0.7
-    ip netns exec "$NS_SRV" wg set wg-ps listen-port 51821 \
-        private-key "$WORKDIR/wg-srv.key" "${peers[@]}"
-    ip -n "$NS_SRV" addr add "$WG_SRV_IP/16" dev wg-ps
-    ip -n "$NS_SRV" link set wg-ps mtu "$MTU" up
+    ip netns exec "$NS_SRV" "$tool" set "$dev-ps" listen-port 51821 \
+        "${opts[@]}" private-key "$WORKDIR/wg-srv.key" "${peers[@]}"
+    ip -n "$NS_SRV" addr add "$WG_SRV_IP/16" dev "$dev-ps"
+    ip -n "$NS_SRV" link set "$dev-ps" mtu "$MTU" up
     for i in $(seq 1 "$CLIENTS"); do
         ns="$(cli_ns "$i")"
-        ip netns exec "$ns" wg set "wg-pc$i" private-key "$WORKDIR/wg-cli$i.key" \
-            peer "$(wg pubkey < "$WORKDIR/wg-srv.key")" allowed-ips "$WG_SRV_IP/32" \
+        ip netns exec "$ns" "$tool" set "$dev-pc$i" "${opts[@]}" private-key "$WORKDIR/wg-cli$i.key" \
+            peer "$("$tool" pubkey < "$WORKDIR/wg-srv.key")" allowed-ips "$WG_SRV_IP/32" \
             endpoint "$(cli_underlay "$i").1:51821"
-        ip -n "$ns" addr add "10.78.$i.2/32" dev "wg-pc$i"
-        ip -n "$ns" link set "wg-pc$i" mtu "$MTU" up
-        ip -n "$ns" route add "$WG_SRV_IP/32" dev "wg-pc$i"
+        ip -n "$ns" addr add "10.78.$i.2/32" dev "$dev-pc$i"
+        ip -n "$ns" link set "$dev-pc$i" mtu "$MTU" up
+        ip -n "$ns" route add "$WG_SRV_IP/32" dev "$dev-pc$i"
     done
     for i in $(seq 1 "$CLIENTS"); do
         ip netns exec "$(cli_ns "$i")" ping -c 2 -W 2 "$WG_SRV_IP" >/dev/null
@@ -313,17 +328,17 @@ PY
 # verify <label>: SHA-256 of random bytes sent both ways through the tunnel
 # of the first client.
 verify() {
-    local label="$1" want got dir rx_ns tx_ns ip rx
+    local label="$1" server="$2" want got dir rx_ns tx_ns ip rx
     head -c "${VERIFY_MB}M" /dev/urandom > "$WORKDIR/data"
     want="$(sha256sum < "$WORKDIR/data" | cut -d' ' -f1)"
     for dir in up down; do
         rx_ns="$NS_SRV"
         tx_ns="$(cli_ns 1)"
-        ip="$SRV_IP"
+        ip="$server"
         if [[ "$dir" == down ]]; then
             rx_ns="$(cli_ns 1)"
             tx_ns="$NS_SRV"
-            ip="10.77.1.2"
+            ip="${server%.*.*}.1.2"
         fi
         ip netns exec "$rx_ns" python3 -I -c '
 import hashlib, socket, sys
@@ -354,24 +369,29 @@ c.recv(1)' "$ip" "$WORKDIR/data"
     echo "$label: ${VERIFY_MB} MiB both ways, SHA-256 matches"
 }
 
+start_case() {
+    local n="$1"
+    if [[ -z ${BINS[$n]} ]]; then
+        start_wg "${LABELS[$n]}"
+        destination="$WG_SRV_IP"
+    else
+        start_alpha "${BINS[$n]}" "${CLIENT_BINS[$n]}"
+        destination="$SRV_IP"
+    fi
+}
+
 if [[ "$VERIFY_MB" -gt 0 ]]; then
     for i in "${!LABELS[@]}"; do
-        if [[ -z "${BINS[$i]}" ]]; then continue; fi
-        start_alpha "${BINS[$i]}" "${CLIENT_BINS[$i]}"
-        verify "${LABELS[$i]}"
+        start_case "$i"
+        verify "${LABELS[$i]}" "$destination"
         stop_tunnel
     done
 fi
 
 for round in $(seq 1 "$ROUNDS"); do
     for i in "${!LABELS[@]}"; do
-        if [[ -z "${BINS[$i]}" ]]; then
-            start_wg
-            measure "$round" "${LABELS[$i]}" "$WG_SRV_IP"
-        else
-            start_alpha "${BINS[$i]}" "${CLIENT_BINS[$i]}"
-            measure "$round" "${LABELS[$i]}" "$SRV_IP"
-        fi
+        start_case "$i"
+        measure "$round" "${LABELS[$i]}" "$destination"
         stop_tunnel
         sleep 0.3
     done

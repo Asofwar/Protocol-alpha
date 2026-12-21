@@ -32,15 +32,20 @@ sudo IPERF_ARGS="-P 4" ALPHA_BIN=./target/release/alpha scripts/bench-netns.sh 1
 
 Скрипт соединяет два netns через veth, меряет голый veth, затем Protocol Alpha и `wireguard-go` с одинаковым MTU 1380: один TCP-поток `iperf3` и средний RTT 50 пингов.
 
-Парное сравнение сборок между собой и с `wireguard-go` (T-14.5):
+В парном тесте T-14.5 можно сравнить сборки Alpha между собой, с `wireguard-go` и с `amneziawg-go`.
 
 ```bash
 cargo build --release --bin alpha && cp target/release/alpha /tmp/alpha-new
 # собрать прошлую версию и положить в /tmp/alpha-old
 sudo VERIFY_MB=100 scripts/bench-pair.sh old=/tmp/alpha-old new=/tmp/alpha-new wg
 sudo PIN=1 THREADS=1 scripts/bench-pair.sh old=/tmp/alpha-old new=/tmp/alpha-new
+sudo PIN=1 VERIFY_MB=16 scripts/bench-pair.sh alpha=/tmp/alpha-new awg
 sudo CLIENTS=4 IPERF_ARGS="-R" scripts/bench-pair.sh new=/tmp/alpha-new wg
 ```
+
+Для варианта `awg` нужны [amneziawg-go](https://github.com/amnezia-vpn/amneziawg-go) и [amneziawg-tools](https://github.com/amnezia-vpn/amneziawg-tools). Укажите пути через `AWG_GO_BIN` и `AWG_BIN`, если программы недоступны под именами `amneziawg-go` и `awg`. Скрипт ничего не устанавливает. Для сравнения зафиксированы `Jc=4`, `Jmin=40`, `Jmax=80` и `S1…S4=24,32,16,16`. На всех интерфейсах туннеля установлен MTU 1380. Это сравнение реализаций в пользовательском пространстве. Для модуля ядра AmneziaWG нужен отдельный замер.
+
+Проверьте оба направления, повторив команду с `IPERF_ARGS="-R"`. Запишите версии программ, число потоков, распределение ядер и результаты всех кругов. В отчёте `cpu/GB` учитывает процессы туннеля, а нагрузка ядра системы и `iperf3` в этот показатель целиком не входит.
 
 `VERIFY_MB` сначала прогоняет через каждую сборку случайные данные в обе стороны и сверяет SHA-256 (`iperf3` содержимое не проверяет). `CLIENTS=4` поднимает 4 клиента в отдельных netns и складывает их скорости, `THREADS=1` печатает долю времени каждого потока туннеля в работе и в очереди на ядро. Остальные параметры описаны в начале скрипта.
 
