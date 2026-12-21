@@ -41,6 +41,10 @@ pub(super) struct Client {
     pub(super) created: u64,
     pub(super) issued: u64,
     #[serde(default)]
+    pub(super) up_mbps: u16,
+    #[serde(default)]
+    pub(super) down_mbps: u16,
+    #[serde(default)]
     pub(super) quota: Option<super::budget::Quota>,
     #[serde(default)]
     pub(super) route: Route,
@@ -54,6 +58,10 @@ pub(super) struct Client {
 }
 
 impl Client {
+    fn limited(&self) -> bool {
+        self.up_mbps != 0 || self.down_mbps != 0
+    }
+
     pub(super) fn active(&self) -> bool {
         self.enabled && !self.expired
     }
@@ -89,9 +97,12 @@ impl Registry {
         self.clients.iter().any(|c| c.route != Route::Default)
     }
 
-    fn valid_paths(&self, dir: &Path, node: &Node) -> bool {
+    fn valid_policy(&self, dir: &Path, node: &Node) -> bool {
         let mut serials = std::collections::HashSet::new();
         for client in &self.clients {
+            if client.up_mbps.max(client.down_mbps) > request::MAX_RATE {
+                return false;
+            }
             if let Some(q) = client.quota {
                 if q.serial <= client.id
                     || q.serial > self.revision
@@ -189,6 +200,9 @@ fn config_text(dir: &Path, node: &Node, registry: &Registry) -> Result<String> {
     );
     // Older releases compare the generated profile with the saved one on
     // rollback. Do not let them silently ignore an active subscription.
+    if registry.clients.iter().any(Client::limited) {
+        body.push_str("# client-rate-v1\n");
+    }
     if registry.has_quotas() {
         body.push_str("# client-quota-v1\n");
     }
@@ -220,7 +234,7 @@ pub(super) fn initialize(dir: &Path, node: &Node) -> Result<()> {
 
 pub(super) fn check_registry(dir: &Path, node: &Node) -> Result<()> {
     let state: Registry = read_json(&dir.join(REGISTRY))?;
-    if !state.valid_paths(dir, node) {
+    if !state.valid_policy(dir, node) {
         return Err("unavailable client route".into());
     }
     let mut slots = std::collections::HashSet::new();
@@ -296,6 +310,8 @@ fn apply(
                 slot,
                 keys,
                 enabled: true,
+                up_mbps: 0,
+                down_mbps: 0,
                 quota: None,
                 route: Route::Default,
                 created: timestamp,
@@ -306,6 +322,18 @@ fn apply(
             });
             change.profile = Some(profile);
             change.id = revision;
+        }
+        Request::Rate {
+            revision: rev,
+            id,
+            up_mbps,
+            down_mbps,
+        } => {
+            valid(rev)?;
+            let client = clients.iter_mut().find(|c| c.id == id).ok_or("conflict")?;
+            client.up_mbps = up_mbps;
+            client.down_mbps = down_mbps;
+            change.id = id;
         }
         Request::Quota {
             revision: rev,
@@ -389,7 +417,7 @@ fn apply(
             valid(rev)?;
             let idx = clients.iter().position(|c| c.id == id).ok_or("conflict")?;
             let removed = clients.remove(idx);
-            restart = removed.enabled || removed.quota.is_some();
+            restart = removed.enabled || removed.quota.is_some() || removed.limited();
             change.id = id;
         }
         _ => return Err("invalid"),
@@ -413,7 +441,7 @@ fn commit(
         return Err("conflict");
     }
     let (changed, restart) = apply(node, &mut candidate, cmd)?;
-    if !candidate.valid_paths(dir, node) {
+    if !candidate.valid_policy(dir, node) {
         return Err("invalid");
     }
     config_text(dir, node, &candidate).map_err(|_| "invalid")?;
@@ -441,7 +469,7 @@ fn reload_clients(dir: &Path) -> Result<()> {
     }
     let node = read_json(&dir.join("node.json"))?;
     let registry: Registry = read_json(&dir.join(REGISTRY))?;
-    if !registry.valid_paths(dir, &node) {
+    if !registry.valid_policy(dir, &node) {
         return Err("unavailable client route".into());
     }
     super::policy::sync(dir, &node, &registry.clients)
@@ -662,6 +690,50 @@ mod tests {
             term: Term::Unlimited,
             name: "Телефон".into(),
         }
+    }
+
+    #[test]
+    fn rate_limits_are_per_direction_and_leave_the_quota_and_key_intact() {
+        let (tmp, node, mut state) = fixture();
+        apply(&node, &mut state, add()).unwrap();
+        apply(
+            &node,
+            &mut state,
+            Request::Quota {
+                revision: 1,
+                id: 1,
+                mib: 20,
+            },
+        )
+        .unwrap();
+        let rate = |revision, up_mbps, down_mbps| Request::Rate {
+            revision,
+            id: 1,
+            up_mbps,
+            down_mbps,
+        };
+        let (reply, reload) = apply(&node, &mut state, rate(2, 0, 8)).unwrap();
+        assert!(reply.profile.is_none() && reload);
+        assert!(apply(&node, &mut state, rate(2, 0, 0)).is_err());
+        assert_eq!(state.clients[0].quota.unwrap().serial, 2);
+        let script = super::super::budget::speeds(&node, &state.clients, &Default::default());
+        assert!(script.contains("rate over 1000000 bytes/second"));
+        assert!(script.contains("ip6 daddr") && script.contains("ip daddr"));
+        assert!(!script.contains("saddr"));
+        assert!(config_text(&tmp.0, &node, &state)
+            .unwrap()
+            .contains("# client-rate"));
+        apply(&node, &mut state, rate(3, 4, 8)).unwrap();
+        let live = [String::from("rx1_8")].into_iter().collect();
+        let script = super::super::budget::speeds(&node, &state.clients, &live);
+        assert!(!script.contains("add limit inet pa_usage rx"));
+        assert!(script.contains("add limit inet pa_usage tx1_4"));
+        apply(&node, &mut state, rate(4, 0, 0)).unwrap();
+        assert!(!config_text(&tmp.0, &node, &state)
+            .unwrap()
+            .contains("# client-rate"));
+        assert!(super::super::budget::speeds(&node, &state.clients, &live)
+            .contains("delete limit inet pa_usage rx1_8"));
     }
 
     #[test]

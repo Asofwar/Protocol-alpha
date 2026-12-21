@@ -166,6 +166,9 @@ table inet pa_usage {
     set rx4 { type ipv4_addr; flags dynamic; size 256; counter; }
     set tx6 { type ipv6_addr; flags dynamic; size 256; counter; }
     set rx6 { type ipv6_addr; flags dynamic; size 256; counter; }
+    chain speed {
+        type filter hook forward priority -4; policy accept;
+    }
     chain budget {
         type filter hook forward priority -3; policy accept;
     }

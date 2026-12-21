@@ -8,6 +8,9 @@ pub const LIMIT: usize = 1024;
 /// Upper bound for a single administrative grant, 100 TiB.
 pub const MAX_MIB: u32 = 104_857_600;
 
+/// Upper bound per direction in decimal megabits per second.
+pub const MAX_RATE: u16 = 10000;
+
 /// Operator policy for a preconfigured pair of exits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -89,6 +92,13 @@ pub enum Request {
         group: String,
         #[serde(default)]
         term: Term,
+    },
+    /// Set a separate ceiling per direction. Zero removes a ceiling.
+    Rate {
+        revision: u64,
+        id: u64,
+        up_mbps: u16,
+        down_mbps: u16,
     },
     /// Allocate a fresh allowance. Zero disables the quota.
     Quota { revision: u64, id: u64, mib: u32 },
@@ -174,6 +184,9 @@ pub fn parse(input: &[u8]) -> Option<Request> {
         return None;
     }
     let mut cmd = serde_json::from_slice(input).ok()?;
+    if matches!(cmd, Request::Rate {up_mbps,down_mbps,..} if up_mbps.max(down_mbps)>MAX_RATE) {
+        return None;
+    }
     if matches!(cmd, Request::Quota {mib,..} if mib > MAX_MIB) {
         return None;
     }
@@ -219,6 +232,21 @@ pub fn parse(input: &[u8]) -> Option<Request> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rates_are_bounded_integer_mbps() {
+        let r = |up, down| {
+            format!(r#"{{"action":"rate","id":2,"revision":5,"up_mbps":{up},"down_mbps":{down}}}"#)
+        };
+        assert!(matches!(
+            parse(r("0", "10000").as_bytes()),
+            Some(Request::Rate { .. })
+        ));
+        for n in ["-1", "10001", "1.5", "true"] {
+            assert!(parse(r(n, "10").as_bytes()).is_none());
+            assert!(parse(r("10", n).as_bytes()).is_none());
+        }
+    }
 
     #[test]
     fn quota_commands_reject_fractions_and_unbounded_limits() {
