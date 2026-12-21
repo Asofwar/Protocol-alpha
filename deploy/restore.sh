@@ -13,6 +13,7 @@ exec 9>/run/lock/alpha-console.lock
 flock -n 9 || fail 'Узел уже обновляется.'
 # shellcheck source=deploy/runtime.sh
 source "$lib/runtime.sh"
+"$lib/upgrade.sh" check-web
 original=$(stat -c %d:%i "$conf")
 work=$(mktemp -d /etc/.alpha-restore.XXXXXXXXXX)
 copy=$work/copy

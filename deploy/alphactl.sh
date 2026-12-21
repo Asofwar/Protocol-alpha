@@ -215,6 +215,12 @@ case "${1:-status}" in
     backup) backup ;;
     remove)
         [[ ! -e /var/lib/alpha-releases/pending ]] || fail 'Прервано обновление. Выполните sudo alphactl rollback.'
+        for f in /var/lib/{,private/}alpha-web/{totp,passkeys}.json; do
+            if [[ -e $f || -L $f ]]; then
+                echo "Данные входа в панель останутся в ${f%/*}. Перед новой установкой их нужно перенести в закрытое место." >&2
+                break
+            fi
+        done
         confirm "Остановить и удалить управляемые службы и конфигурацию этого узла? Резервная копия останется в /var/backups."
         backup
         for ((i=${#services[@]}-1;i>=0;i--)); do systemctl disable --now "${services[i]}.service"; done

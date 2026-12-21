@@ -9,6 +9,54 @@ store=/var/lib/alpha-releases
 units=/etc/systemd/system
 fail() { echo "$*" >&2; exit 1; }
 ((EUID==0)) || fail 'Запустите через sudo.'
+
+# alpha-web-state-guard: 1
+# Check only the existence of local credentials. They belong to DynamicUser
+# and must never be read by, copied to or restored from a software package.
+web_compatible() {
+    local dir=$1 service=$2 phase=${3:-} state kind caps field
+    local -a required=()
+    for kind in totp passkeys; do
+        for state in /var/lib/alpha-web /var/lib/private/alpha-web; do
+            if [[ -e $state/$kind.json || -L $state/$kind.json ]]; then
+                if [[ $phase == fresh ]]; then
+                    fail "Сохранились данные входа прежней панели. Проверьте $state/$kind.json перед установкой."
+                fi
+                required+=("$kind-v1")
+                break
+            fi
+        done
+    done
+    # Legacy binaries do not know this subcommand. They can still run if
+    # there is no second factor and the whole package predates the guard.
+    if ! caps=$("$dir/alpha-admin" web-capabilities 2>/dev/null); then caps=; fi
+    if [[ -z $caps && ${#required[@]} == 0 && $phase != fresh ]] &&
+        ! grep -Fxq '# alpha-web-state-guard: 1' "$dir/upgrade.sh"; then
+        return 0
+    fi
+    if [[ -z $caps ]] || ! grep -Fxq '# alpha-web-state-guard: 1' "$dir/upgrade.sh"; then
+        fail 'Сборка не поддерживает защиту входа в панель. Выберите совместимый пакет.'
+    fi
+    for kind in "${required[@]}"; do
+        grep -Fxq "$kind" <<<"$caps" || fail "Сборка не поддерживает способ входа в панель ($kind)."
+    done
+    for field in DynamicUser=yes StateDirectory=alpha-web StateDirectoryMode=0700; do
+        [[ $(grep -E "^[[:space:]]*${field%%=*}[[:space:]]*=" "$service") == "$field" ]] ||
+            fail 'Проверьте службу панели. Сборка должна сохранять закрытый каталог данных входа.'
+    done
+}
+
+# The caller already owns the node lock during setup, migration or restore.
+if [[ ${1:-} == check-web ]]; then
+    package=$(cd "$(dirname "$0")" && pwd -P)
+    if [[ $package == "$lib" ]]; then
+        web_compatible "$lib" "$units/alpha-web.service"
+    else
+        web_compatible "$package" "$package/units/alpha-web.service" fresh
+    fi
+    exit 0
+fi
+
 exec 9>/run/lock/alpha-console.lock
 flock -n 9 || fail 'Узел уже обновляется.'
 # shellcheck source=deploy/runtime.sh
@@ -56,6 +104,7 @@ verify() {
             fi
         done
     )
+    web_compatible "$dir" "$dir/units/alpha-web.service"
 }
 snapshot() {
     local dir=$1 f
@@ -66,6 +115,8 @@ snapshot() {
 }
 apply() {
     local dir=$1 f dst mode
+    # Enrollment may have completed after preflight but before the web stop.
+    web_compatible "$dir" "$dir/units/alpha-web.service"
     for f in "${files[@]}"; do
         dst=$(location "$f") || return 1
         cmp -s "$dir/$f" "$dst" && continue
@@ -106,7 +157,7 @@ finish() {
         exit 2
     fi
     if $changing; then
-        if ! (stop && apply "$before" && start); then
+        if ! (web_compatible "$before" "$before/units/alpha-web.service" && stop && apply "$before" && start); then
             echo 'Не удалось запустить прежнюю сборку. Проверьте журнал и выполните sudo alphactl rollback.' >&2
             exit 2
         fi

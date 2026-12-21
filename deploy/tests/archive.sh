@@ -26,7 +26,7 @@ sed -n '/^options() {/,/^}/p' deploy/setup.sh >"$dir/options"
     if (options --restore /root/node.age --identity); then exit 1; fi
 )
 cd "$dir"
-for f in network version node.json pa-users.key clients.json reserve/port next.invite admin.token metrics.token; do
+for f in network version node.json pa-users.key clients.json reserve/port next.invite admin.token metrics.token totp.json passkeys.json; do
     printf 'test field %s\n' "$f" >"alpha-console/$f"
 done
 one=$(bash run seal)
@@ -35,11 +35,11 @@ one=$(bash run seal)
 age -d -i vault/identity "$one" | tar -tzf - >members
 grep -qx 'alpha-console/pa-users.key' members
 grep -qx 'alpha-console/reserve/port' members
-if grep -Eq 'invite|token|identity' members; then exit 1; fi
+if grep -Eq 'invite|token|identity|totp|passkeys' members; then exit 1; fi
 age -d -i vault/identity "$one" | tar -xOzf - alpha-console/clients.json | cmp - alpha-console/clients.json
 # verify the file selection separately from the Rust schema checks
 bash run verify "$one" >/dev/null
-for f in next.invite node.json link.key; do
+for f in next.invite node.json link.key totp.json passkeys.json; do
     names=(alpha-console/node.json)
     if [[ $f == link.key ]]; then ln -s "$one" alpha-console/link.key; fi
     tar --format=ustar -czf - "${names[@]}" "alpha-console/$f" |
