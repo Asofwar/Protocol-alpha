@@ -124,6 +124,29 @@ pub(super) fn initialize(dir: &Path, node: &Node) -> Result<()> {
     node::tunnel(dir, USERS, &config_text(dir, node, &state)?)
 }
 
+pub(super) fn check_registry(dir: &Path, node: &Node) -> Result<()> {
+    let state: Registry = read_json(&dir.join(REGISTRY))?;
+    let mut slots = std::collections::HashSet::new();
+    let mut ids = std::collections::HashSet::new();
+    for c in &state.clients {
+        if !(2..=254).contains(&c.slot)
+            || !slots.insert(c.slot)
+            || !ids.insert(c.id)
+            || c.id == 0
+            || c.id > state.revision
+        {
+            return Err("invalid address or client id".into());
+        }
+        alpha_cli::keys::parse_public_key_b64(&c.keys.key)?;
+        alpha_cli::keys::parse_pq_public_key_b64(&c.keys.pq)?;
+    }
+    let expected = config_text(Path::new(super::ROOT), node, &state)?;
+    if fs::read_to_string(dir.join("pa-users.toml"))? != expected {
+        return Err("inconsistent profile registry".into());
+    }
+    Ok(())
+}
+
 pub(super) fn restore(dir: &Path) -> Result<()> {
     let node = read_json(&dir.join("node.json"))?;
     let state = read_json(&dir.join(REGISTRY))?;

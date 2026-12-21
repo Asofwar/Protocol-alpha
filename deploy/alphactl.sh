@@ -156,6 +156,10 @@ case "${1:-status}" in
         rm -f "$file"
         ;;
     routes) routes "${2:-}" ;;
+    verify)
+        [[ -n ${2:-} ]] || fail 'Укажите полный путь к архиву.'
+        "$lib/archive.sh" verify "$2" "${3:-}"
+        ;;
     backup-recipient) "$lib/archive.sh" recipient "${2:-}" ;;
     backup) backup ;;
     remove)
@@ -169,5 +173,5 @@ case "${1:-status}" in
         rm -f /usr/local/sbin/alphactl
         echo "Управляемые службы удалены."
         ;;
-    *) fail 'Команды — status, doctor, exit, transport, probe, login, metrics-key, reset-tokens, invite, forget-invite, routes, backup, backup-recipient, remove.' ;;
+    *) fail 'Команды — status, doctor, exit, transport, probe, login, metrics-key, reset-tokens, invite, forget-invite, routes, backup, verify, backup-recipient, remove.' ;;
 esac
