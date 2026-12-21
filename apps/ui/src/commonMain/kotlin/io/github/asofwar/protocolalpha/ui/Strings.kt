@@ -152,6 +152,11 @@ object Strings {
     // Split tunneling
     const val SPLIT_TITLE = "Приложения"
     const val SPLIT_SEARCH = "Поиск"
+    const val SPLIT_SELECTED = "Только отмеченные"
+    const val SPLIT_COUNT = "Отмечено"
+    const val SPLIT_REQUIRED = "Отметьте хотя бы одно доступное приложение."
+    const val SPLIT_UNAVAILABLE = "Недоступно на устройстве"
+    const val SPLIT_MISSING = "В профиле есть недоступные приложения. Снимите отметку, чтобы убрать их из правила."
     const val SPLIT_EMPTY = "Приложения не найдены"
 
     // Messages

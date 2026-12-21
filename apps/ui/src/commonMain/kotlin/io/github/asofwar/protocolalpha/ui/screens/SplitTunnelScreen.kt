@@ -41,6 +41,7 @@ import io.github.asofwar.protocolalpha.ui.HintText
 import io.github.asofwar.protocolalpha.ui.ListGroup
 import io.github.asofwar.protocolalpha.ui.ScreenFrame
 import io.github.asofwar.protocolalpha.ui.Strings
+import io.github.asofwar.protocolalpha.ui.SwitchRow
 import kotlinx.coroutines.launch
 
 /** How a tunnel splits traffic by app. */
@@ -52,7 +53,8 @@ fun SplitTunnelScreen(controller: AppController, id: String) {
     var apps by remember(id) { mutableStateOf<List<AppInfo>?>(null) }
     var mode by remember(id) { mutableStateOf(SplitMode.ALL) }
     var selected by remember(id) { mutableStateOf<Set<String>>(emptySet()) }
-    var query by remember { mutableStateOf("") }
+    var selectedOnly by remember(id) { mutableStateOf(false) }
+    var query by remember(id) { mutableStateOf("") }
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(id) {
@@ -71,11 +73,17 @@ fun SplitTunnelScreen(controller: AppController, id: String) {
         apps = controller.platform.listApps()
     }
 
+    val available = remember(apps) { apps.orEmpty().mapTo(mutableSetOf()) { it.packageName } }
+    val missing = remember(available, selected) { (selected - available).sorted() }
+    val allowSave = apps != null && when (mode) {
+        SplitMode.ALL -> true
+        SplitMode.ONLY, SplitMode.EXCEPT -> selected.size > missing.size
+    }
     ScreenFrame(
         title = Strings.SPLIT_TITLE,
         onBack = { controller.back() },
         actions = {
-            IconButton(enabled = apps != null, modifier = Modifier.testTag("save-apps"), onClick = {
+            IconButton(enabled = allowSave, modifier = Modifier.testTag("save-apps"), onClick = {
                 val list = selected.sorted()
                 scope.launch {
                     val ok = when (mode) {
@@ -96,9 +104,11 @@ fun SplitTunnelScreen(controller: AppController, id: String) {
             SplitMode.ONLY to Strings.APPS_ONLY,
             SplitMode.EXCEPT to Strings.APPS_EXCEPT,
         )
-        val shown = remember(apps, query) {
-            apps.orEmpty().filter {
-                query.isBlank() || it.label.contains(query, ignoreCase = true) || it.packageName.contains(query, ignoreCase = true)
+        val shown = remember(apps, selectedOnly, selected, missing, query) {
+            val rows = missing.map { AppInfo(it, Strings.SPLIT_UNAVAILABLE) } + apps.orEmpty()
+            rows.filter {
+                (!selectedOnly || it.packageName in selected) && (query.isBlank() ||
+                    it.label.contains(query, ignoreCase = true) || it.packageName.contains(query, ignoreCase = true))
             }
         }
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
@@ -133,7 +143,21 @@ fun SplitTunnelScreen(controller: AppController, id: String) {
             } else if (mode != SplitMode.ALL) {
                 item {
                     ListGroup(Modifier.padding(vertical = 16.dp)) {
+                        SwitchRow(
+                            title = Strings.SPLIT_SELECTED,
+                            checked = selectedOnly,
+                            enabled = selected.isNotEmpty(),
+                            onChange = { selectedOnly = it },
+                            subtitle = if (allowSave) {
+                                "${Strings.SPLIT_COUNT} ${selected.size}"
+                            } else {
+                                Strings.SPLIT_REQUIRED
+                            },
+                            tag = "only-selected",
+                        )
+                        GroupDivider()
                         FormField(Strings.SPLIT_SEARCH, query, { query = it }, Modifier.fillMaxWidth().testTag("app-search"))
+                        if (missing.isNotEmpty()) HintText(Strings.SPLIT_MISSING, Modifier.padding(bottom = 8.dp))
                     }
                 }
                 if (shown.isEmpty()) {
@@ -146,6 +170,7 @@ fun SplitTunnelScreen(controller: AppController, id: String) {
                             Modifier.fillMaxWidth().heightIn(min = 56.dp)
                                 .toggleable(checked, role = Role.Checkbox) { on ->
                                     selected = if (on) selected + app.packageName else selected - app.packageName
+                                    if (selected.isEmpty()) selectedOnly = false
                                 }
                                 .testTag("app-${app.packageName}").padding(horizontal = 16.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
