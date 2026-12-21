@@ -456,3 +456,11 @@ body:has(dialog[open]) { overflow:hidden; }
 
 .device-key strong { overflow-wrap:anywhere; }
 .signin #device-login { margin-top:10px; }
+
+.audit-filters { position:sticky; top:0; z-index:1; }
+.audit-filters button { min-width:0; padding-inline:4px; }
+.audit-total { display:flex; align-items:center; justify-content:space-between; color:var(--muted); font-size:.88rem; gap:8px; }
+.audit-total button { padding-inline:2px; }
+@media (max-width:365px) {
+  .audit-filters button { font-size:.8rem; }
+}
