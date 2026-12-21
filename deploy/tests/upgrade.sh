@@ -59,3 +59,21 @@ sha=$(printf 'b%.0s' {1..40})
 cmd update "$sha"
 grep -Fq -- "--unit=alpha-build $root/install.sh $sha --update" "$root/build"
 echo 'Pinned commit, no-op, invalid revisions OK'
+# Isolation of the legacy format conversion from the live configuration.
+sed -n '/^convert() {/,/^}/p' deploy/migrate.sh >"$root/converter"
+# shellcheck source=/dev/null
+source "$root/converter"
+bundle=$root
+conf=$root/old
+copy=$root/copy
+mkdir "$conf" "$copy"
+ln -s /bin/true "$bundle/alpha-admin"
+echo 'entry 10.84.0.0/24 fd00::/64 0 9443' >"$conf/network"
+printf 'alpha-network\nalpha-managed@pa-down\nalpha-agent\n' >"$conf/services"
+convert
+[[ $(<"$copy/network") == "$(<"$conf/network") 0" && $(<"$copy/probe") == off ]]
+printf 'alpha-network\nalpha-managed@pa-down\nalpha-echo\nalpha-agent\nalpha-observer\n' | cmp - "$copy/services"
+echo 'alpha-network' >"$conf/services"
+convert
+printf 'alpha-network\nalpha-observer\n' | cmp - "$copy/services"
+echo 'Legacy service and port conversion OK'
