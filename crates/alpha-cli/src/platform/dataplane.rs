@@ -43,7 +43,7 @@ use alpha_cli::transport::https_client::HttpsClient;
 use alpha_cli::transport::select::{Driven, Supervisor};
 use alpha_cli::transport::TunWriter;
 use alpha_cli::udp_family;
-use alpha_core::constants::AEAD_TAG_LEN;
+use alpha_core::constants::{AEAD_TAG_LEN, DATA_PACKET_OVERHEAD};
 use alpha_core::data::SEAL_HEADROOM;
 use alpha_core::endpoint::{Action, DataTarget, Endpoint, PeerAddr, PeerId, PreparedSend};
 use alpha_core::Tai64n;
@@ -198,11 +198,17 @@ impl BufPool {
 struct LocalBufs {
     shared: Arc<BufPool>,
     cache: Vec<Vec<u8>>,
+    max_capacity: usize,
 }
 
 impl LocalBufs {
-    fn new(shared: &Arc<BufPool>) -> Self {
+    fn new(shared: &Arc<BufPool>, mtu: u16) -> Self {
+        // Allow Vec to double when a recycled buffer just misses a full packet.
+        // Larger reads already stay in ReadBufs. For ordinary MTUs the shared
+        // pool keeps at most 4096 buffers of 4 KiB each (16 MiB of payload).
+        let packet = usize::from(mtu) + DATA_PACKET_OVERHEAD;
         Self {
+            max_capacity: (2 * packet.min(KEEP_READ_MIN)).max(4096),
             shared: Arc::clone(shared),
             cache: Vec::with_capacity(2 * BUF_CHUNK),
         }
@@ -221,6 +227,9 @@ impl LocalBufs {
     /// Returns a buffer that holds no plaintext: ciphertext only, or its
     /// plaintext already wiped (`RxBatch::recycle`).
     fn give(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() > self.max_capacity {
+            return;
+        }
         buf.clear();
         self.cache.push(buf);
         if self.cache.len() >= 2 * BUF_CHUNK {
@@ -935,7 +944,7 @@ fn udp_reader(shared: &Shared, q: usize, fifo: &SyncSender<RxBatch>) {
     let mut buf = shared.read_bufs.take();
     let mut cmsg = nix::cmsg_space!(i32);
     let fd = shared.io(q).udp.as_raw_fd();
-    let mut spare = LocalBufs::new(&shared.bufs);
+    let mut spare = LocalBufs::new(&shared.bufs, shared.mtu);
     loop {
         let mut batch = RxBatch::default();
         let mut kept = 0;
@@ -1070,7 +1079,7 @@ fn tun_writer(shared: &Shared, q: usize, order: &Receiver<RxBatch>) {
     let mut gro = GROTable::default();
     let mut tun_out = TunQueue::default();
     let mut udp_out: Sealed = Vec::new();
-    let mut spare = LocalBufs::new(&shared.bufs);
+    let mut spare = LocalBufs::new(&shared.bufs, shared.mtu);
     let mut next: Option<RxBatch> = None;
     let mut outcomes: Vec<RxOutcome> = Vec::new();
     // HTTPS connections that carried an accepted message (`SPEC.md` §12.6).
@@ -1393,7 +1402,7 @@ mod tests {
     #[test]
     fn local_bufs_reuse_buffers_empty() {
         let pool = Arc::new(BufPool::new());
-        let mut bufs = LocalBufs::new(&pool);
+        let mut bufs = LocalBufs::new(&pool, MTU);
         let mut buf = bufs.take();
         buf.extend_from_slice(&[0xAA; 1500]);
         let cap = buf.capacity();
@@ -1405,15 +1414,54 @@ mod tests {
     }
 
     #[test]
+    fn local_bufs_limit_capacity_before_sharing() {
+        for (mtu, limit) in [
+            (1500, 4096),
+            (9000, 2 * (9000 + DATA_PACKET_OVERHEAD)),
+            (alpha_cli::config::MAX_TUN_MTU, 2 * KEEP_READ_MIN),
+        ] {
+            let pool = Arc::new(BufPool::new());
+            let mut bufs = LocalBufs::new(&pool, mtu);
+            for _ in 0..2 * BUF_CHUNK {
+                let mut buf = Vec::with_capacity(limit + 1);
+                buf.push(0);
+                bufs.give(buf);
+            }
+            assert!(pool.get.is_empty());
+            assert!(bufs.cache.is_empty());
+            bufs.give(Vec::with_capacity(limit));
+            assert_eq!(bufs.take().capacity(), limit);
+        }
+    }
+
+    #[test]
+    fn local_bufs_reuse_grown_mtu_packets() {
+        for mtu in [MTU, 1500, alpha_cli::config::MAX_HTTPS_TUN_MTU, 9000] {
+            let pool = Arc::new(BufPool::new());
+            let mut bufs = LocalBufs::new(&pool, mtu);
+            let data = vec![0; usize::from(mtu) + DATA_PACKET_OVERHEAD];
+            // A slightly smaller previous packet can make Vec double its capacity.
+            let mut buf = Vec::with_capacity(data.len() - 1);
+            buf.extend_from_slice(&data);
+            let ptr = buf.as_ptr();
+            bufs.give(buf);
+            let mut again = bufs.take();
+            assert!(again.capacity() >= data.len());
+            again.extend_from_slice(&data);
+            assert_eq!(again.as_ptr(), ptr);
+        }
+    }
+
+    #[test]
     fn local_bufs_trade_chunks_between_threads() {
         let pool = Arc::new(BufPool::new());
-        let mut producer = LocalBufs::new(&pool);
+        let mut producer = LocalBufs::new(&pool, MTU);
         for _ in 0..2 * BUF_CHUNK {
             producer.give(vec![0u8; 8]);
         }
         assert_eq!(pool.get.len(), 1, "one chunk moved to the shared pool");
         assert_eq!(producer.cache.len(), BUF_CHUNK);
-        let mut consumer = LocalBufs::new(&pool);
+        let mut consumer = LocalBufs::new(&pool, MTU);
         assert_eq!(consumer.take().capacity(), 8);
         assert_eq!(consumer.cache.len(), BUF_CHUNK - 1);
         assert_eq!(pool.get.len(), 0);
@@ -1422,7 +1470,7 @@ mod tests {
     #[test]
     fn buf_pool_is_bounded() {
         let pool = Arc::new(BufPool::new());
-        let mut bufs = LocalBufs::new(&pool);
+        let mut bufs = LocalBufs::new(&pool, MTU);
         for _ in 0..(BUF_POOL_CHUNKS + 4) * BUF_CHUNK {
             bufs.give(vec![0u8; 8]);
         }
@@ -1898,7 +1946,7 @@ mod tests {
         // the owned one to the packet buffer pool.
         let read_bufs = ReadBufs::new();
         let pool = Arc::new(BufPool::new());
-        let mut spare = LocalBufs::new(&pool);
+        let mut spare = LocalBufs::new(&pool, MTU);
         batch.recycle(&read_bufs, &mut spare);
         let back = read_bufs.get.try_recv().unwrap();
         assert_eq!(back.len(), UDP_READ_BUF);
