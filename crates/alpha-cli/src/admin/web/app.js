@@ -1,3 +1,5 @@
+import {keysView, keyForm, keyRequest, deviceFlow} from "./keys.mjs";
+import {supported, register, authenticate} from "./passkeys.mjs";
 import {securityView, enrollmentView, factorRequest, loginBody} from "./security.mjs";
 import {sessionsView, confirmRevoke} from "./access.mjs";
 import {installPanel, instructions} from "./install.mjs";
@@ -22,6 +24,8 @@ const messages = {
   transport:"Состояние участка изменилось. Обновите схему и проверьте доступ к узлам.",
   invite:"Приглашение уже использовано или удалено. Проверьте состояние узла.",
   security:"Панель не может прочитать или сохранить настройки входа. Проверьте службу alpha-web на сервере.",
+  passkey:"Не удалось подтвердить ключ доступа. Попробуйте ещё раз или введите ключ администратора.",
+  key_name:"Проверьте название и число ключей. Можно добавить до восьми.",
   verify:"Проверьте ключ администратора.",
   already_enabled:"Проверка уже включена. Откройте настройки заново.",
   enrollment:"Настройка истекла или открыта в другом сеансе. Запросите QR-код заново.",
@@ -97,6 +101,8 @@ function showLoginCode(visible) {
 }
 
 function clearSheet() {
+  currentKeys = null;
+  devicePrompt?.abort();
   clearTimeout(enrollmentTimer);
   delete sheet.dataset.nodeCode;
   clearTimeout(codeTimer);
@@ -132,6 +138,8 @@ function locked(reason = "") {
   $("groups").hidden = true;
   page = "clients";
   document.title = "Protocol Alpha";
+  needsCode = false;
+  discoverKeys(false);
   message($("login-error"),reason);
   $("token").focus({preventScroll:true});
 }
@@ -147,7 +155,7 @@ async function request(url, data) {
       body:login ? data : JSON.stringify(data), signal:controller.signal, cache:"no-store", redirect:"error"
     });
     const result = await response.json();
-    if (response.status === 401 && !login) {
+    if (response.status === 401 && !login && url !== "/methods") {
       locked(state ? "Сеанс завершён. Войдите ещё раз." : "");
       return null;
     }
@@ -179,7 +187,10 @@ async function refresh() {
       message($("transport-state"),progress.message);
     }
     observe(checkRoute(next));
-    if (opening) navigate("clients",false);
+    if (opening) {
+      discoverKeys(true);
+      navigate("clients",false);
+    }
     else render();
   } catch (e) {
     if (scope !== generation) return;
@@ -903,6 +914,114 @@ function create() {
   edit("create");
 }
 
+let currentKeys = null;
+let devicePrompt = null;
+let needsCode = false;
+
+async function discoverKeys(open) {
+  const scope = generation;
+  $("device-keys").hidden = $("device-login").hidden = true;
+  if (open ? !state?.domain : !supported()) return;
+  try {
+    const methods = await request("/methods");
+    if (!methods || scope !== generation || open !== Boolean(state)) return;
+    if (open) {
+      $("device-keys").hidden = false;
+    } else if (methods.registered) {
+      needsCode = methods.code;
+      if (needsCode && $("login-code").disabled) showLoginCode(true);
+      $("device-login").hidden = false;
+    }
+  } catch {
+    // Older packages still accept the administrator key.
+  }
+}
+
+function showKeys(result) {
+  currentKeys = result;
+  openSheet("Ключи доступа",keysView(result,supported()));
+}
+
+async function manageKeys(form) {
+  if (!state || pending) return;
+  if (!form) openSheet("Ключи доступа",'<p class="foot" role="status">Загружаю ключи…</p>');
+  const submit = form?.querySelector("button");
+  const op = form?.dataset.passkey;
+  if (submit) submit.disabled = true;
+  const controller = new AbortController();
+  pending = true;
+  message($("sheet-error"),"");
+  try {
+    const data = form && keyRequest({op,id:form.dataset.id,name:$("device-name")?.value,
+      key:$("factor-key").value,code:$("factor-code")?.value});
+    const confirm = async (options,signal) => {
+      devicePrompt = controller;
+      submit.textContent = "Подтвердите на устройстве";
+      try { return await register(options,signal); }
+      finally { devicePrompt = null; }
+    };
+    const result = op === "add" ? await deviceFlow(request,confirm,controller.signal,data) :
+      await request("/passkeys",data);
+    if (!result || !sheet.open) return;
+    showKeys(result);
+    if (op) toast(op === "add" ? "Ключ добавлен" : "Ключ отозван");
+  } catch (error) {
+    if (!sheet.open) return;
+    if (!form) $("sheet-inner").replaceChildren();
+    message($("sheet-error"),error.message);
+    const code = $("factor-code");
+    if (code) code.value = "";
+    const field = error.code === "verify" ? $("factor-key") :
+      (["code","code_required","attempts"].includes(error.code) ? code : $("device-name"));
+    if (field) { field.focus(); field.select(); }
+  } finally {
+    if (submit) {
+      if (op === "add") submit.textContent = "Продолжить";
+      submit.disabled = false;
+    }
+    pending = false;
+  }
+}
+
+async function loginWithDevice() {
+  if (state || $("signin-btn").disabled) return;
+  const code = $("login-code");
+  if (needsCode && !/^[0-9]{6}$/.test(code.value)) {
+    if (code.disabled) showLoginCode(true);
+    message($("login-error"),messages.code_required);
+    code.focus();
+    return;
+  }
+  const controller = new AbortController();
+  const button = $("device-login");
+  const label = button.textContent;
+  $("signin-btn").disabled = button.disabled = true;
+  $("token").value = "";
+  if ($("token").type === "text") $("reveal").click();
+  message($("login-error"),"");
+  try {
+    const confirm = async (options, signal) => {
+      devicePrompt = controller;
+      button.textContent = "Подтвердите на устройстве";
+      try { return await authenticate(options,signal); }
+      finally { devicePrompt = null; }
+    };
+    const result = await deviceFlow(request,confirm,controller.signal,undefined,needsCode ? code.value : undefined);
+    if (!result || controller.signal.aborted) return;
+    showLoginCode(false);
+    await refresh();
+  } catch (error) {
+    if (controller.signal.aborted) return;
+    if (["code","code_required","attempts"].includes(error.code)) needsCode = true;
+    showLoginCode(needsCode);
+    message($("login-error"),error.message);
+    if (needsCode) code.focus();
+  } finally {
+    button.textContent = label;
+    $("signin-btn").disabled = button.disabled = false;
+  }
+}
+
 async function manageCodes(form) {
   if (!state || pending) return;
   const op = form?.dataset.security;
@@ -917,6 +1036,7 @@ async function manageCodes(form) {
     if (!result || !sheet.open) return;
     if (op === "begin") {
       openSheet("Настройка кодов",enrollmentView(result));
+      clearTimeout(enrollmentTimer);
       enrollmentTimer = setTimeout(() => {
         if (sheet.open && sheet.querySelector('[data-security="confirm"]')) {
           openSheet("Время вышло",'<p>Запросите новый QR-код. Старый больше не подходит.</p><button class="wide primary" id="again-code">Начать заново</button>');
@@ -982,14 +1102,15 @@ $("signin").addEventListener("submit",async event => {
   } catch (error) {
     message($("login-error"),error.message);
     const second = ["code_required","code","attempts"].includes(error.code);
-    showLoginCode(second);
+    showLoginCode(second || needsCode);
     if (second && $("token").type === "text") $("reveal").click();
     const input = $(second ? "login-code" : "token");
     input.focus();
     input.select();
   } finally { btn.disabled = false; }
 });
-$("token").oninput = () => showLoginCode(false);
+$("token").oninput = () => { if (!needsCode) showLoginCode(false); };
+$("device-login").onclick = loginWithDevice;
 $("reveal").onclick = () => {
   const hidden = $("token").type === "password";
   $("token").type = hidden ? "text" : "password";
@@ -1010,12 +1131,19 @@ installPanel(window,$("install-panel"),() => {
   if (state && page === "host" && !sheet.open) openSheet("Установить панель",instructions(!state.domain));
 });
 $("logout").onclick = $("logout-mobile").onclick = signOut;
-$("close-sheet").onclick = () => { if (!pending) sheet.close(); };
-sheet.addEventListener("cancel",event => { if (pending) event.preventDefault(); });
+$("close-sheet").onclick = () => {
+  if (devicePrompt) devicePrompt.abort();
+  if (!pending || devicePrompt) sheet.close();
+};
+sheet.addEventListener("cancel",event => {
+  if (devicePrompt) devicePrompt.abort();
+  else if (pending) event.preventDefault();
+});
 sheet.addEventListener("close",clearSheet);
 sheet.addEventListener("submit",event => {
   event.preventDefault();
   if (event.target.dataset.security) manageCodes(event.target);
+  else if (event.target.dataset.passkey) manageKeys(event.target);
   else submit(event.target);
 });
 $("export").onclick = () => save("alpha-traffic.csv",csv(state),"text/csv;charset=utf-8");
@@ -1023,6 +1151,12 @@ document.addEventListener("click",event => {
   const button = event.target.closest("button");
   if (!button || pending) return;
   const key = button.dataset;
+  if (button.id === "device-keys" || button.id === "back-keys") { manageKeys(); return; }
+  if (currentKeys && (button.id === "add-passkey" || key.unlink)) {
+    try { openSheet(...keyForm(currentKeys,key.unlink)); }
+    catch (error) { message($("sheet-error"),error.message); }
+    return;
+  }
   if (button.id === "codes" || button.id === "again-code") { manageCodes(); return; }
   if (button.id === "sessions" || button.id === "keep-session") { sessions(); return; }
   if (key.revoke) { openSheet(...confirmRevoke(key.revoke)); return; }
@@ -1074,8 +1208,9 @@ window.addEventListener("resize",() => {
   if (state && page === "usage") graph(state.history.filter(p => state.at - p.at <= 300));
 });
 window.addEventListener("pagehide",() => {
-  if (issued || sheet.dataset.nodeCode || sheet.querySelector("[data-security]")) {sheet.close();clearSheet();}
-  showLoginCode(false);
+  devicePrompt?.abort();
+  if (issued || currentKeys || sheet.dataset.nodeCode || sheet.querySelector("[data-security]")) {sheet.close();clearSheet();}
+  showLoginCode(needsCode);
   $("token").value = "";
 });
 document.addEventListener("visibilitychange",() => {
