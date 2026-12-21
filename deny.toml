@@ -1,7 +1,7 @@
 # cargo-deny policy (ROADMAP T-11). Checked in CI by .github/workflows/supply-chain.yml.
 
 [graph]
-all-features = false
+all-features = true
 
 [advisories]
 # RustSec advisories: vulnerabilities, unmaintained and yanked crates fail CI.
@@ -42,6 +42,32 @@ allow = ["0BSD"]
 [[licenses.exceptions]]
 crate = "managed@0.8.0"
 allow = ["0BSD"]
+
+# Unmodified Kanidm sources, linked only with the Linux panel or its tests.
+# Keep the corresponding source links with distributed builds (MPL 2.0 §3).
+[[licenses.exceptions]]
+crate = "webauthn-rs@0.6.3"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "webauthn-rs-core@0.6.3"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "webauthn-rs-proto@0.6.3"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "webauthn-attestation-ca@0.6.3"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "webauthn-authenticator-rs@0.6.3"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "crypto-glue@0.2.3"
+allow = ["MPL-2.0"]
 
 [[licenses.clarify]]
 crate = "alpha-core-fuzz"
