@@ -420,6 +420,10 @@ body:has(dialog[open]) { overflow:hidden; }
 #join-settings .line { flex-wrap:wrap; padding-block:6px; }
 #relay-endpoint { display:block; padding:14px 18px; border-top:1px solid var(--line); color:var(--muted); font-size:.875rem; }
 #next-address { display:block; padding:10px 12px; background:var(--bg); color:var(--ink); font-size:1rem; margin-top:6px; border-radius:10px; }
+#speed-test + #change-link { margin-top:10px; }
+.speed-result small { color:var(--muted); text-align:right; }
+.speed-result .line { flex-wrap:wrap; }
+#sheet-inner .speed-result + .foot { margin-block:16px 22px; }
 .install-panel {
   display:flex; width:100%; text-align:left; justify-content:flex-start; gap:13px;
   background:var(--panel); border-radius:16px; padding:14px 16px; margin-bottom:20px;
