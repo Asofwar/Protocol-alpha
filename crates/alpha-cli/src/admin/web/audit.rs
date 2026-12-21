@@ -19,6 +19,7 @@ use super::{
 };
 
 const LIMIT: usize = 200;
+const MAX_BYTES: usize = 64 * 1024;
 
 #[derive(Serialize, Deserialize, Clone, Copy)]
 #[serde(
@@ -70,6 +71,8 @@ pub(super) enum Event {
 impl Event {
     /// Attach only an internal marker. The HTTP layer records it after handler locks drop.
     pub(super) fn mark(self, mut reply: Reply) -> Reply {
+        // Ignore 401s from missing or expired sessions to prevent anonymous log spam.
+        // A bad admin token also returns 401 and shares the failed-login budget.
         if reply.status() != StatusCode::UNAUTHORIZED || matches!(self, Self::LoginToken) {
             reply.extensions_mut().insert(self);
         }
@@ -279,7 +282,7 @@ fn load(path: &Path) -> Result<VecDeque<Entry>> {
     if !metadata.is_file() || !private(&metadata) {
         return Err("insecure audit file".into());
     }
-    let entries: VecDeque<Entry> = serde_json::from_slice(&bounded(file, 64 * 1024)?)?;
+    let entries: VecDeque<Entry> = serde_json::from_slice(&bounded(file, MAX_BYTES)?)?;
     if entries.len() > LIMIT {
         return Err("too many audit entries".into());
     }
