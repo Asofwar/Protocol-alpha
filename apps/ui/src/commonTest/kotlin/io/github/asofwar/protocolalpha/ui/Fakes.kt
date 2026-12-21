@@ -1,5 +1,7 @@
 package io.github.asofwar.protocolalpha.ui
 
+import io.github.asofwar.protocolalpha.tunnel.api.ExitChecker
+import io.github.asofwar.protocolalpha.tunnel.api.ExitInfo
 import io.github.asofwar.protocolalpha.tunnel.api.KEY_LEN
 import io.github.asofwar.protocolalpha.tunnel.api.PQ_SEED_LEN
 import io.github.asofwar.protocolalpha.tunnel.api.KeyPair
@@ -158,7 +160,13 @@ class FakeCodec(private val random: Random = Random(7)) : ProfileCodec {
 }
 
 /** Backend that "connects" at once and remembers what it was asked. */
-class FakeBackend : TunnelBackend {
+class FakeBackend : TunnelBackend, ExitChecker {
+    val exitCalls = mutableListOf<Pair<String, Boolean>>()
+    override suspend fun checkExit(name: String, ipv6: Boolean): ExitInfo? {
+        exitCalls += name to ipv6
+        return if (ipv6) null else ExitInfo("203.0.113.77", "Швеция", 36)
+    }
+
     private val stateFlow = MutableStateFlow<TunnelState>(TunnelState.Down)
 
     /** Names of started profiles, in order. */

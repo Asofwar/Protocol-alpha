@@ -121,6 +121,41 @@ class ScreenshotTest {
         shoot("03-tunnels-dark", rig)
     }
 
+    private fun dualStackRig(): Rig {
+        val rig = Rig()
+        val entry = runBlocking {
+            val text = rig.codec.sampleText().replace("10.77.0.2/32", "10.77.0.2/32,fd00::2/128")
+            requireNotNull(rig.controller.importProfile(text, "В дороге"))
+        }
+        rig.backend.force(TunnelState.Up(entry.name, rig.backend.transport))
+        rig.controller.open(Screen.TunnelDetail(entry.id))
+        return rig
+    }
+
+    @Test
+    fun exitCheckNarrow() = shoot("exit-check", dualStackRig(), widthDp = 360, heightDp = 960)
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun exitCheckIsManualAndNeverFallsBack() = runComposeUiTest {
+        val rig = dualStackRig()
+        setContent { AlphaApp(rig.controller) }
+        val button = onNodeWithTag("exit-4").performScrollTo()
+        assertTrue(rig.backend.exitCalls.isEmpty())
+        button.performSemanticsAction(SemanticsActions.RequestFocus).assertIsFocused()
+        button.performKeyInput { pressKey(Key.Enter) }
+        onNodeWithText("203.0.113.77").assertExists()
+        onNodeWithText("36 мс").assertExists()
+        onNodeWithTag("exit-6").performScrollTo().performClick()
+        onNodeWithText("203.0.113.77").assertDoesNotExist()
+        onNodeWithText(Strings.exitUnavailable("IPv6")).assertExists()
+        assertEquals(listOf("В дороге" to false, "В дороге" to true), rig.backend.exitCalls)
+        rig.backend.force(TunnelState.Down)
+        waitForIdle()
+        onNodeWithTag("exit-4").assertDoesNotExist()
+        onNodeWithText(Strings.exitUnavailable("IPv6")).assertDoesNotExist()
+    }
+
     @Test
     fun tunnelDetail() {
         val rig = Rig()

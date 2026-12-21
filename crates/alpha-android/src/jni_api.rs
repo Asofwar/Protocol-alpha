@@ -415,6 +415,50 @@ pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_
         .resolve::<ThrowToJava>()
 }
 
+#[cfg(unix)]
+fn exit_v6(family: jint) -> Option<bool> {
+    match family {
+        4 => Some(false),
+        6 => Some(true),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn exit_rejects_unknown_families_without_falling_back() {
+    assert_eq!(exit_v6(4), Some(false));
+    assert_eq!(exit_v6(6), Some(true));
+    for family in [i32::MIN, -1, 0, 12, i32::MAX] {
+        assert_eq!(exit_v6(family), None);
+    }
+}
+
+/// `NativeBridge.checkExit(handle: Long, family: Int): String?` runs an explicit
+/// exit check on a worker, never on the event or control thread. No IP fallback.
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_checkExit<
+    'local,
+>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    family: jint,
+) -> JString<'local> {
+    unowned
+        .with_env(|env| -> Result<_, BridgeError> {
+            let Some(v6) = exit_v6(family) else {
+                return Ok(JString::default());
+            };
+            match tunnel::check_exit(handle, v6) {
+                Some(json) => Ok(JString::from_str(env, json)?),
+                None => Ok(JString::default()),
+            }
+        })
+        .resolve::<ThrowToJava>()
+}
+
 /// `NativeBridge.nextEvent(handle: Long, timeoutMs: Long): String?`: waits
 /// up to `timeoutMs` for the next event and returns it as JSON
 /// (`docs/android.md`); `null` on timeout, for an unknown handle and after

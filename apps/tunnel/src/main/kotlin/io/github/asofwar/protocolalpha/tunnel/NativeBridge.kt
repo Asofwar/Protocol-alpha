@@ -74,6 +74,10 @@ internal object NativeBridge {
     @JvmStatic
     external fun stopTunnel(handle: Long)
 
+    /** A manual, blocking in-tunnel request. Family is 4 or 6. */
+    @JvmStatic
+    external fun checkExit(handle: Long, family: Int): String?
+
     /** Counters as JSON ([StatsJson]), or `null` for an unknown handle. */
     @JvmStatic
     external fun tunnelStats(handle: Long): String?
