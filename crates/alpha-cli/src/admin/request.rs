@@ -127,6 +127,14 @@ pub enum Request {
         id: u64,
         enabled: bool,
     },
+    /// Authorize or cancel a single future delivery without rotating a key.
+    Offer {
+        revision: u64,
+        id: u64,
+        enable: bool,
+    },
+    /// Internal RPC after consuming a valid client delivery code.
+    Claim { id: u64, grant: u64 },
     /// Revoke a credential and issue its replacement.
     Reissue { revision: u64, id: u64 },
     /// Remove the peer and free the address.

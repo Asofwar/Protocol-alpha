@@ -33,6 +33,13 @@ const REGISTRY: &str = "clients.json";
 const SERVICE: &str = "alpha-managed@pa-users.service";
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Offer {
+    serial: u64,
+    until: u64,
+}
+
+#[derive(Serialize, Deserialize)]
 pub(super) struct Client {
     pub(super) id: u64,
     pub(super) name: String,
@@ -54,10 +61,19 @@ pub(super) struct Client {
     pub(super) expires_at: Option<u64>,
     #[serde(default)]
     pub(super) expired: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    offer: Option<Offer>,
     keys: Public,
 }
 
 impl Client {
+    pub(super) fn offered_until(&self, at: u64) -> Option<u64> {
+        self.offer
+            .as_ref()
+            .map(|o| o.until)
+            .filter(|until| *until > at)
+    }
+
     fn limited(&self) -> bool {
         self.up_mbps != 0 || self.down_mbps != 0
     }
@@ -100,6 +116,15 @@ impl Registry {
     fn valid_policy(&self, dir: &Path, node: &Node) -> bool {
         let mut serials = std::collections::HashSet::new();
         for client in &self.clients {
+            if client.offer.as_ref().is_some_and(|o| {
+                o.serial <= client.id
+                    || o.serial > self.revision
+                    || !client.active()
+                    || node.domain.is_empty()
+                    || o.until > 253_402_300_799
+            }) {
+                return false;
+            }
             if client.up_mbps.max(client.down_mbps) > request::MAX_RATE {
                 return false;
             }
@@ -132,6 +157,7 @@ impl Registry {
         let mut changed = false;
         for client in &mut self.clients {
             if !client.expired && client.expires_at.is_some_and(|end| end <= at) {
+                client.offer = None;
                 client.expired = true;
                 changed = true;
             }
@@ -312,6 +338,7 @@ fn apply(
                 enabled: true,
                 up_mbps: 0,
                 down_mbps: 0,
+                offer: None,
                 quota: None,
                 route: Route::Default,
                 created: timestamp,
@@ -400,13 +427,56 @@ fn apply(
                 return Err("expired");
             }
             restart = client.enabled != enabled;
+            if !enabled {
+                client.offer = None;
+            }
             client.enabled = enabled;
             change.id = id;
+        }
+        Request::Offer {
+            revision: rev,
+            id,
+            enable,
+        } => {
+            valid(rev)?;
+            let client = clients.iter_mut().find(|c| c.id == id).ok_or("conflict")?;
+            if node.domain.is_empty() || !client.active() {
+                return Err("invalid");
+            }
+            client.offer = enable.then(|| Offer {
+                serial: revision,
+                until: now() + super::delivery::LIFETIME.as_secs(),
+            });
+            restart = false;
+            change.id = id;
+        }
+        Request::Claim { id, grant } => {
+            let client = clients.iter().find(|c| c.id == id).ok_or("invite")?;
+            let at = now();
+            if node.domain.is_empty()
+                || !client.active()
+                || !client
+                    .offer
+                    .as_ref()
+                    .is_some_and(|o| o.serial == grant && at < o.until)
+                || client.expires_at.is_some_and(|end| end <= at)
+            {
+                return Err("invite");
+            }
+            return apply(
+                node,
+                state,
+                Request::Reissue {
+                    revision: state.revision,
+                    id,
+                },
+            );
         }
         Request::Reissue { revision: rev, id } => {
             valid(rev)?;
             let client = clients.iter_mut().find(|c| c.id == id).ok_or("conflict")?;
             let (keys, profile) = issue(node, client.slot).map_err(|_| "issue")?;
+            client.offer = None;
             client.keys = keys;
             client.issued = now();
             change.id = id;
@@ -690,6 +760,69 @@ mod tests {
             term: Term::Unlimited,
             name: "Телефон".into(),
         }
+    }
+
+    #[test]
+    fn an_invite_rotates_only_on_claim_and_never_comes_back_after_pause() {
+        let (_, mut node, mut state) = fixture();
+        apply(&node, &mut state, add()).unwrap();
+        let offer = |revision, enable| Request::Offer {
+            revision,
+            id: 1,
+            enable,
+        };
+        let claim = |grant| Request::Claim { id: 1, grant };
+        assert!(apply(&node, &mut state, offer(1, true)).is_err());
+        node.domain = "test.example".into();
+        let key = state.clients[0].keys.key.clone();
+        let (reply, reload) = apply(&node, &mut state, offer(1, true)).unwrap();
+        assert!(!reload && reply.profile.is_none());
+        assert_eq!(state.clients[0].keys.key, key);
+        apply(&node, &mut state, offer(2, true)).unwrap();
+        assert!(apply(&node, &mut state, claim(2)).is_err());
+        apply(&node, &mut state, offer(3, false)).unwrap();
+        assert!(apply(&node, &mut state, claim(3)).is_err());
+        apply(&node, &mut state, offer(4, true)).unwrap();
+        apply(
+            &node,
+            &mut state,
+            Request::Access {
+                revision: 5,
+                id: 1,
+                enabled: false,
+            },
+        )
+        .unwrap();
+        apply(
+            &node,
+            &mut state,
+            Request::Access {
+                revision: 6,
+                id: 1,
+                enabled: true,
+            },
+        )
+        .unwrap();
+        assert!(apply(&node, &mut state, claim(5)).is_err());
+        assert_eq!(state.clients[0].keys.key, key);
+        apply(&node, &mut state, offer(7, true)).unwrap();
+        apply(
+            &node,
+            &mut state,
+            Request::Rename {
+                revision: 8,
+                id: 1,
+                name: "B".into(),
+            },
+        )
+        .unwrap();
+        let (reply, reload) = apply(&node, &mut state, claim(8)).unwrap();
+        assert!(reload && reply.profile.is_some());
+        assert_ne!(state.clients[0].keys.key, key);
+        assert!(apply(&node, &mut state, claim(8)).is_err());
+        apply(&node, &mut state, offer(10, true)).unwrap();
+        state.clients[0].offer.as_mut().unwrap().until = now();
+        assert!(apply(&node, &mut state, claim(11)).is_err());
     }
 
     #[test]
