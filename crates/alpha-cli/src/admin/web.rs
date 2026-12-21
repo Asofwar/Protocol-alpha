@@ -358,12 +358,14 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
             }
             Action::Metrics {}
         }
+        (&Method::GET, "/security") => return app.security(h, None),
         (&Method::GET, "/sessions") => return app.sessions(h, None),
         (&Method::GET, "/api") if app.authorize(h, false) => Action::Snapshot {},
         (&Method::GET, "/api") => return auth(),
         (
             &Method::POST,
-            "/login" | "/sessions" | "/api" | "/logout" | "/issue" | "/cancel" | "/join" | "/claim",
+            "/login" | "/security" | "/sessions" | "/api" | "/logout" | "/issue" | "/cancel"
+            | "/join" | "/claim",
         ) => {
             let login = path == "/login";
             let claim = path == "/claim";
@@ -395,6 +397,12 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
                 return fail(StatusCode::PAYLOAD_TOO_LARGE, "invalid");
             };
             let bytes = body.to_bytes();
+            if path == "/security" {
+                let Some(change) = request::security(&bytes) else {
+                    return invalid();
+                };
+                return app.security(h, Some(change));
+            }
             if path == "/sessions" {
                 let Some(target) = request::session_target(&bytes) else {
                     return invalid();
@@ -482,7 +490,6 @@ pub(super) async fn serve() -> Result<()> {
     if !dir.is_absolute() || !dir.is_dir() {
         return Err("invalid panel state directory".into());
     }
-    require_absent(&dir.join("totp.json"))?;
     require_absent(&dir.join("passkeys.json"))?;
     let cred = std::env::var_os("CREDENTIALS_DIRECTORY").ok_or("systemd credentials required")?;
     let read = |name: &str| fs::read_to_string(Path::new(&cred).join(name));
@@ -492,7 +499,7 @@ pub(super) async fn serve() -> Result<()> {
         domain: read("domain")?,
         delivery: Mutex::default(),
         codes: Mutex::default(),
-        access: Mutex::default(),
+        access: Mutex::new(access::Access::open(&dir)?),
     });
     if app.admin.len() != 43 || app.metrics.len() != 43 || !node::valid_domain(&app.domain) {
         return Err("invalid credentials".into());
@@ -526,13 +533,17 @@ pub(super) async fn serve() -> Result<()> {
 mod tests {
     use super::*;
     fn fixture(domain: &str) -> State {
+        fixture_in(domain, &crate::system::tests::Temp::new().0)
+    }
+
+    pub(super) fn fixture_in(domain: &str, dir: &Path) -> State {
         State {
             admin: random_token(),
             metrics: random_token(),
             domain: domain.into(),
             delivery: Mutex::default(),
             codes: Mutex::default(),
-            access: Mutex::default(),
+            access: Mutex::new(access::Access::open(dir).unwrap()),
         }
     }
 

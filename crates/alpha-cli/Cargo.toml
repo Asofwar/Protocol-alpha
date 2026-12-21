@@ -68,6 +68,7 @@ tun-rs = { version = "2", features = ["async"] }
 tun-rs = { version = "2", features = ["async", "interruptible"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+totp-rs = { version = "6", default-features = false, features = ["alloc", "serde", "zeroize"] }
 crossbeam-channel = "0.5"
 nix = { version = "0.30", default-features = false, features = ["net", "socket", "uio", "user", "fs"] }
 

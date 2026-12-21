@@ -45,6 +45,8 @@ mod recovery;
 mod request;
 #[path = "speed.rs"]
 mod speed;
+#[path = "totp.rs"]
+mod totp;
 #[path = "web.rs"]
 mod web;
 
@@ -154,7 +156,7 @@ pub(super) fn run() -> Result<()> {
         Mode::Doctor => observer::doctor(dir),
         Mode::Agent => agent::serve(dir),
         Mode::WebCapabilities => {
-            writeln!(io::stdout().lock(), "state-v1")?;
+            writeln!(io::stdout().lock(), "state-v1\ntotp-v1")?;
             Ok(())
         }
         Mode::Web => unreachable!(),

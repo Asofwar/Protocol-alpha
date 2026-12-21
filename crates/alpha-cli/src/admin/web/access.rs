@@ -33,9 +33,13 @@ struct Public<'a> {
     current: bool,
 }
 
-#[derive(Default)]
+#[path = "factors.rs"]
+mod factors;
+
 pub(super) struct Access {
     sessions: VecDeque<Session>,
+    totp: super::super::totp::Totp,
+    failures: VecDeque<Instant>,
 }
 
 // Only a coarse label. Do not store or return arbitrary header contents.
@@ -129,13 +133,17 @@ impl State {
         true
     }
 
-    pub(super) fn sign_in(&self, headers: &HeaderMap, key: &str) -> Reply {
-        if !eq(&self.admin, key.trim()) {
+    pub(super) fn sign_in(&self, headers: &HeaderMap, text: &str) -> Reply {
+        let (key, code) = super::request::login(text);
+        if !eq(&self.admin, key) {
             return fail(StatusCode::UNAUTHORIZED, "login");
         }
         let Ok(mut access) = self.access.lock() else {
             return fail(StatusCode::SERVICE_UNAVAILABLE, "session");
         };
+        if let Some(reply) = access.verify(code) {
+            return reply;
+        }
         let secret = access.create(value(headers, "user-agent"));
         self.set_cookie(&secret, SESSION)
     }
@@ -165,7 +173,8 @@ mod tests {
 
     #[test]
     fn distinct_handles_never_sign_in_or_target_the_current_session() {
-        let mut a = Access::default();
+        let dir = crate::system::tests::Temp::new();
+        let mut a = Access::open(&dir.0).unwrap();
         let first = a.create("iPhone private-ua");
         let second = a.create("Linux Android");
         let list = a.list(&second);
@@ -188,7 +197,8 @@ mod tests {
 
     #[test]
     fn activity_does_not_extend_expiry_and_sign_out_others_preserves_only_self() {
-        let mut a = Access::default();
+        let dir = crate::system::tests::Temp::new();
+        let mut a = Access::open(&dir.0).unwrap();
         let old = a.create("");
         for _ in 0..CAP {
             let _ = a.create("");

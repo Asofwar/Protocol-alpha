@@ -7,6 +7,10 @@ mod request;
 
 fuzz_target!(|data: &[u8]| {
     let _ = request::decode_link(1, data);
+    let _ = request::security(data);
+    if let Ok(text) = std::str::from_utf8(data) {
+        let _ = request::login(text);
+    }
     let _ = request::session_target(data);
     let _ = request::delivery_hop(data);
     if let Some(action) = request::parse(data) {
