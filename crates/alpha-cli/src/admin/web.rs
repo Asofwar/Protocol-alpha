@@ -39,6 +39,10 @@ type Reply = Response<Full<Bytes>>;
 const SESSION: u64 = 8 * 60 * 60;
 const JSON: &str = "application/json";
 
+#[cfg(test)]
+#[path = "web/audit.rs"]
+mod audit;
+
 #[path = "web/access.rs"]
 mod access;
 

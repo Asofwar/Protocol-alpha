@@ -1,0 +1,241 @@
+//! Bounded activity log. Only store enumerated actions and public numbers.
+use std::{
+    collections::VecDeque,
+    fs::{self, OpenOptions},
+    io::ErrorKind,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize};
+
+use super::{
+    super::{bounded, now, save_json},
+    request::Choice,
+    Action, Result,
+};
+
+const LIMIT: usize = 200;
+
+#[derive(Serialize, Deserialize, Clone, Copy)]
+#[serde(
+    rename_all = "snake_case",
+    tag = "action",
+    content = "number",
+    deny_unknown_fields
+)]
+/// A panel operation. Numbers refer to public profile IDs or zero-based hops.
+pub(super) enum Event {
+    LoginToken,
+    LoginTotp,
+    LoginPasskey,
+    LoginPasskeyTotp,
+    Logout,
+    Revoke,
+    RevokeOthers,
+    BeginTotp,
+    EnableTotp,
+    DisableTotp,
+    BeginPasskey,
+    AddPasskey,
+    RemovePasskey,
+    IssueServer(u8),
+    CancelServer,
+    TakeInvite(u8),
+    LabelNode(u8),
+    ExitPrimary,
+    ExitReserve,
+    ExitAuto,
+    TransportTcp(u8),
+    TransportUdp(u8),
+    Speedtest(u8),
+    Create,
+    Rate(u64),
+    Quota(u64),
+    ClientPath(u64),
+    Terms(u64),
+    Rename(u64),
+    Resume(u64),
+    Pause(u64),
+    Offer,
+    CancelOffer,
+    Claim,
+    Reissue(u64),
+    Delete(u64),
+}
+
+impl Event {
+    /// Discard names, grants, request bodies and all read-only activity.
+    pub(super) fn request(action: &Action) -> Option<Self> {
+        Some(match *action {
+            Action::Snapshot {} | Action::History { .. } | Action::Metrics {} => return None,
+            Action::TakeInvite { hop } => Self::TakeInvite(hop),
+            Action::LabelNode { hop, .. } => Self::LabelNode(hop),
+            Action::SelectExit { mode, .. } => match mode {
+                Choice::Primary => Self::ExitPrimary,
+                Choice::Reserve => Self::ExitReserve,
+                Choice::Auto => Self::ExitAuto,
+            },
+            Action::Transport { hop, tcp: true } => Self::TransportTcp(hop),
+            Action::Transport { hop, tcp: false } => Self::TransportUdp(hop),
+            Action::Speedtest { hop } => Self::Speedtest(hop),
+            Action::Create { .. } => Self::Create,
+            Action::Rate { id, .. } => Self::Rate(id),
+            Action::Quota { id, .. } => Self::Quota(id),
+            Action::ClientPath { id, .. } => Self::ClientPath(id),
+            Action::Terms { id, .. } => Self::Terms(id),
+            Action::Rename { id, .. } => Self::Rename(id),
+            Action::Access {
+                id, enabled: true, ..
+            } => Self::Resume(id),
+            Action::Access {
+                id, enabled: false, ..
+            } => Self::Pause(id),
+            Action::Offer { enable: true, .. } => Self::Offer,
+            Action::Offer { enable: false, .. } => Self::CancelOffer,
+            Action::Claim { .. } => Self::Claim,
+            Action::Reissue { id, .. } => Self::Reissue(id),
+            Action::Delete { id, .. } => Self::Delete(id),
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+/// Unknown includes accepted operations without confirmation of completion.
+pub(super) enum Outcome {
+    Ok,
+    Denied,
+    Unknown,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    at: u64,
+    event: Event,
+    outcome: Outcome,
+}
+
+impl Entry {
+    fn failed_login(&self) -> bool {
+        matches!(
+            self.event,
+            Event::LoginToken | Event::LoginTotp | Event::LoginPasskey | Event::LoginPasskeyTotp
+        ) && !matches!(self.outcome, Outcome::Ok)
+    }
+}
+
+#[derive(Default)]
+/// Newest entries first. The default is an in-memory log for tests.
+pub(super) struct Audit {
+    path: Option<PathBuf>,
+    entries: VecDeque<Entry>,
+    warning: bool,
+    last_failure: Option<Instant>,
+}
+
+impl Audit {
+    /// Load a private log without replacing unreadable history on failure.
+    pub(super) fn open(dir: &Path) -> Self {
+        let path = dir.join("audit.json");
+        match load(&path) {
+            Ok(entries) => Self {
+                path: Some(path),
+                entries,
+                ..Self::default()
+            },
+            // Preserve unreadable history for recovery. Never replace it with an empty file.
+            Err(_) => Self {
+                warning: true,
+                ..Self::default()
+            },
+        }
+    }
+
+    // Report whether a write is needed before submitting work to the blocking pool.
+    fn record(&mut self, event: Event, outcome: Outcome) -> bool {
+        let entry = Entry {
+            at: now(),
+            event,
+            outcome,
+        };
+        if entry.failed_login() {
+            // One shared budget for all unauthenticated methods, including disk writes.
+            if self
+                .last_failure
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+            {
+                return false;
+            }
+            self.last_failure = Some(Instant::now());
+            // Even a prolonged flood must not evict the entire operator history.
+            let mut failures = 0;
+            self.entries.retain(|e| {
+                if !e.failed_login() {
+                    return true;
+                }
+                failures += 1;
+                failures < 16
+            });
+        }
+        self.entries.truncate(LIMIT - 1);
+        self.entries.push_front(entry);
+        if self.path.is_none() {
+            return false;
+        }
+        // A cancelled blocking job must not look like a successful write.
+        self.warning = true;
+        true
+    }
+
+    fn flush(&mut self) {
+        if let Some(path) = &self.path {
+            self.warning = save_json(path, &self.entries).is_err();
+        }
+    }
+
+    /// Expose only the events and whether persistence needs attention.
+    pub(super) fn list(&self) -> impl Serialize + '_ {
+        #[derive(Serialize)]
+        struct Report<'a> {
+            entries: &'a VecDeque<Entry>,
+            warning: bool,
+        }
+        Report {
+            entries: &self.entries,
+            warning: self.warning,
+        }
+    }
+}
+
+fn load(path: &Path) -> Result<VecDeque<Entry>> {
+    let private = |m: &fs::Metadata| {
+        m.mode() & 0o077 == 0 && m.uid() == nix::unistd::Uid::effective().as_raw()
+    };
+    if !private(&fs::metadata(path.parent().ok_or("missing parent")?)?) {
+        return Err("insecure audit directory".into());
+    }
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(VecDeque::new()),
+        result => result?,
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || !private(&metadata) {
+        return Err("insecure audit file".into());
+    }
+    let entries: VecDeque<Entry> = serde_json::from_slice(&bounded(file, 64 * 1024)?)?;
+    if entries.len() > LIMIT {
+        return Err("too many audit entries".into());
+    }
+    Ok(entries)
+}
+
+#[cfg(test)]
+#[path = "audit/tests.rs"]
+mod tests;
