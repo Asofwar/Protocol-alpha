@@ -271,6 +271,12 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
                 include_str!("web/topology.mjs"),
             )
         }
+        (&Method::GET, "/limits.mjs") => {
+            return asset(
+                "text/javascript; charset=utf-8",
+                include_str!("web/limits.mjs"),
+            )
+        }
         (&Method::GET, "/history.mjs") => {
             return asset(
                 "text/javascript; charset=utf-8",

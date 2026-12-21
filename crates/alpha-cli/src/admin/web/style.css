@@ -130,9 +130,9 @@ header { margin-bottom: 28px; min-height: 44px; }
 .toolbar { margin-bottom: 19px; }
 .client-search { display:flex; align-items:center; min-width:0; flex:1; gap:10px; }
 .client-search .search { min-width:0; }
-#groups,#client-term { min-width:0; border:0; border-radius:13px; color:var(--accent); background:var(--control); font:inherit; padding:0 10px; min-height:41px; }
+#groups,#client-term,#client-route { min-width:0; border:0; border-radius:13px; color:var(--accent); background:var(--control); font:inherit; padding:0 10px; min-height:41px; }
 #groups { max-width:min(42%,170px); font-size:.94rem; text-overflow:ellipsis; }
-#client-term { background:var(--panel); min-height:48px; width:100%; }
+#client-term,#client-route { background:var(--panel); min-height:48px; width:100%; }
 #sheet-inner .term-fields label { margin-top:18px; }
 #sheet-inner form>.term-fields:first-child label:first-child { margin-top:0; }
 .expired .active-time { color:var(--danger); }
@@ -245,6 +245,14 @@ body:has(dialog[open]) { overflow:hidden; }
 #sheet-inner p:not(.foot) { margin-bottom:20px; overflow-wrap:anywhere; }
 #sheet-inner .line { padding:12px 16px; }
 #sheet-inner label { display:block; font-size:.9rem; color:var(--muted); margin:0 0 7px 5px; }
+#sheet-inner .setting { align-items:center; min-height:72px; }
+.setting>span { flex:1; min-width:0; font-weight:570; }
+.setting small { display:block; color:var(--muted); font-size:.89rem; margin-top:4px; font-weight:420; }
+.quota-bar { display:flex; align-items:center; gap:10px; color:var(--muted); font-size:.8rem; font-variant-numeric:tabular-nums; margin-top:8px; }
+.quota-bar progress { flex:1; min-width:0; height:8px; accent-color:var(--accent); }
+.quota-bar progress[value="100"] { accent-color:var(--danger); }
+#sheet-inner .limits .field+label { margin-top:18px; }
+.limits .field span { white-space:nowrap; }
 #sheet-inner .qr { display:block; background:#fff; width:min(100%,344px); height:auto; margin:0 auto; border-radius:14px; image-rendering:pixelated; }
 .profile { text-align:center; }
 .profile .foot { margin-bottom:18px !important; }
