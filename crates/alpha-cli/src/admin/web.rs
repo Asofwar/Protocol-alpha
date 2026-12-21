@@ -255,6 +255,12 @@ async fn route(req: Request<Incoming>, app: &State) -> Reply {
         (&Method::GET, "/style.css") => {
             return asset("text/css; charset=utf-8", include_str!("web/style.css"))
         }
+        (&Method::GET, "/topology.mjs") => {
+            return asset(
+                "text/javascript; charset=utf-8",
+                include_str!("web/topology.mjs"),
+            )
+        }
         (&Method::GET, "/model.mjs") => {
             return asset(
                 "text/javascript; charset=utf-8",

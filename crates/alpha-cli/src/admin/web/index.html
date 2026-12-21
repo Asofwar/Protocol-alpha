@@ -58,6 +58,7 @@
     </div>
     <nav aria-label="Разделы">
       <button data-page="clients" aria-current="page"><svg aria-hidden="true"><use href="#people"/></svg>Клиенты<span id="count"></span></button>
+      <button data-page="path"><svg aria-hidden="true"><use href="#network"/></svg>Сеть</button>
       <button data-page="usage"><svg aria-hidden="true"><use href="#traffic"/></svg>Трафик</button>
       <button data-page="host"><svg aria-hidden="true"><use href="#server"/></svg>Сервер</button>
     </nav>
@@ -93,6 +94,23 @@
         <button class="plain" id="empty-action"></button>
       </div>
       <p class="foot" id="summary" aria-live="polite"></p>
+    </section>
+    <section id="path" aria-label="Сеть" hidden>
+      <div>
+        <h2>Маршрут</h2>
+        <div id="stations" class="group"></div>
+        <p class="foot">Выберите узел, чтобы увидеть задержку, потери и скорость передачи.</p>
+      </div>
+      <div>
+        <h2>Выход в интернет</h2>
+        <div id="egress"></div>
+        <h2>Уведомления</h2>
+        <div class="group line">
+          <span id="alert-label">Связь с узлами</span>
+          <button id="notify" class="toggle" role="switch" aria-checked="false" aria-labelledby="alert-label" aria-describedby="notify-note"></button>
+        </div>
+        <p class="foot" id="notify-note"></p>
+      </div>
     </section>
     <section id="usage" aria-label="Трафик" hidden>
       <div class="group graph">

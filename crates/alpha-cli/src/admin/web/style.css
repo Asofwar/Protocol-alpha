@@ -312,3 +312,51 @@ body:has(dialog[open]) { overflow:hidden; }
 @media (prefers-reduced-motion:reduce) {
   *,*::before,*::after { animation:none !important; transition:none !important; }
 }
+/* Route list. The signal line belongs to the outgoing link above each hop. */
+#path { display:grid; grid-template-columns:minmax(0,1.35fr) minmax(285px,1fr); gap:28px; }
+#path h2 { margin:28px 0 13px 5px; }
+#path>div>h2:first-child { margin-top:0; }
+#stations { --inset:22px; --port:44px; padding:9px 0; }
+.station { display:flex; align-items:center; padding:13px var(--inset); gap:14px; width:100%; text-align:left; font-weight:450; justify-content:flex-start; }
+.station-icon { display:grid; place-items:center; width:var(--port); height:var(--port); border-radius:26%; background:linear-gradient(170deg,#3e98fc,#0663d9); color:white; flex:none; }
+.start .station-icon { background:linear-gradient(175deg,#ae79f6,#7238c0); }
+.finish .station-icon { background:linear-gradient(175deg,#2bb783,#008356); }
+.lost .station-icon { background:var(--danger); }
+.lost small,#stations .broken { color:var(--danger); }
+.station-icon svg { width:26px; height:26px; }
+.station>svg { width:17px; height:17px; margin-left:auto; color:var(--muted); }
+.station>span:nth-child(2) { min-width:0; overflow-wrap:anywhere; }
+.station strong { font-size:1.0625rem; letter-spacing:-.022em; font-weight:650; }
+.station small { display:block; font-size:.85rem; line-height:1.35; color:var(--muted); margin-top:2px; }
+.track,.fork { position:relative; display:flex; flex-wrap:wrap; gap:5px 12px; font-size:.84rem; line-height:1.35; padding:3px var(--inset) 3px calc(var(--inset) + var(--port) + 14px); color:var(--muted); overflow-wrap:anywhere; }
+.track::before,.fork::before { content:""; position:absolute; left:calc(var(--inset) + var(--port)/2 - 1px); inset-block:-12px; border-left:2px solid var(--green); }
+.track::after { content:""; position:absolute; top:calc(50% - 5px); left:calc(var(--inset) + var(--port)/2 - 4px); width:6px; height:6px; transform:rotate(45deg); border:solid var(--green); border-width:0 2px 2px 0; }
+.broken::before { border-left:2px dashed var(--danger); }
+.broken::after { display:none; }
+.fork { padding-bottom:12px; }
+.fork::after { content:""; position:absolute; top:10px; left:calc(var(--inset) + var(--port)/2); border:solid var(--green); border-width:0 0 2px 2px; width:calc(var(--port)/2); height:7px; border-radius:0 0 0 10px; }
+.hop-link { justify-content:space-between; align-items:center; }
+.hop-link b { font-weight:550; }
+.flow,.flow>span { display:flex; align-items:center; }
+.flow { gap:3px 12px; flex-wrap:wrap; font-weight:560; }
+.flow svg { height:15px; width:15px; margin-right:2px; stroke-width:2.35; }
+#path .line { gap:8px; flex-wrap:wrap; }
+#egress dd { text-align:start; }
+#notify:disabled { cursor:default; }
+@media (hover:hover) {
+  button.station:hover { background:var(--hover); }
+}
+@media (max-width:992px) and (min-width:881px),(max-width:710px) {
+  #path { grid-template-columns:minmax(0,1fr); gap:24px; }
+  #stations { --inset:16px; --port:40px; }
+  .station { padding-block:12px; }
+  .track,.fork { font-size:.8125rem; }
+  .track::before,.fork::before { inset-block:-11px; }
+}
+@media (max-width:365px) {
+  nav { gap:0; }
+  nav button { font-size:.69rem; padding-inline:1px; }
+  #stations { --inset:13px; --port:35px; }
+  .station { gap:10px; }
+  .station strong { font-size:.96rem; }
+}
