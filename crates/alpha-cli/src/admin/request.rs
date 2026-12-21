@@ -84,6 +84,8 @@ pub enum Request {
     SelectExit { mode: Choice, expected: Choice },
     /// Switch the outgoing link of the selected node.
     Transport { hop: u8, tcp: bool },
+    /// Measure a primary leg by source index, or 9 for the reserve.
+    Speedtest { hop: u8 },
     /// Allocate an address and issue new keys.
     Create {
         revision: u64,
@@ -153,6 +155,8 @@ pub enum LinkOp {
     Take(u8),
     /// Ask a downstream controller to start its own two-party switch.
     Switch { target: u8, tcp: bool },
+    /// Run one bounded measurement at a downstream relay.
+    Speedtest(u8),
     /// Try the other transport on the directly attached upstream only.
     Prepare { tcp: bool },
     /// Commit only once the new tunnel itself carries this request.
@@ -166,6 +170,7 @@ pub fn decode_link(here: u8, frame: &[u8]) -> Option<LinkOp> {
     }
     match frame {
         [1, target] if valid_target(here, *target) => Some(LinkOp::Take(*target)),
+        [8, target] if valid_target(here, *target) => Some(LinkOp::Speedtest(*target)),
         [code @ 6..=7, target] if valid_target(here, *target) => Some(LinkOp::Switch {
             target: *target,
             tcp: *code == 6,
@@ -196,6 +201,9 @@ pub fn parse(input: &[u8]) -> Option<Request> {
         return None;
     }
     if matches!(cmd, Request::Quota {mib,..} if mib > MAX_MIB) {
+        return None;
+    }
+    if matches!(cmd,Request::Speedtest { hop } if hop>=8 && hop!=9) {
         return None;
     }
     if matches!(cmd, Request::Transport { hop: 8.., .. }) {
@@ -342,6 +350,15 @@ mod tests {
         ] {
             assert!(parse(bad).is_none());
         }
+        for target in 0..=10 {
+            let cmd = format!(r#"{{"action":"speedtest","hop":{target}}}"#);
+            assert_eq!(parse(cmd.as_bytes()).is_some(), target < 8 || target == 9);
+            assert_eq!(
+                decode_link(2, &[8, target]).is_some(),
+                (2..8).contains(&target)
+            );
+        }
+        assert!(parse(br#"{"action":"speedtest","hop":0,"host":"localhost"}"#).is_none());
         assert_eq!(decode_link(1, &[1, 7]), Some(LinkOp::Take(7)));
         for here in 1..=8 {
             assert_eq!(
@@ -358,7 +375,7 @@ mod tests {
             }
         }
         assert!(decode_link(9, &[2, 9]).is_none());
-        for bad in [&[][..], &[1], &[1, 1], &[1, 8], &[8, 2], &[1, 2, 0]] {
+        for bad in [&[][..], &[1], &[1, 1], &[1, 8], &[9, 2], &[1, 2, 0]] {
             assert!(decode_link(2, bad).is_none());
         }
         assert!(decode_link(0, &[1, 7]).is_none());

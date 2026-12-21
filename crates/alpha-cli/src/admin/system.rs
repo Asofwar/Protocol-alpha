@@ -27,6 +27,8 @@ mod directory;
 mod failover;
 #[path = "links.rs"]
 mod links;
+#[path = "measure.rs"]
+mod measure;
 #[path = "metrics.rs"]
 mod metrics;
 #[path = "node.rs"]
@@ -79,6 +81,8 @@ enum Mode {
     Speedtest {
         #[arg(long)]
         reserve: bool,
+        #[arg(long,conflicts_with="reserve",value_parser=clap::value_parser!(u8).range(1..=8))]
+        segment: Option<u8>,
     },
     /// Check local and downstream status.
     Doctor,
@@ -132,7 +136,19 @@ pub(super) fn run() -> Result<()> {
         Mode::ChooseExit { mode } => failover::choose(dir, mode, None),
         Mode::Links => links::serve(dir),
         Mode::Observe => observer::serve(),
-        Mode::Speedtest { reserve } => speed::command(dir, reserve),
+        Mode::Speedtest { reserve, segment } => {
+            if segment.is_some() && !dir.join("pa-users.toml").is_file() {
+                return Err("Выбрать номер участка можно только на входе.".into());
+            }
+            measure::command(
+                dir,
+                if reserve {
+                    observation::RESERVE
+                } else {
+                    segment.unwrap_or(1) - 1
+                },
+            )
+        }
         Mode::Doctor => observer::doctor(dir),
         Mode::Agent => agent::serve(dir),
         Mode::Web => unreachable!(),

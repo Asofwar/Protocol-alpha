@@ -126,18 +126,6 @@ pub(super) struct Sample {
     pub duration: Duration,
 }
 
-impl Sample {
-    fn print(&self, label: &str) {
-        println!(
-            "{} · {:.2} Мбит/с · {} байт за {:.3} с",
-            label,
-            self.bytes as f64 * 8e-6 / self.duration.as_secs_f64(),
-            self.bytes,
-            self.duration.as_secs_f64()
-        );
-    }
-}
-
 pub(super) struct Report {
     pub up: Sample,
     pub down: Sample,
@@ -197,12 +185,6 @@ pub(super) fn run(dir: &Path, reserve: bool) -> Result<Report> {
     exchange(socket.into(), LIMIT)
 }
 
-pub(super) fn command(dir: &Path, reserve: bool) -> Result<()> {
-    let result = run(dir, reserve).map_err(|_| "Не удалось завершить замер.")?;
-    result.up.print("К соседу");
-    result.down.print("Обратно");
-    Ok(())
-}
 #[cfg(test)]
 mod tests {
     use super::*;

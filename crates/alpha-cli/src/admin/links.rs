@@ -20,7 +20,7 @@ use super::{
 
 const PORT: u16 = 41086;
 
-fn forward(here: u8, op: u8, target: u8) -> Result<Zeroizing<Vec<u8>>> {
+pub(super) fn forward(here: u8, op: u8, target: u8) -> Result<Zeroizing<Vec<u8>>> {
     if here >= 8 || request::decode_link(here + 1, &[op, target]).is_none() {
         return Err("invalid hop".into());
     }
@@ -33,7 +33,8 @@ fn forward(here: u8, op: u8, target: u8) -> Result<Zeroizing<Vec<u8>>> {
     stream.shutdown(Shutdown::Write)?;
     let mut reply = Zeroizing::new(Vec::with_capacity(4002));
     let mut chunk = Zeroizing::new([0; 1024]);
-    let end = Instant::now() + Duration::from_secs(u64::from(9 - here) * 3);
+    let budget = u64::from(9 - here) * 3 + if op == 8 { 15 } else { 0 };
+    let end = Instant::now() + Duration::from_secs(budget);
     loop {
         stream.set_read_timeout(Some(
             end.checked_duration_since(Instant::now())
@@ -105,7 +106,13 @@ pub(super) fn switch(node: &node::Node, here: u8, target: u8, tcp: bool) -> Resu
     super::checked(Command::new("systemctl").args(["start", "--no-block", unit]))
 }
 
-fn answer(dir: &Path, node: &node::Node, here: u8, mut stream: TcpStream) -> Result<()> {
+fn answer(
+    dir: &Path,
+    node: &node::Node,
+    here: u8,
+    mut stream: TcpStream,
+    job: &mut super::measure::Job,
+) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut frame = [0; 3];
@@ -115,6 +122,7 @@ fn answer(dir: &Path, node: &node::Node, here: u8, mut stream: TcpStream) -> Res
     }
     match request::decode_link(here, &frame[..2]).ok_or("invalid operation")? {
         LinkOp::Take(target) => stream.write_all(&collect(dir, node, here, target)?)?,
+        LinkOp::Speedtest(target) => return job.start(dir, here, target, stream),
         LinkOp::Switch { target, tcp } => {
             switch(node, here, target, tcp)?;
             stream.write_all(&[1])?;
@@ -211,11 +219,12 @@ pub(super) fn serve(dir: &Path) -> Result<()> {
         fs::write("/run/alpha-links/available", b"")?;
     }
     let listener: TcpListener = sock.into();
+    let mut job = super::measure::Job::default();
     for stream in listener.incoming() {
         let stream = stream?;
         if neighbour(here, stream.peer_addr()?.ip()) {
             // Never echo diagnostics or peer-supplied bytes on errors.
-            let _ = answer(dir, &node, here, stream);
+            let _ = answer(dir, &node, here, stream, &mut job);
         }
     }
     Ok(())
