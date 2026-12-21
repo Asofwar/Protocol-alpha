@@ -40,8 +40,13 @@ pub(super) fn socket(device: &[u8]) -> Result<Socket> {
     Ok(socket)
 }
 
-fn downstream(index: u8) -> Option<Vec<Hop>> {
-    let sock = socket(b"pa-down").ok()?;
+pub(super) fn downstream(index: u8) -> Option<Vec<Hop>> {
+    let sock = if index == super::observation::RESERVE {
+        socket(b"pa-spare")
+    } else {
+        socket(b"pa-down")
+    }
+    .ok()?;
     let addr = SocketAddr::from(([10, 253, index, 2], PORT));
     sock.connect_timeout(&addr.into(), TIMEOUT).ok()?;
     let stream: TcpStream = sock.into();
@@ -197,6 +202,18 @@ fn probe<T: std::str::FromStr>(host: &str, family: &str) -> Option<T> {
     std::str::from_utf8(&out.stdout).ok()?.trim().parse().ok()
 }
 
+// When a probe is enabled, a missing or expired result is not equivalent
+// to opting out. Failover must wait for a successful sample.
+fn missing_probe(mode: &str, at: u64) -> Option<Internet> {
+    (mode != "off").then_some(Internet {
+        at,
+        check4: mode != "v6",
+        check6: mode != "v4",
+        ipv4: None,
+        ipv6: None,
+    })
+}
+
 fn check(config: &str) -> Option<Internet> {
     let (mode, host) = config.trim().split_once(' ')?;
     if !matches!(mode, "v4" | "v6" | "both") || !super::node::valid_domain(host) {
@@ -244,6 +261,11 @@ pub(super) fn serve() -> Result<()> {
         });
     }
     let result: Arc<RwLock<Option<Internet>>> = Arc::default();
+    let mode = config
+        .split_whitespace()
+        .next()
+        .ok_or("empty probe mode")?
+        .to_string();
     if config.trim() != "off" {
         let tx = result.clone();
         thread::spawn(move || loop {
@@ -276,7 +298,8 @@ pub(super) fn serve() -> Result<()> {
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone()
-                    .filter(|v| v.valid(now()));
+                    .filter(|v| v.valid(now()))
+                    .or_else(|| missing_probe(&mode, now()));
                 peers.insert(
                     0,
                     Hop {
@@ -320,6 +343,23 @@ pub(super) fn doctor(dir: &Path) -> Result<()> {
     let route = local(index)
         .ok_or("Нет свежих данных. Проверьте службу alpha-observer и время на узлах.")?;
     let mut ok = true;
+    if let Some(status) = super::failover::status() {
+        println!(
+            "Режим {} · выбран {} · основной {} · резерв {}",
+            status.mode.label(),
+            status.active.label(),
+            if status.primary_ok {
+                "доступен"
+            } else {
+                "недоступен"
+            },
+            if status.reserve_ok {
+                "доступен"
+            } else {
+                "недоступен"
+            }
+        );
+    }
     for (i, hop) in route.iter().enumerate() {
         println!(
             "{} · отчёту {} с",
@@ -376,6 +416,13 @@ pub(super) fn doctor(dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn enabled_probe_requires_a_result() {
+        assert!(missing_probe("off", 10).is_none());
+        let pending = missing_probe("v6", 10).unwrap();
+        assert!(pending.valid(10) && pending.check6 && !pending.check4 && pending.ipv6.is_none());
+    }
+
     #[test]
     fn ignore_stale_echo_and_keep_loss_window() {
         assert_eq!(

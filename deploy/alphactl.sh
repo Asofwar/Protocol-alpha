@@ -99,19 +99,9 @@ case "${1:-status}" in
         "$lib/alpha-admin" doctor
         ;;
     exit)
-        [[ -s $conf/reserve/port ]] || fail 'Резервный выход не настроен.'
-        exec 7>/run/lock/alpha-exit.lock
-        flock -n 7 || fail 'Уже выбирают выход.'
-        case "${2:-}" in
-            reserve) device=pa-spare; peer=10.253.9.2 ;;
-            primary) device=pa-down; peer=10.253.1.2 ;;
-            *) fail 'Укажите primary или reserve.' ;;
-        esac
-        ping -n -I "$device" -c 2 -W 2 "$peer" >/dev/null || fail 'Соседний узел не отвечает. Выход не изменился.'
-        echo "$2" >"$conf/exit.next"
-        "$lib/network.sh" select "$2"
-        mv -f "$conf/exit.next" "$conf/exit"
-        echo "Выбран маршрут $2. Прямые сети по-прежнему выходят здесь."
+        case "${2:-}" in primary|reserve|auto) ;; *) fail "Укажите primary, reserve или auto." ;; esac
+        "$lib/alpha-admin" choose-exit "$2"
+        echo "Режим $2. Прямые сети по-прежнему выходят здесь."
         ;;
     transport)
         case "${2:-}" in tcp|udp) ;; *) fail "Укажите tcp или udp." ;; esac
@@ -174,7 +164,7 @@ case "${1:-status}" in
         confirm "Остановить и удалить управляемые службы и конфигурацию этого узла? Резервная копия останется в /var/backups."
         backup
         for ((i=${#services[@]}-1;i>=0;i--)); do systemctl disable --now "${services[i]}.service"; done
-        rm -f /etc/systemd/system/alpha-{agent,web,tls,network,managed@,observer,echo,links,transport@}.service
+        rm -f /etc/systemd/system/alpha-{agent,web,tls,network,managed@,observer,echo,links,transport@,exit}.service
         systemctl daemon-reload
         if [[ -e $conf/domain ]]; then groupdel alpha-console; fi
         rm -rf --one-file-system "$conf" "$lib"

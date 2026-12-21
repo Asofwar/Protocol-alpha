@@ -285,6 +285,7 @@ provision() {
         services+=(alpha-links)
     fi
     services+=(alpha-observer)
+    if [[ -n $reserve ]]; then services+=(alpha-exit); fi
     for f in "$bundle"/units/*.service; do
         unit=$units/${f##*/}
         install -m 644 "$f" "$unit"
