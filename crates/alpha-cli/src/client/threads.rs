@@ -488,12 +488,20 @@ impl<T: BlockingTun> Shared<T> {
 /// Opened IP packets of one UDP read on their way to the TUN writer: the
 /// read buffer and where each packet lies in it. Every packet is wiped
 /// once written, and on drop if it never was.
+#[derive(Default)]
 struct RxBatch {
     buf: Vec<u8>,
     packets: Vec<(PeerId, Range<usize>)>,
 }
 
 impl RxBatch {
+    /// Pass both allocations back together. Never queue plaintext, even if
+    /// the reader has stopped or the free list is already full.
+    fn recycle(mut self, free: &std::sync::mpsc::SyncSender<Self>) {
+        self.wipe();
+        let _ = free.try_send(self);
+    }
+
     fn wipe(&mut self) {
         for (_, range) in self.packets.drain(..) {
             if let Some(packet) = self.buf.get_mut(range) {
@@ -602,7 +610,7 @@ fn spawn_threads<T: BlockingTun>(
         // writes them to TUN, one hand-off per batch. Bounded, so a slow
         // TUN holds the reader back instead of growing a queue.
         let (to_writer, batches) = std::sync::mpsc::sync_channel::<RxBatch>(RX_QUEUE);
-        let (recycle, free) = std::sync::mpsc::sync_channel::<Vec<u8>>(RX_QUEUE + 2);
+        let (recycle, free) = std::sync::mpsc::sync_channel::<RxBatch>(RX_QUEUE + 2);
         threads.push(spawn_watched("alpha-tun-wr", shared, failed, move |s| {
             tun_writer(s, &batches, &recycle);
         })?);
@@ -904,16 +912,16 @@ fn udp_reader<T: BlockingTun>(s: &Shared<T>) {
 fn udp_reader_batched<T: BlockingTun>(
     s: &Shared<T>,
     to_writer: &std::sync::mpsc::SyncSender<RxBatch>,
-    free: &std::sync::mpsc::Receiver<Vec<u8>>,
+    free: &std::sync::mpsc::Receiver<RxBatch>,
 ) {
-    let mut packets = Vec::new();
-    let mut buf = Vec::new();
+    let mut read = RxBatch::default();
     while !s.is_stopping() {
-        if buf.len() < MAX_UDP_BUF {
-            buf = free.try_recv().unwrap_or_else(|_| vec![0u8; MAX_UDP_BUF]);
-            buf.resize(MAX_UDP_BUF, 0);
+        if read.buf.is_empty() {
+            read = free.try_recv().unwrap_or_default();
+            read.buf.resize(MAX_UDP_BUF, 0);
         }
-        match batch::recv_coalesced(&s.udp, &mut buf) {
+        let RxBatch { buf, packets } = &mut read;
+        match batch::recv_coalesced(&s.udp, buf) {
             Ok((len, src, segment)) => {
                 let src = udp_family::canonical(src);
                 for range in batch::segments(len.min(buf.len()), segment) {
@@ -929,12 +937,8 @@ fn udp_reader_batched<T: BlockingTun>(
                 if packets.is_empty() {
                     continue;
                 }
-                let batch = RxBatch {
-                    buf: std::mem::take(&mut buf),
-                    packets: std::mem::take(&mut packets),
-                };
                 // The writer is gone only when the tunnel stops.
-                if to_writer.send(batch).is_err() {
+                if to_writer.send(std::mem::take(&mut read)).is_err() {
                     return;
                 }
             }
@@ -959,18 +963,17 @@ fn udp_reader_batched<T: BlockingTun>(
 fn tun_writer<T: BlockingTun>(
     s: &Shared<T>,
     batches: &std::sync::mpsc::Receiver<RxBatch>,
-    recycle: &std::sync::mpsc::SyncSender<Vec<u8>>,
+    recycle: &std::sync::mpsc::SyncSender<RxBatch>,
 ) {
     loop {
         match batches.recv_timeout(STOP_POLL) {
-            Ok(mut batch) => {
+            Ok(batch) => {
                 for (peer_id, range) in &batch.packets {
                     if let Some(packet) = batch.buf.get(range.clone()) {
                         s.deliver(*peer_id, packet);
                     }
                 }
-                batch.wipe();
-                let _ = recycle.try_send(std::mem::take(&mut batch.buf));
+                batch.recycle(recycle);
             }
             Err(RecvTimeoutError::Timeout) if !s.is_stopping() => {}
             Err(_) => return,

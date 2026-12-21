@@ -500,6 +500,29 @@ fn negative_an_rx_batch_that_is_never_written_is_wiped() {
     assert!(batch.buf[40..].iter().all(|&b| b == 0xAA));
 }
 
+#[test]
+fn recycled_batch_keeps_both_allocations_and_no_packets() {
+    let (recycle, free) = std::sync::mpsc::sync_channel(1);
+    let batch = RxBatch {
+        buf: vec![7; MAX_UDP_BUF],
+        packets: vec![(PeerId(1), 1..80), (PeerId(3), 80..96)],
+    };
+    let storage = (batch.buf.as_ptr(), batch.packets.as_ptr());
+    batch.recycle(&recycle);
+    let mut batch = free.try_recv().unwrap();
+    assert_eq!(storage, (batch.buf.as_ptr(), batch.packets.as_ptr()));
+    assert!(batch.packets.is_empty());
+    assert!(batch.buf[1..96].iter().all(|&b| b == 0));
+    batch.packets.push((PeerId(4), 960..1010));
+    batch.recycle(&recycle);
+    let batch = free.try_recv().unwrap();
+    assert_eq!(storage, (batch.buf.as_ptr(), batch.packets.as_ptr()));
+    assert!(batch.packets.is_empty());
+    assert!(batch.buf[960..1010].iter().all(|&b| b == 0));
+    drop(free);
+    batch.recycle(&recycle);
+}
+
 /// A device whose `recv` ignores `close`: it returns only when the test
 /// drops `release`.
 struct DeafTun {
