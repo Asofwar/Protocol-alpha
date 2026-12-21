@@ -116,6 +116,22 @@ test "$(ip -4 rule show)" = "$before"
 printf 'exit 10.84.0.0/24 fd61:6c70:6861:a54::/80 2 0 0\n' >network
 bash network.sh start
 nft list chain inet pa_console input | grep 'iifname "pa-up".*10.253.2.1.*10.253.2.2.*tcp dport .*41087' >/dev/null
+# An idle exit must originate data on its own link even if the previous
+# node lost its session. No packet may fall back to the WAN.
+ip link add pa-up type dummy
+ip address add 10.253.2.2/30 dev pa-up
+ip link set pa-up up
+nft -f - <<'EOF'
+add chain inet unrelated check { type filter hook output priority 0; }
+add rule inet unrelated check ip daddr 10.253.2.1 oifname "pa-up" icmp type echo-request counter accept
+add rule inet unrelated check ip daddr 10.253.2.1 counter drop
+EOF
+rc=0
+CREDENTIALS_DIRECTORY=$PWD timeout 2 bash network.sh echo || rc=$?
+test "$rc" = 124
+nft list chain inet unrelated check | grep 'echo-request counter packets 1 ' >/dev/null
+nft list chain inet unrelated check | grep 'counter packets 0 bytes 0 drop' >/dev/null
+ip link del pa-up
 bash network.sh stop
 echo "IPv4/IPv6 policy, default route, fail-closed link and cleanup OK"
 LAB

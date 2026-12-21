@@ -313,13 +313,25 @@ ready() {
 
 case "$1" in
     echo)
-        $chain || exit 1
+        $chain || ((previous)) || exit 1
         # The only task with raw socket access. No HTTP, DNS or report parsing.
         export LC_ALL=C
         umask 022
         failed=0
         samples=0
+        last_rx=
         while true; do
+            # A responder that just restarted cannot initiate a handshake.
+            # Real traffic from the initiator arms the normal dead-peer timer.
+            if ((previous)); then
+                rx=
+                read -r rx 2>/dev/null </sys/class/net/pa-up/statistics/rx_packets || :
+                if [[ -z $last_rx || $last_rx == "$rx" ]]; then
+                    ping -4 -n -q -c 1 -W 1 -I pa-up "10.253.$previous.1" >/dev/null 2>&1 || :
+                fi
+                last_rx=$rx
+                if ! $chain; then sleep 4; continue; fi
+            fi
             code=0
             reply=$(ping -4 -n -c 1 -W 1 -I pa-down "10.253.$((previous+1)).2" 2>/dev/null) || code=$?
             if ((code<2)); then
