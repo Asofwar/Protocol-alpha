@@ -235,3 +235,74 @@ fn failed_packet_device_reports_a_generic_stop() {
     }
     assert_eq!(ask(&control, b"X"), json!({"ok":true}));
 }
+fn update(view: ProfileView, json: &[u8]) -> Zeroizing<Vec<u8>> {
+    let (control, _phone) = connect();
+    assert!(ask(&control, toml(view).as_bytes())["addresses"].is_array());
+    send(&control, b"U");
+    send(&control, json);
+    let result = receive(&control);
+    wait_closed(&control);
+    result
+}
+
+#[test]
+fn edited_settings_preserve_all_keys_and_peer_parameters() {
+    let port = free_udp_port();
+    let mut view = pq_client_view(port);
+    view.peer.https_endpoint = Some("server.example".into());
+    view.peer.https_path = Some("/test-only".into());
+    view.peer.keepalive = Some(29);
+    let edited = update(
+        view,
+        br#"{"mtu":1340,"dns":["10.77.0.1"],"transport":"udp","allowed_ips":["10.77.0.1/32"]}"#,
+    );
+    let profile = Profile::from_toml(std::str::from_utf8(&edited).unwrap()).unwrap();
+    let settings = profile.view();
+    assert_eq!(settings.dns[0].to_string(), "10.77.0.1");
+    assert_eq!(settings.mtu, Some(1340));
+    assert_eq!(settings.peer.allowed_ips[0].to_string(), "10.77.0.1/32");
+    assert_eq!(settings.peer.transport.as_deref(), Some("udp"));
+    assert_eq!(settings.peer.keepalive, Some(29));
+    assert!(settings.peer.https_path.as_deref() == Some("/test-only"));
+
+    // A full v0.2 exchange needs the original X25519 key, PSK and ML-KEM
+    // seed. Do not print any of them, even on a failed assertion.
+    let (server, system) = start_server_with(port, true, true);
+    let (control, phone) = connect();
+    assert_eq!(ask(&control, &edited)["pq"], true);
+    assert_eq!(ask(&control, b"S")["ok"], true);
+    exchange_packets(&phone, &system);
+    assert_eq!(ask(&control, b"X")["ok"], true);
+    stop_tunnel(server);
+}
+
+#[test]
+fn edit_rejects_hidden_fields_incomplete_data_and_invalid_routes() {
+    let mut view = client_view(41085, SERVER_KEY);
+    let settings = json!({"mtu":1380,"dns":[],"transport":"udp","allowed_ips":["10.77.0.0/24"]});
+    for (name, value, code) in [
+        ("private_key", json!("replaced"), "input"),
+        ("https_path", json!("/other"), "input"),
+        ("mtu", json!(-1), "input"),
+        ("dns", json!(["bad"]), "input"),
+        ("transport", json!("https"), "input"),
+        ("allowed_ips", json!([]), "input"),
+        ("allowed_ips", json!(["::/0"]), "route"),
+    ] {
+        let mut invalid = settings.clone();
+        invalid[name] = value;
+        let bytes = update(view.clone(), invalid.to_string().as_bytes());
+        assert!(serde_json::from_slice::<Value>(&bytes).ok() == Some(json!({"error":code})));
+    }
+    for malformed in [
+        b"{}".as_slice(),
+        br#"[1380,[],"udp",["0.0.0.0/0"]]"#,
+        br#"{"mtu":1380,"mtu":1380,"dns":[],"transport":"udp","allowed_ips":["0.0.0.0/0"]}"#,
+    ] {
+        assert!(update(view.clone(), malformed).as_slice() == br#"{"error":"input"}"#);
+    }
+    view.addresses.push("fd00:77::2/128".parse().unwrap());
+    let mut invalid = settings;
+    invalid["mtu"] = json!(1279);
+    assert!(update(view, invalid.to_string().as_bytes()).as_slice() == br#"{"error":"mtu"}"#);
+}

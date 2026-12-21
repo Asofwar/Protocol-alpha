@@ -139,6 +139,38 @@ fn summary(profile: &Profile) -> Result<String, &'static [u8]> {
     Ok(data)
 }
 
+// The app may change settings, never the account, keys or server address.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    mtu: u16,
+    dns: Vec<std::net::IpAddr>,
+    transport: String,
+    allowed_ips: Vec<IpNet>,
+}
+
+fn edit(profile: &Profile, data: &[u8]) -> Result<Zeroizing<String>, &'static [u8]> {
+    // Serde also accepts structs as positional arrays. Require named fields.
+    if !data.trim_ascii_start().starts_with(b"{") {
+        return Err(INPUT);
+    }
+    let settings: Settings = serde_json::from_slice(data).map_err(|_| INPUT)?;
+    let mut view = profile.view().clone();
+    view.mtu = Some(settings.mtu);
+    view.dns = settings.dns;
+    view.peer.transport = Some(settings.transport);
+    view.peer.allowed_ips = settings.allowed_ips;
+    let updated = Profile::new(
+        view,
+        profile.private_key_bytes(),
+        profile.psk_bytes().map(|p| p.as_slice()),
+        profile.pq_private_key_bytes().map(|p| p.as_slice()),
+    )
+    .map_err(|_| INPUT)?;
+    summary(&updated)?;
+    updated.to_toml().map_err(|_| INPUT)
+}
+
 fn serve(mut stream: UnixStream, tun: UnixDatagram) -> io::Result<()> {
     let raw = read_data(&mut stream)?;
     let parsed = std::str::from_utf8(&raw)
@@ -152,8 +184,16 @@ fn serve(mut stream: UnixStream, tun: UnixDatagram) -> io::Result<()> {
         Ok(data) => reply(&stream, data.as_bytes())?,
         Err(code) => return reply(&stream, code),
     }
-    if command(&mut stream)? != b'S' {
-        return reply(&stream, INPUT);
+    match command(&mut stream)? {
+        b'U' => {
+            let data = read_data(&mut stream)?;
+            return match edit(&profile, &data) {
+                Ok(toml) => reply(&stream, toml.as_bytes()),
+                Err(code) => reply(&stream, code),
+            };
+        }
+        b'S' => {}
+        _ => return reply(&stream, INPUT),
     }
     let started = tunnel::start_resolved(tun.into(), &profile);
     drop(profile);
