@@ -34,7 +34,7 @@
 | T-13 | Второй транспорт: настоящий HTTPS | T-12 | `SPEC.md`, `crates/alpha-cli/src/transport/*`, `scripts/*` | done |
 | T-14 | Максимальная скорость | T-12 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*`, `crates/alpha-cli/src/client*`, `docs/benchmarks.md`, `scripts/bench-pair.sh` | done (PR #43, #46, #55, #56, #59, #63, #67, #70, #74, #76, #79, #84) |
 | T-15 | Клиент для macOS и общий клиентский цикл | T-13 | `crates/alpha-cli/src/{lib,config,keys,routing,client}*`, `crates/alpha-cli/src/platform/{mod,windows,macos,macos_net}.rs`, `docs/macos.md` | done (PR #64) |
-| T-16 | Клиент для Android: ядро и VpnService | T-13 | `crates/alpha-android/*`, `apps/{settings,build}.gradle.kts`, `apps/gradle/*`, `apps/tunnel-api/*`, `apps/tunnel/*`, `fuzz/*`, `docs/android.md` | done (PR #66) |
+| T-16 | Клиент для Android: ядро и VpnService | T-13 | `crates/alpha-android/*`, `crates/alpha-cli/src/trace*`, `apps/{settings,build}.gradle.kts`, `apps/gradle/*`, `apps/tunnel-api/*`, `apps/tunnel/*`, `fuzz/*`, `docs/android.md` | done (PR #66) |
 | T-17 | HTTPS-транспорт и автопереход на Windows | T-13 | `crates/alpha-cli/src/platform/{mod,windows}.rs`, `crates/alpha-cli/src/transport/select.rs` | done |
 | T-18 | Постквантовая аутентификация (SPEC 0.2) | T-13 | `SPEC.md`, `crates/alpha-core/src/{handshake,handshake_v2,kem,assembly,obfs,constants}.rs`, `crates/alpha-core/src/endpoint/*`, `crates/alpha-cli/src/{keys,config,client,diagnose,main}.rs`, `crates/alpha-cli/src/platform/linux.rs`, `scripts/netns-test.sh`, `fuzz/*` | done |
 | T-20 | GUI-клиент в духе WG Tunnel (Android и компьютеры) | T-15, T-16 | `apps/{autotunnel,ui,app,desktop}/*`, `apps/settings.gradle.kts`, `apps/gradle/libs.versions.toml`, `crates/alpha-cli/src/service*`, `docs/{desktop-app,desktop-service,android}.md` | done (PR #51, #58, #77, #80, #83, #91–#101); до выпуска ручная проверка на устройствах, см. раздел T-20 |
@@ -310,6 +310,7 @@ keepalive = 25
 
 Задача делится на PR:
 
+- Для проверки выхода из туннеля готов HTTPS-запрос с ограничением размера ответа и проверкой сертификата. Его подключение к потоку приложения и кнопка в профиле идут отдельно.
 - `[T-16.1]` Скелет Gradle-проекта `apps/` (wrapper, `settings.gradle.kts`, каталог версий) и модуль `:tunnel-api` с тестами. Сборка `apps/` в CI появляется в T-20.1, T-16.4 добавляет в неё сборку `.so`.
 - `[T-16.2]` Crate `alpha-android`: JNI для ключей и профиля (`generatePrivateKey`, `publicKeyOf`, `parseProfile`, `toToml`) и для туннеля на `alpha_cli::client` (`startTunnel(fd, profile)`, `stopTunnel`, `tunnelStats`, `nextEvent`), тесты на хосте, fuzz-цель разбора профиля, формат профиля и контракт JNI в `docs/android.md`.
 - `[T-16.3]` Вошёл в T-16.2: запуск туннеля из JNI сделан там же. Номер не используется, чтобы T-16.4 сохранил свой.

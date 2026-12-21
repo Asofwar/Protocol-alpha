@@ -127,6 +127,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "exit_trace"
+path = "fuzz_targets/exit_trace.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "admin_request"
 path = "fuzz_targets/admin_request.rs"
 test = false
