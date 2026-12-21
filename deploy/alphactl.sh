@@ -159,6 +159,43 @@ reset_access() (
     stopped=false
 )
 
+tcp_buffers() {
+    local ms='' name direction
+    local usage='Укажите RTT от 0,001 до 60000 мс, например sudo alphactl doctor --rtt-ms 40.'
+    if (($#)); then
+        [[ $# == 2 && $1 == --rtt-ms && $2 =~ ^(0|[1-9][0-9]{0,4})([.,][0-9]{1,3})?$ ]] || fail "$usage"
+        ms=${2/,/.}
+        LC_ALL=C awk -v ms="$ms" 'BEGIN { exit !(ms > 0 && ms <= 60000) }' || fail "$usage"
+    fi
+    echo 'Буферы TCP на этом узле в байтах · минимум / начальный размер / максимум автонастройки'
+    if [[ -n $ms ]]; then
+        echo "Ориентир для одного соединения при RTT ${ms/./,} мс, если окно равно максимуму буфера."
+        echo 'Скорость не измерялась. На неё влияют автонастройка, служебные расходы и второй узел.'
+    fi
+    for name in tcp_rmem tcp_wmem; do
+        if [[ $name == tcp_rmem ]]; then direction=приём; else direction=отправка; fi
+        printf '  %s · %s · ' "$name" "$direction"
+        LC_ALL=C awk -v ms="$ms" '
+            END {
+                if (NR != 1 || NF != 3) exit 1
+                for (i = 1; i <= 3; i++)
+                    if ($i !~ /^[0-9]+$/ || length($i) > 10 || $i < 1 || $i > 2147483647) exit 1
+                printf "%s / %s / %s", $1, $2, $3
+                if (ms == "") exit
+                if ($1 > $2 || $2 > $3) { printf " · расчёт недоступен"; exit }
+                # RFC 7323 §2.3 limits the advertised window to 16 bits shifted by 14.
+                limit = 65535 * 16384
+                bytes = $3 < limit ? $3 : limit
+                rate = bytes * 8 / (ms * 1000)
+                value = sprintf("%.2f", rate)
+                sub(/[.]/, ",", value)
+                printf " · %s Мбит/с", rate < 0.01 ? "< 0,01" : value
+                if ($3 > limit) printf " (предел окна TCP)"
+            }' 2>/dev/null <"/proc/sys/net/ipv4/$name" || printf 'нет данных'
+        printf '\n'
+    done
+}
+
 routes() (
     local source=$1 dir
     [[ $role == entry ]] || fail "Прямые маршруты настраивают на входе в каскад."
@@ -245,6 +282,7 @@ case "${1:-status}" in
         esac
         ;;
     doctor)
+        tcp_buffers "${@:2}"
         for item in "${services[@]}"; do
             systemctl is-active --quiet "$item.service" || fail "Не работает служба $item."
         done
