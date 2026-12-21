@@ -9,6 +9,7 @@
 #
 # Requires root, iproute2, iperf3, python3; for `wg`, wireguard-tools and a
 # wireguard-go binary. For `awg`, amneziawg-tools and amneziawg-go.
+# For Alpha over TCP, openssl and ss. For DELAY_MS, tc and netem.
 #
 # Usage: sudo [ROUNDS=3] [SECS=8] [CLIENTS=1] [PIN=1] [VERIFY_MB=100] \
 #            [THREADS=1] [IPERF_ARGS="-P 4"] [WG_GO_BIN=wireguard-go] \
@@ -28,6 +29,11 @@
 #                in both directions (first client) and compare SHA-256
 #                (iperf3 does not check payload)
 #   THREADS=1    per-thread share of run time and run-queue wait
+#   ALPHA_TRANSPORT=tcp  Alpha over TLS and HTTP/2, no UDP fallback
+#                 (default udp; wg/awg always use UDP)
+#   UNDERLAY=6  IPv6 between peers, still IPv4 for the inner TCP stream
+#   DELAY_MS=N  add N milliseconds of one-way delay at each end with netem
+#   RTT=1       measure idle and loaded RTT on the first client
 #   IPERF_ARGS   extra iperf3 client flags, e.g. "-P 4", "-R" (server to
 #                clients) or "-C cubic"
 set -euo pipefail
@@ -50,6 +56,24 @@ VERIFY_MB="${VERIFY_MB:-0}"
 WG_GO_BIN="${WG_GO_BIN:-wireguard-go}"
 AWG_BIN="${AWG_BIN:-awg}"
 AWG_GO_BIN="${AWG_GO_BIN:-amneziawg-go}"
+ALPHA_TRANSPORT="${ALPHA_TRANSPORT:-udp}"
+if ! [[ $ALPHA_TRANSPORT =~ ^(udp|tcp)$ && ${RTT:-0} =~ ^[01]$ && $VERIFY_MB =~ ^(0|[1-9][0-9]{0,4})$ ]]; then
+    echo 'error: ALPHA_TRANSPORT must be udp or tcp, RTT 0 or 1, VERIFY_MB 0..99999' >&2
+    exit 1
+fi
+if [[ $ALPHA_TRANSPORT == tcp ]]; then
+    for bin in openssl ss; do
+        command -v "$bin" >/dev/null || { echo "error: $bin not found" >&2; exit 1; }
+    done
+fi
+UNDERLAY="${UNDERLAY:-4}"
+DELAY_MS="${DELAY_MS:-0}"
+if ! [[ $UNDERLAY =~ ^[46]$ && $DELAY_MS =~ ^(0|[1-9][0-9]{0,2})$ &&
+        $SECS =~ ^[1-9][0-9]{0,3}$ && $ROUNDS =~ ^[1-9][0-9]{0,2}$ ]]; then
+    echo "error: UNDERLAY must be 4 or 6, DELAY_MS 0..999, SECS 1..9999, ROUNDS 1..999" >&2
+    exit 1
+fi
+if ((DELAY_MS)); then command -v tc >/dev/null || { echo 'error: tc not found' >&2; exit 1; }; fi
 MTU=1380
 NS_SRV="pair-srv"
 SRV_IP="10.77.0.1"
@@ -95,10 +119,17 @@ for spec in "$@"; do
     CLIENT_BINS+=("$client_bin")
 done
 
-# Client i: namespace pair-c<i>, underlay 198.51.<100+i>.0/24, tunnel
+# Client i: namespace pair-c<i>, underlay per veth pair, tunnel
 # address 10.77.<i>.2 (Alpha) and 10.78.<i>.2 (wireguard-go).
 cli_ns() { echo "pair-c$1"; }
-cli_underlay() { echo "198.51.$((100 + $1))"; }
+cli_underlay() {
+    if [[ $UNDERLAY == 6 ]]; then echo "2001:db8:$1::"; else echo "198.51.$((100 + $1))."; fi
+}
+server_address() {
+    local host
+    host="$(cli_underlay "$1")1"
+    if [[ $UNDERLAY == 6 ]]; then echo "[$host]"; else echo "$host"; fi
+}
 
 WORKDIR="$(mktemp -d /tmp/alpha-pair-XXXXXX)"
 CREATED_NS=()
@@ -138,13 +169,52 @@ for i in $(seq 1 "$CLIENTS"); do
     ip link add "veth-ps$i" type veth peer name "veth-pc$i"
     ip link set "veth-ps$i" netns "$NS_SRV"
     ip link set "veth-pc$i" netns "$ns"
-    ip -n "$NS_SRV" addr add "$net.1/24" dev "veth-ps$i"
-    ip -n "$ns" addr add "$net.2/24" dev "veth-pc$i"
+    if [[ $UNDERLAY == 6 ]]; then
+        ip -n "$NS_SRV" -6 addr add "${net}1/64" dev "veth-ps$i" nodad
+        ip -n "$ns" -6 addr add "${net}2/64" dev "veth-pc$i" nodad
+    else
+        ip -n "$NS_SRV" addr add "${net}1/24" dev "veth-ps$i"
+        ip -n "$ns" addr add "${net}2/24" dev "veth-pc$i"
+    fi
     ip -n "$NS_SRV" link set "veth-ps$i" up
     ip -n "$ns" link set "veth-pc$i" up
+    if ((DELAY_MS)); then
+        ip netns exec "$NS_SRV" tc qdisc add dev "veth-ps$i" root netem delay "${DELAY_MS}ms"
+        ip netns exec "$ns" tc qdisc add dev "veth-pc$i" root netem delay "${DELAY_MS}ms"
+    fi
     # One iperf3 server per client: a server runs one test at a time.
     ip netns exec "$NS_SRV" "${TS_SRV[@]}" iperf3 -s -D -p $((5200 + i)) >/dev/null 2>&1
 done
+
+# A private CA and one short-lived certificate cover all the test server's
+# veth addresses. Only the Alpha clients in this run trust the CA.
+append_https() {
+    local i sans="" listen=0.0.0.0
+    if [[ $UNDERLAY == 6 ]]; then listen="[::]"; fi
+    for i in $(seq 1 "$CLIENTS"); do
+        sans+="${sans:+,}IP:$(cli_underlay "$i")1"
+    done
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -days 1 -subj "/CN=Alpha bench CA" -addext "basicConstraints=critical,CA:TRUE" \
+        -addext "keyUsage=critical,keyCertSign" -keyout "$WORKDIR/ca.key" -out "$WORKDIR/ca.pem"
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -subj "/CN=Alpha bench" -keyout "$WORKDIR/link.key" -out "$WORKDIR/link.csr"
+    cat >"$WORKDIR/link.ext" <<EOF
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectAltName=$sans
+EOF
+    openssl x509 -req -in "$WORKDIR/link.csr" -CA "$WORKDIR/ca.pem" -CAkey "$WORKDIR/ca.key" \
+        -CAcreateserial -days 1 -extfile "$WORKDIR/link.ext" -out "$WORKDIR/link.pem"
+    cat >>"$WORKDIR/srv.toml" <<EOF
+
+[https]
+listen = "$listen:51820"
+cert_file = "$WORKDIR/link.pem"
+key_file = "$WORKDIR/link.key"
+EOF
+}
 
 # Keys and configs for the Alpha builds (generated here, removed on exit).
 first_alpha=""
@@ -164,6 +234,7 @@ listen_port = 51820
 address = ["$SRV_IP/16"]
 mtu = $MTU
 EOF
+    if [[ $ALPHA_TRANSPORT == tcp ]]; then append_https; fi
     for i in $(seq 1 "$CLIENTS"); do
         "$first_alpha" genkey --output "$WORKDIR/cli$i.key"
         cat >> "$WORKDIR/srv.toml" <<EOF
@@ -181,8 +252,17 @@ mtu = $MTU
 [[peer]]
 public_key = "$SRV_PUB"
 allowed_ips = ["$SRV_IP/32"]
-endpoint = "$(cli_underlay "$i").1:51820"
 EOF
+        if [[ $ALPHA_TRANSPORT == tcp ]]; then
+            cat >>"$WORKDIR/cli$i.toml" <<EOF
+transport = "https"
+https_endpoint = "$(server_address "$i"):51820"
+https_ca_file = "$WORKDIR/ca.pem"
+https_framing = "h2"
+EOF
+        else
+            echo "endpoint = \"$(server_address "$i"):51820\"" >>"$WORKDIR/cli$i.toml"
+        fi
     done
 fi
 
@@ -205,6 +285,12 @@ start_alpha() {
     sleep 0.8
     for i in $(seq 1 "$CLIENTS"); do
         ip netns exec "$(cli_ns "$i")" ping -c 2 -W 2 "$SRV_IP" >/dev/null
+        if [[ $ALPHA_TRANSPORT == tcp ]]; then
+            if ! ip netns exec "$(cli_ns "$i")" ss -Hnt state established 'dport = :51820' | grep . >/dev/null; then
+                echo "error: client $i has no established TCP link to the Alpha server" >&2
+                exit 1
+            fi
+        fi
     done
 }
 
@@ -240,7 +326,7 @@ start_wg() {
         ns="$(cli_ns "$i")"
         ip netns exec "$ns" "$tool" set "$dev-pc$i" "${opts[@]}" private-key "$WORKDIR/wg-cli$i.key" \
             peer "$("$tool" pubkey < "$WORKDIR/wg-srv.key")" allowed-ips "$WG_SRV_IP/32" \
-            endpoint "$(cli_underlay "$i").1:51821"
+            endpoint "$(server_address "$i"):51821"
         ip -n "$ns" addr add "10.78.$i.2/32" dev "$dev-pc$i"
         ip -n "$ns" link set "$dev-pc$i" mtu "$MTU" up
         ip -n "$ns" route add "$WG_SRV_IP/32" dev "$dev-pc$i"
@@ -272,25 +358,77 @@ ctx_switches() {
     done
     echo "$total"
 }
-# One line per thread: role, thread name, run ns, run-queue wait ns.
+# Join by thread ID. A worker can disappear between samples or share its
+# name with another worker. Read /proc directly to minimize sampling cost.
 thread_stats() {
-    local i t
+    local i t name run wait stamp
     for i in "${!TUNNEL_PIDS[@]}"; do
         for t in /proc/"${TUNNEL_PIDS[$i]}"/task/*; do
-            echo "${TUNNEL_ROLES[$i]} $(cat "$t/comm") $(cat "$t/schedstat")"
+            read -r name 2>/dev/null <"$t/comm" || continue
+            read -r run wait _ 2>/dev/null <"$t/schedstat" || continue
+            read -r stamp _ </proc/uptime
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${t##*/}" "${TUNNEL_ROLES[$i]}" "$name" "$run" "$wait" "$stamp"
         done
     done
 }
-idle_ticks() { awk '/^cpu /{print $5}' /proc/stat; }
+thread_delta() {
+    LC_ALL=C awk -F '\t' '
+        NR == FNR {role[$1]=$2; name[$1]=$3; cpu[$1]=$4; queue[$1]=$5; start[$1]=$6; next}
+        $1 in start && $2 == role[$1] && $3 == name[$1] && $6 > start[$1] {
+            s = $6 - start[$1]
+            run = ($4 - cpu[$1]) / 1e7 / s; wait = ($5 - queue[$1]) / 1e7 / s
+            if (run >= 100.5 || wait >= 100.5 || run < 0 || wait < 0) {
+                printf "    %-5s %-14s inconsistent counters: CPU %.3fs, wait %.3fs in %.3fs; CPU/GB unreliable\n", $2, $3, run*s/100, wait*s/100, s
+                next
+            }
+            if (run > 2 && wait >= 0) printf "    %-5s %-14s run %3.0f%%  run-queue wait %3.0f%%\n", $2, $3, run, wait
+        }' "$1" "$2"
+}
+# Account for setup and TCP drain outside iperf's requested duration.
+# Guest time is already counted under user/nice in /proc/stat.
+idle_ticks() {
+    awk '/^cpu / { printf "%.0f %.0f\n", $5, $2+$3+$4+$5+$6+$7+$8+$9; exit }' /proc/stat
+}
+
+# The first client samples the same inner IP as iperf, once before and
+# once during the run. A missing echo counts as loss, never as zero RTT.
+latency() {
+    local dst=$1 count=$2
+    local rc=0
+    LC_ALL=C ip netns exec "$(cli_ns 1)" "${TS_CLI[@]}" ping -n -i 0.1 -W 3 -c "$count" "$dst" \
+        2>"$WORKDIR/ping.err" || rc=$?
+    # A clock discontinuity can yield bogus RTTs even on a successful exit.
+    if [[ -s "$WORKDIR/ping.err" ]]; then
+        cat "$WORKDIR/ping.err" >&2
+        return 2
+    fi
+    ((rc < 2))
+}
+percentiles() {
+    local log=$1 count=$2
+    sed -nE 's/.*time[=<]([0-9.]+) ms.*/\1/p' "$log" | LC_ALL=C sort -n |
+        LC_ALL=C awk -v count="$count" '{ v[NR]=$1 } END {
+            if (!NR) {printf "no replies (0/%d)", count; exit}
+            printf "p50 %.3f ms  p95 %.3f ms  replies %d/%d", v[int((NR+1)/2)], v[int((95*NR+99)/100)],NR,count
+        }'
+}
 
 # measure <round> <label> <server ip>: one iperf3 run per client at the same
 # time, one result line for their sum.
 measure() {
-    local round="$1" label="$2" dst="$3" c0 c1 s0 s1 i0 i1 i ipids=()
+    local round="$1" label="$2" dst="$3" c0 c1 s0 s1 i0 i1 t0 t1 i ipids=()
+    local probe="" count=$((10 * SECS))
+    if [[ ${RTT:-} == 1 ]]; then
+        latency "$dst" 10 >"$WORKDIR/idle"
+    fi
     c0="$(cpu_ticks "${TUNNEL_PIDS[@]}")"
     s0="$(ctx_switches "${TUNNEL_PIDS[@]}")"
-    i0="$(idle_ticks)"
+    read -r i0 t0 < <(idle_ticks)
     if [[ -n "${THREADS:-}" ]]; then thread_stats > "$WORKDIR/sched0"; fi
+    if [[ ${RTT:-} == 1 ]]; then
+        latency "$dst" "$count" >"$WORKDIR/loaded" &
+        probe=$!
+    fi
     for i in $(seq 1 "$CLIENTS"); do
         # shellcheck disable=SC2086 # IPERF_ARGS is a list of flags
         ip netns exec "$(cli_ns "$i")" "${TS_CLI[@]}" iperf3 -c "$dst" -p $((5200 + i)) \
@@ -301,11 +439,16 @@ measure() {
     if [[ -n "${THREADS:-}" ]]; then thread_stats > "$WORKDIR/sched1"; fi
     c1="$(cpu_ticks "${TUNNEL_PIDS[@]}")"
     s1="$(ctx_switches "${TUNNEL_PIDS[@]}")"
-    i1="$(idle_ticks)"
+    read -r i1 t1 < <(idle_ticks)
+    if [[ -n $probe ]]; then
+        wait "$probe"
+        printf "  %s · idle %s · loaded %s\n" "$label" \
+            "$(percentiles "$WORKDIR/idle" 10)" "$(percentiles "$WORKDIR/loaded" "$count")"
+    fi
     python3 -I - "$round" "$label" "$WORKDIR" "$CLIENTS" "$((c1 - c0))" "$((s1 - s0))" \
-        "$((i1 - i0))" "$(getconf CLK_TCK)" "$(nproc)" "$SECS" <<'PY' | tee -a "$WORKDIR/results"
+        "$((i1 - i0))" "$(getconf CLK_TCK)" "$((t1 - t0))" <<'PY' | tee -a "$WORKDIR/results"
 import json, sys
-rnd, label, workdir, clients, ticks, csw, idle, hz, ncpu, secs = sys.argv[1:]
+rnd, label, workdir, clients, ticks, csw, idle, hz, elapsed = sys.argv[1:]
 bits = nbytes = retr = 0
 for i in range(1, int(clients) + 1):
     end = json.load(open(f"{workdir}/iperf{i}.json"))["end"]
@@ -316,12 +459,10 @@ gb = nbytes / 1e9
 cpu = int(ticks) / int(hz)
 print(f"r{rnd} {label:<12} {bits / 1e9:6.3f} Gbit/s  "
       f"cpu/GB {cpu / gb:5.2f} s  csw/GB {int(csw) / gb / 1e3:5.0f}k  "
-      f"retr {retr}  idle {100 * int(idle) / int(hz) / int(ncpu) / float(secs):3.0f}%")
+      f"retr {retr}  idle {100 * int(idle) / max(1, int(elapsed)):3.0f}%")
 PY
     if [[ -n "${THREADS:-}" ]]; then
-        paste "$WORKDIR/sched0" "$WORKDIR/sched1" | awk -v s="$SECS" '{
-            run = ($8 - $3) / 1e7 / s; wait = ($9 - $4) / 1e7 / s
-            if (run > 2) printf "    %-5s %-14s run %3.0f%%  run-queue wait %3.0f%%\n", $1, $2, run, wait }'
+        thread_delta "$WORKDIR/sched0" "$WORKDIR/sched1"
     fi
 }
 
@@ -397,6 +538,8 @@ for round in $(seq 1 "$ROUNDS"); do
     done
 done
 
+if [[ -n "$first_alpha" ]]; then echo "Alpha transport: $ALPHA_TRANSPORT (wg/awg always UDP)"; fi
+echo "IPv$UNDERLAY underlay, ${DELAY_MS} ms added per direction, MTU $MTU"
 echo "summary over $ROUNDS rounds of ${SECS} s, $CLIENTS client(s)${PIN:+, pinned}${IPERF_ARGS:+, iperf3 $IPERF_ARGS}:"
 python3 -I - "$WORKDIR/results" <<'PY'
 import re, statistics, sys
