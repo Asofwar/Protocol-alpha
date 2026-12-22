@@ -1,11 +1,185 @@
 //! Pure helpers of the Windows client: the `netsh` arguments that set the
-//! DNS servers of the tunnel adapter (`ROADMAP.md` T-20.4). Nothing here
-//! runs a command, so the tests run on every OS; the runner is
-//! `windows.rs`.
+//! DNS servers of the tunnel adapter (`ROADMAP.md` T-20.4), and the choice
+//! of routes with the `netsh` and `route` arguments that install them
+//! (T-24.1). Nothing here runs a command, so the tests run on every OS; the
+//! runner is `windows.rs`.
 
 #![cfg_attr(not(target_os = "windows"), allow(dead_code))]
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use ipnet::IpNet;
+
+/// A route as the command that adds it and the arguments that delete it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RouteCommand {
+    /// `netsh` or `route`.
+    pub(crate) program: &'static str,
+    /// Arguments that add the route.
+    pub(crate) add: Vec<String>,
+    /// Arguments that delete it again.
+    pub(crate) delete: Vec<String>,
+}
+
+impl RouteCommand {
+    /// `prefix` straight into the tunnel adapter `ifname`.
+    fn into_tunnel(prefix: &str, v6: bool, ifname: &str) -> Self {
+        let args = |verb: &str| {
+            [
+                "interface",
+                if v6 { "ipv6" } else { "ipv4" },
+                verb,
+                "route",
+                prefix,
+                ifname,
+            ]
+            .map(str::to_owned)
+            .to_vec()
+        };
+        Self {
+            program: "netsh",
+            add: args("add"),
+            delete: args("delete"),
+        }
+    }
+
+    /// The server's IPv4 address through the host's own gateway.
+    fn bypass_v4(server: Ipv4Addr, gateway: Ipv4Addr) -> Self {
+        let host = server.to_string();
+        Self {
+            program: "route",
+            add: vec![
+                "ADD".to_owned(),
+                host.clone(),
+                "MASK".to_owned(),
+                "255.255.255.255".to_owned(),
+                gateway.to_string(),
+            ],
+            delete: vec!["DELETE".to_owned(), host],
+        }
+    }
+
+    /// The server's IPv6 address through the physical interface `if_index`
+    /// and its gateway. The interface must be named: the gateway is usually
+    /// link-local (`fe80::1`), valid only on that interface.
+    fn bypass_v6(server: Ipv6Addr, (gateway, if_index): (Ipv6Addr, u32)) -> Self {
+        let args = |verb: &str| {
+            vec![
+                "interface".to_owned(),
+                "ipv6".to_owned(),
+                verb.to_owned(),
+                "route".to_owned(),
+                format!("prefix={server}/128"),
+                format!("interface={if_index}"),
+                format!("nexthop={gateway}"),
+            ]
+        };
+        Self {
+            program: "netsh",
+            add: args("add"),
+            delete: args("delete"),
+        }
+    }
+}
+
+/// Chooses the routes of a client, in the order they are installed: for a
+/// full tunnel of a family (`0.0.0.0/0`, `::/0`) the servers of that family
+/// around the tunnel and the two halves into it (they leave the host's
+/// default route alone), then the other `allowed` prefixes.
+///
+/// `gateway_v4` and `gateway_v6` find the host's own default route. A
+/// gateway is looked up, and required, only for a server of its family: on
+/// a network without IPv6 `::/0` still goes into the tunnel.
+pub(crate) fn plan_client_routes(
+    ifname: &str,
+    allowed: &[Vec<IpNet>],
+    servers: &[IpAddr],
+    gateway_v4: impl FnOnce() -> Option<Ipv4Addr>,
+    gateway_v6: impl FnOnce() -> Option<(Ipv6Addr, u32)>,
+) -> Result<Vec<RouteCommand>, &'static str> {
+    let full = |v6: bool| {
+        allowed
+            .iter()
+            .flatten()
+            .any(|p| p.prefix_len() == 0 && matches!(p, IpNet::V6(_)) == v6)
+    };
+    let v4: Vec<Ipv4Addr> = servers
+        .iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V4(ip) => Some(*ip),
+            IpAddr::V6(_) => None,
+        })
+        .collect();
+    let v6: Vec<Ipv6Addr> = servers
+        .iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V4(_) => None,
+            IpAddr::V6(ip) => Some(*ip),
+        })
+        .collect();
+    let mut routes = Vec::new();
+    if full(false) {
+        if !v4.is_empty() {
+            let gateway = gateway_v4()
+                .ok_or("full tunnel 0.0.0.0/0 requested, but no IPv4 default gateway found")?;
+            routes.extend(v4.iter().map(|ip| RouteCommand::bypass_v4(*ip, gateway)));
+        }
+        for half in ["0.0.0.0/1", "128.0.0.0/1"] {
+            routes.push(RouteCommand::into_tunnel(half, false, ifname));
+        }
+    }
+    if full(true) {
+        if !v6.is_empty() {
+            let gateway = gateway_v6()
+                .ok_or("full tunnel ::/0 requested, but no IPv6 default gateway found")?;
+            routes.extend(v6.iter().map(|ip| RouteCommand::bypass_v6(*ip, gateway)));
+        }
+        for half in ["::/1", "8000::/1"] {
+            routes.push(RouteCommand::into_tunnel(half, true, ifname));
+        }
+    }
+    for prefix in allowed.iter().flatten().filter(|p| p.prefix_len() != 0) {
+        let v6 = matches!(prefix, IpNet::V6(_));
+        routes.push(RouteCommand::into_tunnel(&prefix.to_string(), v6, ifname));
+    }
+    Ok(routes)
+}
+
+/// The gateway of the host's IPv4 default route with the lowest metric,
+/// the one Windows itself uses, from the active routes of
+/// `route PRINT 0.0.0.0`: `Destination Netmask Gateway Interface Metric`.
+/// Routes without a gateway address (`On-link`) and the persistent routes,
+/// which have no interface column, are skipped.
+pub(crate) fn parse_default_gateway_v4(text: &str) -> Option<Ipv4Addr> {
+    text.lines()
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            match cols.as_slice() {
+                ["0.0.0.0", "0.0.0.0", gateway, interface, metric] => {
+                    interface.parse::<Ipv4Addr>().ok()?;
+                    Some((metric.parse::<u32>().ok()?, gateway.parse().ok()?))
+                }
+                _ => None,
+            }
+        })
+        .min_by_key(|(metric, _)| *metric)
+        .map(|(_, gateway)| gateway)
+}
+
+/// The gateway and interface index of the host's IPv6 default route, from
+/// `netsh interface ipv6 show route`:
+/// `Publish Type Met Prefix Idx Gateway/Interface Name`. A default route
+/// whose last column is an interface name (on-link) has no gateway and is
+/// skipped.
+pub(crate) fn parse_default_gateway_v6(text: &str) -> Option<(Ipv6Addr, u32)> {
+    text.lines().find_map(|line| {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        match cols.as_slice() {
+            [_, _, _, "::/0", idx, gw, ..] => Some((gw.parse().ok()?, idx.parse().ok()?)),
+            _ => None,
+        }
+    })
+}
 
 /// One `netsh` call of [`dns_commands`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +259,179 @@ mod tests {
 
     fn ips(list: &[&str]) -> Vec<IpAddr> {
         list.iter().map(|s| s.parse().expect("ip")).collect()
+    }
+
+    const ROUTES_V6: &str = "\r
+Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name\r
+-------  --------  ---  ------------------------  ---  ------------------------\r
+No       System    256  ::/0                       21  alpha0\r
+No       Manual    256  ::/0                       12  fe80::1\r
+No       System    256  ::1/128                     1  Loopback Pseudo-Interface 1\r
+";
+
+    /// `route PRINT 0.0.0.0` of a PC on Ethernet and Wi-Fi with a persistent
+    /// default route left over from another network.
+    const ROUTES_V4: &str = "\r
+IPv4 Route Table\r
+===========================================================================\r
+Active Routes:\r
+Network Destination        Netmask          Gateway       Interface  Metric\r
+          0.0.0.0          0.0.0.0      192.168.8.1    192.168.8.50     50\r
+          0.0.0.0          0.0.0.0      192.168.1.1    192.168.1.23     25\r
+===========================================================================\r
+Persistent Routes:\r
+  Network Address          Netmask  Gateway Address  Metric\r
+          0.0.0.0          0.0.0.0         10.0.0.1       1\r
+===========================================================================\r
+";
+
+    fn nets(list: &[&str]) -> Vec<Vec<IpNet>> {
+        vec![list.iter().map(|s| s.parse().expect("prefix")).collect()]
+    }
+
+    fn adds(routes: &[RouteCommand]) -> Vec<String> {
+        routes
+            .iter()
+            .map(|r| format!("{} {}", r.program, r.add.join(" ")))
+            .collect()
+    }
+
+    #[test]
+    fn full_tunnel_without_a_server_of_its_family_needs_no_gateway() {
+        // `::/0` on a network without IPv6, as in every profile of the
+        // server panel: IPv6 goes into the tunnel, and only the IPv4 server
+        // needs a route around it.
+        let routes = plan_client_routes(
+            "alpha0",
+            &nets(&["0.0.0.0/0", "::/0"]),
+            &ips(&["203.0.113.10"]),
+            || Some(Ipv4Addr::new(192, 168, 1, 1)),
+            || None,
+        )
+        .expect("no IPv6 gateway needed");
+        assert_eq!(
+            adds(&routes),
+            [
+                "route ADD 203.0.113.10 MASK 255.255.255.255 192.168.1.1",
+                "netsh interface ipv4 add route 0.0.0.0/1 alpha0",
+                "netsh interface ipv4 add route 128.0.0.0/1 alpha0",
+                "netsh interface ipv6 add route ::/1 alpha0",
+                "netsh interface ipv6 add route 8000::/1 alpha0",
+            ]
+        );
+    }
+
+    #[test]
+    fn full_tunnel_routes_every_server_around_itself() {
+        let routes = plan_client_routes(
+            "alpha0",
+            &nets(&["0.0.0.0/0", "::/0", "10.77.0.0/24"]),
+            &ips(&["203.0.113.10", "2001:db8::10"]),
+            || Some(Ipv4Addr::new(192, 168, 1, 1)),
+            || Some(("fe80::1".parse().unwrap(), 12)),
+        )
+        .expect("both gateways exist");
+        assert_eq!(
+            adds(&routes),
+            [
+                "route ADD 203.0.113.10 MASK 255.255.255.255 192.168.1.1",
+                "netsh interface ipv4 add route 0.0.0.0/1 alpha0",
+                "netsh interface ipv4 add route 128.0.0.0/1 alpha0",
+                "netsh interface ipv6 add route prefix=2001:db8::10/128 interface=12 nexthop=fe80::1",
+                "netsh interface ipv6 add route ::/1 alpha0",
+                "netsh interface ipv6 add route 8000::/1 alpha0",
+                "netsh interface ipv4 add route 10.77.0.0/24 alpha0",
+            ]
+        );
+        let deletes: Vec<String> = routes.iter().map(|r| r.delete.join(" ")).collect();
+        assert_eq!(deletes[0], "DELETE 203.0.113.10");
+        assert_eq!(
+            deletes[3],
+            "interface ipv6 delete route prefix=2001:db8::10/128 interface=12 nexthop=fe80::1"
+        );
+        assert_eq!(deletes[4], "interface ipv6 delete route ::/1 alpha0");
+    }
+
+    #[test]
+    fn negative_a_server_without_a_gateway_of_its_family_is_an_error() {
+        for (server, family) in [("203.0.113.10", "IPv4"), ("2001:db8::10", "IPv6")] {
+            let err = plan_client_routes(
+                "alpha0",
+                &nets(&["0.0.0.0/0", "::/0"]),
+                &ips(&[server]),
+                || None,
+                || None,
+            )
+            .expect_err("the server would be routed into its own tunnel");
+            assert!(err.contains(family), "{err}");
+        }
+    }
+
+    #[test]
+    fn split_tunnel_looks_for_no_gateway() {
+        let routes = plan_client_routes(
+            "alpha0",
+            &nets(&["10.77.0.0/24", "fd77::/64"]),
+            &ips(&["203.0.113.10"]),
+            || panic!("not needed"),
+            || panic!("not needed"),
+        )
+        .expect("no gateway needed");
+        assert_eq!(
+            adds(&routes),
+            [
+                "netsh interface ipv4 add route 10.77.0.0/24 alpha0",
+                "netsh interface ipv6 add route fd77::/64 alpha0",
+            ]
+        );
+    }
+
+    #[test]
+    fn default_gateway_v4_is_the_active_route_with_the_lowest_metric() {
+        assert_eq!(
+            parse_default_gateway_v4(ROUTES_V4),
+            Some(Ipv4Addr::new(192, 168, 1, 1))
+        );
+    }
+
+    #[test]
+    fn negative_default_gateway_v4_skips_on_link_and_garbage() {
+        for text in [
+            "",
+            // A modem or PPPoE link: a default route without a gateway.
+            "0.0.0.0 0.0.0.0 On-link 10.64.12.3 281\n",
+            "0.0.0.0 0.0.0.0 192.168.1.1 192.168.1.23 many\n",
+            "0.0.0.0 0.0.0.0 192.168.1.1\n",
+            "0.0.0.0 128.0.0.0 10.77.0.1 10.77.0.2 5\n",
+        ] {
+            assert_eq!(parse_default_gateway_v4(text), None, "{text:?}");
+        }
+        assert_eq!(
+            parse_default_gateway_v4(
+                "0.0.0.0 0.0.0.0 On-link 10.64.12.3 5\n0.0.0.0 0.0.0.0 192.168.1.1 192.168.1.23 25\n"
+            ),
+            Some(Ipv4Addr::new(192, 168, 1, 1))
+        );
+    }
+
+    #[test]
+    fn default_gateway_v6_takes_gateway_and_interface_index() {
+        assert_eq!(
+            parse_default_gateway_v6(ROUTES_V6),
+            Some(("fe80::1".parse().unwrap(), 12))
+        );
+    }
+
+    #[test]
+    fn negative_default_gateway_v6_skips_on_link_and_garbage() {
+        for text in [
+            "",
+            "No System 256 ::/0 21 alpha0\n",
+            "No Manual 256 ::/0 x fe80::1\n",
+            "No Manual 256 ::1/128 1 fe80::1\n",
+        ] {
+            assert_eq!(parse_default_gateway_v6(text), None, "{text:?}");
+        }
     }
 
     fn lines(cmds: &[DnsCommand]) -> Vec<String> {
