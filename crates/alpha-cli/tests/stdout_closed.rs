@@ -3,6 +3,7 @@
 
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 /// Exit code of `alpha` when the reader of its stdout is gone.
 const EXIT_STDOUT_CLOSED: i32 = 141;
@@ -10,6 +11,10 @@ const EXIT_STDOUT_CLOSED: i32 = 141;
 /// Runs `alpha` with `args` and `stdin`, its stdout a pipe whose reader is
 /// already closed. Returns the exit code and stderr.
 fn run_with_closed_stdout(args: &[&str], stdin: &[u8]) -> (Option<i32>, String) {
+    // On macOS, pipe creation and setting close-on-exec are separate steps.
+    // A concurrent spawn can inherit the reader in between and let a write succeed.
+    static SPAWN: Mutex<()> = Mutex::new(());
+    let guard = SPAWN.lock().unwrap();
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
     let mut child = Command::new(env!("CARGO_BIN_EXE_alpha"))
@@ -19,6 +24,8 @@ fn run_with_closed_stdout(args: &[&str], stdin: &[u8]) -> (Option<i32>, String) 
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    drop(guard);
+
     child.stdin.take().unwrap().write_all(stdin).unwrap();
     let mut stderr = String::new();
     child
