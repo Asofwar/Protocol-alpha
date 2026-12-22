@@ -35,9 +35,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use alpha_cli::client::udp_batch;
+use alpha_cli::clock::TunnelClock;
 use alpha_cli::transport::https::HttpsHub;
 use alpha_cli::transport::https_client::HttpsClient;
 use alpha_cli::transport::select::{Driven, Supervisor};
@@ -101,7 +102,7 @@ const SUPERVISOR_PERIOD: Duration = Duration::from_secs(1);
 /// State shared by the pipeline threads of one tunnel.
 pub(crate) struct Shared {
     endpoint: Mutex<Endpoint>,
-    start: Instant,
+    clock: TunnelClock,
     /// One TUN queue and UDP socket per pipeline; never empty.
     queues: Vec<Queue>,
     https: Option<HttpsSide>,
@@ -273,12 +274,13 @@ impl ReadBufs {
 
 /// Wakes the timer thread early when the endpoint asks for a nearer tick.
 struct Timer {
-    deadline: Mutex<Option<Instant>>,
+    /// Next tick, in the time of [`Shared::now`].
+    deadline: Mutex<Option<Duration>>,
     changed: Condvar,
 }
 
 impl Timer {
-    fn schedule(&self, at: Instant) {
+    fn schedule(&self, at: Duration) {
         let mut deadline = self.deadline.lock().unwrap_or_else(PoisonError::into_inner);
         if deadline.is_none_or(|d| at < d) {
             *deadline = Some(at);
@@ -310,7 +312,7 @@ impl Shared {
             stopped_tx,
             stopped_rx: Mutex::new(Some(stopped_rx)),
             endpoint: Mutex::new(endpoint),
-            start: Instant::now(),
+            clock: TunnelClock::new(),
             queues,
             https,
             routing,
@@ -340,7 +342,7 @@ impl Shared {
     }
 
     fn now(&self) -> Duration {
-        self.start.elapsed()
+        self.clock.now()
     }
 
     /// Publish one validated registry under the existing packet lock.
@@ -396,7 +398,7 @@ impl Shared {
                 Action::DeliverIpPacket { peer_id, bytes } => {
                     self.queue_tun(peer_id, &bytes, &mut tun_out);
                 }
-                Action::ScheduleTick { at } => self.timer.schedule(self.start + at),
+                Action::ScheduleTick { at } => self.timer.schedule(at),
             }
         }
         self.write_tun(io, &mut tun_out, gro);
@@ -870,7 +872,7 @@ fn tun_reader(shared: &Shared, q: usize) {
                 let planned = endpoint.prepare_send(now, unix_now, peer_id, packets, &mut OsRng);
                 if planned.is_ok() {
                     if let Some(at) = endpoint.data_timer_deadline(now, [peer_id]) {
-                        shared.timer.schedule(shared.start + at);
+                        shared.timer.schedule(at);
                     }
                 }
                 planned
@@ -1174,7 +1176,7 @@ fn tun_writer(shared: &Shared, q: usize, order: &Receiver<RxBatch>) {
                 RxOutcome::Slow(_) | RxOutcome::Drop => None,
             });
             if let Some(at) = endpoint.data_timer_deadline(now, committed) {
-                shared.timer.schedule(shared.start + at);
+                shared.timer.schedule(at);
             }
         }
         batch.order_udp(&mut outcomes);
@@ -1205,7 +1207,7 @@ fn tun_writer(shared: &Shared, q: usize, order: &Receiver<RxBatch>) {
                                 shared.queue_tun(peer_id, &bytes, &mut tun_out);
                             }
                             Action::ScheduleTick { at } => {
-                                shared.timer.schedule(shared.start + at);
+                                shared.timer.schedule(at);
                             }
                         }
                     }
@@ -1242,8 +1244,8 @@ fn timer_loop(shared: &Shared) {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             loop {
-                let wake = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(1));
-                let now = Instant::now();
+                let now = shared.now();
+                let wake = deadline.unwrap_or(now + Duration::from_secs(1));
                 if wake <= now {
                     break;
                 }
@@ -1255,7 +1257,7 @@ fn timer_loop(shared: &Shared) {
                     .0;
             }
             // Tick at least once a second even if nothing is scheduled.
-            *deadline = Some(Instant::now() + Duration::from_secs(1));
+            *deadline = Some(shared.now() + Duration::from_secs(1));
         }
         let Some(unix_now) = unix_now() else {
             warn!("system clock unavailable");
@@ -1286,6 +1288,7 @@ fn transport_supervisor(shared: &Shared, client: &HttpsClient, peer: PeerId, mut
         };
         let Some(Driven {
             https_toggles: toggles,
+            reconnect_https,
             actions,
             peer_addr,
         }) = driven
@@ -1294,6 +1297,9 @@ fn transport_supervisor(shared: &Shared, client: &HttpsClient, peer: PeerId, mut
         };
         for on in toggles {
             client.set_enabled(on);
+        }
+        if reconnect_https {
+            client.reconnect();
         }
         // A successful UDP probe moves the peer inside the endpoint.
         let on_https = peer_addr.map(|a| !a.is_udp());

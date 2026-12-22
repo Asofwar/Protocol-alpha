@@ -28,7 +28,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::time::Instant;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
@@ -233,6 +233,7 @@ struct Live {
 pub struct HttpsClient {
     live: Arc<Mutex<Live>>,
     enabled: watch::Sender<bool>,
+    reconnect: Arc<Notify>,
 }
 
 impl HttpsClient {
@@ -287,6 +288,13 @@ impl HttpsClient {
         });
     }
 
+    /// Replaces the current connection, or the wait for the next attempt, by
+    /// a new connection attempt at once. For a connection known to be dead
+    /// before TCP notices, as after a long sleep.
+    pub fn reconnect(&self) {
+        self.reconnect.notify_one();
+    }
+
     /// True while a connection to the server is up (HTTP/2 tunnel stream
     /// answered `200`, or WebSocket open).
     pub fn is_connected(&self) -> bool {
@@ -338,14 +346,20 @@ pub(crate) fn start_client_with_timing(
     settings.tls = Arc::new(tls);
     let (enabled, enabled_rx) = watch::channel(false);
     let live = Arc::new(Mutex::new(Live::default()));
+    let reconnect = Arc::new(Notify::new());
     tokio::spawn(manager(
         settings,
         inbound,
         timing,
         Arc::clone(&live),
         enabled_rx,
+        Arc::clone(&reconnect),
     ));
-    Arc::new(HttpsClient { live, enabled })
+    Arc::new(HttpsClient {
+        live,
+        enabled,
+        reconnect,
+    })
 }
 
 /// Why waiting on the enabled flag ended.
@@ -388,6 +402,7 @@ async fn manager(
     timing: Timing,
     live: Arc<Mutex<Live>>,
     mut enabled: watch::Receiver<bool>,
+    reconnect: Arc<Notify>,
 ) {
     let mut backoff = timing.backoff_min;
     let mut first = 0usize;
@@ -411,6 +426,10 @@ async fn manager(
                 }
                 Stop::Shutdown => return,
             },
+            () = reconnect.notified() => {
+                backoff = timing.backoff_min;
+                continue;
+            }
         };
 
         match result {
@@ -438,6 +457,8 @@ async fn manager(
                         backoff = timing.backoff_min;
                         SessionEnd::Lost
                     }
+                    // Dropped without a goodbye: nobody is there to hear it.
+                    () = reconnect.notified() => SessionEnd::Replaced,
                 };
                 // Drops the queue: messages not yet sent are lost, like UDP.
                 *lock(&live) = Live::default();
@@ -446,7 +467,7 @@ async fn manager(
                     backoff = timing.backoff_min;
                 }
                 match end {
-                    SessionEnd::Disabled => {
+                    SessionEnd::Disabled | SessionEnd::Replaced => {
                         backoff = timing.backoff_min;
                         continue;
                     }
@@ -467,6 +488,7 @@ async fn manager(
                 Stop::Disabled => backoff = timing.backoff_min,
                 Stop::Shutdown => return,
             },
+            () = reconnect.notified() => backoff = timing.backoff_min,
         }
     }
 }
@@ -756,6 +778,8 @@ enum SessionEnd {
     Lost,
     /// The client was disabled: closed on purpose.
     Disabled,
+    /// [`HttpsClient::reconnect`]: connect again without a backoff.
+    Replaced,
     /// The handle was dropped or `inbound` has no reader: stop the manager.
     Shutdown,
 }
@@ -1070,6 +1094,16 @@ mod tests {
         tls: Arc<rustls::ClientConfig>,
         framing: HttpsFraming,
     ) -> Client {
+        client_timed(server, path, tls, framing, fast_timing())
+    }
+
+    fn client_timed(
+        server: &Server,
+        path: &str,
+        tls: Arc<rustls::ClientConfig>,
+        framing: HttpsFraming,
+        timing: Timing,
+    ) -> Client {
         let (tx, rx) = sync_channel(64);
         let settings = HttpsClientSettings {
             host: "localhost".to_string(),
@@ -1080,7 +1114,7 @@ mod tests {
             framing,
         };
         Client {
-            client: start_client_with_timing(settings, tx, fast_timing()),
+            client: start_client_with_timing(settings, tx, timing),
             inbound: rx,
         }
     }
@@ -1274,6 +1308,60 @@ mod tests {
         // And comes back when enabled again.
         c.client.set_enabled(true);
         wait_for("reconnection", || c.client.is_connected()).await;
+    }
+
+    /// A client that waits a minute after a lost connection.
+    fn client_with_long_backoff(server: &Server) -> Client {
+        let timing = Timing {
+            backoff_min: Duration::from_secs(60),
+            backoff_max: Duration::from_secs(60),
+            ..fast_timing()
+        };
+        let tls = trusting(&server.cert_der);
+        client_timed(
+            server,
+            &server.ws_path,
+            tls,
+            HttpsFraming::WebSocket,
+            timing,
+        )
+    }
+
+    #[tokio::test]
+    async fn reconnect_replaces_a_live_connection_at_once() {
+        let server = start_server(Timeouts::default()).await;
+        let c = client_with_long_backoff(&server);
+        c.client.set_enabled(true);
+        wait_for("connection", || c.client.is_connected()).await;
+        let first = client_addr_at_server(&server, &c).await;
+
+        c.client.reconnect();
+        wait_for("old connection closed", || !server.hub.send(first, b"x")).await;
+        wait_for("new connection", || c.client.is_connected()).await;
+        assert_ne!(client_addr_at_server(&server, &c).await, first);
+    }
+
+    #[tokio::test]
+    async fn reconnect_cuts_the_backoff_short() {
+        let server = start_server(Timeouts::default()).await;
+        let c = client_with_long_backoff(&server);
+        c.client.set_enabled(true);
+        wait_for("connection", || c.client.is_connected()).await;
+        // The server closes the connection on such a message (SPEC §12.4).
+        assert!(c.client.send(&vec![0u8; MAX_WS_MESSAGE + 1]));
+        wait_for("disconnect", || !c.client.is_connected()).await;
+
+        c.client.reconnect();
+        wait_for("new connection", || c.client.is_connected()).await;
+    }
+
+    #[tokio::test]
+    async fn negative_reconnect_does_not_enable_a_disabled_client() {
+        let server = start_server(Timeouts::default()).await;
+        let c = client_for(&server, &server.ws_path, trusting(&server.cert_der));
+        c.client.reconnect();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(server.hub.connection_count(), 0);
     }
 
     #[tokio::test]

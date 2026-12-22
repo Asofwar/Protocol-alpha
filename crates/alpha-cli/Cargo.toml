@@ -75,12 +75,16 @@ webauthn-rs = { version = "=0.6.3", default-features = false, optional = true }
 webauthn-authenticator-rs = { version = "=0.6.3", default-features = false, features = ["softpasskey"], optional = true }
 totp-rs = { version = "6", default-features = false, features = ["alloc", "serde", "zeroize"] }
 crossbeam-channel = "0.5"
-nix = { version = "0.30", default-features = false, features = ["net", "socket", "uio", "user", "fs"] }
+nix = { version = "0.30", default-features = false, features = ["net", "socket", "uio", "user", "fs", "time"] }
 
 # `user`: the group of the control socket of `alpha service` (ROADMAP
 # T-20.4) by name, through `getgrnam_r`. The same nix as on Linux.
 [target.'cfg(target_os = "macos")'.dependencies]
 nix = { version = "0.30", default-features = false, features = ["user"] }
+
+# `time`: the clock of the protocol timers that counts sleep (`clock.rs`).
+[target.'cfg(any(target_os = "android", target_vendor = "apple"))'.dependencies]
+nix = { version = "0.30", default-features = false, features = ["time"] }
 
 # `sendmsg` with `UDP_SEGMENT` (UDP GSO) in the loop on OS threads: nix has
 # that control message on Linux only, not on Android. The raw system call

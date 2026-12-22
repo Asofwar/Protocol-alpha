@@ -7,6 +7,7 @@ use base64::Engine as _;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
 
+use crate::clock::tests::Sleeper;
 use crate::config::parse_and_validate_config;
 
 #[cfg(target_os = "linux")]
@@ -228,6 +229,59 @@ async fn packets_cross_a_loopback_tunnel_both_ways() {
         assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
         assert_eq!(timeout(WAIT, server).await.unwrap().unwrap(), Ok(()));
     }
+}
+
+/// The same promise as in the loop on OS threads
+/// (`threads::tests::first_packet_after_a_long_sleep_arrives_at_once`).
+#[tokio::test]
+async fn first_packet_after_a_long_sleep_arrives_at_once() {
+    let port = free_udp_port();
+    let sleeper = Sleeper::default();
+    let (server_tun, mut server_ends) = channel_tun();
+    let (client_tun, client_ends) = channel_tun();
+    let server_ctl = Control::new();
+    let client_ctl = Control::new();
+    let server = spawn(
+        server_setup(port, false),
+        server_tun,
+        Arc::clone(&server_ctl),
+    );
+    let mut setup = client_setup(port, false);
+    setup.clock = sleeper.clock();
+    let client = spawn(setup, client_tun, Arc::clone(&client_ctl));
+    let packet = |payload: &[u8]| {
+        ipv4_packet(
+            Ipv4Addr::new(10, 77, 0, 2),
+            Ipv4Addr::new(10, 77, 0, 1),
+            payload,
+        )
+    };
+    let before = packet(b"before sleep");
+    client_ends.send.send(before.clone()).await.unwrap();
+    assert_eq!(next_packet(&mut server_ends).await, before);
+
+    server_ctl.stop();
+    assert_eq!(timeout(WAIT, server).await.unwrap().unwrap(), Ok(()));
+    let (server_tun, mut server_ends) = channel_tun();
+    let server_ctl = Control::new();
+    let server = spawn(
+        server_setup(port, false),
+        server_tun,
+        Arc::clone(&server_ctl),
+    );
+    sleeper.sleep_secs(600);
+
+    let after = packet(b"after sleep");
+    client_ends.send.send(after.clone()).await.unwrap();
+    let got = timeout(Duration::from_secs(8), server_ends.recv.recv())
+        .await
+        .expect("the client kept the session it had before the sleep");
+    assert_eq!(got, Some(after));
+
+    client_ctl.stop();
+    server_ctl.stop();
+    assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
+    assert_eq!(timeout(WAIT, server).await.unwrap().unwrap(), Ok(()));
 }
 
 /// Test-only ML-KEM seeds (`CLAUDE.md` §6.11).

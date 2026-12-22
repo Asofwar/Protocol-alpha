@@ -11,7 +11,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use alpha_core::constants::{HTTPS_FALLBACK_INIT_ATTEMPTS, UDP_RETRY_SECS};
+use alpha_core::constants::{HTTPS_FALLBACK_INIT_ATTEMPTS, REJECT_AFTER_SECS, UDP_RETRY_SECS};
 use alpha_core::endpoint::{Action, Endpoint, HandshakeStatus, PeerAddr, PeerId};
 use alpha_core::Tai64n;
 use rand_core::CryptoRngCore;
@@ -26,6 +26,11 @@ pub const HTTPS_CLOSE_GRACE: Duration = Duration::from_secs(5);
 /// Interval between UDP probes while the tunnel runs over HTTPS
 /// (`UDP_RETRY_SECS`, `SPEC.md` §12.8).
 const UDP_RETRY: Duration = Duration::from_secs(UDP_RETRY_SECS);
+
+/// Steps this far apart mean that the device slept in between and that the
+/// server has closed the HTTPS connection: it keeps a silent tunnel for
+/// `REJECT_AFTER_SECS`.
+const LONG_SLEEP: Duration = Duration::from_secs(REJECT_AFTER_SECS);
 
 /// Client transport mode, `transport` in a `[[peer]]` section
 /// (`SPEC.md` §12.8).
@@ -62,6 +67,9 @@ pub enum SupervisorAction {
     EnableHttps,
     /// Turn the HTTPS client off, closing its connection.
     DisableHttps,
+    /// Replace the HTTPS connection by a new one at once: the device slept
+    /// and the server has closed the old one.
+    ReconnectHttps,
     /// Move the peer to `PeerAddr::Https(remote)`; when `handshake` is set,
     /// also start a handshake there (`Endpoint::start_handshake_via`).
     UseHttps {
@@ -80,6 +88,8 @@ pub enum SupervisorAction {
 pub struct Driven {
     /// Turn the HTTPS client on (`true`) or off (`false`), in this order.
     pub https_toggles: Vec<bool>,
+    /// Replace the HTTPS connection (`HttpsClient::reconnect`).
+    pub reconnect_https: bool,
     /// Messages to send (handshakes the step started), like the actions of
     /// any other `Endpoint` call.
     pub actions: Vec<Action>,
@@ -113,6 +123,11 @@ pub struct Supervisor {
     ready_addr: Option<PeerAddr>,
     /// Since when the tunnel has worked over UDP with HTTPS still on.
     udp_ok_since: Option<Duration>,
+    /// Time of the previous step.
+    last_step: Option<Duration>,
+    /// The HTTPS connection is being replaced after a sleep: an Init sent
+    /// before went into the dead one.
+    replacing: bool,
 }
 
 impl Supervisor {
@@ -128,6 +143,8 @@ impl Supervisor {
             next_udp_probe: None,
             ready_addr: None,
             udp_ok_since: None,
+            last_step: None,
+            replacing: false,
         }
     }
 
@@ -143,8 +160,18 @@ impl Supervisor {
         self.https_enabled
     }
 
-    /// One step of the state machine; call about once a second.
+    /// One step of the state machine; call about once a second. `now` must
+    /// count the time the device sleeps ([`crate::clock::TunnelClock`]).
     pub fn step(&mut self, input: &SupervisorInput) -> Vec<SupervisorAction> {
+        let slept = self
+            .last_step
+            .replace(input.now)
+            .is_some_and(|last| input.now.saturating_sub(last) >= LONG_SLEEP);
+        if slept && self.https_enabled {
+            // `input` still shows the dead connection; act on the next step.
+            self.replacing = true;
+            return vec![SupervisorAction::ReconnectHttps];
+        }
         let mut out = Vec::new();
         match self.mode {
             TransportMode::Udp => {}
@@ -210,6 +237,10 @@ impl Supervisor {
                     info!("tunnel works over UDP again, closing HTTPS transport");
                     out.https_toggles.push(false);
                 }
+                SupervisorAction::ReconnectHttps => {
+                    info!("device slept, replacing the HTTPS connection");
+                    out.reconnect_https = true;
+                }
                 SupervisorAction::UseHttps { remote, handshake } => {
                     info!(%remote, handshake, "moving tunnel to HTTPS transport");
                     let addr = PeerAddr::Https(remote);
@@ -245,23 +276,36 @@ impl Supervisor {
     /// Keeps the peer on the address of the live HTTPS connection: after a
     /// reconnection to another server address the peer follows it
     /// (`SPEC.md` §12.5). A handshake is started only when there is no
-    /// session and none in progress; otherwise the session roams.
-    fn follow_connection(&self, input: &SupervisorInput, out: &mut Vec<SupervisorAction>) {
-        if let Some(remote) = input.https_remote {
-            if input.peer_addr != Some(PeerAddr::Https(remote)) {
-                out.push(SupervisorAction::UseHttps {
-                    remote,
-                    handshake: !input.status.has_session && input.status.pending_attempts == 0,
-                });
-            }
+    /// session and none in progress; otherwise the session roams. After a
+    /// sleep one in progress is started anew: its Init was lost with the old
+    /// connection. Returns whether a handshake is started.
+    fn follow_connection(
+        &mut self,
+        input: &SupervisorInput,
+        out: &mut Vec<SupervisorAction>,
+    ) -> bool {
+        let Some(remote) = input.https_remote else {
+            return false;
+        };
+        let replaced = std::mem::take(&mut self.replacing);
+        let handshake =
+            !input.status.has_session && (replaced || input.status.pending_attempts == 0);
+        let moved = input.peer_addr != Some(PeerAddr::Https(remote));
+        if moved || (replaced && handshake) {
+            out.push(SupervisorAction::UseHttps { remote, handshake });
+            return handshake;
         }
+        false
     }
 
     fn step_on_https(&mut self, input: &SupervisorInput, out: &mut Vec<SupervisorAction>) {
         self.udp_ok_since = None;
         self.fallback = false;
         self.enable(out);
-        self.follow_connection(input, out);
+        if self.follow_connection(input, out) {
+            // A probe now would replace that handshake.
+            return;
+        }
 
         let Some(udp) = self.udp_endpoint else { return };
         let due = *self.next_udp_probe.get_or_insert(input.now + UDP_RETRY);
@@ -275,6 +319,7 @@ impl Supervisor {
 
     fn step_on_udp(&mut self, input: &SupervisorInput, out: &mut Vec<SupervisorAction>) {
         self.next_udp_probe = None;
+        self.replacing = false;
         let st = &input.status;
 
         // SPEC §12.8: two unanswered UDP Init messages mean UDP is blocked,
@@ -433,6 +478,69 @@ mod tests {
         assert!(sup
             .step(&input(4, status(true, 0, None), on_https(), Some(HTTPS)))
             .is_empty());
+    }
+
+    /// The server closed the connection while the client slept
+    /// (`REJECT_AFTER_SECS`), but the client's TCP does not know it yet.
+    #[test]
+    fn long_sleep_replaces_the_https_connection_and_handshakes_there() {
+        let use_https = |handshake| SupervisorAction::UseHttps {
+            remote: sa(HTTPS),
+            handshake,
+        };
+        for mode in [TransportMode::Https, TransportMode::Auto] {
+            let mut sup = match mode {
+                TransportMode::Auto => auto_on_https(),
+                _ => Supervisor::new(TransportMode::Https, None),
+            };
+            sup.step(&input(7, status(true, 0, None), on_https(), Some(HTTPS)));
+            // The session expired and an Init already went into the dead
+            // connection.
+            let acts = sup.step(&input(607, status(false, 1, None), on_https(), Some(HTTPS)));
+            assert_eq!(acts, vec![SupervisorAction::ReconnectHttps], "{mode:?}");
+            assert!(sup
+                .step(&input(608, status(false, 1, None), on_https(), None))
+                .is_empty());
+            // Connected: a new Init right away, not after the retry timer.
+            let acts = sup.step(&input(609, status(false, 1, None), on_https(), Some(HTTPS)));
+            assert_eq!(acts, vec![use_https(true)], "{mode:?}");
+            assert!(sup
+                .step(&input(610, status(false, 1, None), on_https(), Some(HTTPS)))
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn negative_short_sleep_keeps_the_https_connection() {
+        let mut sup = Supervisor::new(TransportMode::Https, None);
+        sup.step(&input(0, status(true, 0, None), on_https(), Some(HTTPS)));
+        let acts = sup.step(&input(179, status(true, 0, None), on_https(), Some(HTTPS)));
+        assert!(acts.is_empty(), "{acts:?}");
+    }
+
+    #[test]
+    fn negative_sleep_on_udp_does_not_open_https() {
+        let mut sup = auto();
+        sup.step(&input(0, status(true, 0, None), on_udp(), None));
+        let acts = sup.step(&input(600, status(false, 0, None), on_udp(), None));
+        assert!(acts.is_empty(), "{acts:?}");
+    }
+
+    /// A UDP probe due since the sleep must not replace the Init that just
+    /// went out over HTTPS: where UDP is blocked nothing would answer it.
+    #[test]
+    fn negative_no_udp_probe_in_the_step_that_starts_an_https_handshake() {
+        let mut sup = auto_on_https();
+        sup.step(&input(7, status(true, 0, None), on_https(), Some(HTTPS)));
+        sup.step(&input(607, status(false, 0, None), on_https(), Some(HTTPS)));
+        let acts = sup.step(&input(608, status(false, 0, None), on_https(), Some(HTTPS)));
+        assert_eq!(
+            acts,
+            vec![SupervisorAction::UseHttps {
+                remote: sa(HTTPS),
+                handshake: true
+            }]
+        );
     }
 
     #[test]
@@ -636,8 +744,8 @@ mod tests {
     #[test]
     fn negative_auto_no_udp_probe_while_handshake_pending() {
         let mut sup = auto_on_https();
-        // The HTTPS handshake is still running when the probe is due.
-        for now in 306..400 {
+        // The HTTPS handshake is still running when the probe is due (306).
+        for now in 7..400 {
             assert!(sup
                 .step(&input(now, status(false, 2, None), on_https(), Some(HTTPS)))
                 .is_empty());
@@ -657,7 +765,9 @@ mod tests {
     #[test]
     fn auto_successful_probe_returns_to_udp_and_closes_https_after_grace() {
         let mut sup = auto_on_https();
-        sup.step(&input(306, status(true, 0, None), on_https(), Some(HTTPS)));
+        for now in 7..=306 {
+            sup.step(&input(now, status(true, 0, None), on_https(), Some(HTTPS)));
+        }
         // The probe's Resp moved the peer to UDP with a new session.
         for now in 307..312 {
             assert!(sup
