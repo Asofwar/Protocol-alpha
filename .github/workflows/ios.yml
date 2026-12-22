@@ -18,7 +18,9 @@ permissions:
   contents: read
 
 jobs:
+  # On demand, as the `macos` job of ci.yml.
   iphone:
+    if: github.event_name == 'workflow_dispatch' || vars.MACOS_CHECKS == 'on'
     runs-on: macos-26
     timeout-minutes: 40
     env:

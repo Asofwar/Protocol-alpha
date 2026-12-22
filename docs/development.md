@@ -251,7 +251,7 @@ rustup target add x86_64-pc-windows-gnu
 cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
 ```
 
-Это проверка типов и предупреждений, тесты так не запустить. Настоящая сборка Windows идёт через MSVC: job `windows` в CI (clippy и тесты на `windows-latest`) и релизы (`x86_64-pc-windows-msvc`). Код macOS проверяет job `macos` в CI; чистые функции клиента macOS (`platform/macos_net.rs`) компилируются и тестируются на любой ОС.
+Это проверка типов и предупреждений, тесты так не запустить. Настоящая сборка Windows идёт через MSVC: job `windows` в CI (clippy и тесты на `windows-latest`) и релизы (`x86_64-pc-windows-msvc`). Код macOS проверяет job `macos` в CI, он запускается по запросу (см. «Проверки на macOS»); чистые функции клиента macOS (`platform/macos_net.rs`) компилируются и тестируются на любой ОС.
 
 ## Workflow CI
 
@@ -259,16 +259,24 @@ cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warn
 
 | Файл | Когда запускается | Что делает |
 |---|---|---|
-| `ci.yml` | Каждый PR и push в `main` | Job `check` (Ubuntu): три обязательные проверки. Job `windows`: clippy и тесты на `windows-latest`. Job `macos`: clippy `alpha-cli` и тесты `alpha-core` и `alpha-cli` на `macos-latest`, те же, что перед сборкой релиза для macOS (тесты дескриптора в `alpha-android` рассчитаны на сокеты Linux и на macOS не проходят). Job `apps`: сборка `libalpha_android.so` через `cargo-ndk`, сборка и тесты Gradle-проекта `apps/`, проверка `.so` в AAR модуля `:tunnel`. |
+| `ci.yml` | Каждый PR и push в `main`; вручную | Job `check` (Ubuntu): три обязательные проверки. Job `windows`: clippy и тесты на `windows-latest`. Job `macos` (по запросу, см. ниже): clippy `alpha-cli` и тесты `alpha-core` и `alpha-cli` на `macos-latest`, те же, что перед сборкой релиза для macOS (тесты дескриптора в `alpha-android` рассчитаны на сокеты Linux и на macOS не проходят). Job `apps`: сборка `libalpha_android.so` через `cargo-ndk`, сборка и тесты Gradle-проекта `apps/`, проверка `.so` в AAR модуля `:tunnel`. |
 | `e2e.yml` | PR и push в `main`, если изменились `crates/**`, `scripts/**` или сам workflow; вручную | Собирает `alpha` и пример `portable_loop`, запускает четыре сквозных теста в netns через `sudo`. |
 | `supply-chain.yml` | PR, меняющий `Cargo.toml`, `Cargo.lock`, `deny.toml`, `.cargo/audit.toml` или сам workflow; push в `main`; каждый понедельник в 04:17 UTC; вручную | `cargo-deny` (уязвимости RustSec, лицензии, источники, запреты по `deny.toml`) и `cargo audit --deny warnings`. Еженедельный запуск ловит новые уязвимости в старых зависимостях. |
 | `fuzz-nightly.yml` | Каждую ночь в 02:23 UTC; вручную | Каждая fuzz-цель по 10 минут, падения выкладываются артефактами. На PR не запускается. |
 | `release.yml` | Push тега `v*`; PR, меняющий сам workflow; вручную | Сборка и публикация релиза, см. ниже. Без тега это пробный прогон: всё то же, но вместо публикации job `dry-run` проверяет архивы и запускает собранный `alpha`. |
-| `desktop-packages.yml` | PR, меняющий `apps/**`, корневой `Cargo.toml` или сам workflow; вызывается из `release.yml` | Установщики настольного приложения на трёх ОС: MSI (Windows), DMG (macOS на Apple silicon), DEB и RPM (Linux). На Linux ставит DEB и запускает приложение на 20 с под `xvfb`. Пакеты выкладываются артефактами `desktop-*`. |
+| `desktop-packages.yml` | PR, меняющий `apps/**`, корневой `Cargo.toml` или сам workflow; вызывается из `release.yml` | Установщики настольного приложения на трёх ОС: MSI (Windows), DMG (macOS на Apple silicon, на PR только по запросу), DEB и RPM (Linux). На Linux ставит DEB и запускает приложение на 20 с под `xvfb`. Пакеты выкладываются артефактами `desktop-*`. |
 | `claude-review.yml` | PR открыт, получил коммит, переведён из черновика или открыт заново (кроме черновиков) | Снимает метку `ready-to-merge`, затем Claude проверяет PR по CLAUDE.md, SPEC.md и ROADMAP.md и ставит метку слияния. Без настроенного ключа Claude пропускается. |
 | `claude.yml` | Комментарий с `@claude` в issue или PR, новое или назначенное issue с `@claude` | Передаёт просьбу Claude, например «возьми следующую задачу из ROADMAP.md». Срабатывает только на текст владельца репозитория. |
 | `ci-autofix.yml` | Workflow CI упал на PR | Пишет в PR комментарий с упавшим шагом и строками ошибки. Если настроен ключ Claude, делает одну попытку исправить сбой коммитом `[autofix]` в ту же ветку. |
 | `auto-merge.yml` | Завершился любой workflow с проверками PR (CI, ревью, E2E, Supply chain, Desktop packages, Release); на PR поставили метку; вручную с номером PR | Сливает PR в `main` (squash), если выполнены все условия, и удаляет ветку. |
+
+### Проверки на macOS
+
+Машин macOS у GitHub мало, и лимит на них общий для всех репозиториев аккаунта. Поэтому job `macos` (`ci.yml`), job `iphone` (`ios.yml`) и сборка DMG на PR (`desktop-packages.yml`) сами не запускаются: в PR они отмечены как пропущенные и слиянию не мешают. Код только для macOS и iPhone при этом попадает в `main` без проверки на Mac.
+
+- **Один раз для ветки:** Actions → CI или iOS → Run workflow → выбрать ветку. То же из терминала: `gh workflow run ci.yml --ref <ветка>`.
+- **Снова на каждом PR:** Settings → Secrets and variables → Actions → Variables → `MACOS_CHECKS` со значением `on`. Удалите переменную, чтобы вернуть запуск по запросу.
+- **Перед выпуском** обязательны зелёные CI, iOS и пробный прогон Release на последнем коммите `main`. Релиз по тегу и пробный прогон собирают macOS всегда.
 
 Проверку зависимостей можно повторить локально:
 
