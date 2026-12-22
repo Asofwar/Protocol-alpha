@@ -459,6 +459,19 @@ fn data_path_works_for_one_peer_among_many_and_expires_it() {
     let (_, delivered) = receive(&mut server, c_addr, &datagrams(flushed)[0], now, &mut rng);
     assert_eq!(delivered, vec![(peer, b"hi".to_vec())]);
 
+    // A batch may contain just idle peers or a mix including the active
+    // peer. Only timers of the named peers can change on the data path.
+    let idle = PeerId(0);
+    let missing = PeerId(extra + 1);
+    let due = server.timer_deadline(now).expect("passive keepalive");
+    assert_eq!(server.data_timer_deadline(now, [idle, missing]), None);
+    assert_eq!(
+        server.data_timer_deadline(now, [idle, peer, peer, missing, idle]),
+        Some(due)
+    );
+    let late = due + Duration::from_secs(1);
+    assert_eq!(server.data_timer_deadline(late, [peer]), Some(late));
+
     let wires = seal_batch(&mut client, &[b"more"], now, &mut rng, false);
     let (_, delivered) = receive(&mut server, c_addr, &wires[0], now, &mut rng);
     assert_eq!(delivered, vec![(peer, b"more".to_vec())]);
