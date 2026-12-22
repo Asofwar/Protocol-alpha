@@ -9,3 +9,11 @@
 # Note: a RUSTFLAGS environment variable replaces this list entirely.
 [build]
 rustflags = ["--cfg", "poly1305_force_soft"]
+
+# The C runtime is linked into `alpha.exe`, so the program also starts on a
+# Windows without the Visual C++ Redistributable. Cargo takes the flags of a
+# matching `target` section instead of the ones in `build`, not on top of
+# them, so the common flag is repeated here
+# (crates/alpha-cli/tests/windows_runtime.rs checks both).
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["--cfg", "poly1305_force_soft", "-C", "target-feature=+crt-static"]
