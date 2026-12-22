@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use alpha_cli::client::{self, Control, InterruptibleTun, TunnelSetup};
 use alpha_core::endpoint::{Endpoint, EndpointConfig, EndpointRole, PeerAddr, PeerConfig, PeerId};
@@ -24,6 +24,7 @@ use crate::keys::{
 };
 use crate::platform::dataplane::{self, HttpsSide, Queue};
 use crate::platform::pidfile::{self, PidFile};
+use crate::platform::uplink::{Router, UplinkWatch};
 use crate::platform::{https_client_settings, pid_file_path, HTTPS_INBOUND_DEPTH};
 use crate::routing::RoutingTable;
 use alpha_cli::transport::https::{
@@ -71,7 +72,7 @@ impl Route {
         }
     }
 
-    /// The `ip` arguments for `verb` (`add` or `del`). The family option
+    /// The `ip` arguments for `verb` (`add`, `replace` or `del`). The family option
     /// goes before the object, `ip -6 route add ...`: after `route add`,
     /// iproute2 takes `-6` for the destination and fails.
     fn ip_args(&self, verb: &str) -> Vec<String> {
@@ -116,6 +117,46 @@ impl Drop for InstalledRoutes {
     fn drop(&mut self) {
         self.cleanup();
     }
+}
+
+/// The routes to the servers around the tunnel `ifname`, for the watch that
+/// follows network changes. `installed` is shared with the owner of the
+/// tunnel, which removes what is installed at the end.
+struct ServerRoutes {
+    ifname: String,
+    installed: Arc<Mutex<InstalledRoutes>>,
+}
+
+impl Router for ServerRoutes {
+    type Route = Route;
+
+    fn outside(&self, server: IpAddr) -> Result<Option<Route>, Box<dyn std::error::Error>> {
+        let family = if server.is_ipv6() { "-6" } else { "-4" };
+        let out = Command::new("ip")
+            .args([family, "route", "show", "to", "match"])
+            .arg(server.to_string())
+            .output()?;
+        if !out.status.success() {
+            let reason = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("`ip route show` failed: {}", reason.trim()).into());
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        Ok(parse_outside_route(server, &text, &self.ifname))
+    }
+
+    fn replace(&mut self, old: &Route, new: &Route) -> Result<(), Box<dyn std::error::Error>> {
+        let mut installed = lock_routes(&self.installed);
+        run_ip_cmd(&new.ip_args("replace"), &[])?;
+        info!(route = %new.args.join(" "), "route to the server renewed");
+        if let Some(slot) = installed.routes.iter_mut().find(|route| *route == old) {
+            slot.clone_from(new);
+        }
+        Ok(())
+    }
+}
+
+fn lock_routes(routes: &Mutex<InstalledRoutes>) -> std::sync::MutexGuard<'_, InstalledRoutes> {
+    routes.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -165,16 +206,34 @@ pub fn run(
     )?;
     // Declared after `dev`, so dropped first: the routes and the DNS
     // settings go while the interface still exists.
-    let mut installed = InstalledRoutes::new();
-    install_client_routes(routes, &mut installed)?;
+    let installed = Arc::new(Mutex::new(InstalledRoutes::new()));
+    install_client_routes(routes, &mut lock_routes(&installed))?;
     let _dns = LinkDns::apply(ifname, dns);
+    // Dropped before the routes, which it may be replacing.
+    let _uplink = UplinkWatch::start(
+        ServerRoutes {
+            ifname: ifname.to_owned(),
+            installed: Arc::clone(&installed),
+        },
+        setup.server_addrs(),
+        &lock_routes(&installed).routes,
+        config.interface.address.iter().map(IpNet::addr).collect(),
+        {
+            let control = Arc::clone(&control);
+            move || control.is_stalled()
+        },
+        {
+            let control = Arc::clone(&control);
+            move || control.network_changed()
+        },
+    )?;
     info!(ifname, mtu, "tunnel interface of the service is up");
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     let result = runtime.block_on(client::run_threaded(setup, Arc::clone(&dev), &control));
-    // `_dns` and `installed` clean up on drop, after the loop.
+    // `_uplink`, `_dns` and `installed` clean up on drop, after the loop.
     result.map_err(|e| e as Box<dyn std::error::Error>)
 }
 
@@ -329,7 +388,8 @@ pub(super) fn run_up(
 
     // Resolve every affected endpoint before assigning even a connected TUN
     // prefix. netifd owns its routes and must not be altered here.
-    let routes = if matches!(&network, Network::Standalone) && role == EndpointRole::Initiator {
+    let follow_network = matches!(&network, Network::Standalone) && role == EndpointRole::Initiator;
+    let routes = if follow_network {
         plan_client_routes(
             ifname,
             &config.interface.address,
@@ -401,7 +461,7 @@ pub(super) fn run_up(
     let devs = build_tun_queues(ifname, mtu, udps.len())?;
 
     let _pid_guard;
-    let mut installed = InstalledRoutes::new();
+    let installed = Arc::new(Mutex::new(InstalledRoutes::new()));
     match &network {
         Network::Standalone | Network::Managed(_) => {
             for addr in &config.interface.address {
@@ -415,7 +475,7 @@ pub(super) fn run_up(
                 &["dev".to_owned(), ifname.to_owned(), "up".to_owned()],
             )?;
             _pid_guard = PidFile::acquire(pid_file_path(ifname))?;
-            install_client_routes(routes, &mut installed)?;
+            install_client_routes(routes, &mut lock_routes(&installed))?;
         }
         // netifd owns the process and configures the link after startup.
         #[cfg(feature = "openwrt")]
@@ -445,11 +505,28 @@ pub(super) fn run_up(
             Some(link.ready(ifname, &config, &server_endpoints, Arc::clone(&shared))?)
         }
     };
+    // Dropped before the routes, which it may be replacing.
+    let _uplink = if follow_network {
+        let (stalled, moved) = (Arc::clone(&shared), Arc::clone(&shared));
+        Some(UplinkWatch::start(
+            ServerRoutes {
+                ifname: ifname.to_owned(),
+                installed: Arc::clone(&installed),
+            },
+            &server_endpoints,
+            &lock_routes(&installed).routes,
+            config.interface.address.iter().map(IpNet::addr).collect(),
+            move || stalled.is_stalled(),
+            move || moved.network_changed(),
+        )?)
+    } else {
+        None
+    };
     info!(ifname, mtu, offload, pipelines, "tunnel interface is up");
     wait_for_shutdown(stopped)?;
     shared.log_pending_drops();
 
-    // `installed` and `_pid_guard` clean up automatically on return / drop.
+    // `_uplink`, `installed` and `_pid_guard` clean up on return / drop.
     Ok(())
 }
 
@@ -869,6 +946,65 @@ fn parse_endpoint_route(ip: IpAddr, output: &str) -> std::io::Result<Option<Rout
     }))
 }
 
+/// The route to `server` that the main table would give without the tunnel
+/// `tunnel` and without a host route to the server, from
+/// `ip route show to match <server>`: the longest prefix, then the lowest
+/// metric. Skips routes of a link that is down and lines that are not
+/// unicast routes. The first path of a multipath route is taken.
+fn parse_outside_route(server: IpAddr, text: &str, tunnel: &str) -> Option<Route> {
+    let host = IpNet::from(server);
+    let mut best: Option<(u8, std::cmp::Reverse<u32>, Route)> = None;
+    // Prefix length and metric of the last route line, for its `nexthop`s.
+    let mut last = None;
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        let first = words.next().unwrap_or_default();
+        if first != "nexthop" {
+            let prefix_len = match first {
+                "default" => Some(0),
+                // A host route is printed without its length.
+                dest => dest
+                    .parse::<IpNet>()
+                    .or_else(|_| dest.parse::<IpAddr>().map(IpNet::from))
+                    .ok()
+                    .filter(|dest| *dest != host)
+                    .map(|dest| dest.prefix_len()),
+            };
+            last = prefix_len.map(|len| (len, 0));
+        }
+        let (mut via, mut dev, mut metric, mut up) = (None, None, None, true);
+        while let Some(word) = words.next() {
+            match word {
+                "via" => via = words.next(),
+                "dev" => dev = words.next(),
+                "metric" => metric = words.next().and_then(|m| m.parse().ok()),
+                "linkdown" | "dead" => up = false,
+                _ => {}
+            }
+        }
+        let Some((prefix_len, line_metric)) = &mut last else {
+            continue;
+        };
+        if let Some(metric) = metric {
+            *line_metric = metric;
+        }
+        let Some(dev) = dev.filter(|dev| up && *dev != tunnel) else {
+            continue;
+        };
+        let route = match via.map(str::parse::<IpAddr>) {
+            Some(Ok(gateway)) => Route::via(server, &gateway.to_string(), dev),
+            // A gateway of the other family (`via inet6 ...`).
+            Some(Err(_)) => continue,
+            None => Route::dev(host, dev),
+        };
+        let rank = (*prefix_len, std::cmp::Reverse(*line_metric));
+        if best.as_ref().is_none_or(|(len, m, _)| rank > (*len, *m)) {
+            best = Some((rank.0, rank.1, route));
+        }
+    }
+    best.map(|(_, _, route)| route)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1204,6 +1340,74 @@ mod tests {
             routes_with_gateways("alpha0", &allowed, &servers, None, None).len(),
             2
         );
+    }
+
+    #[test]
+    fn outside_route_ignores_the_tunnel_and_takes_the_best_uplink() {
+        let v4: IpAddr = "198.51.100.1".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let via = |ip, gw, dev| Some(Route::via(ip, gw, dev));
+        let cases = [
+            // The tunnel's halves, the old host route and two uplinks.
+            (
+                v4,
+                "default via 192.168.1.1 dev wlan0 proto dhcp metric 600 \n\
+                 default via 10.0.0.1 dev eth0 proto dhcp src 10.0.0.5 metric 100 \n\
+                 128.0.0.0/1 dev alpha0 scope link \n\
+                 198.51.100.1 via 172.16.0.1 dev wlan0 onlink \n",
+                via(v4, "10.0.0.1", "eth0"),
+            ),
+            // The server is in the local network now.
+            (
+                v4,
+                "default via 10.0.0.1 dev eth0 \n\
+                 198.51.100.0/24 dev eth1 proto kernel scope link src 198.51.100.7 \n",
+                Some(Route::dev(IpNet::from(v4), "eth1")),
+            ),
+            // The cable is out: the metric of a dead route does not count.
+            (
+                v4,
+                "default via 10.0.0.1 dev eth0 metric 100 linkdown \n\
+                 default via 192.168.1.1 dev wlan0 metric 600 \n",
+                via(v4, "192.168.1.1", "wlan0"),
+            ),
+            (
+                v4,
+                "default proto static metric 50 \n\
+                 \tnexthop via 10.0.0.1 dev eth0 weight 1 dead linkdown \n\
+                 \tnexthop via 10.0.1.1 dev eth1 weight 1 \n\
+                 default via 192.168.1.1 dev wlan0 metric 600 \n",
+                via(v4, "10.0.1.1", "eth1"),
+            ),
+            (
+                v6,
+                "8000::/1 dev alpha0 metric 1024 pref medium\n\
+                 2001:db8::1 via fe80::9 dev eth0 metric 1024 onlink pref medium\n\
+                 default via fe80::1 dev wlan0 proto ra metric 600 pref medium\n",
+                via(v6, "fe80::1", "wlan0"),
+            ),
+        ];
+        for (server, text, want) in cases {
+            assert_eq!(parse_outside_route(server, text, "alpha0"), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn negative_no_outside_route_without_a_network() {
+        let server: IpAddr = "198.51.100.1".parse().unwrap();
+        for text in [
+            "",
+            "128.0.0.0/1 dev alpha0 scope link \n",
+            "198.51.100.1 via 192.168.1.1 dev wlan0 onlink \n",
+            "unreachable default metric 4278198272 \n",
+            "blackhole 198.51.100.0/24 \n",
+            "default via inet6 fe80::1 dev wlan0 \n",
+            "default via 192.168.1.1 \n",
+            "nexthop via 192.168.1.1 dev wlan0 weight 1 \n",
+            "dev dev via via metric metric\n\u{0} \u{fffd}\n",
+        ] {
+            assert_eq!(parse_outside_route(server, text, "alpha0"), None, "{text}");
+        }
     }
 
     #[test]

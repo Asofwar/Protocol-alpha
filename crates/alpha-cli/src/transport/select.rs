@@ -68,7 +68,8 @@ pub enum SupervisorAction {
     /// Turn the HTTPS client off, closing its connection.
     DisableHttps,
     /// Replace the HTTPS connection by a new one at once: the device slept
-    /// and the server has closed the old one.
+    /// and the server has closed the old one, or it moved to another
+    /// network.
     ReconnectHttps,
     /// Move the peer to `PeerAddr::Https(remote)`; when `handshake` is set,
     /// also start a handshake there (`Endpoint::start_handshake_via`).
@@ -125,8 +126,10 @@ pub struct Supervisor {
     udp_ok_since: Option<Duration>,
     /// Time of the previous step.
     last_step: Option<Duration>,
-    /// The HTTPS connection is being replaced after a sleep: an Init sent
-    /// before went into the dead one.
+    /// The computer moved to another network since the previous step.
+    moved: bool,
+    /// The HTTPS connection is being replaced after a sleep or a move: an
+    /// Init sent before went into the dead one.
     replacing: bool,
 }
 
@@ -144,6 +147,7 @@ impl Supervisor {
             ready_addr: None,
             udp_ok_since: None,
             last_step: None,
+            moved: false,
             replacing: false,
         }
     }
@@ -160,6 +164,12 @@ impl Supervisor {
         self.https_enabled
     }
 
+    /// Tells the supervisor that the computer is on another network, where
+    /// the HTTPS connection of the old one is dead; the next step replaces it.
+    pub fn network_changed(&mut self) {
+        self.moved = true;
+    }
+
     /// One step of the state machine; call about once a second. `now` must
     /// count the time the device sleeps ([`crate::clock::TunnelClock`]).
     pub fn step(&mut self, input: &SupervisorInput) -> Vec<SupervisorAction> {
@@ -167,7 +177,8 @@ impl Supervisor {
             .last_step
             .replace(input.now)
             .is_some_and(|last| input.now.saturating_sub(last) >= LONG_SLEEP);
-        if slept && self.https_enabled {
+        let moved = std::mem::take(&mut self.moved);
+        if (slept || moved) && self.https_enabled {
             // `input` still shows the dead connection; act on the next step.
             self.replacing = true;
             return vec![SupervisorAction::ReconnectHttps];
@@ -238,7 +249,7 @@ impl Supervisor {
                     out.https_toggles.push(false);
                 }
                 SupervisorAction::ReconnectHttps => {
-                    info!("device slept, replacing the HTTPS connection");
+                    info!("the device slept or moved, replacing the HTTPS connection");
                     out.reconnect_https = true;
                 }
                 SupervisorAction::UseHttps { remote, handshake } => {
@@ -277,8 +288,8 @@ impl Supervisor {
     /// reconnection to another server address the peer follows it
     /// (`SPEC.md` §12.5). A handshake is started only when there is no
     /// session and none in progress; otherwise the session roams. After a
-    /// sleep one in progress is started anew: its Init was lost with the old
-    /// connection. Returns whether a handshake is started.
+    /// sleep or a move one in progress is started anew: its Init was lost
+    /// with the old connection. Returns whether a handshake is started.
     fn follow_connection(
         &mut self,
         input: &SupervisorInput,
@@ -508,6 +519,39 @@ mod tests {
                 .step(&input(610, status(false, 1, None), on_https(), Some(HTTPS)))
                 .is_empty());
         }
+    }
+
+    /// The connection of the old network is dead: a new one at once, without
+    /// a handshake while the session lives (it roams, `SPEC.md` §12.5).
+    #[test]
+    fn network_change_replaces_the_https_connection() {
+        for mode in [TransportMode::Https, TransportMode::Auto] {
+            let mut sup = match mode {
+                TransportMode::Auto => auto_on_https(),
+                _ => Supervisor::new(TransportMode::Https, None),
+            };
+            sup.step(&input(7, status(true, 0, None), on_https(), Some(HTTPS)));
+            sup.network_changed();
+            let acts = sup.step(&input(8, status(true, 0, None), on_https(), Some(HTTPS)));
+            assert_eq!(acts, vec![SupervisorAction::ReconnectHttps], "{mode:?}");
+            for (now, remote) in [(9, None), (10, Some(HTTPS)), (11, Some(HTTPS))] {
+                let acts = sup.step(&input(now, status(true, 0, None), on_https(), remote));
+                assert!(acts.is_empty(), "{mode:?}: {acts:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn negative_network_change_on_udp_leaves_https_alone() {
+        let mut sup = auto();
+        sup.step(&input(0, status(true, 0, None), on_udp(), None));
+        sup.network_changed();
+        let acts = sup.step(&input(1, status(true, 0, None), on_udp(), None));
+        assert!(acts.is_empty(), "{acts:?}");
+        // Nor does it cut a connection that is opened later.
+        sup.step(&input(2, status(false, 2, None), on_udp(), None));
+        let acts = sup.step(&input(3, status(false, 2, None), on_udp(), Some(HTTPS)));
+        assert!(!acts.contains(&SupervisorAction::ReconnectHttps));
     }
 
     #[test]

@@ -370,6 +370,54 @@ pub(crate) fn parse_default_route(
     })
 }
 
+/// `netstat` arguments that print the routing table of `family`.
+pub(crate) fn netstat_args(family: Family) -> [&'static str; 3] {
+    let family = match family {
+        Family::V4 => "inet",
+        Family::V6 => "inet6",
+    };
+    ["-nr", "-f", family]
+}
+
+/// The default route of `family` outside the tunnel `utun`, from
+/// `netstat -nr`: while a full tunnel runs, `route -n get default` may
+/// answer with the half that leads into it. The first default route is the
+/// one macOS uses; those of single interfaces (flag `I`) are for programs
+/// that ask for the interface by name.
+pub(crate) fn parse_netstat_default(
+    text: &str,
+    family: Family,
+    utun: &str,
+) -> Option<DefaultRoute> {
+    // Its place depends on the macOS version: older ones print `Refs` and
+    // `Use` before it.
+    let mut netif = None;
+    text.lines().find_map(|line| {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.first() == Some(&"Destination") {
+            netif = cols.iter().position(|name| *name == "Netif");
+            return None;
+        }
+        let ["default", gateway, flags, ..] = cols.as_slice() else {
+            return None;
+        };
+        let interface = *cols.get(netif?)?;
+        if flags.contains('I') || interface == utun || !is_ifname(interface) {
+            return None;
+        }
+        let gateway = if gateway.starts_with("link#") {
+            None
+        } else {
+            Some(parse_gateway(gateway, family, interface).ok()?)
+        };
+        Some(DefaultRoute {
+            family,
+            gateway,
+            interface: interface.to_owned(),
+        })
+    })
+}
+
 /// Checks a gateway of `family` and prints it back in canonical form. An
 /// IPv6 link-local gateway without a scope gets `interface` as its scope.
 fn parse_gateway(gateway: &str, family: Family, interface: &str) -> Result<String, &'static str> {
@@ -713,6 +761,80 @@ destination: default
                 bypass: vec![],
             }]
         );
+    }
+
+    /// `netstat -nr -f inet` with a full tunnel on `utun4`: Wi-Fi first,
+    /// then the default route of the Ethernet interface.
+    const NETSTAT_V4: &str = "Routing tables\n\n\
+Internet:\n\
+Destination        Gateway            Flags               Netif Expire\n\
+0/1                utun4              USc                 utun4\n\
+default            192.168.2.1        UGScg                 en0\n\
+default            10.0.0.1           UGScIg                en7\n\
+127                127.0.0.1          UCS                   lo0\n\
+128.0/1            utun4              USc                 utun4\n\
+203.0.113.10       192.168.1.1        UGHS                  en0\n";
+
+    #[test]
+    fn netstat_default_route_outside_the_tunnel() {
+        let default = |family, gateway: Option<&str>, interface: &str| {
+            Some(DefaultRoute {
+                family,
+                gateway: gateway.map(str::to_owned),
+                interface: interface.to_owned(),
+            })
+        };
+        assert_eq!(
+            parse_netstat_default(NETSTAT_V4, Family::V4, "utun4"),
+            default(Family::V4, Some("192.168.2.1"), "en0")
+        );
+        // Before macOS 10.15.
+        let old =
+            "Destination        Gateway            Flags        Refs      Use   Netif Expire\n\
+                   default            192.168.2.1        UGSc           91        0     en0\n";
+        assert_eq!(
+            parse_netstat_default(old, Family::V4, "utun4"),
+            default(Family::V4, Some("192.168.2.1"), "en0")
+        );
+        let v6 = "Destination        Gateway            Flags               Netif Expire\n\
+                  default            fe80::%utun0       UGcIg               utun0\n\
+                  default            fe80::1%en0        UGcg                  en0\n";
+        assert_eq!(
+            parse_netstat_default(v6, Family::V6, "utun4"),
+            default(Family::V6, Some("fe80::1%en0"), "en0")
+        );
+        let ppp = "Destination        Gateway            Flags               Netif Expire\n\
+                   default            link#18            UCSg                 ppp0\n";
+        assert_eq!(
+            parse_netstat_default(ppp, Family::V4, "utun4"),
+            default(Family::V4, None, "ppp0")
+        );
+    }
+
+    #[test]
+    fn negative_netstat_without_a_usable_default_route() {
+        let header = "Destination        Gateway            Flags               Netif Expire\n";
+        for rows in [
+            "",
+            "default\n",
+            "default 192.168.2.1 UGSc\n",
+            "default 192.168.2.1 UGScI en0\n",
+            "default utun4 USc utun4\n",
+            "default 192.168.2.1 UGSc utun4\n",
+            "default -host UGSc en0\n",
+            "default 192.168.2.1 UGSc -en0\n",
+            "0/1 192.168.2.1 UGSc en0\n",
+        ] {
+            let text = format!("{header}{rows}");
+            assert_eq!(
+                parse_netstat_default(&text, Family::V4, "utun4"),
+                None,
+                "{rows}"
+            );
+        }
+        // Without the header the interface column is not known.
+        let row = "default 192.168.2.1 UGSc en0\n";
+        assert_eq!(parse_netstat_default(row, Family::V4, "utun4"), None);
     }
 
     #[test]

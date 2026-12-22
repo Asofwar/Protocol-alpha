@@ -16,6 +16,7 @@
 ## Windows 10 или 11 (x64)
 
 - [ ] `alpha up` по UDP: туннель поднимается, сайты открываются, `alpha down` снимает адаптер и маршруты ([Клиент на Windows](windows.md)).
+- [ ] При полном туннеле: смена Wi-Fi и сон дольше 5 минут. Сайты снова открываются за несколько секунд, туннель не переподключали.
 - [ ] Адрес IPv6 в `address` клиента: `netsh interface ipv6 show addresses` показывает у адаптера правильную длину префикса (T-23.7).
 - [ ] `transport = "https"` и `transport = "auto"` при закрытом исходящем UDP к порту сервера (правило брандмауэра Windows): туннель переходит на HTTPS (около 7 секунд при запуске, около 22 секунд посреди сеанса), а после снятия правила возвращается на UDP при следующей проверке, она идёт раз в 5 минут.
 - [ ] Служба: `alpha service install` из окна администратора, `sc query ProtocolAlpha` показывает `RUNNING`, `sc stop ProtocolAlpha`, `alpha service uninstall` ([Служба](desktop-service.md#windows)).
@@ -24,6 +25,7 @@
 ## macOS (Apple silicon)
 
 - [ ] `sudo alpha up` по UDP и по HTTPS, `alpha down` убирает `utun` и маршруты ([Клиент на macOS](macos.md)).
+- [ ] При полном туннеле: смена Wi-Fi и сон дольше 5 минут. Сайты снова открываются за несколько секунд, туннель не переподключали.
 - [ ] Служба: `sudo alpha service install`, `sudo launchctl print system/io.github.asofwar.protocolalpha`, `sudo alpha service uninstall`.
 - [ ] DMG: перенос в «Программы», первый запуск через «Конфиденциальность и безопасность» → «Всё равно открыть», импорт профиля, подключение.
 

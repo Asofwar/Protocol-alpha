@@ -295,6 +295,61 @@ async fn first_packet_after_a_long_sleep_arrives_at_once() {
     assert_eq!(timeout(WAIT, server).await.unwrap().unwrap(), Ok(()));
 }
 
+/// On another network the server must learn the client's new address at
+/// once, not when the client notices its silence after `DEAD_PEER_SECS`
+/// (`ROADMAP.md` T-24.4). The new server here stands for one that cannot
+/// reach the old address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn network_change_shakes_hands_again_at_once() {
+    let port = free_udp_port();
+    let (server_tun, mut server_ends) = channel_tun();
+    let (client_tun, client_ends) = channel_tun();
+    let server_ctl = Control::new();
+    let client_ctl = Control::new();
+    let server = spawn(
+        server_setup(port, false),
+        server_tun,
+        Arc::clone(&server_ctl),
+    );
+    let client = spawn(
+        client_setup(port, false),
+        client_tun,
+        Arc::clone(&client_ctl),
+    );
+    let before = up_packet(b"at home");
+    client_ends.send.send(before.clone()).unwrap();
+    assert_eq!(next_packet(&mut server_ends).await, before);
+
+    server_ctl.stop();
+    assert_eq!(timeout(WAIT, server).await.unwrap().unwrap(), Ok(()));
+    let (server_tun, server_ends) = channel_tun();
+    let server_ctl = Control::new();
+    let server = spawn(
+        server_setup(port, false),
+        server_tun,
+        Arc::clone(&server_ctl),
+    );
+    client_ctl.network_changed();
+    let after = up_packet(b"in the cafe");
+    let deadline = Instant::now() + AFTER_SLEEP;
+    loop {
+        client_ends.send.send(after.clone()).unwrap();
+        let wait = Duration::from_millis(200);
+        match tokio::task::block_in_place(|| server_ends.recv.recv_timeout(wait)) {
+            Ok(got) => {
+                assert_eq!(got, after);
+                break;
+            }
+            Err(_) => assert!(Instant::now() < deadline, "the client kept the old session"),
+        }
+    }
+
+    client_ctl.stop();
+    server_ctl.stop();
+    assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
+    assert_eq!(timeout(WAIT, server).await.unwrap().unwrap(), Ok(()));
+}
+
 /// A client whose server has an IPv6 address binds an IPv6 socket and
 /// reaches it (`ROADMAP.md` T-23.8): batched sends and reads work there too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -736,6 +791,48 @@ async fn https_tunnel_works_soon_after_a_long_sleep() {
         .await
         .expect("the client kept the dead connection");
     assert_eq!(got, Some(packet));
+
+    control.stop();
+    assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
+}
+
+/// `network_change_shakes_hands_again_at_once` over HTTPS: the connection
+/// of the old network is replaced and the session goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn https_tunnel_works_soon_after_a_network_change() {
+    let mut server = start_https_server().await;
+    let relay = TcpRelay::start(server.port);
+    let (tun, ends) = channel_tun();
+    let control = Control::new();
+    let mut events = control.subscribe();
+    let client = spawn(
+        https_client_setup(relay.port, &server.ca_file),
+        tun,
+        Arc::clone(&control),
+    );
+    assert_eq!(next_event(&mut events).await, TunnelEvent::Connecting);
+    assert!(matches!(
+        next_event(&mut events).await,
+        TunnelEvent::Up { .. }
+    ));
+
+    relay.silence();
+    control.network_changed();
+    let packet = up_packet(b"in the cafe");
+    let deadline = Instant::now() + AFTER_SLEEP;
+    loop {
+        ends.send.send(packet.clone()).unwrap();
+        match timeout(Duration::from_millis(200), server.delivered.recv()).await {
+            Ok(got) => {
+                assert_eq!(got, Some(packet));
+                break;
+            }
+            Err(_) => assert!(
+                Instant::now() < deadline,
+                "the client kept the dead connection"
+            ),
+        }
+    }
 
     control.stop();
     assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));

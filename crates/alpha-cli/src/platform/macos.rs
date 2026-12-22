@@ -14,10 +14,11 @@
 
 use std::net::IpAddr;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use alpha_cli::client::{self, Control, InterruptibleTun, TunnelSetup};
 use alpha_core::endpoint::EndpointRole;
+use ipnet::IpNet;
 use tokio::signal::unix::{signal, SignalKind};
 use tracing::{debug, info, warn};
 use tun_rs::DeviceBuilder;
@@ -25,6 +26,7 @@ use tun_rs::DeviceBuilder;
 use super::macos_net::{self, DefaultRoute, Family, RouteArgs, RoutePlan};
 use super::pid_file_path;
 use super::pidfile::{self, PidFile};
+use super::uplink::{Router, UplinkWatch};
 use crate::config::Config;
 
 /// `ifconfig`, by absolute path so that `PATH` cannot replace it.
@@ -32,6 +34,9 @@ const IFCONFIG: &str = "/sbin/ifconfig";
 
 /// `route`, by absolute path.
 const ROUTE: &str = "/sbin/route";
+
+/// `netstat`, by absolute path.
+const NETSTAT: &str = "/usr/sbin/netstat";
 
 /// `kill`, by absolute path.
 const KILL: &str = "/bin/kill";
@@ -42,7 +47,7 @@ const MAX_STDERR_CHARS: usize = 200;
 /// Routes added by this process, removed on drop (in reverse order) so that
 /// early errors leave the routing table clean too.
 struct InstalledRoutes {
-    routes: Vec<Vec<String>>,
+    routes: Vec<RouteArgs>,
 }
 
 impl InstalledRoutes {
@@ -52,14 +57,14 @@ impl InstalledRoutes {
 
     fn add(&mut self, route: RouteArgs) -> Result<(), Box<dyn std::error::Error>> {
         run_cmd(ROUTE, &route.add)?;
-        self.routes.push(route.delete);
+        self.routes.push(route);
         Ok(())
     }
 
     fn cleanup(&mut self) {
-        for args in self.routes.drain(..).rev() {
-            if let Err(err) = run_cmd(ROUTE, &args) {
-                warn!(route = %args.join(" "), %err, "failed to remove route");
+        for RouteArgs { delete, .. } in self.routes.drain(..).rev() {
+            if let Err(err) = run_cmd(ROUTE, &delete) {
+                warn!(route = %delete.join(" "), %err, "failed to remove route");
             }
         }
     }
@@ -69,6 +74,56 @@ impl Drop for InstalledRoutes {
     fn drop(&mut self) {
         self.cleanup();
     }
+}
+
+/// The routes to the servers around the tunnel `utun`, for the watch that
+/// follows network changes. `installed` is shared with the owner of the
+/// tunnel, which removes what is installed at the end.
+struct ServerRoutes {
+    utun: String,
+    installed: Arc<Mutex<InstalledRoutes>>,
+}
+
+impl Router for ServerRoutes {
+    type Route = RouteArgs;
+
+    fn outside(&self, server: IpAddr) -> Result<Option<RouteArgs>, Box<dyn std::error::Error>> {
+        let family = Family::of_addr(&server);
+        let out = Command::new(NETSTAT)
+            .args(macos_net::netstat_args(family))
+            .stdin(Stdio::null())
+            .output()?;
+        if !out.status.success() {
+            return Err(format!("`netstat -nr` exited with {}", out.status).into());
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let default = macos_net::parse_netstat_default(&text, family, &self.utun);
+        Ok(default
+            .map(|default| macos_net::bypass_route(server, &default))
+            .transpose()?)
+    }
+
+    fn replace(
+        &mut self,
+        old: &RouteArgs,
+        new: &RouteArgs,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut installed = lock_routes(&self.installed);
+        // Usually gone already with the address of the old network.
+        if let Err(err) = run_cmd(ROUTE, &old.delete) {
+            debug!(%err, "the old route to the server was not there");
+        }
+        run_cmd(ROUTE, &new.add)?;
+        info!(route = %new.add.join(" "), "route to the server renewed");
+        if let Some(slot) = installed.routes.iter_mut().find(|route| *route == old) {
+            slot.clone_from(new);
+        }
+        Ok(())
+    }
+}
+
+fn lock_routes(routes: &Mutex<InstalledRoutes>) -> MutexGuard<'_, InstalledRoutes> {
+    routes.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Brings the tunnel up and runs it until SIGINT, SIGTERM (`alpha down`)
@@ -167,13 +222,31 @@ async fn run_async(
     );
     // Declared after `dev`, so dropped first: the routes go while the
     // interface still exists.
-    let mut installed = InstalledRoutes::new();
-    install_routes(&utun, &plan, &mut installed)?;
+    let installed = Arc::new(Mutex::new(InstalledRoutes::new()));
+    install_routes(&utun, &plan, &mut lock_routes(&installed))?;
+    // Dropped before the routes, which it may be replacing.
+    let _uplink = UplinkWatch::start(
+        ServerRoutes {
+            utun: utun.clone(),
+            installed: Arc::clone(&installed),
+        },
+        setup.server_addrs(),
+        &lock_routes(&installed).routes,
+        config.interface.address.iter().map(IpNet::addr).collect(),
+        {
+            let control = Arc::clone(control);
+            move || control.is_stalled()
+        },
+        {
+            let control = Arc::clone(control);
+            move || control.network_changed()
+        },
+    )?;
 
     info!(ifname, interface = %utun, mtu, "macOS utun interface is up");
 
     let result = client::run_threaded(setup, Arc::clone(&dev), control).await;
-    // `installed` and `_pid_guard` clean up on drop, after the loop.
+    // `_uplink`, `installed` and `_pid_guard` clean up on drop, after the loop.
     result.map_err(|e| e as Box<dyn std::error::Error>)
 }
 
@@ -255,7 +328,7 @@ fn detect_default_route(family: Family) -> Result<DefaultRoute, Box<dyn std::err
 }
 
 /// True if the host already sends `prefix` into the interface `utun`.
-fn routed_into(prefix: &ipnet::IpNet, utun: &str) -> bool {
+fn routed_into(prefix: &IpNet, utun: &str) -> bool {
     let Ok(out) = Command::new(ROUTE)
         .args(macos_net::route_get_args(prefix))
         .stdin(Stdio::null())
@@ -287,4 +360,27 @@ fn run_cmd(program: &str, args: &[String]) -> Result<(), Box<dyn std::error::Err
         .into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without a tunnel both programs of this macOS version name the same
+    /// default route, so the watch recognises the routes of the start.
+    #[test]
+    fn netstat_and_route_agree_on_the_default_route() {
+        for family in [Family::V4, Family::V6] {
+            let out = Command::new(NETSTAT)
+                .args(macos_net::netstat_args(family))
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(
+                macos_net::parse_netstat_default(&text, family, "utun65535"),
+                detect_default_route(family).ok(),
+                "{text}"
+            );
+        }
+    }
 }
