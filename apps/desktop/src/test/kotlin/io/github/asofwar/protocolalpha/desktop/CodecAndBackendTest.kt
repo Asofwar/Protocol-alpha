@@ -295,6 +295,13 @@ class CodecAndBackendTest {
         assertEquals(TunnelState.Down, state("state" to "down"))
         assertEquals(TunnelState.Connecting("a"), state("state" to "connecting", "name" to "a"))
         assertEquals(TunnelState.Up("a", Transport.UDP), state("state" to "up", "name" to "a", "transport" to "udp"))
+        val exposed = buildJsonObject {
+            put("state", "up")
+            put("name", "a")
+            put("transport", "udp")
+            put("dns_applied", false)
+        }
+        assertEquals(TunnelState.Up("a", Transport.UDP, dnsApplied = false), ServiceTunnelBackend.stateOf(exposed))
         assertEquals(TunnelState.Error("a", "m"), state("state" to "error", "name" to "a", "message" to "m"))
         assertNull(state("state" to "up", "name" to "a", "transport" to "carrier-pigeon"))
         assertNull(state("state" to "rebooting"))

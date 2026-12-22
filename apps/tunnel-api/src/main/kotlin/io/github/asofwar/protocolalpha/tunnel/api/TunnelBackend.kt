@@ -14,8 +14,16 @@ public sealed interface TunnelState {
     /** Starting: the interface is being set up or the first handshake is running. */
     public data class Connecting(val name: String) : TunnelState
 
-    /** A session with the server is established and carries traffic over [transport]. */
-    public data class Up(val name: String, val transport: Transport) : TunnelState
+    /**
+     * A session with the server is established and carries traffic over
+     * [transport]. [dnsApplied] is false when the system does not use the DNS
+     * servers of the profile: names may be looked up around the tunnel.
+     */
+    public data class Up(
+        val name: String,
+        val transport: Transport,
+        val dnsApplied: Boolean = true,
+    ) : TunnelState
 
     /**
      * The tunnel stopped or could not start; [message] is safe to show (no

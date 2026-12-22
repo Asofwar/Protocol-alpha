@@ -52,9 +52,10 @@ pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>
 /// reads its counters itself instead of waiting for a signal: the desktop
 /// service (`ROADMAP.md` T-20.4). `setup` comes with its keys (from a
 /// profile, not from key files); `config` gives the addresses and routes.
-/// On Windows the adapter gets exactly the DNS servers `dns`, on Linux
-/// systemd-resolved gets them for the interface; on macOS they are not
-/// applied yet. The tunnel runs the portable loop (`alpha_cli::client`)
+/// The system looks all names up at the DNS servers `dns`: through a rule of
+/// the DNS client on Windows, systemd-resolved on Linux and the dynamic
+/// store on macOS. If that fails, the tunnel runs all the same and
+/// `Control::dns_applied` is false. The tunnel runs the portable loop (`alpha_cli::client`)
 /// everywhere, on Linux too, where `alpha up` has its own data plane.
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub fn run(
@@ -76,6 +77,16 @@ pub fn run(
     {
         linux::run(config, setup, dns, ifname, control)
     }
+}
+
+/// Takes back the DNS settings that the tunnel of a killed service left.
+/// Everything else goes with its process or its interface; on Linux the DNS
+/// settings do too.
+pub fn recover() {
+    #[cfg(target_os = "windows")]
+    windows::reset_dns();
+    #[cfg(target_os = "macos")]
+    macos::reset_dns();
 }
 
 /// Signals a running `alpha up` instance to shut down and clean up routes.

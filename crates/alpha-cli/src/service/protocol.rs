@@ -386,6 +386,11 @@ pub enum State {
         name: String,
         /// Transport of the session.
         transport: TransportName,
+        /// False when the system does not use the DNS servers of the
+        /// profile, so names may be looked up around the tunnel. Left out
+        /// while true.
+        #[serde(default = "applied", skip_serializing_if = "is_applied")]
+        dns_applied: bool,
     },
     /// The tunnel stopped on an error.
     Error {
@@ -394,6 +399,17 @@ pub enum State {
         /// What went wrong, safe to show.
         message: String,
     },
+}
+
+/// Value of a missing `dns_applied`.
+fn applied() -> bool {
+    true
+}
+
+/// True for the value of `dns_applied` that is left out.
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference.
+fn is_applied(value: &bool) -> bool {
+    *value
 }
 
 /// Transport of a session on the wire of this protocol.

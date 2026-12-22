@@ -21,6 +21,7 @@
 - [ ] Адрес IPv6 в `address` клиента: `netsh interface ipv6 show addresses` показывает у адаптера правильную длину префикса (T-23.7).
 - [ ] `transport = "https"` и `transport = "auto"` при закрытом исходящем UDP к порту сервера (правило брандмауэра Windows): туннель переходит на HTTPS (около 7 секунд при запуске, около 22 секунд посреди сеанса), а после снятия правила возвращается на UDP при следующей проверке, она идёт раз в 5 минут.
 - [ ] Служба: `alpha service install` из окна администратора, `sc query ProtocolAlpha` показывает `RUNNING`, `sc stop ProtocolAlpha`, `alpha service uninstall` ([Служба](desktop-service.md#windows)).
+- [ ] DNS профиля: после подключения из приложения `Get-DnsClientNrptRule` показывает правило для `.` с серверами профиля, а [dnsleaktest.com](https://www.dnsleaktest.com) не показывает DNS провайдера. После отключения правила нет, сайты открываются.
 - [ ] MSI: установка через SmartScreen, приложение видит службу, импорт профиля, подключение, счётчики растут, отключение, удаление через «Установку и удаление программ».
 
 ## macOS (Apple silicon)
@@ -28,6 +29,7 @@
 - [ ] `sudo alpha up` по UDP и по HTTPS, `alpha down` убирает `utun` и маршруты ([Клиент на macOS](macos.md)).
 - [ ] При полном туннеле: смена Wi-Fi и сон дольше 5 минут. Сайты снова открываются за несколько секунд, туннель не переподключали.
 - [ ] Служба: `sudo alpha service install`, `sudo launchctl print system/io.github.asofwar.protocolalpha`, `sudo alpha service uninstall`.
+- [ ] DNS профиля: после подключения из приложения `scutil --dns` показывает серверы профиля в первом резолвере, а [dnsleaktest.com](https://www.dnsleaktest.com) не показывает DNS провайдера. После отключения их нет, сайты открываются. То же после `sudo kill -9` службы.
 - [ ] DMG: перенос в «Программы», первый запуск через «Конфиденциальность и безопасность» → «Всё равно открыть», импорт профиля, подключение.
 
 ## Linux с рабочим столом и systemd

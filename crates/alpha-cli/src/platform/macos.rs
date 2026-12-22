@@ -8,10 +8,11 @@
 //! host route to each server through the original default route. The
 //! choices and the parsing live in `macos_net.rs`, tested on every OS.
 //!
-//! Needs root (`sudo alpha up`). DNS settings are left alone, as on Linux
-//! and Windows; the desktop service does not set them yet either. See
-//! `docs/macos.md`.
+//! Needs root (`sudo alpha up`). `alpha up` leaves the DNS settings alone,
+//! as on Linux and Windows; the desktop service sets those of the profile.
+//! See `docs/macos.md`.
 
+use std::io::Write;
 use std::net::IpAddr;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -37,6 +38,9 @@ const ROUTE: &str = "/sbin/route";
 
 /// `netstat`, by absolute path.
 const NETSTAT: &str = "/usr/sbin/netstat";
+
+/// `scutil`, by absolute path.
+const SCUTIL: &str = "/usr/sbin/scutil";
 
 /// `kill`, by absolute path.
 const KILL: &str = "/bin/kill";
@@ -138,14 +142,14 @@ pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>
     // yet, so a signal may still end the process here.
     let setup = TunnelSetup::load(&config).map_err(|e| e as Box<dyn std::error::Error>)?;
     let control = Control::new();
-    runtime()?.block_on(run_async(&config, setup, ifname, &control, true))
+    runtime()?.block_on(run_async(&config, setup, ifname, &control, None))
 }
 
 /// Brings the tunnel of `setup` up and runs it until `control` is stopped;
 /// the caller reads its counters and events through `control` (the desktop
 /// service, `ROADMAP.md` T-20.4). Signals are left to the caller, and no
-/// PID file is written: `alpha down` does not reach this tunnel. The DNS
-/// servers are not applied yet.
+/// PID file is written: `alpha down` does not reach this tunnel. All names
+/// are looked up at the DNS servers `dns` while it runs.
 pub fn run(
     config: &Config,
     setup: TunnelSetup,
@@ -153,10 +157,57 @@ pub fn run(
     ifname: &str,
     control: Arc<Control>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if !dns.is_empty() {
-        warn!("the DNS servers of the profile are not applied on macOS yet");
+    runtime()?.block_on(run_async(config, setup, ifname, &control, Some(dns)))
+}
+
+/// DNS servers of the tunnel in the dynamic store, taken back on drop.
+struct SystemDns;
+
+impl SystemDns {
+    fn apply(dns: &[IpAddr]) -> Result<Self, Box<dyn std::error::Error>> {
+        // Made first: a failure below also removes what was stored.
+        let this = Self;
+        let answer = scutil(&macos_net::dns_set_script(dns))?;
+        if !macos_net::dns_is_set(&answer, dns) {
+            let reason: String = answer.trim().chars().take(MAX_STDERR_CHARS).collect();
+            return Err(format!("scutil did not store the DNS servers: {reason}").into());
+        }
+        info!(servers = dns.len(), "DNS of the tunnel is set");
+        Ok(this)
     }
-    runtime()?.block_on(run_async(config, setup, ifname, &control, false))
+}
+
+impl Drop for SystemDns {
+    fn drop(&mut self) {
+        reset_dns();
+    }
+}
+
+/// Removes the DNS settings of the tunnel. Without any it does nothing.
+pub fn reset_dns() {
+    if let Err(err) = scutil(&macos_net::dns_remove_script()) {
+        warn!(%err, "failed to remove the DNS settings of the tunnel");
+    }
+}
+
+/// Runs `scutil` with `script` on its standard input and returns its answer.
+fn scutil(script: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let mut child = Command::new(SCUTIL)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // Taken out of the child, so it is closed before the wait.
+    let written = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(script.as_bytes()),
+        None => Ok(()),
+    };
+    let out = child.wait_with_output()?;
+    written?;
+    if !out.status.success() {
+        return Err(format!("`{SCUTIL}` exited with {}", out.status).into());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -179,14 +230,15 @@ pub fn down(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Sets the tunnel up, runs the client loop until `control` stops it and
-/// undoes the setup. `standalone` (`alpha up`): SIGINT, SIGTERM and SIGHUP
+/// undoes the setup. `dns`: the DNS servers for the desktop service, `None`
+/// for `alpha up`. That one leaves DNS alone, SIGINT, SIGTERM and SIGHUP
 /// stop it, and a PID file lets `alpha down` find it.
 async fn run_async(
     config: &Config,
     mut setup: TunnelSetup,
     ifname: &str,
     control: &Arc<Control>,
-    standalone: bool,
+    dns: Option<&[IpAddr]>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     macos_net::validate_ifname(ifname)?;
     if config.https.is_some() {
@@ -196,7 +248,7 @@ async fn run_async(
 
     // From here on a signal only asks the loop to stop, and the guards
     // below undo what was done.
-    let _pid_guard = if standalone {
+    let _pid_guard = if dns.is_none() {
         stop_on_signals(control)?;
         Some(PidFile::acquire(pid_file_path(ifname))?)
     } else {
@@ -228,6 +280,17 @@ async fn run_async(
     // interface still exists.
     let installed = Arc::new(Mutex::new(InstalledRoutes::new()));
     install_routes(&utun, &plan, &mut lock_routes(&installed))?;
+    let dns = dns.unwrap_or_default();
+    let _dns = if dns.is_empty() {
+        None
+    } else {
+        SystemDns::apply(dns)
+            .inspect_err(|err| {
+                warn!(%err, "the DNS servers of the profile were not applied");
+                control.dns_failed();
+            })
+            .ok()
+    };
     // Dropped before the routes, which it may be replacing.
     let late = setup.late_https_addrs();
     let _uplink = UplinkWatch::start(
@@ -255,7 +318,8 @@ async fn run_async(
     info!(ifname, interface = %utun, mtu, "macOS utun interface is up");
 
     let result = client::run_threaded(setup, Arc::clone(&dev), control).await;
-    // `_uplink`, `installed` and `_pid_guard` clean up on drop, after the loop.
+    // `_uplink`, `_dns`, `installed` and `_pid_guard` clean up on drop, after
+    // the loop.
     result.map_err(|e| e as Box<dyn std::error::Error>)
 }
 

@@ -15,6 +15,7 @@ struct FakeTunnel {
     stopped: StdMutex<bool>,
     wake: Condvar,
     transport: StdMutex<Option<Transport>>,
+    dns_ignored: AtomicBool,
 }
 
 impl Tunnel for FakeTunnel {
@@ -31,18 +32,28 @@ impl Tunnel for FakeTunnel {
             ..TunnelStats::default()
         }
     }
+
+    fn dns_applied(&self) -> bool {
+        !self.dns_ignored.load(Ordering::SeqCst)
+    }
 }
 
 /// Profiles it understands: `fail` fails at once, `stuck` ignores `stop`
-/// until released, anything else comes up on UDP.
+/// until released, anything else comes up on UDP, `no-dns` without the DNS
+/// servers of the profile.
 #[derive(Default)]
 struct FakeRunner {
     log: Arc<StdMutex<Vec<String>>>,
     release: Arc<AtomicBool>,
+    recovered: Arc<AtomicBool>,
 }
 
 impl TunnelRunner for FakeRunner {
     type Tunnel = FakeTunnel;
+
+    fn recover(&self) {
+        self.recovered.store(true, Ordering::SeqCst);
+    }
 
     fn prepare(&self) -> Arc<FakeTunnel> {
         Arc::new(FakeTunnel::default())
@@ -64,6 +75,7 @@ impl TunnelRunner for FakeRunner {
                 }
             }
             _ => {
+                tunnel.dns_ignored.store(text == "no-dns", Ordering::SeqCst);
                 *tunnel.transport.lock().expect("lock") = Some(Transport::Udp);
                 let mut stopped = tunnel.stopped.lock().expect("lock");
                 while !*stopped {
@@ -80,6 +92,7 @@ struct Rig {
     service: Arc<Service<FakeRunner>>,
     log: Arc<StdMutex<Vec<String>>>,
     release: Arc<AtomicBool>,
+    recovered: Arc<AtomicBool>,
     _dir: TempDir,
 }
 
@@ -89,11 +102,13 @@ impl Rig {
         let runner = FakeRunner::default();
         let log = Arc::clone(&runner.log);
         let release = Arc::clone(&runner.release);
+        let recovered = Arc::clone(&runner.recovered);
         let store = ProfileStore::open(dir.0.join("profiles")).expect("store");
         Self {
             service: Service::with_stop_timeout(runner, store, Duration::from_millis(300)),
             log,
             release,
+            recovered,
             _dir: dir,
         }
     }
@@ -217,6 +232,31 @@ async fn hello_and_idle_status() {
     let status = client.call("status", Value::Null).await;
     assert_eq!(status["result"]["state"], json!({"state": "down"}));
     assert_eq!(status["result"]["stats"]["rx_bytes"], 0);
+}
+
+/// A killed service cannot take its DNS settings back; the next one does.
+#[tokio::test]
+async fn a_new_service_first_clears_what_a_killed_one_left() {
+    let rig = Rig::new();
+    assert!(rig.recovered.load(Ordering::SeqCst));
+    assert!(rig.log().is_empty());
+}
+
+#[tokio::test]
+async fn the_state_tells_when_the_dns_of_the_profile_is_not_used() {
+    let rig = Rig::new();
+    let mut client = rig.connect();
+    client.call("subscribe", Value::Null).await;
+    client.up("home", "no-dns").await;
+    let mut state = client.event().await;
+    if state["state"] == "connecting" {
+        state = client.event().await;
+    }
+    assert_eq!(
+        state,
+        json!({"state": "up", "name": "home", "transport": "udp", "dns_applied": false})
+    );
+    client.call("down", Value::Null).await;
 }
 
 #[tokio::test]

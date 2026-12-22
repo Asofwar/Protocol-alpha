@@ -22,6 +22,42 @@ const SPLIT_DEFAULT_V4: [&str; 2] = ["0.0.0.0/1", "128.0.0.0/1"];
 /// Routes that cover all of IPv6 without replacing the default route.
 const SPLIT_DEFAULT_V6: [&str; 2] = ["::/1", "8000::/1"];
 
+/// DNS settings of the tunnel in the dynamic store of macOS. A key of our
+/// own: the settings of the network services stay as they are, and nothing
+/// of it survives a restart.
+const DNS_KEY: &str = "State:/Network/Service/io.github.asofwar.protocolalpha/DNS";
+
+/// Input of `scutil` that sends the lookups of every name to `dns`, then
+/// shows the stored settings (see [`dns_is_set`]). The empty match domain
+/// covers all names.
+pub(crate) fn dns_set_script(dns: &[IpAddr]) -> String {
+    let servers: Vec<String> = dns.iter().map(IpAddr::to_string).collect();
+    format!(
+        "d.init\n\
+         d.add ServerAddresses * {}\n\
+         d.add SupplementalMatchDomains * \"\"\n\
+         set {DNS_KEY}\n\
+         show {DNS_KEY}\n\
+         quit\n",
+        servers.join(" ")
+    )
+}
+
+/// Input of `scutil` that takes the settings of [`dns_set_script`] back.
+pub(crate) fn dns_remove_script() -> String {
+    format!("remove {DNS_KEY}\nquit\n")
+}
+
+/// True if the answer to [`dns_set_script`] shows all of `dns` as stored.
+/// The exit status of `scutil` is 0 even when it was refused.
+pub(crate) fn dns_is_set(output: &str, dns: &[IpAddr]) -> bool {
+    let stored: Vec<IpAddr> = output
+        .lines()
+        .filter_map(|line| line.split_once(" : ")?.1.trim().parse().ok())
+        .collect();
+    dns.iter().all(|server| stored.contains(server))
+}
+
 /// IP family of an address or a route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Family {
@@ -835,6 +871,40 @@ default            10.0.0.1           UGScIg                en7\n\
         // Without the header the interface column is not known.
         let row = "default 192.168.2.1 UGSc en0\n";
         assert_eq!(parse_netstat_default(row, Family::V4, "utun4"), None);
+    }
+
+    #[test]
+    fn the_tunnel_dns_answers_every_name() {
+        let dns = ["1.1.1.1", "2606:4700:4700::1111"].map(|ip| ip.parse().unwrap());
+        assert_eq!(
+            dns_set_script(&dns),
+            "d.init\n\
+             d.add ServerAddresses * 1.1.1.1 2606:4700:4700::1111\n\
+             d.add SupplementalMatchDomains * \"\"\n\
+             set State:/Network/Service/io.github.asofwar.protocolalpha/DNS\n\
+             show State:/Network/Service/io.github.asofwar.protocolalpha/DNS\n\
+             quit\n"
+        );
+        assert_eq!(
+            dns_remove_script(),
+            "remove State:/Network/Service/io.github.asofwar.protocolalpha/DNS\nquit\n"
+        );
+    }
+
+    /// `scutil` exits with 0 whatever happens; only its answer tells.
+    #[test]
+    fn dns_is_set_when_scutil_shows_every_server() {
+        let dns = ["1.1.1.1", "9.9.9.9"].map(|ip| ip.parse().unwrap());
+        let shown = "<dictionary> {\n  ServerAddresses : <array> {\n    0 : 1.1.1.1\n    \
+                     1 : 9.9.9.9\n  }\n  SupplementalMatchDomains : <array> {\n    0 : \n  }\n}\n";
+        assert!(dns_is_set(shown, &dns));
+        assert!(!dns_is_set(
+            "<dictionary> {\n  ServerAddresses : <array> {\n    0 : 1.1.1.10\n  }\n}\n",
+            &dns
+        ));
+        for refused in ["", "  Permission denied\n  No such key\n"] {
+            assert!(!dns_is_set(refused, &dns), "{refused}");
+        }
     }
 
     #[test]

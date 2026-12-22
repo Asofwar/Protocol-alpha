@@ -5,6 +5,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
 import java.util.Base64
@@ -299,6 +300,10 @@ internal object AnswerParser {
 /** A string field of [this], or null when missing, `null` or not a string. */
 internal fun JsonObject.stringOrNull(key: String): String? =
     (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+
+/** True when [key] holds the JSON value `false`; a missing field or a string is not it. */
+internal fun JsonObject.isFalse(key: String): Boolean =
+    (this[key] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull == false
 
 /** True when [key] is missing or JSON `null`. */
 internal fun JsonObject.isNullOrMissing(key: String): Boolean = this[key] == null || this[key] is JsonNull

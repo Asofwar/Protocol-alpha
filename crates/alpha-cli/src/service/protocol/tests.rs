@@ -173,6 +173,7 @@ fn states_and_events() {
     let up = State::Up {
         name: "home".into(),
         transport: TransportName::Https,
+        dns_applied: true,
     };
     assert_eq!(
         state_event_line(&up).as_slice(),
@@ -182,6 +183,18 @@ fn states_and_events() {
         serde_json::to_string(&State::Down).expect("json"),
         r#"{"state":"down"}"#
     );
+    // Left out while all is well: an older GUI sees what it always saw.
+    let exposed = State::Up {
+        name: "home".into(),
+        transport: TransportName::Udp,
+        dns_applied: false,
+    };
+    let text = r#"{"state":"up","name":"home","transport":"udp","dns_applied":false}"#;
+    assert_eq!(serde_json::to_string(&exposed).expect("json"), text);
+    for state in [up, exposed] {
+        let text = serde_json::to_string(&state).expect("json");
+        assert_eq!(serde_json::from_str::<State>(&text).expect("json"), state);
+    }
     let back: State =
         serde_json::from_str(r#"{"state":"error","name":"a","message":"m"}"#).expect("json");
     assert_eq!(
