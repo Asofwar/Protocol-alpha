@@ -50,7 +50,11 @@ extension AlphaError: Identifiable {
             localized("Разрешите доступ к камере в настройках iPhone или выберите файл.",
                       "Allow camera access in Settings or choose a file.")
         case .name:
-            localized("Укажите уникальное имя длиной от 1 до 64 символов.", "Enter a unique name of 1 to 64 characters.")
+            localized("Введите имя от 1 до 64 символов без переносов строк. Максимум 256 байт.",
+                      "Enter a name of 1 to 64 characters without line breaks. Maximum 256 bytes.")
+        case .duplicateName:
+            localized("Профиль с таким именем уже есть. Выберите другое имя.",
+                      "A profile with this name already exists. Choose a different name.")
         case .inUse:
             localized("Дождитесь завершения операции и отключите профиль перед изменением.",
                       "Wait for the current action to finish and disconnect the profile before editing.")

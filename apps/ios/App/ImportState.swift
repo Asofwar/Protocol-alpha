@@ -47,10 +47,26 @@ final class ImportState {
         }
     }
 
-    func claim(_ ticket: Invitation, using download: Invitation.Download = Invitation.download,
-               preview: Preview) async {
-        guard case .confirm(let offered, _) = phase, offered === ticket else { return }
+    @discardableResult
+    func claim(_ ticket: Invitation, name: String, list: () async throws -> [Profile],
+               using download: Invitation.Download = Invitation.download, preview: Preview) async throws -> String? {
+        guard case .confirm(let offered, let retry) = phase, offered === ticket else { return nil }
+        let profile = try Profile(name: name)
         phase = .requesting
+        // Consult Keychain before sending a single-use token. Saving checks again.
+        do {
+            try await profile.requireUniqueName(in: list())
+        } catch {
+            guard case .requesting = phase else { ticket.discard(); return nil }
+            phase = .confirm(ticket, retry: retry)
+            throw error
+        }
+        guard case .requesting = phase else { ticket.discard(); return nil }
+        await receive(ticket, using: download, preview: preview)
+        return profile.name
+    }
+
+    private func receive(_ ticket: Invitation, using download: Invitation.Download, preview: Preview) async {
         do {
             let bytes = try await ticket.receive(using: download)
             guard case .requesting = phase else { bytes.erase(); return }
