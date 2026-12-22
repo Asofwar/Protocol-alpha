@@ -376,6 +376,61 @@ fn a_tunnel_is_stalled_while_two_inits_have_no_answer() {
     assert!(!observe(0));
 }
 
+/// `auto` starts with UDP (`SPEC.md` §12.8), so a name that does not
+/// resolve must not keep the tunnel down (`ROADMAP.md` T-24.7).
+#[tokio::test]
+async fn auto_starts_over_udp_without_an_address_of_the_https_server() {
+    let port = free_udp_port();
+    // Longer than a DNS label may be: the lookup fails without a question
+    // to the network.
+    let host = format!("{}.invalid", "x".repeat(64));
+    let config = |transport: &str| {
+        let mut config = parse_and_validate_config(&format!(
+            "[interface]\nprivate_key_file = \"/unused\"\naddress = [\"10.77.0.2/32\"]\n\n\
+             [[peer]]\npublic_key = \"{server}\"\nendpoint = \"127.0.0.1:{port}\"\n\
+             https_endpoint = \"vpn.example.invalid\"\ntransport = \"{transport}\"\n\
+             allowed_ips = [\"10.77.0.0/24\"]\n",
+            server = public_b64(SERVER_KEY),
+        ))
+        .unwrap();
+        config.peers[0].https_endpoint.as_mut().unwrap().host = host.clone();
+        config
+    };
+    let setup = |transport| {
+        let keys = StaticKeyPair::from_secret_bytes(CLIENT_KEY);
+        TunnelSetup::from_config(&config(transport), keys, vec![None])
+    };
+    let mut client_setup = setup("auto").expect("auto needs no HTTPS address to start");
+    assert_eq!(client_setup.server_addrs(), [IpAddr::from([127, 0, 0, 1])]);
+    let late = client_setup.late_https_addrs().expect("the name is open");
+    assert_eq!(late.host, host);
+
+    let (server_tun, mut server_ends) = channel_tun();
+    let (client_tun, client_ends) = channel_tun();
+    let (server_ctl, client_ctl) = (Control::new(), Control::new());
+    let server = spawn(
+        server_setup(port, false),
+        server_tun,
+        Arc::clone(&server_ctl),
+    );
+    let client = spawn(client_setup, client_tun, Arc::clone(&client_ctl));
+    let packet = ipv4_packet(
+        Ipv4Addr::new(10, 77, 0, 2),
+        Ipv4Addr::new(10, 77, 0, 1),
+        b"over UDP",
+    );
+    client_ends.send.send(packet.clone()).await.unwrap();
+    assert_eq!(next_packet(&mut server_ends).await, packet);
+    client_ctl.stop();
+    server_ctl.stop();
+    assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
+    assert_eq!(timeout(WAIT, server).await.unwrap().unwrap(), Ok(()));
+
+    // Without UDP there is nothing to start with.
+    let err = setup("https").err().expect("https needs an address");
+    assert!(err.to_string().contains("cannot resolve https_endpoint"));
+}
+
 /// Test-only ML-KEM seeds (`CLAUDE.md` §6.11).
 const CLIENT_PQ_SEED: [u8; 64] = [0x54; 64];
 const SERVER_PQ_SEED: [u8; 64] = [0x55; 64];

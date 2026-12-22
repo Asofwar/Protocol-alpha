@@ -26,7 +26,7 @@ use tun_rs::DeviceBuilder;
 use super::macos_net::{self, DefaultRoute, Family, RouteArgs, RoutePlan};
 use super::pid_file_path;
 use super::pidfile::{self, PidFile};
-use super::uplink::{Router, UplinkWatch};
+use super::uplink::{Router, Tunnel, UplinkWatch};
 use crate::config::Config;
 
 /// `ifconfig`, by absolute path so that `PATH` cannot replace it.
@@ -101,6 +101,10 @@ impl Router for ServerRoutes {
         Ok(default
             .map(|default| macos_net::bypass_route(server, &default))
             .transpose()?)
+    }
+
+    fn add(&mut self, route: &RouteArgs) -> Result<(), Box<dyn std::error::Error>> {
+        lock_routes(&self.installed).add(route.clone())
     }
 
     fn replace(
@@ -179,7 +183,7 @@ pub fn down(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
 /// stop it, and a PID file lets `alpha down` find it.
 async fn run_async(
     config: &Config,
-    setup: TunnelSetup,
+    mut setup: TunnelSetup,
     ifname: &str,
     control: &Arc<Control>,
     standalone: bool,
@@ -225,14 +229,19 @@ async fn run_async(
     let installed = Arc::new(Mutex::new(InstalledRoutes::new()));
     install_routes(&utun, &plan, &mut lock_routes(&installed))?;
     // Dropped before the routes, which it may be replacing.
+    let late = setup.late_https_addrs();
     let _uplink = UplinkWatch::start(
         ServerRoutes {
             utun: utun.clone(),
             installed: Arc::clone(&installed),
         },
-        setup.server_addrs(),
+        Tunnel {
+            addresses: &config.interface.address,
+            allowed: setup.allowed_ips(),
+            servers: setup.server_addrs(),
+            late,
+        },
         &lock_routes(&installed).routes,
-        config.interface.address.iter().map(IpNet::addr).collect(),
         {
             let control = Arc::clone(control);
             move || control.is_stalled()

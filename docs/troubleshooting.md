@@ -147,7 +147,7 @@ ip -s link show alpha0             # счётчики RX и TX интерфей�
 | `Address already in use (os error 98)` | UDP-порт занят (другой `alpha`, WireGuard) или TCP 443 занят веб-сервером | `ss -ulpn`, `ss -tlpn`; см. [Транспорт HTTPS](https-transport.md) про порт 443. Учтите: второй сервер `alpha` на том же `listen_port` на многоядерной машине этой ошибки не даст, его сокеты войдут в ту же группу `SO_REUSEPORT`, и клиенты разделятся между процессами. Если клиенты то подключаются, то нет, проверьте `ss -ulpn` на лишний `alpha` |
 | `Operation not permitted`, `Permission denied` | запуск не от root, или служба без нужных прав (`CAP_NET_BIND_SERVICE` для порта 443) | `sudo`; поправить юнит systemd |
 | `No such file or directory (os error 2)` сразу после создания интерфейса | нет программы `ip` | установить `iproute2` |
-| `cannot resolve https_endpoint host: …`, `https_endpoint host resolves to no address` | имя из `https_endpoint` не разрешилось при запуске | проверить DNS; имя разрешается один раз при `alpha up` |
+| `cannot resolve https_endpoint host: …`, `https_endpoint host resolves to no address` | имя из `https_endpoint` не разрешилось при запуске с `transport = "https"` | проверить DNS и запустить снова. В режиме `auto` это не ошибка: туннель работает по UDP, а имя клиент ищет дальше сам |
 | `invalid interface name` | имя интерфейса длиннее 15 символов или с недопустимыми символами | буквы, цифры, `-`, `_`, до 15 символов |
 | `the HTTPS transport server ([https]) runs on Linux only` | конфиг сервера с `[https]` на Windows или macOS | сервер HTTPS только на Linux |
 | `key error: invalid ML-KEM private key: expected 64-byte base64` | в `pq_private_key_file` указан не тот файл, например ключ X25519 | указать файл от `alpha genpqkey` |
@@ -272,7 +272,7 @@ ping -M do -s 1472 -c 3 203.0.113.10     # 1472 + 28 = 1500 байт, запре
 - **UDP отвечает.** `auto` переходит на HTTPS, только когда два Init по UDP остались без ответа. Если рукопожатия по UDP проходят, а данные потом режут или душат, `auto` останется на UDP. Ставьте `transport = "https"`.
 - **Нужно подождать.** При запуске переход занимает около 5–7 секунд, посреди сеанса с данными 20–25 секунд, в туннеле без данных около 2 минут ([Транспорт HTTPS](https-transport.md)).
 - **HTTPS-соединение не устанавливается.** С `RUST_LOG=debug` в журнале клиента видно `https transport connect failed` с причиной. Проверьте сервер командой `alpha diagnose <конфиг клиента>`: строки `tls handshake` и `https handshake` покажут, что не так (сертификат, путь, `https_framing`).
-- **Сменился IP сервера.** Имя `https_endpoint` разрешается один раз при запуске. Перезапустите `alpha up`.
+- **Сменился IP сервера.** Адреса `https_endpoint`, найденные один раз, клиент не меняет. Перезапустите `alpha up`.
 
 ### `alpha down` ничего не находит
 

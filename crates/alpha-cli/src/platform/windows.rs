@@ -21,7 +21,7 @@ use ipnet::IpNet;
 use tracing::{debug, info, warn};
 use tun_rs::DeviceBuilder;
 
-use super::uplink::{Router, UplinkWatch};
+use super::uplink::{Router, Tunnel, UplinkWatch};
 use super::windows_net::{self, RouteCommand};
 use crate::config::Config;
 
@@ -79,6 +79,10 @@ impl Router for ServerRoutes {
             detect_default_gateway_v4,
             detect_default_gateway_v6,
         ))
+    }
+
+    fn add(&mut self, route: &RouteCommand) -> Result<(), Box<dyn std::error::Error>> {
+        lock_routes(&self.installed).add_route(route.clone())
     }
 
     fn replace(
@@ -152,7 +156,7 @@ pub fn down(_ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
 /// leave them alone (`alpha up`).
 async fn run_async(
     config: &Config,
-    setup: TunnelSetup,
+    mut setup: TunnelSetup,
     ifname: &str,
     control: &Arc<Control>,
     dns: Option<&[IpAddr]>,
@@ -220,13 +224,18 @@ async fn run_async(
         )?;
     }
     // Dropped before the routes, which it may be replacing.
+    let late = setup.late_https_addrs();
     let _uplink = UplinkWatch::start(
         ServerRoutes {
             installed: Arc::clone(&installed),
         },
-        setup.server_addrs(),
+        Tunnel {
+            addresses: &config.interface.address,
+            allowed: setup.allowed_ips(),
+            servers: setup.server_addrs(),
+            late,
+        },
         &lock_routes(&installed).routes,
-        config.interface.address.iter().map(IpNet::addr).collect(),
         {
             let control = Arc::clone(control);
             move || control.is_stalled()

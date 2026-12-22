@@ -1171,6 +1171,7 @@ async fn https_handshake(
     let settings = HttpsClientSettings {
         host: target.host.clone(),
         port: target.port,
+        late_addrs: None,
         ws_path: target
             .path
             .clone()

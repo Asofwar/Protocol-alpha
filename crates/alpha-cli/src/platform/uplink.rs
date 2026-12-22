@@ -8,6 +8,9 @@
 //! towards each server: this sends nothing and needs no privileges. When the
 //! answer changes, or is an address of the tunnel, the platform's
 //! [`Router`] looks for the gateway again and replaces the route.
+//!
+//! The same thread looks up an HTTPS server name that had no address when
+//! the tunnel started (T-24.7): the answers need routes too.
 
 // Built and tested everywhere like `macos_net`; run by the desktop clients.
 #![cfg_attr(
@@ -15,12 +18,14 @@
     allow(dead_code)
 )]
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use alpha_cli::clock::TunnelClock;
+use alpha_cli::transport::https_client::LateAddrs;
+use ipnet::IpNet;
 use tracing::{debug, info, warn};
 
 /// How often the source addresses are read.
@@ -34,6 +39,9 @@ const RETRY_OFFLINE: Duration = Duration::from_secs(5);
 /// may stay unreachable for good (IPv6 on an IPv4-only network).
 const RETRY_PARTIAL: Duration = Duration::from_secs(60);
 
+/// Longest wait between two lookups of the HTTPS server name.
+const RETRY_LOOKUP: Duration = Duration::from_secs(60);
+
 /// The error type of the platform runners.
 type Error = Box<dyn std::error::Error>;
 
@@ -46,8 +54,23 @@ pub(crate) trait Router: Send + 'static {
     /// `None` without one (no network, or none of this IP family).
     fn outside(&self, server: IpAddr) -> Result<Option<Self::Route>, Error>;
 
+    /// Installs the route to a server that has none yet.
+    fn add(&mut self, route: &Self::Route) -> Result<(), Error>;
+
     /// Installs `new` in place of `old`, which the system may have removed.
     fn replace(&mut self, old: &Self::Route, new: &Self::Route) -> Result<(), Error>;
+}
+
+/// What the watch needs to know about the tunnel.
+pub(crate) struct Tunnel<'a> {
+    /// Addresses of the interface.
+    pub(crate) addresses: &'a [IpNet],
+    /// `allowed_ips` of the peers.
+    pub(crate) allowed: &'a [Vec<IpNet>],
+    /// Addresses of the servers.
+    pub(crate) servers: &'a [IpAddr],
+    /// The HTTPS server name to look up, if it had no address.
+    pub(crate) late: Option<LateAddrs>,
 }
 
 /// The thread that watches the network; stops when dropped. It must be
@@ -58,24 +81,29 @@ pub(crate) struct UplinkWatch {
 }
 
 impl UplinkWatch {
-    /// Watches the way to `servers`. `installed` are the routes that were
-    /// added for the tunnel, `tunnel` the addresses of its interface. `stalled` tells that the server does not answer, `moved`
-    /// is called once the tunnel can work on another network.
+    /// Watches the way to the servers of `tunnel`. `installed` are the
+    /// routes that were added for it. `stalled` tells that the server does
+    /// not answer, `moved` is called once the tunnel can work on another
+    /// network.
     pub(crate) fn start<R: Router>(
         router: R,
-        servers: &[IpAddr],
+        tunnel: Tunnel<'_>,
         installed: &[R::Route],
-        tunnel: Vec<IpAddr>,
         stalled: impl Fn() -> bool + Send + 'static,
         moved: impl Fn() + Send + 'static,
     ) -> std::io::Result<Self> {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
-        let servers = managed(&router, servers, installed);
+        let servers = managed(&router, tunnel.servers, installed);
         let thread = if servers.is_empty() {
             None
         } else {
             let stop = Arc::clone(&stop);
-            let body = move || run(router, servers, tunnel, &stalled, &moved, &stop);
+            let reach = Reach {
+                own: tunnel.addresses.iter().map(IpNet::addr).collect(),
+                covered: tunnel.allowed.iter().flatten().copied().collect(),
+            };
+            let late = tunnel.late.map(Lookup::new);
+            let body = move || run(router, servers, reach, late, &stalled, &moved, &stop);
             Some(
                 thread::Builder::new()
                     .name("alpha-uplink".into())
@@ -115,6 +143,102 @@ fn managed<R: Router>(router: &R, servers: &[IpAddr], installed: &[R::Route]) ->
     servers.iter().map(|ip| (*ip, ours(ip))).collect()
 }
 
+/// Which addresses the tunnel has and takes.
+struct Reach {
+    /// Addresses of the interface.
+    own: Vec<IpAddr>,
+    /// Prefixes routed into the tunnel.
+    covered: Vec<IpNet>,
+}
+
+/// Routes the `answers` of a late lookup around the tunnel. Returns the
+/// addresses that can be reached outside it; new servers go to `servers`.
+fn admit<R: Router>(
+    router: &mut R,
+    servers: &mut Vec<Server<R>>,
+    reach: &Reach,
+    mut answers: Vec<SocketAddr>,
+) -> Vec<SocketAddr> {
+    answers.retain(|addr| {
+        let ip = addr.ip();
+        if !servers.iter().any(|(known, _)| *known == ip) {
+            let mut route = None;
+            if reach.covered.iter().any(|prefix| prefix.contains(&ip)) {
+                route = router.outside(ip).ok().flatten();
+            }
+            // Fails if the user has a route to the address: then that one
+            // is used and left alone.
+            route = route.filter(|route| match router.add(route) {
+                Ok(()) => true,
+                Err(err) => {
+                    warn!(server = %ip, %err, "cannot add the route to the server");
+                    false
+                }
+            });
+            servers.push((ip, route));
+        }
+        source_to(ip).is_some_and(|source| !reach.own.contains(&source))
+    });
+    answers
+}
+
+/// Looks a server name up until it has an answer.
+struct Lookup {
+    late: LateAddrs,
+    resolve: fn(&str, u16) -> Vec<SocketAddr>,
+    /// The lookup that is running.
+    answer: Option<mpsc::Receiver<Vec<SocketAddr>>>,
+    due: Duration,
+    delay: Duration,
+}
+
+impl Lookup {
+    fn new(late: LateAddrs) -> Self {
+        Self {
+            late,
+            resolve: |host, port| {
+                let found = (host, port).to_socket_addrs();
+                found.map(Iterator::collect).unwrap_or_default()
+            },
+            answer: None,
+            due: Duration::ZERO,
+            delay: PERIOD,
+        }
+    }
+
+    /// Starts a lookup when it is due and returns the answers of a finished
+    /// one, empty if there is none. Never waits: without a network a lookup
+    /// takes many seconds.
+    fn poll(&mut self, now: Duration) -> Vec<SocketAddr> {
+        if let Some(answer) = &self.answer {
+            let found = match answer.try_recv() {
+                Ok(found) => found,
+                Err(mpsc::TryRecvError::Empty) => return Vec::new(),
+                Err(mpsc::TryRecvError::Disconnected) => Vec::new(),
+            };
+            self.answer = None;
+            self.due = now + self.delay;
+            self.delay = self.delay.saturating_mul(2).min(RETRY_LOOKUP);
+            return found;
+        }
+        if now >= self.due {
+            let (tx, answer) = mpsc::channel();
+            let (resolve, host, port) = (self.resolve, self.late.host.clone(), self.late.port);
+            let lookup = thread::Builder::new().name("alpha-dns".into());
+            if lookup.spawn(move || tx.send(resolve(&host, port))).is_ok() {
+                self.answer = Some(answer);
+            }
+        }
+        Vec::new()
+    }
+
+    /// Another network may have other DNS servers: ask again soon.
+    fn hurry(&mut self, now: Duration) {
+        self.due = now;
+        self.delay = PERIOD;
+    }
+}
+
 /// Waits one [`PERIOD`]; `false` once the watch is asked to stop.
 fn wait(stop: &(Mutex<bool>, Condvar)) -> bool {
     let (stopping, wake) = stop;
@@ -128,7 +252,8 @@ fn wait(stop: &(Mutex<bool>, Condvar)) -> bool {
 fn run<R: Router>(
     mut router: R,
     mut servers: Vec<Server<R>>,
-    tunnel: Vec<IpAddr>,
+    reach: Reach,
+    mut late: Option<Lookup>,
     stalled: &dyn Fn() -> bool,
     moved: &dyn Fn(),
     stop: &(Mutex<bool>, Condvar),
@@ -137,9 +262,23 @@ fn run<R: Router>(
         servers.iter().map(|(ip, _)| source_to(*ip)).collect()
     };
     let clock = TunnelClock::new();
-    let mut state = Sources::new(tunnel, read(&servers));
+    let mut state = Sources::new(reach.own.clone(), read(&servers));
     while wait(stop) {
-        let look = state.step(clock.now(), read(&servers), stalled());
+        let now = clock.now();
+        if let Some(lookup) = &mut late {
+            let answers = lookup.poll(now);
+            if !answers.is_empty() {
+                let usable = admit(&mut router, &mut servers, &reach, answers);
+                state = Sources::new(reach.own.clone(), read(&servers));
+                if !usable.is_empty() {
+                    info!(addresses = usable.len(), "found the HTTPS server");
+                    // The client may have ended already.
+                    let _ = lookup.late.found.send(usable);
+                    late = None;
+                }
+            }
+        }
+        let look = state.step(now, read(&servers), stalled());
         let mut changed = false;
         if look != Look::Rest {
             changed = refresh(&mut router, &mut servers, look == Look::Reinstall);
@@ -148,6 +287,9 @@ fn run<R: Router>(
         if state.moved(changed) {
             info!("the network changed, the server is reachable outside the tunnel");
             moved();
+            if let Some(lookup) = &mut late {
+                lookup.hurry(now);
+            }
         }
     }
 }
@@ -401,6 +543,14 @@ mod tests {
             Ok(self.gateway.map(|gw| format!("{server} via {gw}")))
         }
 
+        fn add(&mut self, route: &String) -> Result<(), Error> {
+            self.calls.push(format!("+ {route}"));
+            if self.broken {
+                return Err("refused".into());
+            }
+            Ok(())
+        }
+
         fn replace(&mut self, old: &String, new: &String) -> Result<(), Error> {
             self.calls.push(format!("{old} -> {new}"));
             if self.broken {
@@ -468,6 +618,97 @@ mod tests {
         assert_eq!(router.calls, ["203.0.113.1 via gw1 -> 203.0.113.1 via gw2"]);
     }
 
+    fn reach(own: &[&str], covered: &[&str]) -> Reach {
+        Reach {
+            own: own.iter().map(|text| ip(text)).collect(),
+            covered: covered.iter().map(|text| text.parse().unwrap()).collect(),
+        }
+    }
+
+    /// Loopback addresses stand for servers that the system can reach.
+    #[test]
+    fn late_answers_get_routes_around_the_tunnel() {
+        let mut router = FakeRouter {
+            gateway: Some("gw1"),
+            broken: false,
+            calls: Vec::new(),
+        };
+        let answers: Vec<SocketAddr> = ["127.0.0.1:443", "127.0.0.2:443"]
+            .map(|addr| addr.parse().unwrap())
+            .to_vec();
+        // The first is the UDP server too and has its route.
+        let mut servers = vec![(ip("127.0.0.1"), None)];
+        let full = reach(&[TUNNEL], &["0.0.0.0/0"]);
+        let usable = admit(&mut router, &mut servers, &full, answers.clone());
+        assert_eq!(usable, answers);
+        assert_eq!(router.calls, ["+ 127.0.0.2 via gw1"]);
+        // From now on the watch keeps the route up to date.
+        router.gateway = Some("gw2");
+        assert!(refresh(&mut router, &mut servers, false));
+
+        // A split tunnel that does not take the address needs no route.
+        router.calls.clear();
+        let split = reach(&[TUNNEL], &["10.77.0.0/24"]);
+        let usable = admit(&mut router, &mut Vec::new(), &split, answers.clone());
+        assert_eq!(usable, answers);
+        assert!(router.calls.is_empty());
+    }
+
+    /// Without a route the connection would go into the tunnel.
+    #[test]
+    fn negative_an_answer_that_leads_into_the_tunnel_is_not_used() {
+        let mut router = FakeRouter {
+            gateway: None,
+            broken: false,
+            calls: Vec::new(),
+        };
+        let answers = vec!["127.0.0.1:443".parse().unwrap()];
+        let full = reach(&["127.0.0.1"], &["0.0.0.0/0"]);
+        for _ in 0..2 {
+            assert!(admit(&mut router, &mut Vec::new(), &full, answers.clone()).is_empty());
+            // Nor does a refused route help.
+            (router.gateway, router.broken) = (Some("gw1"), true);
+        }
+    }
+
+    #[test]
+    fn lookup_repeats_until_the_name_has_an_address() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+        let (found, _keep) = tokio::sync::watch::channel(Vec::new());
+        let mut lookup = Lookup::new(LateAddrs {
+            host: "vpn.example".to_owned(),
+            port: 443,
+            found,
+        });
+        lookup.resolve = |host, port| {
+            assert_eq!((host, port), ("vpn.example", 443));
+            match LOOKUPS.fetch_add(1, Ordering::SeqCst) {
+                0..=8 => Vec::new(),
+                _ => vec![SocketAddr::from(([203, 0, 113, 10], 443))],
+            }
+        };
+        // Waits for the lookup thread, at an unchanged protocol time.
+        let mut poll = |now: u64, runs: bool| {
+            let mut found = lookup.poll(secs(now));
+            while found.is_empty() && lookup.answer.is_some() {
+                assert!(runs, "a lookup at {now}");
+                thread::yield_now();
+                found = lookup.poll(secs(now));
+            }
+            found
+        };
+        let mut at = 0;
+        for wait in [1, 2, 4, 8, 16, 32, 60, 60, 60] {
+            assert!(poll(at, true).is_empty());
+            assert!(poll(at + wait - 1, false).is_empty());
+            at += wait;
+        }
+        let found = poll(at, true);
+        assert_eq!(found, [SocketAddr::from(([203, 0, 113, 10], 443))]);
+        assert_eq!(LOOKUPS.load(Ordering::SeqCst), 10);
+    }
+
     #[test]
     fn source_of_a_local_server_is_local() {
         assert_eq!(source_to(ip("127.0.0.1")), Some(ip("127.0.0.1")));
@@ -481,8 +722,13 @@ mod tests {
             calls: Vec::new(),
         };
         let start = |servers: &[IpAddr]| {
-            let (stalled, moved) = (|| false, || {});
-            UplinkWatch::start(router(), servers, &[], Vec::new(), stalled, moved).unwrap()
+            let tunnel = Tunnel {
+                addresses: &[],
+                allowed: &[],
+                servers,
+                late: None,
+            };
+            UplinkWatch::start(router(), tunnel, &[], || false, || {}).unwrap()
         };
         assert!(start(&[]).thread.is_none());
         let watch = start(&[ip("127.0.0.1")]);

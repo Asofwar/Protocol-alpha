@@ -2,6 +2,9 @@
 # End-to-end test of the HTTPS transport (`ROADMAP.md` T-13.5, T-13.6,
 # `SPEC.md` §12):
 #   a. the tunnel works over UDP while UDP is open;
+#   a1. a client whose HTTPS server name does not resolve starts over UDP all
+#      the same; once the name has an address, that address gets a route
+#      around the tunnel, and the running client can fall back to it (b0);
 #   b. with the server's UDP port dropped by nft, a client started in
 #      `transport = "auto"` falls back to HTTPS and the tunnel works again:
 #      with the default framing (server `http2` on, client `https_framing`
@@ -40,6 +43,9 @@ NS_SRV="alpha-https-srv"
 NS_CLI="alpha-https-cli"
 SRV_IP="198.51.100.1"
 CLI_IP="198.51.100.2"
+# The HTTPS server name of step a1 and its address, another one than SRV_IP.
+LATE_NAME="vpn.alpha.test"
+LATE_IP="198.51.100.9"
 UDP_PORT=51820
 TUN_SRV_IP="10.77.0.1"
 # Upper bound for the fallback: two Init messages `REKEY_TIMEOUT` (5 s plus
@@ -57,7 +63,7 @@ cleanup() {
     wait 2>/dev/null || true
     ip netns del "$NS_CLI" 2>/dev/null || true
     ip netns del "$NS_SRV" 2>/dev/null || true
-    rm -rf "$WORKDIR"
+    rm -rf "$WORKDIR" "/etc/netns/$NS_CLI"
 }
 trap cleanup EXIT
 
@@ -96,7 +102,7 @@ counter() {
 
 # Established TCP connections from the client to the server's port 443.
 https_conns() {
-    in_cli ss -Htn state established "( dport = :443 )" | grep -c "$SRV_IP:443" || true
+    in_cli ss -Htn state established "( dport = :443 )" | grep -c "${1:-$SRV_IP}:443" || true
 }
 
 # Waits until `ping` through the tunnel answers; prints the seconds waited.
@@ -147,8 +153,8 @@ stop_client() {
     fatal "client tunnel interface did not go away"
 }
 
-# check_https_tunnel LOG FRAMING: the running client reached the server over
-# HTTPS, pings go over TCP to :443 and not over UDP, and every HTTPS
+# check_https_tunnel LOG FRAMING [IP]: the running client reached the server
+# (at IP, by default SRV_IP) over HTTPS, pings go over TCP to :443 and not over UDP, and every HTTPS
 # connection in LOG used FRAMING (`h2` or `websocket`).
 check_https_tunnel() {
     local log="$1" framing="$2" tcp_before udp_before tcp_after udp_after conns connected
@@ -157,7 +163,7 @@ check_https_tunnel() {
     in_cli ping -c 5 -i 0.2 -W 2 "$TUN_SRV_IP" >/dev/null || fail "ping over HTTPS lost packets"
     tcp_after="$(counter tcp_in)"
     udp_after="$(counter udp_in)"
-    conns="$(https_conns)"
+    conns="$(https_conns "${3:-$SRV_IP}")"
     if ((conns == 1)) && ((tcp_after > tcp_before)) && ((udp_after == udp_before)); then
         pass "tunnel uses HTTPS (1 TCP connection to :443, $((tcp_after - tcp_before)) TCP packets for 5 pings)"
     else
@@ -198,12 +204,19 @@ ip link set veth-hsrv netns "$NS_SRV"
 ip link set veth-hcli netns "$NS_CLI"
 
 ip -n "$NS_SRV" addr add "$SRV_IP/24" dev veth-hsrv
+ip -n "$NS_SRV" addr add "$LATE_IP/24" dev veth-hsrv
 ip -n "$NS_SRV" link set veth-hsrv up
 ip -n "$NS_SRV" link set lo up
 
 ip -n "$NS_CLI" addr add "$CLI_IP/24" dev veth-hcli
 ip -n "$NS_CLI" link set veth-hcli up
 ip -n "$NS_CLI" link set lo up
+
+# `ip netns exec` puts these files over the ones in /etc: names come from
+# `hosts` only, a question to the DNS server is refused at once.
+mkdir -p "/etc/netns/$NS_CLI"
+echo "127.0.0.1 localhost" >"/etc/netns/$NS_CLI/hosts"
+echo "nameserver 127.0.0.1" >"/etc/netns/$NS_CLI/resolv.conf"
 
 # Packet counters on the server's input; the UDP drop rule is added later.
 in_srv nft -f - <<EOF
@@ -220,7 +233,7 @@ table inet alpha_e2e {
 EOF
 
 # ---------------------------------------------------------------------------
-# Throwaway CA and server certificate for the server's IP address.
+# Throwaway CA and server certificate for the server's IP address and name.
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
     -subj "/CN=Alpha E2E Test CA" \
     -addext "basicConstraints=critical,CA:TRUE" \
@@ -233,7 +246,7 @@ cat >"$WORKDIR/srv-tls.ext" <<EOF
 basicConstraints=critical,CA:FALSE
 keyUsage=critical,digitalSignature
 extendedKeyUsage=serverAuth
-subjectAltName=IP:$SRV_IP
+subjectAltName=IP:$SRV_IP,DNS:$LATE_NAME
 EOF
 openssl x509 -req -in "$WORKDIR/srv-tls.csr" -CA "$WORKDIR/ca.pem" -CAkey "$WORKDIR/ca.key" \
     -CAcreateserial -days 2 -extfile "$WORKDIR/srv-tls.ext" \
@@ -304,6 +317,11 @@ EOF
     echo 'https_framing = "websocket"'
 } >"$WORKDIR/cli-ws.toml"
 
+# The tunnel takes the whole subnet of the servers.
+sed -e 's|^allowed_ips = .*|allowed_ips = ["10.77.0.0/24", "198.51.100.0/26"]|' \
+    -e "s|^https_endpoint = .*|https_endpoint = \"$LATE_NAME:443\"|" \
+    "$WORKDIR/cli.toml" >"$WORKDIR/cli-late.toml"
+
 "$ALPHA_BIN" check-config "$WORKDIR/srv.toml" >/dev/null
 "$ALPHA_BIN" check-config "$WORKDIR/cli.toml" >/dev/null
 "$ALPHA_BIN" check-config "$WORKDIR/cli-ws.toml" >/dev/null
@@ -336,6 +354,28 @@ else
     fail "expected UDP only: udp_in=$udp_a tcp_in=$tcp_a https_conns=$(https_conns)"
 fi
 
+echo "== a1. The HTTPS server name resolves only after the start"
+stop_client
+start_client "$WORKDIR/cli-late.toml" "$WORKDIR/cli-late.log"
+if secs="$(wait_for_ping 20)"; then
+    pass "ping through the tunnel after ${secs}s without an address for $LATE_NAME"
+else
+    fatal "no tunnel over UDP while $LATE_NAME does not resolve"
+fi
+in_cli ip route get "$LATE_IP" | grep -q 'dev alpha-hc' || fail "$LATE_IP should lead into the tunnel"
+echo "$LATE_IP $LATE_NAME" >>"/etc/netns/$NS_CLI/hosts"
+for _ in $(seq 1 100); do
+    if in_cli ip route get "$LATE_IP" | grep -q 'dev veth-hcli'; then
+        break
+    fi
+    sleep 0.2
+done
+if in_cli ip route get "$LATE_IP" | grep -q 'dev veth-hcli'; then
+    pass "$LATE_NAME was found and $LATE_IP leads around the tunnel"
+else
+    fatal "no route around the tunnel to $LATE_IP"
+fi
+
 # ---------------------------------------------------------------------------
 echo "== b. UDP dropped: the client falls back to HTTPS (default framing: HTTP/2)"
 # The drop rule goes first in the chain, so udp_in stops counting.
@@ -345,6 +385,15 @@ if in_cli ping -c 2 -W 1 "$TUN_SRV_IP" >/dev/null 2>&1; then
 else
     pass "UDP tunnel is cut by nft drop"
 fi
+echo "== b0. The running client falls back to the address it found late"
+if secs="$(wait_for_ping "$FALLBACK_LIMIT_SECS")"; then
+    pass "ping through the tunnel again after ${secs}s (limit ${FALLBACK_LIMIT_SECS}s)"
+else
+    fatal "tunnel did not move to $LATE_NAME within ${FALLBACK_LIMIT_SECS}s"
+fi
+check_https_tunnel "$WORKDIR/cli-late.log" h2 "$LATE_IP"
+
+echo "== b. A fresh start with UDP dropped"
 # A client starting in a network that drops UDP: with no session, two Init
 # messages go unanswered and it moves to HTTPS (`SPEC.md` §12.8). A session
 # that was already up and carries data notices by the dead peer rule
