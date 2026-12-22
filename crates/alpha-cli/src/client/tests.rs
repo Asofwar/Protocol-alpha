@@ -284,6 +284,98 @@ async fn first_packet_after_a_long_sleep_arrives_at_once() {
     assert_eq!(timeout(WAIT, server).await.unwrap().unwrap(), Ok(()));
 }
 
+/// The same promise as in the loop on OS threads
+/// (`threads::tests::network_change_shakes_hands_again_at_once`).
+#[tokio::test]
+async fn network_change_shakes_hands_again_at_once() {
+    let port = free_udp_port();
+    let (server_tun, mut server_ends) = channel_tun();
+    let (client_tun, client_ends) = channel_tun();
+    let server_ctl = Control::new();
+    let client_ctl = Control::new();
+    let server = spawn(
+        server_setup(port, false),
+        server_tun,
+        Arc::clone(&server_ctl),
+    );
+    let client = spawn(
+        client_setup(port, false),
+        client_tun,
+        Arc::clone(&client_ctl),
+    );
+    let packet = |payload: &[u8]| {
+        ipv4_packet(
+            Ipv4Addr::new(10, 77, 0, 2),
+            Ipv4Addr::new(10, 77, 0, 1),
+            payload,
+        )
+    };
+    let before = packet(b"at home");
+    client_ends.send.send(before.clone()).await.unwrap();
+    assert_eq!(next_packet(&mut server_ends).await, before);
+
+    server_ctl.stop();
+    assert_eq!(timeout(WAIT, server).await.unwrap().unwrap(), Ok(()));
+    let (server_tun, mut server_ends) = channel_tun();
+    let server_ctl = Control::new();
+    let server = spawn(
+        server_setup(port, false),
+        server_tun,
+        Arc::clone(&server_ctl),
+    );
+    client_ctl.network_changed();
+    let after = packet(b"in the cafe");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        client_ends.send.send(after.clone()).await.unwrap();
+        match timeout(Duration::from_millis(200), server_ends.recv.recv()).await {
+            Ok(got) => {
+                assert_eq!(got, Some(after));
+                break;
+            }
+            Err(_) => assert!(Instant::now() < deadline, "the client kept the old session"),
+        }
+    }
+
+    client_ctl.stop();
+    server_ctl.stop();
+    assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
+    assert_eq!(timeout(WAIT, server).await.unwrap().unwrap(), Ok(()));
+}
+
+#[test]
+fn negative_an_idle_tunnel_sends_nothing_after_a_network_change() {
+    let mut setup = client_setup(1, false);
+    let actions = handshake_after_move(
+        &mut setup.endpoint,
+        PeerId(0),
+        Duration::from_secs(1),
+        current_tai64n().unwrap(),
+    );
+    assert!(actions.is_empty());
+}
+
+#[test]
+fn a_tunnel_is_stalled_while_two_inits_have_no_answer() {
+    let control = Control::new();
+    let mut tracker = StatusTracker::new(Some(PeerId(0)));
+    let mut observe = |pending_attempts| {
+        let status = HandshakeStatus {
+            has_session: false,
+            session_started_at: None,
+            pending_attempts,
+            pending_via: None,
+        };
+        let now = Duration::from_secs(1);
+        tracker.observe(Some(status), None, now, SystemTime::now(), &control);
+        control.is_stalled()
+    };
+    assert!(!observe(0));
+    assert!(!observe(1), "one Init may simply be lost");
+    assert!(observe(2));
+    assert!(!observe(0));
+}
+
 /// Test-only ML-KEM seeds (`CLAUDE.md` §6.11).
 const CLIENT_PQ_SEED: [u8; 64] = [0x54; 64];
 const SERVER_PQ_SEED: [u8; 64] = [0x55; 64];

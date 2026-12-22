@@ -8,9 +8,9 @@
 # `::/0`; the client namespace has no IPv6 default route, as on an
 # IPv4-only network). Checks: the tunnel starts, ping and 4 MiB of random
 # data each way arrive unchanged, the state is `up` over UDP and the
-# counters count the data, and after
-# `down` the interface and its routes are gone and the service keeps
-# running; then SIGTERM stops it.
+# counters count the data; after a move to another network the traffic
+# comes back by itself within 10 s; after `down` the interface and its
+# routes are gone and the service keeps running; then SIGTERM stops it.
 #
 # Uses the default paths of the service (/run/alpha, /var/lib/alpha), so
 # it refuses to run where a service is installed. Requires root, iproute2,
@@ -250,6 +250,35 @@ assert stats["rx_bytes"] >= mib << 20 and stats["tx_bytes"] >= mib << 20, stats
 assert stats["endpoint"] == "udp://198.51.100.1:51820", stats
 print("counters:", stats["rx_bytes"], "bytes in,", stats["tx_bytes"], "bytes out")
 EOF
+
+# Another Wi-Fi (`ROADMAP.md` T-24.4): the link goes down and comes back with
+# a new address and a new gateway. The server's own routes answer from the
+# address the client knows, as a server behind both networks would.
+echo "Moving the client to another network..."
+ip -n "$NS_SRV" addr add 192.0.2.1/24 dev veth-svc-s noprefixroute
+ip -n "$NS_SRV" route add 192.0.2.0/24 dev veth-svc-s src 198.51.100.1
+ip -n "$NS_CLI" link set veth-svc-c down
+ip -n "$NS_CLI" addr flush dev veth-svc-c
+sleep 2
+ip -n "$NS_CLI" addr add 192.0.2.2/24 dev veth-svc-c
+ip -n "$NS_CLI" link set veth-svc-c up
+ip -n "$NS_CLI" route add default via 192.0.2.1
+moved_at=$SECONDS
+until ip netns exec "$NS_CLI" ping -c 1 -W 1 10.77.0.1 >/dev/null; do
+    if ((SECONDS - moved_at > 10)); then
+        echo "error: no traffic 10 s after the network change" >&2
+        ip -n "$NS_CLI" route show >&2
+        exit 1
+    fi
+done
+echo "traffic is back $((SECONDS - moved_at)) s after the network change"
+v4_moved="$(ip -n "$NS_CLI" route show)"
+if ! grep -q "^198.51.100.1 via 192.0.2.1 dev veth-svc-c" <<<"$v4_moved"; then
+    echo "error: the route to the server does not use the new gateway:" >&2
+    echo "$v4_moved" >&2
+    exit 1
+fi
+v4_before="$(grep -v -e ' dev alpha-gui' -e '^198.51.100.1 ' <<<"$v4_moved")"
 
 echo "Stopping the tunnel through the service..."
 python3 -I "$WORKDIR/ctl.py" "$SOCKET" down

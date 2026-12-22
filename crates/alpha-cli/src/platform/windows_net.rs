@@ -82,6 +82,20 @@ impl RouteCommand {
     }
 }
 
+/// The route to `server` around the tunnel through the host's own default
+/// gateway of its family, `None` without one. The same route as in
+/// [`plan_client_routes`].
+pub(crate) fn bypass_route(
+    server: IpAddr,
+    gateway_v4: impl FnOnce() -> Option<Ipv4Addr>,
+    gateway_v6: impl FnOnce() -> Option<(Ipv6Addr, u32)>,
+) -> Option<RouteCommand> {
+    match server {
+        IpAddr::V4(ip) => gateway_v4().map(|gateway| RouteCommand::bypass_v4(ip, gateway)),
+        IpAddr::V6(ip) => gateway_v6().map(|gateway| RouteCommand::bypass_v6(ip, gateway)),
+    }
+}
+
 /// Chooses the routes of a client, in the order they are installed: for a
 /// full tunnel of a family (`0.0.0.0/0`, `::/0`) the servers of that family
 /// around the tunnel and the two halves into it (they leave the host's
@@ -350,6 +364,21 @@ Persistent Routes:\r
             "interface ipv6 delete route prefix=2001:db8::10/128 interface=12 nexthop=fe80::1"
         );
         assert_eq!(deletes[4], "interface ipv6 delete route ::/1 alpha0");
+    }
+
+    /// The watch recognises its routes by comparing them with the plan.
+    #[test]
+    fn route_to_one_server_is_the_one_of_the_plan() {
+        let servers = ips(&["203.0.113.10", "2001:db8::1"]);
+        let v4 = || Some(Ipv4Addr::new(192, 168, 1, 1));
+        let v6 = || Some(("fe80::1".parse().expect("ip"), 12));
+        let allowed = nets(&["0.0.0.0/0", "::/0"]);
+        let plan = plan_client_routes("alpha0", &allowed, &servers, v4, v6).expect("plan");
+        for server in &servers {
+            let route = bypass_route(*server, v4, v6).expect("route");
+            assert!(plan.contains(&route), "{route:?}");
+            assert_eq!(bypass_route(*server, || None, || None), None);
+        }
     }
 
     #[test]

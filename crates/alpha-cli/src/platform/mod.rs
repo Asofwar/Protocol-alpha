@@ -16,6 +16,7 @@ pub(crate) mod openwrt;
 mod macos_net;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod pidfile;
+mod uplink;
 #[cfg(target_os = "windows")]
 mod windows;
 // Pure helpers of the Windows client, built everywhere like `macos_net`.

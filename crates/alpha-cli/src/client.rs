@@ -63,6 +63,10 @@ const TUN_BUF_SLACK: usize = 64;
 /// Most events a slow subscriber may fall behind before it misses some.
 const EVENT_BACKLOG: usize = 64;
 
+/// Unanswered Init messages after which the server counts as silent: one
+/// may simply be lost.
+pub const STALLED_ATTEMPTS: u32 = 2;
+
 /// Error of the client loop or its setup. Messages never hold key material
 /// (`CLAUDE.md` §6.6).
 pub type ClientError = Box<dyn std::error::Error + Send + Sync>;
@@ -159,6 +163,7 @@ pub struct TunnelStats {
 pub struct Control {
     stopping: AtomicBool,
     wake: Notify,
+    network: Notify,
     rx_bytes: AtomicU64,
     tx_bytes: AtomicU64,
     status: Mutex<Status>,
@@ -170,6 +175,8 @@ struct Status {
     last_handshake: Option<SystemTime>,
     transport: Option<Transport>,
     endpoint: Option<String>,
+    /// Init messages of the running handshake without an answer.
+    pending_attempts: u32,
 }
 
 impl Control {
@@ -180,6 +187,7 @@ impl Control {
         Arc::new(Self {
             stopping: AtomicBool::new(false),
             wake: Notify::new(),
+            network: Notify::new(),
             rx_bytes: AtomicU64::new(0),
             tx_bytes: AtomicU64::new(0),
             status: Mutex::new(Status::default()),
@@ -191,6 +199,19 @@ impl Control {
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
         self.wake.notify_one();
+    }
+
+    /// Tells the loop that the computer is on another network: it shakes
+    /// hands again at once instead of waiting for the server's silence, and
+    /// replaces the HTTPS connection.
+    pub fn network_changed(&self) {
+        self.network.notify_one();
+    }
+
+    /// True while the server leaves handshakes unanswered.
+    #[must_use]
+    pub fn is_stalled(&self) -> bool {
+        self.lock_status().pending_attempts >= STALLED_ATTEMPTS
     }
 
     /// True once [`Control::stop`] was called.
@@ -256,6 +277,29 @@ pub fn apply_peer_pq_keys(endpoint: &mut Endpoint, keys: Vec<Option<PqPublicKey>
         }
     }
     pq_peers
+}
+
+/// The messages that move a tunnel in use to the network the computer is on
+/// now: a new handshake at the server's UDP address, so that the server
+/// learns the client's new address at once (`SPEC.md` §5). Nothing on HTTPS,
+/// where the new connection does that, and nothing for an idle tunnel, which
+/// shakes hands with its next packet.
+pub fn handshake_after_move(
+    endpoint: &mut Endpoint,
+    peer: PeerId,
+    now: Duration,
+    unix_now: Tai64n,
+) -> Vec<Action> {
+    let Some(addr @ PeerAddr::Udp(_)) = endpoint.peer_addr(peer) else {
+        return Vec::new();
+    };
+    let in_use = endpoint
+        .handshake_status(now, peer)
+        .is_some_and(|s| s.has_session || s.pending_attempts > 0);
+    if !in_use {
+        return Vec::new();
+    }
+    endpoint.start_handshake_via(now, unix_now, peer, addr, &mut OsRng)
 }
 
 /// The HTTPS transport peer of a client (`SPEC.md` §12.8).
@@ -661,6 +705,14 @@ async fn run_inner<T: TunIo>(
                 // SPEC §12.4: each message is parsed like a UDP datagram.
                 endpoint.handle_datagram(clock.now(), unix_now, PeerAddr::Https(src), &bytes, &mut OsRng)
             }
+            () = control.network.notified() => {
+                if let Some(https) = https.as_mut() {
+                    https.sup.network_changed();
+                    second.reset_immediately();
+                }
+                let (Some(peer), Some(unix_now)) = (server, current_tai64n()) else { continue };
+                handshake_after_move(&mut endpoint, peer, clock.now(), unix_now)
+            }
             _ = second.tick() => {
                 let now = clock.now();
                 let mut actions = Vec::new();
@@ -885,6 +937,7 @@ impl StatusTracker {
         let transport = addr.map(Transport::of);
         let mut st = control.lock_status();
         st.endpoint = addr.map(|a| a.to_string());
+        st.pending_attempts = status.pending_attempts;
 
         // Attempts may disappear on timeout, and a rekey can finish between polls.
         if let Some(started) = status.session_started_at {

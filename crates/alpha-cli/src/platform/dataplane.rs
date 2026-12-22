@@ -37,7 +37,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use alpha_cli::client::udp_batch;
+use alpha_cli::client::{handshake_after_move, udp_batch, STALLED_ATTEMPTS};
 use alpha_cli::clock::TunnelClock;
 use alpha_cli::transport::https::HttpsHub;
 use alpha_cli::transport::https_client::HttpsClient;
@@ -109,6 +109,8 @@ pub(crate) struct Shared {
     routing: RoutingTable,
     mtu: u16,
     udp_gso: AtomicBool,
+    /// Set by [`Shared::network_changed`] for the transport supervisor.
+    moved: AtomicBool,
     timer: Timer,
     bufs: Arc<BufPool>,
     read_bufs: ReadBufs,
@@ -318,6 +320,7 @@ impl Shared {
             routing,
             mtu,
             udp_gso: AtomicBool::new(udp_gso),
+            moved: AtomicBool::new(false),
             timer: Timer {
                 deadline: Mutex::new(None),
                 changed: Condvar::new(),
@@ -343,6 +346,31 @@ impl Shared {
 
     fn now(&self) -> Duration {
         self.clock.now()
+    }
+
+    /// The computer is on another network: shakes hands again with every
+    /// server in use and replaces the HTTPS connection, as
+    /// `client::Control::network_changed` does in the portable loop.
+    pub(super) fn network_changed(&self) {
+        self.moved.store(true, Ordering::Relaxed);
+        let Some(unix_now) = unix_now() else { return };
+        let now = self.now();
+        let actions = {
+            let mut endpoint = self.endpoint();
+            (0..endpoint.peer_count())
+                .flat_map(|id| handshake_after_move(&mut endpoint, PeerId(id), now, unix_now))
+                .collect()
+        };
+        // Init messages only: nothing goes to the TUN device.
+        self.dispatch(self.io(0), actions, &mut GROTable::default());
+    }
+
+    /// True while some server leaves handshakes unanswered.
+    pub(super) fn is_stalled(&self) -> bool {
+        let (endpoint, now) = (self.endpoint(), self.now());
+        (0..endpoint.peer_count())
+            .filter_map(|id| endpoint.handshake_status(now, PeerId(id)))
+            .any(|status| status.pending_attempts >= STALLED_ATTEMPTS)
     }
 
     /// Publish one validated registry under the existing packet lock.
@@ -1280,6 +1308,9 @@ fn transport_supervisor(shared: &Shared, client: &HttpsClient, peer: PeerId, mut
             warn!("system clock unavailable");
             continue;
         };
+        if shared.moved.swap(false, Ordering::Relaxed) {
+            sup.network_changed();
+        }
         let https_remote = client.remote_addr();
         let driven = {
             let now = shared.now();

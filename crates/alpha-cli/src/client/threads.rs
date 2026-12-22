@@ -40,8 +40,8 @@ use tracing::{debug, info, warn};
 use zeroize::Zeroize;
 
 use super::{
-    current_tai64n, ClientError, ClientHttps, Control, HttpsInbound, StatusTracker, TunnelEvent,
-    TunnelSetup, MAX_UDP_BUF, SUPERVISOR_PERIOD, TUN_BUF_SLACK,
+    current_tai64n, handshake_after_move, ClientError, ClientHttps, Control, HttpsInbound,
+    StatusTracker, TunnelEvent, TunnelSetup, MAX_UDP_BUF, SUPERVISOR_PERIOD, TUN_BUF_SLACK,
 };
 use crate::clock::TunnelClock;
 use crate::routing::RoutingTable;
@@ -266,6 +266,17 @@ async fn run_inner<T: BlockingTun>(
             }
             Some(err) = failed.recv() => break Err(err),
             () = shared.timer.changed.notified() => {}
+            () = control.network.notified() => {
+                if let Some(https) = https.as_mut() {
+                    https.sup.network_changed();
+                    second.reset_immediately();
+                }
+                if let (Some(peer), Some(unix_now)) = (server, current_tai64n()) {
+                    let now = shared.now();
+                    let actions = handshake_after_move(&mut shared.endpoint(), peer, now, unix_now);
+                    shared.dispatch(actions);
+                }
+            }
             _ = second.tick() => {
                 let now = shared.now();
                 let mut actions = Vec::new();

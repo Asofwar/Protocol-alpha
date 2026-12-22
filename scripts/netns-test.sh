@@ -8,7 +8,8 @@
 # a full tunnel (`0.0.0.0/0`, and `::/0` with an IPv6 ping inside the tunnel
 # if the kernel has IPv6). With IPv6 the classic client also reaches the
 # server over IPv6 outside the tunnel: the server socket is dual-stack
-# (`ROADMAP.md` T-23.8).
+# (`ROADMAP.md` T-23.8). The full tunnel also survives a move of the client
+# to another network.
 set -euo pipefail
 
 if [[ "$(id -u)" -ne 0 ]]; then
@@ -289,6 +290,27 @@ if [[ "$HAVE_IPV6" -eq 1 ]]; then
     echo "Running ping over IPv6 inside the full tunnel..."
     ip netns exec "$NS_CLI" ping -6 -c 5 -W 2 fd77::1
 fi
+
+# Another network under the running tunnel (`ROADMAP.md` T-24.4), as in
+# service-test.sh.
+echo "Moving the full tunnel to another network..."
+ip -n "$NS_SRV" addr add 192.0.2.1/24 dev veth-srv noprefixroute
+ip -n "$NS_SRV" route add 192.0.2.0/24 dev veth-srv src 198.51.100.1
+ip -n "$NS_CLI" link set veth-cli down
+ip -n "$NS_CLI" -4 addr flush dev veth-cli
+sleep 2
+ip -n "$NS_CLI" addr add 192.0.2.2/24 dev veth-cli
+ip -n "$NS_CLI" link set veth-cli up
+ip -n "$NS_CLI" route add default via 192.0.2.1
+moved_at=$SECONDS
+until ip netns exec "$NS_CLI" ping -c 1 -W 1 10.77.0.1 >/dev/null; do
+    if ((SECONDS - moved_at > 10)); then
+        echo "error: no traffic 10 s after the network change" >&2
+        ip -n "$NS_CLI" route show >&2
+        exit 1
+    fi
+done
+echo "traffic is back $((SECONDS - moved_at)) s after the network change"
 
 # `alpha down` stops the tunnel, which removes the route to the server
 # outside the tunnel and its PID file again.

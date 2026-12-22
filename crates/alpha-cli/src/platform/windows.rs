@@ -13,14 +13,15 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use alpha_cli::client::{self, Control, TunnelSetup};
 use alpha_core::endpoint::EndpointRole;
 use ipnet::IpNet;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use tun_rs::DeviceBuilder;
 
+use super::uplink::{Router, UplinkWatch};
 use super::windows_net::{self, RouteCommand};
 use crate::config::Config;
 
@@ -59,6 +60,48 @@ impl Drop for InstalledRoutes {
     fn drop(&mut self) {
         self.cleanup();
     }
+}
+
+/// The routes to the servers around the tunnel, for the watch that follows
+/// network changes. `installed` is shared with the owner of the tunnel,
+/// which removes what is installed at the end.
+struct ServerRoutes {
+    installed: Arc<Mutex<InstalledRoutes>>,
+}
+
+impl Router for ServerRoutes {
+    type Route = RouteCommand;
+
+    fn outside(&self, server: IpAddr) -> Result<Option<RouteCommand>, Box<dyn std::error::Error>> {
+        // The tunnel has two halves and no default route of its own.
+        Ok(windows_net::bypass_route(
+            server,
+            detect_default_gateway_v4,
+            detect_default_gateway_v6,
+        ))
+    }
+
+    fn replace(
+        &mut self,
+        old: &RouteCommand,
+        new: &RouteCommand,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut installed = lock_routes(&self.installed);
+        // Windows may have removed it with the old network.
+        if let Err(err) = run_cmd(old.program, &old.delete) {
+            debug!(%err, "the old route to the server was not there");
+        }
+        run_cmd(new.program, &new.add)?;
+        info!(route = %new.add.join(" "), "route to the server renewed");
+        if let Some(slot) = installed.routes.iter_mut().find(|route| *route == old) {
+            slot.clone_from(new);
+        }
+        Ok(())
+    }
+}
+
+fn lock_routes(routes: &Mutex<InstalledRoutes>) -> MutexGuard<'_, InstalledRoutes> {
+    routes.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Brings the tunnel up and runs it until Ctrl+C. DNS settings are left
@@ -167,20 +210,38 @@ async fn run_async(
         set_dns(ifname, dns)?;
     }
 
-    let mut installed = InstalledRoutes::new();
+    let installed = Arc::new(Mutex::new(InstalledRoutes::new()));
     if setup.role() == EndpointRole::Initiator {
         install_client_routes_windows(
             ifname,
             setup.allowed_ips(),
             setup.server_addrs(),
-            &mut installed,
+            &mut lock_routes(&installed),
         )?;
     }
+    // Dropped before the routes, which it may be replacing.
+    let _uplink = UplinkWatch::start(
+        ServerRoutes {
+            installed: Arc::clone(&installed),
+        },
+        setup.server_addrs(),
+        &lock_routes(&installed).routes,
+        config.interface.address.iter().map(IpNet::addr).collect(),
+        {
+            let control = Arc::clone(control);
+            move || control.is_stalled()
+        },
+        {
+            let control = Arc::clone(control);
+            move || control.network_changed()
+        },
+    )?;
 
     info!(ifname, mtu, "Windows wintun interface is up");
 
     let result = client::run_threaded(setup, dev, control).await;
-    // `installed` removes the routes on drop, after the loop has ended.
+    // `_uplink` stops and `installed` removes the routes on drop, after the
+    // loop has ended.
     result.map_err(|e| e as Box<dyn std::error::Error>)
 }
 
