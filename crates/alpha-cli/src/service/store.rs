@@ -23,6 +23,13 @@ pub const MAX_ID_LEN: usize = 64;
 /// File name suffix of a stored profile.
 const SUFFIX: &str = ".profile";
 
+/// File with the tunnel to bring back after a restart: its name, a line
+/// break and its profile. Not a profile of the list: no [`SUFFIX`].
+const REMEMBERED: &str = "running";
+
+/// Largest file [`REMEMBERED`]: a name is much shorter than this margin.
+const MAX_REMEMBERED_LEN: usize = MAX_PROFILE_LEN + 1024;
+
 /// Why a store operation failed. Messages never hold profile content.
 #[derive(Debug)]
 pub enum StoreError {
@@ -59,6 +66,9 @@ impl From<io::Error> for StoreError {
         }
     }
 }
+
+/// Name and profile of the tunnel to bring back after a restart.
+pub type Remembered = (String, Zeroizing<Vec<u8>>);
 
 /// A directory of profiles.
 #[derive(Debug)]
@@ -113,30 +123,7 @@ impl ProfileStore {
 
     /// Reads the profile `id` into a zeroized buffer.
     pub fn get(&self, id: &str) -> Result<Zeroizing<Vec<u8>>, StoreError> {
-        let path = self.path(id)?;
-        let mut file = fs::File::open(path)?;
-        let len = file.metadata()?.len();
-        let len = usize::try_from(len).map_err(|_| StoreError::TooLarge)?;
-        if len > MAX_PROFILE_LEN {
-            return Err(StoreError::TooLarge);
-        }
-        // Read into a buffer of the final size: growing a Vec would leave
-        // unzeroized copies behind. One extra byte detects a file that grew
-        // since `metadata`.
-        let mut buf = Zeroizing::new(vec![0u8; len + 1]);
-        let mut filled = 0;
-        while let Some(rest) = buf.get_mut(filled..) {
-            if rest.is_empty() {
-                return Err(StoreError::TooLarge);
-            }
-            let n = file.read(rest)?;
-            if n == 0 {
-                break;
-            }
-            filled += n;
-        }
-        buf.truncate(filled);
-        Ok(buf)
+        read_limited(&self.path(id)?, MAX_PROFILE_LEN)
     }
 
     /// Stores `data` under `id`, replacing an older profile atomically: a
@@ -146,15 +133,7 @@ impl ProfileStore {
         if data.len() > MAX_PROFILE_LEN {
             return Err(StoreError::TooLarge);
         }
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = self
-            .dir
-            .join(format!(".{id}.{:016x}.tmp", OsRng.next_u64()));
-        let result = write_new_private(&tmp, data).and_then(|()| fs::rename(&tmp, &path));
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        Ok(result?)
+        self.replace(id, &path, data)
     }
 
     /// Deletes the profile `id`.
@@ -162,6 +141,61 @@ impl ProfileStore {
         let path = self.path(id)?;
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         Ok(fs::remove_file(path)?)
+    }
+
+    /// Notes that the tunnel `name` with `profile` is to run, also after a
+    /// restart of the service or the computer.
+    pub fn remember(&self, name: &str, profile: &[u8]) -> Result<(), StoreError> {
+        if profile.len() > MAX_PROFILE_LEN {
+            return Err(StoreError::TooLarge);
+        }
+        // Of the final size from the start: a Vec that grows leaves
+        // unzeroized copies of the keys behind.
+        let mut data = Zeroizing::new(Vec::with_capacity(name.len() + 1 + profile.len()));
+        data.extend_from_slice(name.as_bytes());
+        data.push(b'\n');
+        data.extend_from_slice(profile);
+        self.replace(REMEMBERED, &self.dir.join(REMEMBERED), &data)
+    }
+
+    /// The tunnel of the last [`ProfileStore::remember`]; `None` after
+    /// [`ProfileStore::forget`] or if the file is damaged.
+    pub fn remembered(&self) -> Result<Option<Remembered>, StoreError> {
+        let data = match read_limited(&self.dir.join(REMEMBERED), MAX_REMEMBERED_LEN) {
+            Ok(data) => data,
+            Err(StoreError::NotFound) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let mut parts = data.splitn(2, |b| *b == b'\n');
+        let (Some(name), Some(profile)) = (parts.next(), parts.next()) else {
+            return Ok(None);
+        };
+        Ok(std::str::from_utf8(name)
+            .ok()
+            .filter(|name| !name.is_empty())
+            .map(|name| (name.to_owned(), Zeroizing::new(profile.to_vec()))))
+    }
+
+    /// Notes that no tunnel is to run.
+    pub fn forget(&self) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        match fs::remove_file(self.dir.join(REMEMBERED)) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Writes `data` to `path` through a temporary file named after `id`.
+    fn replace(&self, id: &str, path: &Path, data: &[u8]) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = self
+            .dir
+            .join(format!(".{id}.{:016x}.tmp", OsRng.next_u64()));
+        let result = write_new_private(&tmp, data).and_then(|()| fs::rename(&tmp, path));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        Ok(result?)
     }
 
     fn path(&self, id: &str) -> Result<PathBuf, StoreError> {
@@ -208,6 +242,33 @@ fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Reads a file of at most `max` bytes into a zeroized buffer.
+fn read_limited(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let len = usize::try_from(len).map_err(|_| StoreError::TooLarge)?;
+    if len > max {
+        return Err(StoreError::TooLarge);
+    }
+    // Read into a buffer of the final size: growing a Vec would leave
+    // unzeroized copies behind. One extra byte detects a file that grew
+    // since `metadata`.
+    let mut buf = Zeroizing::new(vec![0u8; len + 1]);
+    let mut filled = 0;
+    while let Some(rest) = buf.get_mut(filled..) {
+        if rest.is_empty() {
+            return Err(StoreError::TooLarge);
+        }
+        let n = file.read(rest)?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    buf.truncate(filled);
+    Ok(buf)
 }
 
 /// Creates `path` (which must not exist) readable only by its owner, writes
@@ -277,6 +338,57 @@ mod tests {
         assert_eq!(store.list().expect("list"), ["b-2"]);
         assert!(matches!(store.get("a_1"), Err(StoreError::NotFound)));
         assert!(matches!(store.delete("a_1"), Err(StoreError::NotFound)));
+    }
+
+    #[test]
+    fn the_running_tunnel_is_remembered_apart_from_the_profiles() {
+        let (_dir, store) = temp_store();
+        assert!(store.remembered().expect("none").is_none());
+        store.forget().expect("nothing to forget");
+        store
+            .remember("Дом 1", b"line 1\nline 2")
+            .expect("remember");
+        store
+            .remember("Работа", b"line 1\nline 2")
+            .expect("replace");
+        let (name, profile) = store.remembered().expect("read").expect("some");
+        assert_eq!(name, "Работа");
+        assert_eq!(profile.as_slice(), b"line 1\nline 2");
+        assert!(store.list().expect("list").is_empty());
+        store.forget().expect("forget");
+        assert!(store.remembered().expect("none").is_none());
+    }
+
+    #[test]
+    fn negative_a_damaged_memory_is_no_tunnel() {
+        let (_dir, store) = temp_store();
+        let path = store.dir().join(REMEMBERED);
+        for damaged in [
+            b"".as_slice(),
+            b"no profile",
+            b"\xff\xfe\nprofile",
+            b"\nprofile",
+        ] {
+            std::fs::write(&path, damaged).expect("write");
+            assert!(store.remembered().expect("read").is_none(), "{damaged:?}");
+        }
+        std::fs::write(&path, vec![b'x'; 2 * MAX_PROFILE_LEN]).expect("write");
+        assert!(matches!(store.remembered(), Err(StoreError::TooLarge)));
+        let big = vec![b'x'; MAX_PROFILE_LEN + 1];
+        assert!(matches!(
+            store.remember("a", &big),
+            Err(StoreError::TooLarge)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_remembered_tunnel_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, store) = temp_store();
+        store.remember("a", b"keys").expect("remember");
+        let meta = std::fs::metadata(store.dir().join(REMEMBERED)).expect("metadata");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

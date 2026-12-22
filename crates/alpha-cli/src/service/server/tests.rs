@@ -39,13 +39,16 @@ impl Tunnel for FakeTunnel {
 }
 
 /// Profiles it understands: `fail` fails at once, `stuck` ignores `stop`
-/// until released, anything else comes up on UDP, `no-dns` without the DNS
-/// servers of the profile.
+/// until released, `offline` fails until `online` is set, anything else
+/// comes up on UDP, `no-dns` without the DNS servers of the profile. A
+/// tunnel that is up fails once when `cut` is set.
 #[derive(Default)]
 struct FakeRunner {
     log: Arc<StdMutex<Vec<String>>>,
     release: Arc<AtomicBool>,
     recovered: Arc<AtomicBool>,
+    online: Arc<AtomicBool>,
+    cut: Arc<AtomicBool>,
 }
 
 impl TunnelRunner for FakeRunner {
@@ -69,6 +72,9 @@ impl TunnelRunner for FakeRunner {
         self.log.lock().expect("lock").push(format!("run {text}"));
         match text.as_str() {
             "fail" => return Err("server unreachable".into()),
+            "offline" if !self.online.load(Ordering::SeqCst) => {
+                return Err("no default route".into());
+            }
             "stuck" => {
                 while !self.release.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(5));
@@ -79,7 +85,11 @@ impl TunnelRunner for FakeRunner {
                 *tunnel.transport.lock().expect("lock") = Some(Transport::Udp);
                 let mut stopped = tunnel.stopped.lock().expect("lock");
                 while !*stopped {
-                    stopped = tunnel.wake.wait(stopped).expect("wait");
+                    if self.cut.swap(false, Ordering::SeqCst) {
+                        return Err("the adapter is gone".into());
+                    }
+                    let tick = Duration::from_millis(5);
+                    stopped = tunnel.wake.wait_timeout(stopped, tick).expect("wait").0;
                 }
             }
         }
@@ -93,23 +103,45 @@ struct Rig {
     log: Arc<StdMutex<Vec<String>>>,
     release: Arc<AtomicBool>,
     recovered: Arc<AtomicBool>,
-    _dir: TempDir,
+    online: Arc<AtomicBool>,
+    cut: Arc<AtomicBool>,
+    dir: TempDir,
 }
 
 impl Rig {
     fn new() -> Self {
-        let dir = TempDir::new();
+        Self::on(TempDir::new())
+    }
+
+    /// The service of a computer that has just started, with the files of
+    /// this one.
+    async fn reboot(mut self) -> Self {
+        self.service.shutdown().await;
+        let dir = std::mem::replace(&mut self.dir, TempDir::new());
+        Self::on(dir)
+    }
+
+    fn on(dir: TempDir) -> Self {
         let runner = FakeRunner::default();
         let log = Arc::clone(&runner.log);
         let release = Arc::clone(&runner.release);
         let recovered = Arc::clone(&runner.recovered);
+        let online = Arc::clone(&runner.online);
+        let cut = Arc::clone(&runner.cut);
         let store = ProfileStore::open(dir.0.join("profiles")).expect("store");
         Self {
-            service: Service::with_stop_timeout(runner, store, Duration::from_millis(300)),
+            service: Service::with_limits(
+                runner,
+                store,
+                Duration::from_millis(300),
+                Duration::from_millis(10),
+            ),
             log,
             release,
             recovered,
-            _dir: dir,
+            online,
+            cut,
+            dir,
         }
     }
 
@@ -285,6 +317,115 @@ async fn up_down_with_events() {
     assert_eq!(rig.log(), ["run profile-a", "stop profile-a"]);
     // A second `down` is harmless.
     assert_eq!(client.call("down", Value::Null).await["result"], json!({}));
+}
+
+fn is_up(state: &State, tunnel: &str) -> bool {
+    matches!(state, State::Up { name, .. } if name == tunnel)
+}
+
+#[tokio::test]
+async fn the_tunnel_comes_back_after_a_restart() {
+    let rig = Rig::new();
+    let mut client = rig.connect();
+    client.up("home", "profile-a").await;
+    wait_for_state(&rig.service, |s| is_up(s, "home")).await;
+
+    let rig = rig.reboot().await;
+    assert!(rig.log().is_empty());
+    rig.service.restore().await;
+    wait_for_state(&rig.service, |s| is_up(s, "home")).await;
+    assert_eq!(rig.log(), ["run profile-a"]);
+
+    // Turned off by the user, it stays off.
+    let mut client = rig.connect();
+    client.call("down", Value::Null).await;
+    let rig = rig.reboot().await;
+    rig.service.restore().await;
+    assert_eq!(rig.service.state(), State::Down);
+    assert!(rig.log().is_empty());
+}
+
+/// Right after the start of the computer there may be no network yet.
+#[tokio::test]
+async fn a_restored_tunnel_waits_for_the_network() {
+    let rig = Rig::new();
+    rig.online.store(true, Ordering::SeqCst);
+    let mut client = rig.connect();
+    client.up("home", "offline").await;
+    wait_for_state(&rig.service, |s| is_up(s, "home")).await;
+
+    let rig = rig.reboot().await;
+    let mut states = rig.service.watch_state();
+    rig.service.restore().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while rig.log().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("tried again");
+    assert_eq!(
+        *states.borrow_and_update(),
+        State::Connecting {
+            name: "home".into()
+        }
+    );
+    rig.online.store(true, Ordering::SeqCst);
+    wait_for_state(&rig.service, |s| is_up(s, "home")).await;
+    rig.service.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_tunnel_that_worked_comes_back_after_a_failure() {
+    let rig = Rig::new();
+    let mut client = rig.connect();
+    client.up("home", "profile-a").await;
+    wait_for_state(&rig.service, |s| is_up(s, "home")).await;
+    rig.cut.store(true, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while rig.log().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("started again");
+    wait_for_state(&rig.service, |s| is_up(s, "home")).await;
+    assert_eq!(rig.log(), ["run profile-a", "run profile-a"]);
+    // The new tunnel is the one that `down` stops and `status` counts.
+    let status = client.call("status", Value::Null).await;
+    assert_eq!(status["result"]["stats"]["tx_bytes"], 2);
+    client.call("down", Value::Null).await;
+    assert_eq!(rig.service.state(), State::Down);
+    assert_eq!(rig.log().last().map(String::as_str), Some("stop profile-a"));
+}
+
+#[tokio::test]
+async fn down_ends_the_wait_for_the_network() {
+    let rig = Rig::new();
+    rig.online.store(true, Ordering::SeqCst);
+    rig.connect().up("home", "offline").await;
+    wait_for_state(&rig.service, |s| is_up(s, "home")).await;
+    let rig = rig.reboot().await;
+    rig.service.restore().await;
+    let mut client = rig.connect();
+    assert_eq!(client.call("down", Value::Null).await["result"], json!({}));
+    assert_eq!(rig.service.state(), State::Down);
+    let runs = rig.log().len();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(rig.log().len(), runs, "no more attempts");
+}
+
+/// The user saw the error and the switch went off.
+#[tokio::test]
+async fn negative_a_tunnel_that_never_worked_does_not_come_back() {
+    let rig = Rig::new();
+    let mut client = rig.connect();
+    client.up("work", "fail").await;
+    wait_for_state(&rig.service, |s| matches!(s, State::Error { .. })).await;
+    let rig = rig.reboot().await;
+    rig.service.restore().await;
+    assert_eq!(rig.service.state(), State::Down);
+    assert!(rig.log().is_empty());
 }
 
 #[tokio::test]

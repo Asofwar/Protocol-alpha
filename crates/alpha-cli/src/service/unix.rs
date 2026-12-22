@@ -166,8 +166,8 @@ pub async fn run<R: TunnelRunner>(service: Arc<Service<R>>, listener: UnixListen
     }
 }
 
-/// Serves clients on `listener` (bound at `path`) until `stop` completes,
-/// then stops the tunnel and removes the socket.
+/// Brings back the tunnel that ran before a restart and serves clients on
+/// `listener` (bound at `path`) until `stop` completes, then stops the tunnel and removes the socket.
 pub async fn serve_until<R, F>(
     service: Arc<Service<R>>,
     listener: UnixListener,
@@ -178,6 +178,7 @@ pub async fn serve_until<R, F>(
     F: Future<Output = ()>,
 {
     let accept = tokio::spawn(run(Arc::clone(&service), listener));
+    service.restore().await;
     stop.await;
     accept.abort();
     // No new clients from here on; then the tunnel goes down.

@@ -8,9 +8,11 @@
 # `::/0`; the client namespace has no IPv6 default route, as on an
 # IPv4-only network). Checks: the tunnel starts, ping and 4 MiB of random
 # data each way arrive unchanged, the state is `up` over UDP and the
-# counters count the data; after a move to another network the traffic
+# counters count the data; after the service is killed and started again the
+# tunnel comes back by itself; after a move to another network the traffic
 # comes back by itself within 10 s; after `down` the interface and its
-# routes are gone and the service keeps running; then SIGTERM stops it.
+# routes are gone and the service keeps running; then SIGTERM stops it, and
+# the next service starts without a tunnel.
 #
 # Uses the default paths of the service (/run/alpha, /var/lib/alpha), so
 # it refuses to run where a service is installed. Requires root, iproute2,
@@ -113,12 +115,6 @@ EOF
 
 ip netns exec "$NS_SRV" "$ALPHA_BIN" up "$WORKDIR/srv.toml" --interface alpha-ss &
 SRV_PID=$!
-ip netns exec "$NS_CLI" "$ALPHA_BIN" service run &
-SVC_PID=$!
-for _ in $(seq 50); do
-    [[ -S "$SOCKET" ]] && break
-    sleep 0.1
-done
 
 # One request per call; waits for `want` in the state events when given.
 cat > "$WORKDIR/ctl.py" <<'EOF'
@@ -156,6 +152,19 @@ if method == "up":
 else:
     print(json.dumps(call(1, method)))
 EOF
+
+# Returns when the service answers: a killed one leaves its socket behind.
+start_service() {
+    ip netns exec "$NS_CLI" "$ALPHA_BIN" service run &
+    SVC_PID=$!
+    for _ in $(seq 50); do
+        python3 -I "$WORKDIR/ctl.py" "$SOCKET" status >/dev/null 2>&1 && return
+        sleep 0.1
+    done
+    echo "error: the service does not answer" >&2
+    exit 1
+}
+start_service
 
 echo "Bringing the profile up through the service..."
 python3 -I "$WORKDIR/ctl.py" "$SOCKET" up "$WORKDIR/profile.toml"
@@ -251,6 +260,30 @@ assert stats["endpoint"] == "udp://198.51.100.1:51820", stats
 print("counters:", stats["rx_bytes"], "bytes in,", stats["tx_bytes"], "bytes out")
 EOF
 
+# A crash or a power cut (`ROADMAP.md` T-24.8): nothing is cleaned up, and
+# nobody asks the next service for the tunnel.
+echo "Killing the service..."
+kill -KILL "$SVC_PID"
+wait "$SVC_PID" 2>/dev/null || true
+for _ in $(seq 50); do
+    ip -n "$NS_CLI" link show alpha-gui >/dev/null 2>&1 || break
+    sleep 0.1
+done
+if ip -n "$NS_CLI" link show alpha-gui >/dev/null 2>&1; then
+    echo "error: the TUN interface outlived the service" >&2
+    exit 1
+fi
+start_service
+started_at=$SECONDS
+until ip netns exec "$NS_CLI" ping -c 1 -W 1 10.77.0.1 >/dev/null; do
+    if ((SECONDS - started_at > 10)); then
+        echo "error: no tunnel 10 s after the service came back" >&2
+        python3 -I "$WORKDIR/ctl.py" "$SOCKET" status >&2
+        exit 1
+    fi
+done
+echo "the tunnel is back $((SECONDS - started_at)) s after the service"
+
 # Another Wi-Fi (`ROADMAP.md` T-24.4): the link goes down and comes back with
 # a new address and a new gateway. The server's own routes answer from the
 # address the client knows, as a server behind both networks would.
@@ -311,4 +344,14 @@ if [[ -e "$SOCKET" ]]; then
     echo "error: the service left its socket behind" >&2
     exit 1
 fi
+
+# Switched off stays off.
+start_service
+sleep 1
+python3 -I "$WORKDIR/ctl.py" "$SOCKET" status | grep -q '"state": "down"'
+if ip -n "$NS_CLI" link show alpha-gui >/dev/null 2>&1; then
+    echo "error: a tunnel that was switched off came back" >&2
+    exit 1
+fi
+echo "after down the next service starts without a tunnel"
 echo "service-test.sh OK"

@@ -19,7 +19,15 @@ pub(crate) struct RouteCommand {
     pub(crate) add: Vec<String>,
     /// Arguments that delete it again.
     pub(crate) delete: Vec<String>,
+    /// Arguments of `route` that delete whatever leads to the same address,
+    /// run before `add`: a killed service leaves its route to the server
+    /// behind. `None` for routes that go with the adapter.
+    pub(crate) clear: Option<Vec<String>>,
 }
+
+/// Keeps a route of `netsh` out of the settings that survive a restart (its
+/// default): the gateway may be another one by then.
+const UNTIL_RESTART: &str = "store=active";
 
 impl RouteCommand {
     /// `prefix` straight into the tunnel adapter `ifname`.
@@ -32,6 +40,7 @@ impl RouteCommand {
                 "route",
                 prefix,
                 ifname,
+                UNTIL_RESTART,
             ]
             .map(str::to_owned)
             .to_vec()
@@ -40,22 +49,25 @@ impl RouteCommand {
             program: "netsh",
             add: args("add"),
             delete: args("delete"),
+            clear: None,
         }
     }
 
     /// The server's IPv4 address through the host's own gateway.
     fn bypass_v4(server: Ipv4Addr, gateway: Ipv4Addr) -> Self {
         let host = server.to_string();
+        let delete = vec!["DELETE".to_owned(), host.clone()];
         Self {
             program: "route",
             add: vec![
                 "ADD".to_owned(),
-                host.clone(),
+                host,
                 "MASK".to_owned(),
                 "255.255.255.255".to_owned(),
                 gateway.to_string(),
             ],
-            delete: vec!["DELETE".to_owned(), host],
+            delete: delete.clone(),
+            clear: Some(delete),
         }
     }
 
@@ -72,12 +84,15 @@ impl RouteCommand {
                 format!("prefix={server}/128"),
                 format!("interface={if_index}"),
                 format!("nexthop={gateway}"),
+                UNTIL_RESTART.to_owned(),
             ]
         };
         Self {
             program: "netsh",
             add: args("add"),
             delete: args("delete"),
+            // `route` finds it whatever its gateway and interface are.
+            clear: Some(vec!["DELETE".to_owned(), format!("{server}/128")]),
         }
     }
 }
@@ -361,10 +376,10 @@ Persistent Routes:\r
             adds(&routes),
             [
                 "route ADD 203.0.113.10 MASK 255.255.255.255 192.168.1.1",
-                "netsh interface ipv4 add route 0.0.0.0/1 alpha0",
-                "netsh interface ipv4 add route 128.0.0.0/1 alpha0",
-                "netsh interface ipv6 add route ::/1 alpha0",
-                "netsh interface ipv6 add route 8000::/1 alpha0",
+                "netsh interface ipv4 add route 0.0.0.0/1 alpha0 store=active",
+                "netsh interface ipv4 add route 128.0.0.0/1 alpha0 store=active",
+                "netsh interface ipv6 add route ::/1 alpha0 store=active",
+                "netsh interface ipv6 add route 8000::/1 alpha0 store=active",
             ]
         );
     }
@@ -383,21 +398,44 @@ Persistent Routes:\r
             adds(&routes),
             [
                 "route ADD 203.0.113.10 MASK 255.255.255.255 192.168.1.1",
-                "netsh interface ipv4 add route 0.0.0.0/1 alpha0",
-                "netsh interface ipv4 add route 128.0.0.0/1 alpha0",
-                "netsh interface ipv6 add route prefix=2001:db8::10/128 interface=12 nexthop=fe80::1",
-                "netsh interface ipv6 add route ::/1 alpha0",
-                "netsh interface ipv6 add route 8000::/1 alpha0",
-                "netsh interface ipv4 add route 10.77.0.0/24 alpha0",
+                "netsh interface ipv4 add route 0.0.0.0/1 alpha0 store=active",
+                "netsh interface ipv4 add route 128.0.0.0/1 alpha0 store=active",
+                "netsh interface ipv6 add route prefix=2001:db8::10/128 interface=12 nexthop=fe80::1 store=active",
+                "netsh interface ipv6 add route ::/1 alpha0 store=active",
+                "netsh interface ipv6 add route 8000::/1 alpha0 store=active",
+                "netsh interface ipv4 add route 10.77.0.0/24 alpha0 store=active",
             ]
         );
         let deletes: Vec<String> = routes.iter().map(|r| r.delete.join(" ")).collect();
         assert_eq!(deletes[0], "DELETE 203.0.113.10");
         assert_eq!(
             deletes[3],
-            "interface ipv6 delete route prefix=2001:db8::10/128 interface=12 nexthop=fe80::1"
+            "interface ipv6 delete route prefix=2001:db8::10/128 interface=12 nexthop=fe80::1 store=active"
         );
-        assert_eq!(deletes[4], "interface ipv6 delete route ::/1 alpha0");
+        assert_eq!(
+            deletes[4],
+            "interface ipv6 delete route ::/1 alpha0 store=active"
+        );
+    }
+
+    /// A service that was killed leaves the route to its server behind, maybe
+    /// through the gateway of another network.
+    #[test]
+    fn only_a_route_to_a_server_replaces_a_leftover() {
+        let routes = plan_client_routes(
+            "alpha0",
+            &nets(&["0.0.0.0/0", "::/0", "10.77.0.0/24"]),
+            &ips(&["203.0.113.10", "2001:db8::10"]),
+            || Some(Ipv4Addr::new(192, 168, 1, 1)),
+            || Some(("fe80::1".parse().unwrap(), 12)),
+        )
+        .expect("both gateways exist");
+        let clears: Vec<String> = routes
+            .iter()
+            .filter_map(|r| r.clear.as_ref())
+            .map(|args| args.join(" "))
+            .collect();
+        assert_eq!(clears, ["DELETE 203.0.113.10", "DELETE 2001:db8::10/128"]);
     }
 
     /// The watch recognises its routes by comparing them with the plan.
@@ -443,8 +481,8 @@ Persistent Routes:\r
         assert_eq!(
             adds(&routes),
             [
-                "netsh interface ipv4 add route 10.77.0.0/24 alpha0",
-                "netsh interface ipv6 add route fd77::/64 alpha0",
+                "netsh interface ipv4 add route 10.77.0.0/24 alpha0 store=active",
+                "netsh interface ipv6 add route fd77::/64 alpha0 store=active",
             ]
         );
     }

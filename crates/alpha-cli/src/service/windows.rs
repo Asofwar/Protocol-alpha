@@ -384,7 +384,8 @@ pub async fn run<R: TunnelRunner>(
     }
 }
 
-/// Serves clients until `stop` completes, then stops the tunnel.
+/// Brings back the tunnel that ran before a restart and serves clients until
+/// `stop` completes, then stops the tunnel.
 pub async fn serve_until<R, F>(
     service: Arc<Service<R>>,
     listener: PipeListener,
@@ -395,6 +396,7 @@ pub async fn serve_until<R, F>(
     F: Future<Output = ()>,
 {
     let accept = tokio::spawn(run(Arc::clone(&service), listener, server));
+    service.restore().await;
     stop.await;
     accept.abort();
     service.shutdown().await;
