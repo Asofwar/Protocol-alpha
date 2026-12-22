@@ -4,6 +4,8 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Also runs the `macos` job, see there.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -130,7 +132,13 @@ jobs:
           path: apps/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
+  # The few macOS runners are shared by every repository of the account, so
+  # this job, `iphone` (ios.yml) and the macOS package (desktop-packages.yml)
+  # run only on demand: start the workflow by hand, or set the repository
+  # variable MACOS_CHECKS to `on` to have them on every pull request again
+  # (docs/development.md). A skipped job does not hold a merge back.
   macos:
+    if: github.event_name == 'workflow_dispatch' || vars.MACOS_CHECKS == 'on'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
