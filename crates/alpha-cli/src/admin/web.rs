@@ -45,9 +45,16 @@ mod access;
 mod audit;
 use audit::{Audit, Event};
 
+#[path = "web/visitors.rs"]
+mod visitors;
+
 #[cfg(feature = "panel-passkeys")]
 #[path = "web/key_request.rs"]
 mod key_request;
+
+/// Connections from Caddy or SSH at a time. Far more than visitors without a
+/// session may keep busy, so that the operator always gets through.
+const CONNECTIONS: usize = 512;
 
 struct State {
     admin: Zeroizing<String>,
@@ -57,6 +64,7 @@ struct State {
     delivery: Mutex<super::delivery::Delivery>,
     access: Mutex<access::Access>,
     audit: Arc<tokio::sync::Mutex<Audit>>,
+    visitors: visitors::Visitors,
 }
 
 fn eq(a: &str, b: &str) -> bool {
@@ -280,6 +288,23 @@ where
     let auth = || fail(StatusCode::UNAUTHORIZED, "login");
     let invalid = || fail(StatusCode::BAD_REQUEST, "invalid");
     let asset = |kind, contents: &'static str| respond(StatusCode::OK, kind, contents);
+    // Decide before the body arrives. A visitor without a session may send
+    // one only where they sign in or redeem a code, and only a few at a time.
+    let admit = || {
+        if app.authorize(h, false) {
+            return Ok(None);
+        }
+        if !matches!(
+            path,
+            "/login" | "/join" | "/claim" | "/passkeys" | "/passkeys/signin"
+        ) {
+            return Err(auth());
+        }
+        match app.visitors.enter(visitors::visitor(h)) {
+            Some(slot) => Ok(Some(slot)),
+            None => Err(fail(StatusCode::TOO_MANY_REQUESTS, "busy")),
+        }
+    };
     let action = match (&head.method, path) {
         (&Method::GET, "/") => {
             return asset("text/html; charset=utf-8", include_str!("web/index.html"))
@@ -400,6 +425,10 @@ where
             if app.domain.is_empty() || value(h, "content-type").split(';').next() != Some(JSON) {
                 return invalid();
             }
+            let slot = match admit() {
+                Ok(slot) => slot,
+                Err(refusal) => return refusal,
+            };
             let limit = if path == "/passkeys" {
                 request::LIMIT
             } else {
@@ -413,6 +442,7 @@ where
             else {
                 return fail(StatusCode::PAYLOAD_TOO_LARGE, "invalid");
             };
+            drop(slot);
             return app.keys(h, path, Some(&body.to_bytes()));
         }
         (&Method::GET, "/audit") => {
@@ -451,6 +481,10 @@ where
                 }
                 return Event::Logout.mark(app.set_cookie("", 0));
             }
+            let slot = match admit() {
+                Ok(slot) => slot,
+                Err(refusal) => return refusal,
+            };
             let Ok(Ok(body)) = timeout(
                 Duration::from_secs(5),
                 Limited::new(stream, request::LIMIT).collect(),
@@ -459,6 +493,7 @@ where
             else {
                 return fail(StatusCode::PAYLOAD_TOO_LARGE, "invalid");
             };
+            drop(slot);
             let bytes = body.to_bytes();
             if path == "/security" {
                 let Some(change) = request::security(&bytes) else {
@@ -558,6 +593,25 @@ where
     }
 }
 
+impl State {
+    /// Answers a request and records what it did. On a domain the browser is
+    /// told to use only HTTPS from now on: an old `http://` link must not let
+    /// anyone on the way show a login page of their own.
+    async fn answer<B: Body<Data = Bytes>>(&self, req: Request<B>) -> Reply
+    where
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let mut reply = self.audit_reply(route(req, self).await).await;
+        if !self.domain.is_empty() {
+            reply.headers_mut().insert(
+                header::STRICT_TRANSPORT_SECURITY,
+                HeaderValue::from_static("max-age=31536000"),
+            );
+        }
+        reply
+    }
+}
+
 fn require_absent(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -584,12 +638,13 @@ pub(super) async fn serve() -> Result<()> {
         codes: Mutex::default(),
         access: Mutex::new(access),
         audit: Arc::new(tokio::sync::Mutex::new(Audit::open(&dir))),
+        visitors: visitors::Visitors::default(),
     });
     if app.admin.len() != 43 || app.metrics.len() != 43 || !node::valid_domain(&app.domain) {
         return Err("invalid credentials".into());
     }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, PORT)).await?;
-    let limit = Arc::new(Semaphore::new(48));
+    let limit = Arc::new(Semaphore::new(CONNECTIONS));
     loop {
         let permit = limit.clone().acquire_owned().await?;
         let (stream, _) = listener.accept().await?;
@@ -598,7 +653,7 @@ pub(super) async fn serve() -> Result<()> {
             let _permit = permit;
             let service = service_fn(move |req| {
                 let app = app.clone();
-                async move { Ok::<_, Infallible>(app.audit_reply(route(req, &app).await).await) }
+                async move { Ok::<_, Infallible>(app.answer(req).await) }
             });
             let mut http = http1::Builder::new();
             http.max_buf_size(16384)
@@ -629,6 +684,7 @@ mod tests {
             codes: Mutex::default(),
             access: Mutex::new(access::Access::open(dir, domain).unwrap()),
             audit: Arc::new(tokio::sync::Mutex::new(Audit::open(dir))),
+            visitors: visitors::Visitors::default(),
         }
     }
 
@@ -688,6 +744,124 @@ mod tests {
         assert!(!app.trusted(h, false) && !app.trusted(h, true));
         assert!(!fixture("").invite_page(h));
         assert!(!fixture("other.example").invite_page(h));
+    }
+
+    /// A request whose body never arrives, as from a deliberately slow client.
+    struct Stalled;
+
+    impl Body for Stalled {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<std::result::Result<hyper::body::Frame<Bytes>, Infallible>>>
+        {
+            std::task::Poll::Pending
+        }
+    }
+
+    fn stalled(path: &str, from: &str) -> Request<Stalled> {
+        let kind = if matches!(path, "/login" | "/join" | "/claim") {
+            "text/plain"
+        } else {
+            JSON
+        };
+        Request::post(path)
+            .header("host", "panel.example.org")
+            .header("origin", "https://panel.example.org")
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-for", from)
+            .header("content-type", kind)
+            .body(Stalled)
+            .unwrap()
+    }
+
+    /// The status of an answer that is ready without waiting for the body.
+    fn at_once(reply: impl std::future::Future<Output = Reply>) -> Option<StatusCode> {
+        use std::task::{Context, Poll, Waker};
+        match std::pin::pin!(reply).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(reply) => Some(reply.status()),
+            Poll::Pending => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_without_a_session_are_refused_before_their_body() {
+        let app = fixture("panel.example.org");
+        for path in [
+            "/api",
+            "/issue",
+            "/cancel",
+            "/security",
+            "/sessions",
+            "/logout",
+        ] {
+            assert_eq!(
+                at_once(app.answer(stalled(path, "192.0.2.1"))),
+                Some(StatusCode::UNAUTHORIZED),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            at_once(app.answer(stalled("/nothing", "192.0.2.1"))),
+            Some(StatusCode::NOT_FOUND)
+        );
+    }
+
+    #[tokio::test]
+    async fn one_visitor_holds_only_a_few_unfinished_requests() {
+        let app = fixture("panel.example.org");
+        let mut waiting: Vec<_> = ["/login", "/join", "/claim", "/login"]
+            .into_iter()
+            .map(|path| Box::pin(app.answer(stalled(path, "2001:db8:0:7::1"))))
+            .collect();
+        for reply in &mut waiting {
+            assert_eq!(at_once(reply.as_mut()), None);
+        }
+        // Another address of the same customer network does not help.
+        assert_eq!(
+            at_once(app.answer(stalled("/login", "2001:db8:0:7::2"))),
+            Some(StatusCode::TOO_MANY_REQUESTS)
+        );
+        assert_eq!(
+            at_once(app.answer(stalled("/login", "2001:db8:0:8::1"))),
+            None
+        );
+        // Caddy puts the address it saw last.
+        assert_eq!(
+            at_once(app.answer(stalled("/login", "192.0.2.9, 2001:db8:0:7::3"))),
+            Some(StatusCode::TOO_MANY_REQUESTS)
+        );
+        waiting.pop();
+        assert_eq!(
+            at_once(app.answer(stalled("/login", "2001:db8:0:7::2"))),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_domain_is_remembered_as_https_only() {
+        let page = |host: &str| {
+            Request::get("/")
+                .header("host", host)
+                .header("x-forwarded-proto", "https")
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        };
+        let reply = fixture("panel.example.org")
+            .answer(page("panel.example.org"))
+            .await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(
+            value(reply.headers(), "strict-transport-security"),
+            "max-age=31536000"
+        );
+        // Over SSH the panel is plain HTTP on localhost, shared by other services.
+        let reply = fixture("").answer(page("127.0.0.1:8787")).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert!(!reply.headers().contains_key("strict-transport-security"));
     }
 
     #[test]

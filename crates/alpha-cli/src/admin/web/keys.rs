@@ -4,7 +4,10 @@ use hyper::{HeaderMap, StatusCode};
 use serde::Serialize;
 use serde_json::json;
 
-use super::super::key_request::{change, proof, Change};
+use super::super::{
+    key_request::{change, proof, Change},
+    visitors::visitor,
+};
 use super::{eq, fail, respond, value, Access, Event, Reply, State, JSON, SESSION};
 
 fn unavailable() -> Reply {
@@ -74,7 +77,9 @@ impl State {
                     let Some(keys) = access.keys.as_mut() else {
                         return unavailable();
                     };
-                    return keys.start_login().map_or_else(|_| rejected(), send);
+                    return keys
+                        .start_login(visitor(headers))
+                        .map_or_else(|_| rejected(), send);
                 }
                 Change::Add { key, code, .. } => (key, code, Event::BeginPasskey),
                 Change::Remove { key, code, .. } => (key, code, Event::RemovePasskey),

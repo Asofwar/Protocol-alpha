@@ -5,6 +5,7 @@ use std::{
     collections::VecDeque,
     fs::{self, File, Metadata, OpenOptions},
     io::ErrorKind,
+    net::IpAddr,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -26,7 +27,11 @@ mod wire;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_KEYS: usize = 8;
-const MAX_LOGINS: usize = 16;
+/// Logins waiting for the device, of all visitors together. The page that
+/// asks for them needs no session, so the oldest one gives way.
+const MAX_LOGINS: usize = 1024;
+/// The same for one visitor, who can only push out their own.
+const VISITOR_LOGINS: usize = 4;
 const STORE_LIMIT: usize = 1024 * 1024;
 const REJECTED: &str = "passkey unavailable";
 
@@ -161,7 +166,7 @@ pub(super) struct Passkeys {
     web: Webauthn,
     store: Option<Store>,
     registration: Option<Pending<Registration>>,
-    logins: VecDeque<Pending<PasskeyAuthentication>>,
+    logins: VecDeque<(Option<IpAddr>, Pending<PasskeyAuthentication>)>,
 }
 
 impl Passkeys {
@@ -296,17 +301,25 @@ impl Passkeys {
         self.save()
     }
 
-    pub(super) fn start_login(&mut self) -> Result<Value> {
+    pub(super) fn start_login(&mut self, visitor: Option<IpAddr>) -> Result<Value> {
         let now = Instant::now();
-        self.logins.retain(|p| p.until > now);
+        self.logins.retain(|(_, p)| p.until > now);
         let db = self.current()?;
-        if db.keys.is_empty() || self.logins.len() >= MAX_LOGINS {
+        if db.keys.is_empty() {
             return Err(REJECTED.into());
         }
         let keys: Vec<_> = db.keys.iter().map(|r| r.key.clone()).collect();
         let (options, state) = self.web.start_passkey_authentication(&keys)?;
         let (pending, body) = Pending::issue(options, state)?;
-        self.logins.push_back(pending);
+        let own = |(from, _): &(Option<IpAddr>, _)| *from == visitor;
+        if self.logins.iter().filter(|p| own(p)).count() >= VISITOR_LOGINS {
+            if let Some(oldest) = self.logins.iter().position(own) {
+                self.logins.remove(oldest);
+            }
+        } else if self.logins.len() >= MAX_LOGINS {
+            self.logins.pop_front();
+        }
+        self.logins.push_back((visitor, pending));
         Ok(body)
     }
 
@@ -314,9 +327,9 @@ impl Passkeys {
         let index = self
             .logins
             .iter()
-            .position(|r| r.matches(ticket))
+            .position(|(_, r)| r.matches(ticket))
             .ok_or(REJECTED)?;
-        let pending = self.logins.remove(index).ok_or(REJECTED)?;
+        let (_, pending) = self.logins.remove(index).ok_or(REJECTED)?;
         let db = self.current()?;
         let client = wire::assertion(credential, &db.domain, db.user.as_bytes()).ok_or(REJECTED)?;
         let result = self

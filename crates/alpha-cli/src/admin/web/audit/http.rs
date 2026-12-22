@@ -2,7 +2,7 @@
 use super::*;
 use crate::system::{
     tests::Temp,
-    web::{route, tests::fixture_in, value},
+    web::{tests::fixture_in, value},
 };
 use http_body_util::{BodyExt, Full};
 use hyper::{body::Bytes, Request};
@@ -29,7 +29,7 @@ async fn send(app: &State, cookie: &str, path: &str, body: Option<&str>) -> Repl
             body.unwrap_or_default().as_bytes(),
         )))
         .unwrap();
-    app.audit_reply(route(req, app).await).await
+    app.answer(req).await
 }
 
 fn cookie(reply: Reply) -> String {
