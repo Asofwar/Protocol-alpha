@@ -839,7 +839,7 @@ fn tun_reader(shared: &Shared, q: usize) {
                 let mut endpoint = shared.endpoint();
                 let planned = endpoint.prepare_send(now, unix_now, peer_id, packets, &mut OsRng);
                 if planned.is_ok() {
-                    if let Some(at) = endpoint.timer_deadline(now) {
+                    if let Some(at) = endpoint.data_timer_deadline(now, [peer_id]) {
                         shared.timer.schedule(shared.start + at);
                     }
                 }
@@ -1112,7 +1112,6 @@ fn tun_writer(shared: &Shared, q: usize, order: &Receiver<RxBatch>) {
         let now = shared.now();
         {
             let mut endpoint = shared.endpoint();
-            let mut committed = false;
             for item in &batch.items {
                 let outcome = match (&item.target, &item.opened) {
                     (Some(target), Some((counter, ip))) => {
@@ -1120,7 +1119,6 @@ fn tun_writer(shared: &Shared, q: usize, order: &Receiver<RxBatch>) {
                         // dropped silently (`SPEC.md` §5, §6.6).
                         let keepalive = ip.is_empty();
                         if endpoint.commit_data(now, target, *counter, item.src, keepalive) {
-                            committed = true;
                             RxOutcome::Deliver(target.peer_id)
                         } else {
                             RxOutcome::Drop
@@ -1141,10 +1139,12 @@ fn tun_writer(shared: &Shared, q: usize, order: &Receiver<RxBatch>) {
                 };
                 outcomes.push(outcome);
             }
-            if committed {
-                if let Some(at) = endpoint.timer_deadline(now) {
-                    shared.timer.schedule(shared.start + at);
-                }
+            let committed = outcomes.iter().filter_map(|outcome| match outcome {
+                RxOutcome::Deliver(peer) => Some(*peer),
+                RxOutcome::Slow(_) | RxOutcome::Drop => None,
+            });
+            if let Some(at) = endpoint.data_timer_deadline(now, committed) {
+                shared.timer.schedule(shared.start + at);
             }
         }
         for (item, outcome) in batch.items.iter().zip(outcomes.drain(..)) {

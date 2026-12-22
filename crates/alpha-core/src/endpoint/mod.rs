@@ -1679,11 +1679,37 @@ impl Endpoint {
     /// `now`), or `None` when no timer is pending (`SPEC.md` §4.5, §5).
     #[must_use]
     pub fn timer_deadline(&self, now: Duration) -> Option<Duration> {
-        let mut earliest: Option<Duration> = None;
-        if let Some(at) = self.init_assembler.next_deadline() {
-            earliest = min_opt(earliest, at);
-        }
-        for peer in &self.peers {
+        self.deadline_for(now, &self.peers, self.init_assembler.next_deadline())
+    }
+
+    /// Earliest deadline for the peers changed by a successful
+    /// [`Self::prepare_send`] or [`Self::commit_data`] batch. Only use this
+    /// to advance a scheduled tick: other peers and incomplete handshakes
+    /// keep their deadlines. [`Self::tick`] still checks the whole endpoint.
+    #[must_use]
+    pub fn data_timer_deadline(
+        &self,
+        now: Duration,
+        changed: impl IntoIterator<Item = PeerId>,
+    ) -> Option<Duration> {
+        // Consecutive packets in a batch usually belong to the same peer.
+        let mut last = None;
+        let peers = changed.into_iter().filter_map(|id| {
+            if last.replace(id) == Some(id) {
+                return None;
+            }
+            self.peers.get(id.0)
+        });
+        self.deadline_for(now, peers, None)
+    }
+
+    fn deadline_for<'a>(
+        &self,
+        now: Duration,
+        peers: impl IntoIterator<Item = &'a Peer>,
+        mut earliest: Option<Duration>,
+    ) -> Option<Duration> {
+        for peer in peers {
             if let Some(at) = peer.unanswered_received_at {
                 earliest = min_opt(earliest, at + Duration::from_secs(PASSIVE_KEEPALIVE_SECS));
             }
