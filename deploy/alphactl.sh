@@ -335,7 +335,7 @@ case "${1:-status}" in
         ;;
     reset-tokens)
         [[ -e $conf/domain ]] || fail "На этом узле нет панели."
-        confirm "Все сеансы завершатся. Оба ключа доступа к панели и метрикам изменятся."
+        confirm 'Все сеансы завершатся. Ключ администратора и ключ метрик изменятся. Ключи доступа устройств и одноразовые коды продолжат действовать. Если ключ администратора узнал посторонний, откажитесь и выполните sudo alphactl reset-access.'
         "$lib/alpha-admin" reset-tokens
         systemctl restart alpha-web.service
         echo 'Получите новые ключи через sudo alphactl login и sudo alphactl metrics-key.'

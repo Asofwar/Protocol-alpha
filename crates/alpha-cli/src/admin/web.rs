@@ -118,7 +118,7 @@ impl State {
             "__Host-alpha"
         }
     }
-    fn set_cookie(&self, id: &str, ttl: u64) -> Reply {
+    fn set_cookie(&self, id: &str, ttl: u64, body: impl Into<Bytes>) -> Reply {
         let suffix = if self.domain.is_empty() {
             ""
         } else {
@@ -132,7 +132,7 @@ impl State {
             return fail(StatusCode::INTERNAL_SERVER_ERROR, "cookie");
         };
         header.set_sensitive(true);
-        let mut reply = respond(StatusCode::OK, JSON, "{}");
+        let mut reply = respond(StatusCode::OK, JSON, body);
         reply.headers_mut().insert(header::SET_COOKIE, header);
         reply
     }
@@ -479,7 +479,7 @@ where
                 if !app.authorize(h, true) {
                     return auth();
                 }
-                return Event::Logout.mark(app.set_cookie("", 0));
+                return Event::Logout.mark(app.set_cookie("", 0, "{}"));
             }
             let slot = match admit() {
                 Ok(slot) => slot,

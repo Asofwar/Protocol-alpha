@@ -1,10 +1,6 @@
 //! Local, session-bound enrollment. Authentication, issuance of a new
 //! session and revocation share one lock, including after a slow POST.
-use std::{
-    collections::VecDeque,
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::{collections::VecDeque, path::Path};
 
 use hyper::{HeaderMap, StatusCode};
 use serde::Serialize;
@@ -14,9 +10,10 @@ use super::super::{
     super::totp::Totp, eq, fail, qr, request::Security, respond, Bytes, Reply, Result, State, JSON,
 };
 use super::Access;
+pub(super) use attempts::{Attempts, Way};
 
-const LIMIT: usize = 5;
-const WINDOW: Duration = Duration::from_secs(60);
+#[path = "factors/attempts.rs"]
+mod attempts;
 
 fn unavailable() -> Reply {
     fail(StatusCode::SERVICE_UNAVAILABLE, "security")
@@ -40,42 +37,46 @@ impl Access {
             },
             sessions: VecDeque::new(),
             totp: Totp::open(dir)?,
-            failures: VecDeque::new(),
+            attempts: Attempts::default(),
         })
     }
 
-    fn limited(&mut self) -> bool {
-        self.failures.retain(|t| t.elapsed() < WINDOW);
-        self.failures.len() >= LIMIT
-    }
-
-    /// Only attempts with the correct administrator credential consume
-    /// this budget. Anonymous traffic cannot lock out the operator.
-    fn verify_code(&mut self, check: impl FnOnce(&mut Totp) -> Result<bool>) -> Option<Reply> {
-        if self.limited() {
-            return Some(fail(StatusCode::TOO_MANY_REQUESTS, "attempts"));
+    /// Only attempts after the correct administrator key, passkey or session
+    /// count. Anonymous traffic cannot lock out the operator.
+    fn verify_code(
+        &mut self,
+        way: Way,
+        check: impl FnOnce(&mut Totp) -> Result<bool>,
+    ) -> Option<Reply> {
+        if let Some(wait) = self.attempts.wait(way) {
+            let body = serde_json::json!({"error":"attempts","wait":wait});
+            return Some(respond(
+                StatusCode::TOO_MANY_REQUESTS,
+                JSON,
+                body.to_string(),
+            ));
         }
         match check(&mut self.totp) {
             Ok(true) => {
-                self.failures.clear();
+                self.attempts.right(way);
                 None
             }
             Ok(false) => {
-                self.failures.push_back(Instant::now());
+                self.attempts.wrong(way);
                 Some(fail(StatusCode::FORBIDDEN, "code"))
             }
             Err(_) => Some(unavailable()),
         }
     }
 
-    pub(super) fn verify(&mut self, code: &str) -> Option<Reply> {
+    pub(super) fn verify(&mut self, way: Way, code: &str) -> Option<Reply> {
         if !self.totp.enabled() {
             return None;
         }
         if code.is_empty() {
             return Some(fail(StatusCode::FORBIDDEN, "code_required"));
         }
-        self.verify_code(|factor| factor.verify(code))
+        self.verify_code(way, |factor| factor.verify(code))
     }
 
     fn security_info(&self) -> Reply {
@@ -139,13 +140,13 @@ impl State {
                 if !access.totp.can_confirm(session) {
                     return fail(StatusCode::CONFLICT, "enrollment");
                 }
-                access.verify_code(|factor| factor.confirm(session, code))
+                access.verify_code(Way::Session, |factor| factor.confirm(session, code))
             }
             Some(Security::Disable { key, code }) => {
                 if !eq(key, &self.admin) {
                     return denied();
                 }
-                access.verify_code(|factor| factor.disable(code))
+                access.verify_code(Way::Session, |factor| factor.disable(code))
             }
         };
         if let Some(reply) = failure {

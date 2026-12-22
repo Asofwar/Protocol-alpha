@@ -144,12 +144,25 @@ struct Entry {
     outcome: Outcome,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Who failed to sign in. Each kind has a budget of its own, so anonymous
+/// noise never hides that someone already has the administrator key.
+enum Failure {
+    Anonymous,
+    /// The key or the passkey was right, the one-time code was not.
+    Code,
+}
+
 impl Entry {
-    fn failed_login(&self) -> bool {
-        matches!(
-            self.event,
-            Event::LoginToken | Event::LoginTotp | Event::LoginPasskey | Event::LoginPasskeyTotp
-        ) && !matches!(self.outcome, Outcome::Ok)
+    fn failed_login(&self) -> Option<Failure> {
+        if matches!(self.outcome, Outcome::Ok) {
+            return None;
+        }
+        match self.event {
+            Event::LoginToken | Event::LoginPasskey => Some(Failure::Anonymous),
+            Event::LoginTotp | Event::LoginPasskeyTotp => Some(Failure::Code),
+            _ => None,
+        }
     }
 }
 
@@ -159,7 +172,7 @@ pub(super) struct Audit {
     path: Option<PathBuf>,
     entries: VecDeque<Entry>,
     warning: bool,
-    last_failure: Option<Instant>,
+    last_failure: [Option<Instant>; 2],
 }
 
 impl Audit {
@@ -187,19 +200,17 @@ impl Audit {
             event,
             outcome,
         };
-        if entry.failed_login() {
-            // One shared budget for all unauthenticated methods, including disk writes.
-            if self
-                .last_failure
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
-            {
+        if let Some(kind) = entry.failed_login() {
+            // One budget per kind for all methods, including disk writes.
+            let last = &mut self.last_failure[kind as usize];
+            if last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
                 return false;
             }
-            self.last_failure = Some(Instant::now());
+            *last = Some(Instant::now());
             // Even a prolonged flood must not evict the entire operator history.
             let mut failures = 0;
             self.entries.retain(|e| {
-                if !e.failed_login() {
+                if e.failed_login() != Some(kind) {
                     return true;
                 }
                 failures += 1;

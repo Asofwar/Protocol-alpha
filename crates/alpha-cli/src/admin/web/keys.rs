@@ -8,7 +8,7 @@ use super::super::{
     key_request::{change, proof, Change},
     visitors::visitor,
 };
-use super::{eq, fail, respond, value, Access, Event, Reply, State, JSON, SESSION};
+use super::{eq, fail, respond, Access, Event, Reply, State, Way, JSON};
 
 fn unavailable() -> Reply {
     fail(StatusCode::SERVICE_UNAVAILABLE, "security")
@@ -90,7 +90,7 @@ impl State {
             if !eq(key, &self.admin) {
                 return event.mark(fail(StatusCode::FORBIDDEN, "verify"));
             }
-            if let Some(reply) = access.verify(code) {
+            if let Some(reply) = access.verify(Way::Session, code) {
                 return event.mark(reply);
             }
             let Some(keys) = access.keys.as_mut() else {
@@ -129,11 +129,10 @@ impl State {
                     Event::LoginPasskey
                 };
                 // A user-verified passkey replaces the token, never a configured TOTP.
-                if let Some(reply) = access.verify(answer.code) {
+                if let Some(reply) = access.verify(Way::Passkey, answer.code) {
                     return event.mark(reply);
                 }
-                let cookie = access.create(value(headers, "user-agent"));
-                return event.mark(self.set_cookie(&cookie, SESSION));
+                return event.mark(self.admit(&mut access, headers));
             }
             if !access.touch(session) {
                 return login();

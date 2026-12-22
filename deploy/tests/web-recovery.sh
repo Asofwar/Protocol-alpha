@@ -134,6 +134,9 @@ intact
 grep -Fq 'Сброс не завершён' "$root/console"
 rm "$root/always-fails"
 run да reset-tokens
+# A leaked key may have been used to add a passkey: say that it stays.
+grep -Fq 'Ключи доступа устройств и одноразовые коды продолжат действовать' "$root/console"
+grep -Fq 'sudo alphactl reset-access' "$root/console"
 rotated
 test -f "$state/totp.json"
 test -f "$state/passkeys.json"

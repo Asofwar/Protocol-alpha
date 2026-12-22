@@ -1,7 +1,7 @@
 import {auditView} from "./audit.mjs";
 import {keysView, keyForm, keyRequest, deviceFlow} from "./keys.mjs";
 import {supported, register, authenticate} from "./passkeys.mjs";
-import {securityView, enrollmentView, factorRequest, loginBody} from "./security.mjs";
+import {securityView, enrollmentView, factorRequest, loginBody, pauseText, codeNotice} from "./security.mjs";
 import {sessionsView, confirmRevoke} from "./access.mjs";
 import {installPanel, instructions} from "./install.mjs";
 import {clientLink} from "./invite.mjs";
@@ -32,7 +32,6 @@ const messages = {
   enrollment:"Настройка истекла или открыта в другом сеансе. Запросите QR-код заново.",
   code_required:"Введите шестизначный код из приложения.",
   code:"Дождитесь нового кода и введите его. Проверьте время на устройстве.",
-  attempts:"Слишком много попыток. Подождите минуту и введите новый код.",
   busy:"С вашего адреса идёт слишком много запросов. Подождите несколько секунд и повторите попытку.",
   session_gone:"Этот сеанс уже завершён. Откройте список заново.",
   login:"Проверьте ключ. Получить его можно на сервере командой sudo alphactl login.",
@@ -162,7 +161,10 @@ async function request(url, data) {
       locked(state ? "Сеанс завершён. Войдите ещё раз." : "");
       return null;
     }
-    if (!response.ok) throw Object.assign(new Error(messages[result.error] || messages.unknown),{code:result.error});
+    if (!response.ok) {
+      const text = result.error === "attempts" ? pauseText(result.wait) : messages[result.error] || messages.unknown;
+      throw Object.assign(new Error(text),{code:result.error});
+    }
     return result;
   } catch (e) {
     if (e.name === "AbortError" || e instanceof TypeError) throw new Error(messages.network);
@@ -986,6 +988,16 @@ async function manageKeys(form) {
   }
 }
 
+let ownMistakes = 0;
+
+async function signedIn(result) {
+  const notice = codeNotice(result.wrong_codes,ownMistakes);
+  ownMistakes = 0;
+  showLoginCode(false);
+  await refresh();
+  if (notice && state) openSheet("Проверьте, кто входил",notice);
+}
+
 async function loginWithDevice() {
   if (state || $("signin-btn").disabled) return;
   const code = $("login-code");
@@ -1011,10 +1023,10 @@ async function loginWithDevice() {
     };
     const result = await deviceFlow(request,confirm,controller.signal,undefined,needsCode ? code.value : undefined);
     if (!result || controller.signal.aborted) return;
-    showLoginCode(false);
-    await refresh();
+    await signedIn(result);
   } catch (error) {
     if (controller.signal.aborted) return;
+    if (error.code === "code") ownMistakes++;
     if (["code","code_required","attempts"].includes(error.code)) needsCode = true;
     showLoginCode(needsCode);
     message($("login-error"),error.message);
@@ -1139,9 +1151,9 @@ $("signin").addEventListener("submit",async event => {
   try {
     const result = await request("/login",loginBody($("token").value,$("login-code").value));
     $("token").value = "";
-    showLoginCode(false);
-    if (result) await refresh();
+    if (result) await signedIn(result);
   } catch (error) {
+    if (error.code === "code") ownMistakes++;
     message($("login-error"),error.message);
     const second = ["code_required","code","attempts"].includes(error.code);
     showLoginCode(second || needsCode);
