@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant as StdInstant};
+use std::time::Duration;
 
 use alpha_core::constants::AEAD_TAG_LEN;
 use alpha_core::data::SEAL_HEADROOM;
@@ -43,6 +43,7 @@ use super::{
     current_tai64n, ClientError, ClientHttps, Control, HttpsInbound, StatusTracker, TunnelEvent,
     TunnelSetup, MAX_UDP_BUF, SUPERVISOR_PERIOD, TUN_BUF_SLACK,
 };
+use crate::clock::TunnelClock;
 use crate::routing::RoutingTable;
 use crate::transport::https_client::HttpsClient;
 use crate::transport::TunWriter;
@@ -205,6 +206,7 @@ async fn run_inner<T: BlockingTun>(
         mtu,
         bind,
         role,
+        clock,
         ..
     } = setup;
     let udp = udp_family::bind_tunnel_udp(bind, role)?;
@@ -230,7 +232,7 @@ async fn run_inner<T: BlockingTun>(
         https: https.as_ref().map(|h| Arc::clone(&h.client)),
         tun,
         control: Arc::clone(control),
-        start: StdInstant::now(),
+        clock,
         mtu,
         timer: Timer::new(),
         stopping: AtomicBool::new(false),
@@ -256,7 +258,7 @@ async fn run_inner<T: BlockingTun>(
     shared.timer.reset(shared.now() + Duration::from_secs(1));
 
     let result = loop {
-        let tick_at = Instant::from_std(shared.start + shared.timer.deadline());
+        let tick_at = Instant::now() + shared.timer.deadline().saturating_sub(shared.now());
         tokio::select! {
             () = control.stopped() => {
                 info!("stopping the tunnel");
@@ -310,7 +312,7 @@ struct Shared<T> {
     https: Option<Arc<HttpsClient>>,
     tun: Arc<T>,
     control: Arc<Control>,
-    start: StdInstant,
+    clock: TunnelClock,
     mtu: u16,
     timer: Timer,
     stopping: AtomicBool,
@@ -330,7 +332,7 @@ impl<T: BlockingTun> Shared<T> {
     }
 
     fn now(&self) -> Duration {
-        self.start.elapsed()
+        self.clock.now()
     }
 
     fn is_stopping(&self) -> bool {
@@ -520,7 +522,7 @@ impl Drop for RxBatch {
 /// Wakes the tokio task when a packet thread asks for an earlier timer
 /// tick than the one it waits for.
 struct Timer {
-    /// Next tick, in nanoseconds since [`Shared::start`].
+    /// Next tick, in nanoseconds of [`Shared::now`].
     deadline: AtomicU64,
     changed: Notify,
 }

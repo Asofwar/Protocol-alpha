@@ -30,6 +30,7 @@ use tokio::sync::{broadcast, mpsc, Notify};
 use tokio::time::{interval, sleep_until, Instant, MissedTickBehavior};
 use tracing::{debug, info, warn};
 
+use crate::clock::TunnelClock;
 use crate::config::{peer_pq_public_keys, Config, HttpsEndpoint, PeerFileConfig};
 use crate::keys::{
     parse_public_key_b64, read_pq_private_key_file, read_private_key_file, read_psk_file, KeyError,
@@ -277,6 +278,8 @@ pub struct TunnelSetup {
     role: EndpointRole,
     mtu: u16,
     bind: SocketAddr,
+    /// Time of the protocol timers.
+    clock: TunnelClock,
 }
 
 impl TunnelSetup {
@@ -406,6 +409,7 @@ impl TunnelSetup {
             role,
             mtu,
             bind,
+            clock: TunnelClock::new(),
         })
     }
 
@@ -582,6 +586,7 @@ async fn run_inner<T: TunIo>(
         mtu,
         bind,
         role,
+        clock,
         ..
     } = setup;
     let udp = udp_family::bind_tunnel_udp(bind, role)?;
@@ -608,8 +613,7 @@ async fn run_inner<T: TunIo>(
         control,
     };
 
-    let start = Instant::now();
-    let mut next_tick_at = start + Duration::from_secs(1);
+    let mut next_tick_at = Instant::now() + Duration::from_secs(1);
     let mut udp_buf = vec![0u8; MAX_UDP_BUF];
     let mut tun_buf = vec![0u8; usize::from(mtu) + TUN_BUF_SLACK];
     let mut second = interval(SUPERVISOR_PERIOD);
@@ -635,7 +639,7 @@ async fn run_inner<T: TunIo>(
                 };
                 let Some(unix_now) = current_tai64n() else { continue };
                 let src = udp_family::canonical(src);
-                endpoint.handle_datagram(start.elapsed(), unix_now, PeerAddr::Udp(src), &udp_buf[..len], &mut OsRng)
+                endpoint.handle_datagram(clock.now(), unix_now, PeerAddr::Udp(src), &udp_buf[..len], &mut OsRng)
             }
             res = tun.recv(&mut tun_buf) => {
                 let len = match res {
@@ -650,15 +654,15 @@ async fn run_inner<T: TunIo>(
                 let Some(peer_id) = routing.lookup_destination(pkt) else { continue };
                 let Some(unix_now) = current_tai64n() else { continue };
                 control.tx_bytes.fetch_add(len as u64, Ordering::Relaxed);
-                endpoint.send_ip_packet(start.elapsed(), unix_now, peer_id, pkt, &mut OsRng)
+                endpoint.send_ip_packet(clock.now(), unix_now, peer_id, pkt, &mut OsRng)
             }
             Some((src, bytes)) = recv_https(&mut https) => {
                 let Some(unix_now) = current_tai64n() else { continue };
                 // SPEC §12.4: each message is parsed like a UDP datagram.
-                endpoint.handle_datagram(start.elapsed(), unix_now, PeerAddr::Https(src), &bytes, &mut OsRng)
+                endpoint.handle_datagram(clock.now(), unix_now, PeerAddr::Https(src), &bytes, &mut OsRng)
             }
             _ = second.tick() => {
-                let now = start.elapsed();
+                let now = clock.now();
                 let mut actions = Vec::new();
                 if let Some(https) = https.as_mut() {
                     if let Some(unix_now) = current_tai64n() {
@@ -674,10 +678,10 @@ async fn run_inner<T: TunIo>(
             () = sleep_until(next_tick_at) => {
                 next_tick_at = Instant::now() + Duration::from_secs(1);
                 let Some(unix_now) = current_tai64n() else { continue };
-                endpoint.tick(start.elapsed(), unix_now, &mut OsRng)
+                endpoint.tick(clock.now(), unix_now, &mut OsRng)
             }
         };
-        out.dispatch(actions, start, &mut next_tick_at).await;
+        out.dispatch(actions, &clock, &mut next_tick_at).await;
     }
 }
 
@@ -694,7 +698,12 @@ struct Outputs<'a, T> {
 }
 
 impl<T: TunIo> Outputs<'_, T> {
-    async fn dispatch(&self, actions: Vec<Action>, start: Instant, next_tick_at: &mut Instant) {
+    async fn dispatch(
+        &self,
+        actions: Vec<Action>,
+        clock: &TunnelClock,
+        next_tick_at: &mut Instant,
+    ) {
         for action in actions {
             match action {
                 Action::SendDatagram {
@@ -736,7 +745,7 @@ impl<T: TunIo> Outputs<'_, T> {
                     }
                 }
                 Action::ScheduleTick { at } => {
-                    let candidate = start + at;
+                    let candidate = Instant::now() + at.saturating_sub(clock.now());
                     if candidate < *next_tick_at {
                         *next_tick_at = candidate;
                     }
@@ -807,6 +816,9 @@ impl ClientHttps {
         };
         for on in driven.https_toggles {
             self.client.set_enabled(on);
+        }
+        if driven.reconnect_https {
+            self.client.reconnect();
         }
         // A successful UDP probe moves the peer inside the endpoint.
         let on_https = driven.peer_addr.map(|a| !a.is_udp());

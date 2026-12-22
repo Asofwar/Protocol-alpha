@@ -1,6 +1,8 @@
 use super::*;
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket as StdUdpSocket};
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc as std_mpsc;
 
 use tokio::sync::broadcast;
@@ -12,9 +14,14 @@ use crate::client::tests::{
     start_https_server, CLIENT_KEY, SERVER_KEY,
 };
 use crate::client::{Transport, TunnelStats};
+use crate::clock::tests::Sleeper;
 use crate::config::parse_and_validate_config;
 
 const WAIT: Duration = Duration::from_secs(15);
+
+/// Limit on the recovery after a sleep: well under `DEAD_PEER_SECS`, room
+/// for one lost Init on a busy machine.
+const AFTER_SLEEP: Duration = Duration::from_secs(8);
 
 /// A TUN device made of two std channels: the test writes what the
 /// "system" sends into the tunnel and reads what the tunnel delivers.
@@ -238,6 +245,54 @@ async fn packets_cross_a_threaded_loopback_tunnel_both_ways() {
         // Counted after the write that woke next_packet(), on the server's thread.
         assert_eq!(server_ctl.stats().rx_bytes, up.len() as u64);
     }
+}
+
+/// The server drops a session after `REJECT_AFTER_SECS`, so a client that
+/// slept longer must not send into it: the first packet starts a handshake
+/// (`ROADMAP.md` T-24.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_packet_after_a_long_sleep_arrives_at_once() {
+    let port = free_udp_port();
+    let sleeper = Sleeper::default();
+    let (server_tun, mut server_ends) = channel_tun();
+    let (client_tun, client_ends) = channel_tun();
+    let server_ctl = Control::new();
+    let client_ctl = Control::new();
+    let server = spawn(
+        server_setup(port, false),
+        server_tun,
+        Arc::clone(&server_ctl),
+    );
+    let mut setup = client_setup(port, false);
+    setup.clock = sleeper.clock();
+    let client = spawn(setup, client_tun, Arc::clone(&client_ctl));
+    let before = up_packet(b"before sleep");
+    client_ends.send.send(before.clone()).unwrap();
+    assert_eq!(next_packet(&mut server_ends).await, before);
+
+    // A new server on the same port knows no sessions, like one that
+    // dropped the old session while the client slept.
+    server_ctl.stop();
+    assert_eq!(timeout(WAIT, server).await.unwrap().unwrap(), Ok(()));
+    let (server_tun, server_ends) = channel_tun();
+    let server_ctl = Control::new();
+    let server = spawn(
+        server_setup(port, false),
+        server_tun,
+        Arc::clone(&server_ctl),
+    );
+    sleeper.sleep_secs(600);
+
+    let after = up_packet(b"after sleep");
+    client_ends.send.send(after.clone()).unwrap();
+    // Without the clock the client notices only after DEAD_PEER_SECS (15 s).
+    let got = tokio::task::block_in_place(|| server_ends.recv.recv_timeout(AFTER_SLEEP));
+    assert_eq!(got, Ok(after));
+
+    client_ctl.stop();
+    server_ctl.stop();
+    assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
+    assert_eq!(timeout(WAIT, server).await.unwrap().unwrap(), Ok(()));
 }
 
 /// A client whose server has an IPv6 address binds an IPv6 socket and
@@ -589,26 +644,107 @@ fn negative_a_tun_read_that_stop_does_not_wake_keeps_no_one_waiting() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn client_runs_over_the_https_transport_on_threads() {
-    let mut server = start_https_server().await;
+/// Client of the HTTPS server at `localhost:port` with this CA file.
+fn https_client_setup(port: u16, ca: &std::path::Path) -> TunnelSetup {
     // A literal TOML string: Windows temp paths contain backslashes.
     let config = parse_and_validate_config(&format!(
         "[interface]\nprivate_key_file = \"/unused\"\naddress = [\"10.77.0.2/32\"]\n\n\
          [[peer]]\npublic_key = \"{server}\"\nhttps_endpoint = \"localhost:{port}\"\n\
          https_ca_file = '{ca}'\ntransport = \"https\"\nallowed_ips = [\"10.77.0.0/24\"]\n",
         server = public_b64(SERVER_KEY),
-        port = server.port,
-        ca = server.ca_file.display(),
+        ca = ca.display(),
     ))
     .unwrap();
-    let setup = TunnelSetup::from_config(
+    TunnelSetup::from_config(
         &config,
         StaticKeyPair::from_secret_bytes(CLIENT_KEY),
         vec![None],
     )
     .unwrap()
-    .with_bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+    .with_bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+}
+
+/// A TCP relay whose open connections can go silent without closing, as
+/// they look to a client that slept while the server closed them.
+struct TcpRelay {
+    port: u16,
+    /// Connections accepted before the last `silence` carry nothing.
+    era: Arc<AtomicUsize>,
+}
+
+impl TcpRelay {
+    fn start(server_port: u16) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let era = Arc::new(AtomicUsize::new(0));
+        let current = Arc::clone(&era);
+        thread::spawn(move || {
+            for client in listener.incoming() {
+                let client = client.unwrap();
+                let server = TcpStream::connect(("127.0.0.1", server_port)).unwrap();
+                let born = current.load(Ordering::SeqCst);
+                for (mut from, mut to) in [
+                    (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                    (server, client),
+                ] {
+                    let current = Arc::clone(&current);
+                    thread::spawn(move || {
+                        let mut buf = [0u8; 4096];
+                        while let Ok(len @ 1..) = from.read(&mut buf) {
+                            if current.load(Ordering::SeqCst) == born
+                                && to.write_all(&buf[..len]).is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        Self { port, era }
+    }
+
+    fn silence(&self) {
+        self.era.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// `first_packet_after_a_long_sleep_arrives_at_once` over HTTPS: the client
+/// also replaces the TCP connection that died while it slept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn https_tunnel_works_soon_after_a_long_sleep() {
+    let mut server = start_https_server().await;
+    let relay = TcpRelay::start(server.port);
+    let sleeper = Sleeper::default();
+    let mut setup = https_client_setup(relay.port, &server.ca_file);
+    setup.clock = sleeper.clock();
+    let (tun, ends) = channel_tun();
+    let control = Control::new();
+    let mut events = control.subscribe();
+    let client = spawn(setup, tun, Arc::clone(&control));
+    assert_eq!(next_event(&mut events).await, TunnelEvent::Connecting);
+    assert!(matches!(
+        next_event(&mut events).await,
+        TunnelEvent::Up { .. }
+    ));
+
+    relay.silence();
+    sleeper.sleep_secs(600);
+    let packet = up_packet(b"after sleep");
+    ends.send.send(packet.clone()).unwrap();
+    let got = timeout(AFTER_SLEEP, server.delivered.recv())
+        .await
+        .expect("the client kept the dead connection");
+    assert_eq!(got, Some(packet));
+
+    control.stop();
+    assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_runs_over_the_https_transport_on_threads() {
+    let mut server = start_https_server().await;
+    let setup = https_client_setup(server.port, &server.ca_file);
 
     let (tun, ends) = channel_tun();
     let control = Control::new();

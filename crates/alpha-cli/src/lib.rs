@@ -4,6 +4,7 @@
 //! clients (`ROADMAP.md` T-15, T-16, T-20).
 
 pub mod client;
+pub mod clock;
 pub mod config;
 pub mod diagnose;
 pub mod keys;
