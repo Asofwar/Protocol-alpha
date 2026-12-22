@@ -348,6 +348,20 @@ Persistent Routes:\r
 ===========================================================================\r
 ";
 
+    /// The same of a Russian Windows, in its console code page (866).
+    const ROUTES_V4_RU: &[u8] = b"\r\n\
+IPv4 \xe2\xa0\xa1\xab\xa8\xe6\xa0 \xac\xa0\xe0\xe8\xe0\xe3\xe2\xa0\r\n\
+===========================================================================\r\n\
+\x80\xaa\xe2\xa8\xa2\xad\xeb\xa5 \xac\xa0\xe0\xe8\xe0\xe3\xe2\xeb:\r\n\
+\x91\xa5\xe2\xa5\xa2\xae\xa9 \xa0\xa4\xe0\xa5\xe1           \x8c\xa0\xe1\xaa\xa0 \xe1\xa5\xe2\xa8      \x80\xa4\xe0\xa5\xe1 \xe8\xab\xee\xa7\xa0       \x88\xad\xe2\xa5\xe0\xe4\xa5\xa9\xe1  \x8c\xa5\xe2\xe0\xa8\xaa\xa0\r\n\
+\x20         0.0.0.0          0.0.0.0         On-link       10.64.12.3     30\r\n\
+\x20         0.0.0.0          0.0.0.0      192.168.1.1    192.168.1.23     25\r\n\
+===========================================================================\r\n\
+\x8f\xae\xe1\xe2\xae\xef\xad\xad\xeb\xa5 \xac\xa0\xe0\xe8\xe0\xe3\xe2\xeb:\r\n\
+\x20 \x91\xa5\xe2\xa5\xa2\xae\xa9 \xa0\xa4\xe0\xa5\xe1            \x8c\xa0\xe1\xaa\xa0    \x80\xa4\xe0\xa5\xe1 \xe8\xab\xee\xa7\xa0      \x8c\xa5\xe2\xe0\xa8\xaa\xa0\r\n\
+\x20         0.0.0.0          0.0.0.0         10.0.0.1       1\r\n\
+===========================================================================\r\n";
+
     fn nets(list: &[&str]) -> Vec<Vec<IpNet>> {
         vec![list.iter().map(|s| s.parse().expect("prefix")).collect()]
     }
@@ -491,6 +505,15 @@ Persistent Routes:\r
     fn default_gateway_v4_is_the_active_route_with_the_lowest_metric() {
         assert_eq!(
             parse_default_gateway_v4(ROUTES_V4),
+            Some(Ipv4Addr::new(192, 168, 1, 1))
+        );
+    }
+
+    #[test]
+    fn default_gateway_v4_is_found_on_a_russian_windows() {
+        let text = String::from_utf8_lossy(ROUTES_V4_RU);
+        assert_eq!(
+            parse_default_gateway_v4(&text),
             Some(Ipv4Addr::new(192, 168, 1, 1))
         );
     }
