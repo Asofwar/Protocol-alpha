@@ -10,6 +10,7 @@ pub mod https;
 pub mod https_client;
 pub mod records;
 pub mod select;
+mod slots;
 
 use crate::AtomicU64;
 use std::net::SocketAddr;

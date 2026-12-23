@@ -42,7 +42,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use subtle::ConstantTimeEq as _;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
@@ -53,6 +53,7 @@ use tokio_tungstenite::WebSocketStream;
 
 use super::certificate::FileCertificate;
 use super::records::{encode_batch, send_pending, ChannelBody, RecordDecoder};
+use super::slots::{Slot, Slots};
 use crate::udp_family;
 
 /// Time limit for the TLS handshake plus the whole plain HTTP phase of one
@@ -65,9 +66,18 @@ const HTTP_PHASE_TIMEOUT: Duration = Duration::from_secs(30);
 /// of sockets cannot exhaust file descriptors or memory.
 const MAX_CONNECTIONS: usize = 1024;
 
+/// Upper bound on the connections of one address (one /64 of IPv6) that have
+/// not opened a tunnel yet, so that idle sockets of one host cannot take all
+/// of [`MAX_CONNECTIONS`]. One /48 of IPv6 may hold twice as many.
+const MAX_GUESTS_PER_ADDRESS: usize = 64;
+
 /// Largest decoy-site file served from `site_dir`. Bigger files get `404`,
 /// so one request cannot pull an arbitrary amount of data into memory.
 const MAX_SITE_FILE: u64 = 16 * 1024 * 1024;
+
+/// Pause between two warnings about refused connections, so a flood does not
+/// fill the log.
+const REFUSED_WARNING_PAUSE: Duration = Duration::from_secs(60);
 
 /// Pause after a failed `accept` (for example, out of file descriptors), so
 /// the loop does not spin.
@@ -516,7 +526,8 @@ struct Shared {
 }
 
 async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
-    let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let slots = Slots::new(MAX_CONNECTIONS, MAX_GUESTS_PER_ADDRESS);
+    let mut warned: Option<Instant> = None;
     loop {
         let (tcp, remote) = match listener.accept().await {
             // Limits per address must not see all of IPv4 as one network.
@@ -527,8 +538,11 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
                 continue;
             }
         };
-        let Ok(permit) = Arc::clone(&limit).try_acquire_owned() else {
-            tracing::warn!("https connection limit reached, dropping connection");
+        let Some(slot) = slots.enter(remote.ip()) else {
+            if warned.is_none_or(|at| at.elapsed() >= REFUSED_WARNING_PAUSE) {
+                warned = Some(Instant::now());
+                tracing::warn!(%remote, "https connection limit reached, dropping connections");
+            }
             drop(tcp);
             continue;
         };
@@ -540,19 +554,19 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
             tcp,
             remote,
             Arc::clone(&shared),
-            Arc::new(permit),
+            Arc::new(slot),
         ));
     }
 }
 
 /// One TCP connection: the TLS handshake, then HTTP/1.1 or HTTP/2 as ALPN
-/// picked (`SPEC.md` §12.2). `permit` is held for the connection's life; an
+/// picked (`SPEC.md` §12.2). `slot` is held for the connection's life; an
 /// upgraded WebSocket continues in its own task, which keeps it.
 async fn handle_connection(
     tcp: TcpStream,
     remote: SocketAddr,
     shared: Arc<Shared>,
-    permit: Arc<OwnedSemaphorePermit>,
+    slot: Arc<Slot>,
 ) {
     // One limit covers TLS and the plain HTTP phase of either version.
     let deadline = Instant::now() + shared.timeouts.http_phase;
@@ -570,12 +584,12 @@ async fn handle_connection(
     };
     let h2 = shared.http2 && tls.get_ref().1.alpn_protocol() == Some(ALPN_H2);
     if h2 {
-        serve_http2(tls, remote, &shared, deadline).await;
+        serve_http2(tls, remote, &shared, deadline, &slot).await;
         return;
     }
     // After an upgrade `with_upgrades` resolves and the WebSocket lives on in
     // its own task, so this limit covers only TLS and plain HTTP.
-    let work = serve_http1(tls, remote, Arc::clone(&shared), permit);
+    let work = serve_http1(tls, remote, Arc::clone(&shared), slot);
     if tokio::time::timeout_at(deadline, work).await.is_err() {
         tracing::debug!("https connection closed: http phase timeout");
     }
@@ -587,14 +601,14 @@ async fn serve_http1(
     tls: TlsStream<TcpStream>,
     remote: SocketAddr,
     shared: Arc<Shared>,
-    permit: Arc<OwnedSemaphorePermit>,
+    slot: Arc<Slot>,
 ) {
     let phase = shared.timeouts.http_phase;
     let svc_shared = Arc::clone(&shared);
     let service = hyper::service::service_fn(move |req| {
         let shared = Arc::clone(&svc_shared);
-        let permit = Arc::clone(&permit);
-        async move { Ok::<_, Infallible>(handle_request(req, remote, shared, permit).await) }
+        let slot = Arc::clone(&slot);
+        async move { Ok::<_, Infallible>(handle_request(req, remote, shared, slot).await) }
     });
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder.timer(TokioTimer::new()).header_read_timeout(phase);
@@ -614,7 +628,7 @@ async fn handle_request(
     mut req: Request<Incoming>,
     remote: SocketAddr,
     shared: Arc<Shared>,
-    permit: Arc<OwnedSemaphorePermit>,
+    slot: Arc<Slot>,
 ) -> Response<Full<Bytes>> {
     let route = classify_request(
         req.method(),
@@ -627,7 +641,7 @@ async fn handle_request(
         let ws_shared = Arc::clone(&shared);
         tokio::spawn(async move {
             match on_upgrade.await {
-                Ok(upgraded) => run_websocket(upgraded, remote, ws_shared, permit).await,
+                Ok(upgraded) => run_websocket(upgraded, remote, ws_shared, slot).await,
                 Err(e) => tracing::debug!(error = %e, "https upgrade failed"),
             }
         });
@@ -750,7 +764,7 @@ async fn run_websocket(
     upgraded: hyper::upgrade::Upgraded,
     remote: SocketAddr,
     shared: Arc<Shared>,
-    _permit: Arc<OwnedSemaphorePermit>,
+    slot: Arc<Slot>,
 ) {
     // tungstenite closes the connection on a message or frame above the
     // limit: a legitimate protocol message is at most 1410 bytes (SPEC §7).
@@ -783,6 +797,9 @@ async fn run_websocket(
         tokio::select! {
             msg = tunnel.rx.recv() => {
                 let Some(msg) = msg else { break };
+                // The server only writes to a client after a valid Init
+                // (SPEC §6.6), so this is a tunnel, not a guest.
+                slot.admit();
                 // A send stalled this long means the client is gone.
                 let stall = shared.timeouts.reject_after;
                 match tokio::time::timeout(stall, ws.send(Message::Binary(msg))).await {
@@ -852,6 +869,7 @@ async fn serve_http2(
     remote: SocketAddr,
     shared: &Arc<Shared>,
     deadline: Instant,
+    connection: &Slot,
 ) {
     let (start_tx, start_rx) = oneshot::channel();
     let slot: TunnelSlot = Arc::new(Mutex::new(Some(start_tx)));
@@ -897,7 +915,7 @@ async fn serve_http2(
                 tracing::debug!(error = %e, "https connection error");
             }
         }
-        () = run_h2_tunnel(start, remote, shared, tunnel) => {}
+        () = run_h2_tunnel(start, remote, shared, tunnel, connection) => {}
     }
     // Dropping `conn` here closes the TCP connection: no GOAWAY, nothing
     // else is written (SPEC §12.6).
@@ -953,6 +971,7 @@ async fn run_h2_tunnel(
     remote: SocketAddr,
     shared: &Shared,
     mut tunnel: Registration<'_>,
+    slot: &Slot,
 ) {
     let TunnelStart { mut body, body_tx } = start;
     tracing::debug!(framing = %"h2", "https tunnel opened");
@@ -981,6 +1000,8 @@ async fn run_h2_tunnel(
             // meanwhile messages wait in the bounded queue (SPEC §12.7).
             msg = tunnel.rx.recv(), if pending.is_none() => {
                 let Some(first) = msg else { break };
+                // Only a client with a valid Init gets an answer (SPEC §6.6).
+                slot.admit();
                 let batch = encode_batch(&first, || tunnel.rx.try_recv().ok());
                 if batch.is_empty() {
                     continue;
@@ -1314,6 +1335,71 @@ mod tests {
             server = inbound;
             assert_eq!(received.unwrap().0, local);
         }
+    }
+
+    /// Opens a TCP connection from `from` and says whether the server keeps
+    /// it: a refused one is closed right after `accept`.
+    async fn idle(server: &Server, from: &str) -> Option<TcpStream> {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(format!("{from}:0").parse().unwrap()).unwrap();
+        let mut tcp = socket.connect(server.hub.local_addr()).await.unwrap();
+        let mut byte = [0; 1];
+        let read = tokio::io::AsyncReadExt::read(&mut tcp, &mut byte);
+        let kept = tokio::time::timeout(Duration::from_millis(300), read).await;
+        kept.is_err().then_some(tcp)
+    }
+
+    /// Idle connections of one address must leave room for everyone else.
+    #[tokio::test]
+    async fn one_address_cannot_take_every_connection() {
+        let server = start(None, Timeouts::default()).await;
+        let mut held = Vec::new();
+        for _ in 0..MAX_GUESTS_PER_ADDRESS {
+            held.push(TcpStream::connect(server.hub.local_addr()).await.unwrap());
+        }
+        assert!(idle(&server, "127.0.0.1").await.is_none());
+        // macOS has no second loopback address.
+        if !cfg!(target_os = "macos") {
+            assert!(idle(&server, "127.0.0.2").await.is_some());
+        }
+
+        // A closed connection gives its place back.
+        held.pop();
+        let again = tokio::time::timeout(Duration::from_secs(5), async {
+            while idle(&server, "127.0.0.1").await.is_none() {}
+        })
+        .await;
+        assert!(again.is_ok());
+    }
+
+    /// Clients behind one address (a NAT) are not limited once the server
+    /// answered them: it only answers a valid handshake (`SPEC.md` §6.6).
+    #[tokio::test]
+    async fn answered_tunnels_do_not_count_as_guests() {
+        let server = start_h2(None, Timeouts::default()).await;
+        let path = server.ws_path.clone();
+        let (mut ws, ws_local) = ws_connect(&server, &path).await.unwrap();
+        let mut h2 = h2_connect(&server).await;
+        let (mut body, _tx) = h2.open_tunnel(&server).await;
+        let mut held = Vec::new();
+        for _ in 2..MAX_GUESTS_PER_ADDRESS {
+            held.push(TcpStream::connect(server.hub.local_addr()).await.unwrap());
+        }
+        assert!(idle(&server, "127.0.0.1").await.is_none());
+
+        wait_hub(&server, 2).await;
+        assert!(server.hub.send(ws_local, b"reply"));
+        assert!(server.hub.send(h2.local, b"reply"));
+        assert!(ws.next().await.unwrap().is_ok());
+        assert_eq!(
+            read_records(&mut body, &mut RecordDecoder::new(), 1)
+                .await
+                .0,
+            [b"reply"]
+        );
+        held.push(idle(&server, "127.0.0.1").await.unwrap());
+        held.push(idle(&server, "127.0.0.1").await.unwrap());
+        assert!(idle(&server, "127.0.0.1").await.is_none());
     }
 
     /// A raw HTTP/2 client on one TLS connection (hyper's connection API).
