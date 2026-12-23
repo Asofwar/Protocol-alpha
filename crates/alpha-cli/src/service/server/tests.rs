@@ -720,8 +720,8 @@ impl Installer for NoInstaller {
         "windows-x64-msi"
     }
 
-    fn suffix(&self) -> &'static str {
-        ".msi"
+    fn is_safe(&self) -> bool {
+        true
     }
 
     fn installed(&self) -> std::io::Result<Version> {
@@ -742,6 +742,10 @@ impl Installer for NoInstaller {
 
     fn open_app(&self, _: u32) -> std::io::Result<()> {
         Ok(())
+    }
+
+    fn uptime(&self) -> Duration {
+        Duration::ZERO
     }
 }
 
@@ -848,8 +852,8 @@ async fn a_connected_client_counts_until_it_leaves() {
     let mut client = Client::new(ours);
     client.call("hello", Value::Null).await;
     let usage = rig.service.usage();
-    assert_eq!(usage.clients.sessions(), [3]);
+    assert_eq!(usage.clients.sessions(), [3].into());
     drop(client);
     session.await.expect("session");
-    assert_eq!(usage.clients.sessions(), [] as [u32; 0]);
+    assert_eq!(usage.clients.sessions(), [].into());
 }

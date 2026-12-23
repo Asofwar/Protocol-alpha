@@ -14,6 +14,7 @@ const FAST: Timing = Timing {
     retry_after: Duration::from_millis(40),
     idle_for: Duration::from_millis(60),
     close_within: Duration::from_millis(300),
+    install_within: Duration::from_secs(5),
     finish_within: Duration::from_secs(5),
     tick: Duration::from_millis(10),
 };
@@ -23,7 +24,10 @@ const LONG: Duration = Duration::from_millis(600);
 
 /// An installer that does what the test says.
 struct FakeInstaller {
-    installed: Mutex<Version>,
+    installed: Mutex<Option<Version>>,
+    /// Others than administrators can change the folder of the app.
+    exposed: AtomicBool,
+    uptime: Mutex<Duration>,
     app_open: AtomicBool,
     busy: AtomicBool,
     fails: Mutex<Option<InstallError>>,
@@ -38,7 +42,9 @@ struct FakeInstaller {
 impl FakeInstaller {
     fn new(installed: &str) -> Arc<Self> {
         Arc::new(Self {
-            installed: Mutex::new(version(installed)),
+            installed: Mutex::new(Some(version(installed))),
+            exposed: AtomicBool::new(false),
+            uptime: Mutex::new(Duration::from_secs(3600)),
             app_open: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             fails: Mutex::new(None),
@@ -60,6 +66,10 @@ impl FakeInstaller {
     fn fail(&self, error: Option<InstallError>) {
         *self.fails.lock().expect("lock") = error;
     }
+
+    fn set_installed(&self, installed: Option<&str>) {
+        *self.installed.lock().expect("lock") = installed.map(version);
+    }
 }
 
 /// The updater owns its installer; the test keeps the other handle.
@@ -70,12 +80,13 @@ impl Installer for Shared {
         WINDOWS_X64_MSI
     }
 
-    fn suffix(&self) -> &'static str {
-        ".msi"
+    fn is_safe(&self) -> bool {
+        !self.0.exposed.load(Ordering::SeqCst)
     }
 
     fn installed(&self) -> io::Result<Version> {
-        Ok(*self.0.installed.lock().expect("lock"))
+        let installed = *self.0.installed.lock().expect("lock");
+        installed.ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
     fn app_is_open(&self) -> bool {
@@ -97,7 +108,7 @@ impl Installer for Shared {
             return Err(error);
         }
         // The test packages hold their version.
-        *self.0.installed.lock().expect("lock") = version(&package);
+        self.0.set_installed(Some(&package));
         self.0.packages.lock().expect("lock").push(package);
         Ok(())
     }
@@ -105,6 +116,10 @@ impl Installer for Shared {
     fn open_app(&self, session: u32) -> io::Result<()> {
         self.0.opened.lock().expect("lock").push(session);
         Ok(())
+    }
+
+    fn uptime(&self) -> Duration {
+        *self.0.uptime.lock().expect("lock")
     }
 }
 
@@ -124,7 +139,7 @@ impl Rig {
     fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("alpha-updates-{:016x}", OsRng.next_u64()));
         fs::create_dir_all(dir.join("releases")).expect("temp dir");
-        fs::create_dir_all(dir.join("updates")).expect("temp dir");
+        fs::create_dir_all(dir.join("updates").join(PACKAGE_DIR)).expect("temp dir");
         Self {
             dir,
             installer: FakeInstaller::new("0.1.0"),
@@ -161,6 +176,25 @@ impl Rig {
 
     fn file(&self, name: &str) -> PathBuf {
         self.dir.join("updates").join(name)
+    }
+
+    /// The downloaded package of `version`, under the name of the release.
+    fn package(&self, version: &str) -> PathBuf {
+        self.file(PACKAGE_DIR).join(format!("App-{version}.msi"))
+    }
+
+    /// Notes an installation of 0.2.0 that has begun after an hour of uptime,
+    /// with the app open in the sessions 1 and 2.
+    fn note_attempt(&self) {
+        self.updates()
+            .save(|saved| {
+                saved.attempt = Some(Attempt {
+                    version: "0.2.0".into(),
+                    sessions: [1, 2].into(),
+                    uptime_ms: 3_600_000,
+                });
+            })
+            .expect("save");
     }
 
     /// The updater of a service that has just started.
@@ -290,6 +324,12 @@ async fn without_a_connection_the_last_answer_stays() {
     let status = updates.status();
     assert_eq!(status.available.as_deref(), Some("0.2.0"));
     assert_eq!(status.problem, Some(UpdateProblem::Network));
+
+    // Before the first answer there is nothing to install, and the button
+    // does not keep silent about it.
+    updates.forget();
+    updates.install(&rig.usage(), true).await;
+    assert_eq!(updates.status().problem, Some(UpdateProblem::Network));
 }
 
 #[test]
@@ -331,7 +371,7 @@ async fn the_button_closes_the_app_installs_and_opens_it_again() {
     assert_eq!((status.available, status.problem), (None, None));
     assert_eq!(status.phase, UpdatePhase::Idle);
     assert_eq!(rig.saved(), Saved::default());
-    assert!(!rig.file("update-0.2.0.msi").exists(), "no longer needed");
+    assert!(!rig.package("0.2.0").exists(), "no longer needed");
     assert!(rig.file(LOG_FILE).exists());
 }
 
@@ -489,8 +529,8 @@ async fn negative_a_package_that_was_not_signed_is_not_installed() {
         let updates = rig.updates();
         updates.install(&rig.usage(), true).await;
         assert_eq!(updates.status().problem, Some(UpdateProblem::Refused));
-        assert!(!rig.file(PARTIAL_FILE).exists());
-        assert!(!rig.file("update-0.2.0.msi").exists());
+        let kept = fs::read_dir(rig.file(PACKAGE_DIR)).expect("folder");
+        assert_eq!(kept.count(), 0);
     }
     fs::remove_file(rig.dir.join("releases/App-0.2.0.msi")).expect("remove");
     let updates = rig.updates();
@@ -503,11 +543,11 @@ async fn negative_a_package_that_was_not_signed_is_not_installed() {
 async fn a_downloaded_package_is_checked_again_before_it_is_installed() {
     let rig = Rig::new();
     rig.release("0.2.0");
-    fs::write(rig.file("update-0.2.0.msi"), "0.6.6").expect("a damaged download");
-    fs::write(rig.file("update-0.1.5.msi"), "0.1.5").expect("an old download");
+    fs::write(rig.package("0.2.0"), "0.6.6").expect("a damaged download");
+    fs::write(rig.package("0.1.5"), "0.1.5").expect("an old download");
     let updates = rig.updates();
     updates.check().await.expect("a release");
-    assert!(!rig.file("update-0.1.5.msi").exists(), "of no use any more");
+    assert!(!rig.package("0.1.5").exists(), "of no use any more");
     updates.install(&rig.usage(), true).await;
     assert_eq!(rig.installer.packages.lock().expect("lock")[..], ["0.2.0"]);
 }
@@ -517,14 +557,7 @@ async fn the_next_service_finds_out_how_it_went() {
     for (installed, failed) in [("0.2.0", None), ("0.1.0", Some("0.2.0"))] {
         let rig = Rig::new();
         rig.release("0.2.0");
-        rig.updates()
-            .save(|saved| {
-                saved.attempt = Some(Attempt {
-                    version: "0.2.0".into(),
-                    sessions: vec![1, 2],
-                });
-            })
-            .expect("save");
+        rig.note_attempt();
         // The installer starts the service before it is done.
         rig.installer.busy.store(true, Ordering::SeqCst);
         let (updates, _run) = rig.start();
@@ -534,7 +567,7 @@ async fn the_next_service_finds_out_how_it_went() {
         .await;
         sleep(Duration::from_millis(50)).await;
         assert_eq!(rig.installer.opened(), [] as [u32; 0]);
-        *rig.installer.installed.lock().expect("lock") = version(installed);
+        rig.installer.set_installed(Some(installed));
         rig.installer.busy.store(false, Ordering::SeqCst);
 
         wait_for("the app", || rig.installer.opened() == [1, 2]).await;
@@ -552,6 +585,212 @@ async fn the_next_service_finds_out_how_it_went() {
         assert_eq!(saved.attempt, None);
         assert_eq!(saved.failed.as_deref(), failed);
     }
+}
+
+#[tokio::test]
+async fn negative_what_failed_is_known_before_the_first_check() {
+    let rig = Rig::new();
+    rig.note_attempt();
+    let updates = rig.updates();
+    updates.finish_attempt(&rig.usage()).await;
+    let status = updates.status();
+    assert_eq!(status.checked_ms, None);
+    assert_eq!(status.available.as_deref(), Some("0.2.0"));
+    assert_eq!(status.problem, Some(UpdateProblem::Install));
+    assert!(status.can_install);
+
+    // There is no release to install: the button says so.
+    updates.install(&rig.usage(), true).await;
+    assert_eq!(updates.status().problem, Some(UpdateProblem::Missing));
+}
+
+#[tokio::test]
+async fn negative_an_installation_that_left_nothing_is_no_success() {
+    let rig = Rig::new();
+    rig.updates()
+        .save(|saved| {
+            saved.attempt = Some(Attempt {
+                // The version that this service would take for the installed one.
+                version: Version::current().to_string(),
+                sessions: [].into(),
+                uptime_ms: 0,
+            });
+        })
+        .expect("save");
+    fs::write(rig.package("0.2.0"), "0.2.0").expect("package");
+    rig.installer.set_installed(None);
+    let updates = rig.updates();
+    updates.finish_attempt(&rig.usage()).await;
+    assert_eq!(updates.status().problem, Some(UpdateProblem::Install));
+    assert_eq!(rig.saved().failed, Some(Version::current().to_string()));
+    assert!(rig.package("0.2.0").exists());
+}
+
+#[tokio::test]
+async fn a_restart_of_the_computer_is_forgiven_once() {
+    let rig = Rig::new();
+    rig.release("0.2.0");
+    // The computer was turned off in the middle of the installation.
+    *rig.installer.uptime.lock().expect("lock") = Duration::from_secs(60);
+    rig.note_attempt();
+    let updates = rig.updates();
+    updates.finish_attempt(&rig.usage()).await;
+    assert_eq!(updates.status().problem, Some(UpdateProblem::Install));
+    let saved = rig.saved();
+    assert_eq!((saved.attempt, saved.failed), (None, None));
+    assert_eq!(saved.interrupted.as_deref(), Some("0.2.0"));
+    assert_eq!(
+        rig.installer.opened(),
+        [] as [u32; 0],
+        "others may be logged on now"
+    );
+
+    // The version may be what brings the computer down.
+    rig.note_attempt();
+    let updates = rig.updates();
+    updates.finish_attempt(&rig.usage()).await;
+    assert_eq!(rig.saved().failed.as_deref(), Some("0.2.0"));
+
+    // Without that it is installed by itself.
+    rig.updates()
+        .save(|saved| saved.failed = None)
+        .expect("save");
+    let (updates, _run) = rig.start();
+    wait_for("the installation", || updates.status().installed == "0.2.0").await;
+    assert_eq!(rig.saved(), Saved::default());
+}
+
+#[tokio::test]
+async fn an_app_opened_during_the_installation_is_opened_again() {
+    let rig = Rig::new();
+    rig.release("0.2.0");
+    rig.installer.blocked.store(true, Ordering::SeqCst);
+    let updates = Arc::new(rig.updates());
+    let install = {
+        let (updates, usage) = (Arc::clone(&updates), rig.usage());
+        tokio::spawn(async move { updates.install(&usage, true).await })
+    };
+    wait_for("the installer", || rig.installer.runs() == 1).await;
+    let late = [Some(4), None].map(|session| rig.clients.enter(session));
+    // The note is what the next service goes by.
+    wait_for("the note", || {
+        rig.saved()
+            .attempt
+            .is_some_and(|a| a.sessions == [4].into())
+    })
+    .await;
+    drop(late);
+    // This one is here already when the installation is over.
+    let _open = rig.clients.enter(Some(5));
+    wait_for("the note", || {
+        rig.saved()
+            .attempt
+            .is_some_and(|a| a.sessions == [4, 5].into())
+    })
+    .await;
+    rig.installer.blocked.store(false, Ordering::SeqCst);
+    install.await.expect("install");
+    assert_eq!(rig.installer.opened(), [4]);
+}
+
+#[tokio::test]
+async fn negative_an_installer_that_never_ends_is_left_alone() {
+    let rig = Rig::new();
+    rig.release("0.2.0");
+    rig.installer.blocked.store(true, Ordering::SeqCst);
+    let mut updates = rig.updates();
+    updates.timing.install_within = Duration::from_millis(50);
+    updates.install(&rig.usage(), true).await;
+    let status = updates.status();
+    assert_eq!(status.phase, UpdatePhase::Idle);
+    assert_eq!(status.problem, Some(UpdateProblem::Install));
+
+    // No second one beside it.
+    updates.install(&rig.usage(), true).await;
+    assert_eq!(updates.status().problem, Some(UpdateProblem::Busy));
+    assert_eq!(rig.installer.runs(), 1);
+
+    rig.installer.blocked.store(false, Ordering::SeqCst);
+    wait_for("its end", || !updates.installing.load(Ordering::SeqCst)).await;
+    assert_eq!(updates.check().await, Ok(()));
+    assert_eq!(updates.status().installed, "0.2.0");
+}
+
+#[tokio::test]
+async fn negative_nothing_is_installed_where_users_can_write() {
+    let rig = Rig::new();
+    rig.release("0.2.0");
+    rig.installer.exposed.store(true, Ordering::SeqCst);
+    let (updates, _run) = rig.start();
+    wait_for("the check", || updates.status().available.is_some()).await;
+    updates.install(&rig.usage(), true).await;
+    sleep(LONG).await;
+    assert_eq!(rig.installer.runs(), 0);
+    let status = updates.status();
+    assert!(!status.can_install && !status.ready);
+    assert_eq!(status.problem, None);
+
+    // A service that starts in the course of an installation learns only
+    // later where the app is.
+    fs::remove_file(rig.manifest_path()).expect("remove");
+    wait_for("no release", || updates.status().available.is_none()).await;
+    rig.installer.exposed.store(false, Ordering::SeqCst);
+    wait_for("the folder", || updates.status().can_install).await;
+}
+
+#[test]
+fn the_time_asleep_is_not_idle() {
+    let timing = Timing::NORMAL;
+    let mut idle = Duration::ZERO;
+    for _ in 0..12 {
+        idle = timing.idle_after(idle, timing.tick + Duration::from_secs(1));
+    }
+    assert_eq!(idle, Duration::from_secs(12 * 21));
+    assert!(idle < timing.idle_for);
+    // The lid was closed for the night.
+    idle = timing.idle_after(idle, Duration::from_secs(8 * 60 * 60));
+    assert_eq!(idle, Duration::ZERO);
+}
+
+/// A download that takes long and then fails.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_pause_begins_after_a_failed_download() {
+    const TAKES: Duration = Duration::from_millis(300);
+    let rig = Rig::new();
+    rig.release("0.2.0");
+    // Reading a FIFO ends when its writer is done.
+    let package = rig.dir.join("releases/App-0.2.0.msi");
+    fs::remove_file(&package).expect("remove");
+    let made = std::process::Command::new("mkfifo").arg(&package).status();
+    assert!(made.expect("mkfifo").success());
+    std::thread::spawn(move || {
+        while let Ok(writer) = fs::OpenOptions::new().write(true).open(&package) {
+            std::thread::sleep(TAKES);
+            drop(writer);
+            // Until the reader has seen it.
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let mut updates = rig.updates();
+    updates.timing.retry_after = Duration::from_millis(200);
+    updates.timing.check_every = Duration::from_secs(60);
+    let updates = Arc::new(updates);
+    let mut seen = updates.watch();
+    let _run = AbortOnDrop(tokio::spawn(Arc::clone(&updates).run(rig.usage())));
+    let mut turns = Vec::new();
+    for phase in [UpdatePhase::Downloading, UpdatePhase::Idle].repeat(2) {
+        let turn = tokio::time::timeout(
+            Duration::from_secs(10),
+            seen.wait_for(|status| status.phase == phase),
+        );
+        turn.await.expect("in time").expect("status");
+        turns.push(Instant::now());
+    }
+    let [_, failed, again, _] = turns[..] else {
+        panic!("four turns");
+    };
+    assert!(again - failed >= Duration::from_millis(190));
 }
 
 #[test]
@@ -649,11 +888,11 @@ fn clients_are_counted_with_their_sessions() {
     let second = clients.enter(Some(1));
     let third = clients.enter(None);
     let fourth = clients.enter(Some(2));
-    assert_eq!(clients.sessions(), [1, 2]);
+    assert_eq!(clients.sessions(), [1, 2].into());
     drop((first, second));
-    assert_eq!(clients.sessions(), [2]);
+    assert_eq!(clients.sessions(), [2].into());
     drop(fourth);
-    assert_eq!(clients.sessions(), [] as [u32; 0]);
+    assert_eq!(clients.sessions(), [].into());
     assert!(clients.any());
     drop(third);
     assert!(!clients.any());

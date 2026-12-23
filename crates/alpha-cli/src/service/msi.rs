@@ -11,25 +11,28 @@
 
 use std::ffi::{c_void, OsStr};
 use std::io;
-use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr;
+use std::time::Duration;
 
+use tracing::warn;
 use windows_sys::Win32::Foundation::{
-    ERROR_INSTALL_ALREADY_RUNNING, ERROR_SHARING_VIOLATION, ERROR_SUCCESS,
-    ERROR_SUCCESS_REBOOT_INITIATED, ERROR_SUCCESS_REBOOT_REQUIRED, WAIT_ABANDONED, WAIT_OBJECT_0,
+    ERROR_INSTALL_ALREADY_RUNNING, ERROR_SUCCESS, ERROR_SUCCESS_REBOOT_INITIATED,
+    ERROR_SUCCESS_REBOOT_REQUIRED, INVALID_HANDLE_VALUE, WAIT_ABANDONED, WAIT_OBJECT_0,
 };
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
-};
+use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::System::ApplicationInstallationAndServicing::{
     MsiEnumRelatedProductsW, MsiGetProductInfoW,
 };
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::RemoteDesktop::WTSQueryUserToken;
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
     CreateProcessAsUserW, OpenMutexW, ReleaseMutex, WaitForSingleObject,
     CREATE_UNICODE_ENVIRONMENT, MUTEX_MODIFY_STATE, PROCESS_INFORMATION, STARTUPINFOW,
@@ -37,7 +40,7 @@ use windows_sys::Win32::System::Threading::{
 
 use super::access;
 use super::updates::{InstallError, Installer};
-use super::windows::wide;
+use super::windows::{exe_in_protected_dir, wide};
 use crate::update::manifest::{Version, WINDOWS_X64_MSI};
 
 /// What all versions of the MSI have in common (`upgradeUuid` in
@@ -84,9 +87,13 @@ impl Msi {
         })
     }
 
-    /// The installed app: where the MSI says it put it.
-    fn app(&self) -> PathBuf {
-        app_dir().map_or_else(|| self.default_app.clone(), |dir| dir.join(APP_EXE))
+    /// The installed app: where the MSI says it put it, or in the default
+    /// folder.
+    fn app(&self) -> Option<PathBuf> {
+        app_dir()
+            .map(|dir| dir.join(APP_EXE))
+            .or_else(|| Some(self.default_app.clone()))
+            .filter(|app| app.is_file())
     }
 }
 
@@ -116,8 +123,8 @@ impl Installer for Msi {
         WINDOWS_X64_MSI
     }
 
-    fn suffix(&self) -> &'static str {
-        ".msi"
+    fn is_safe(&self) -> bool {
+        self.app().is_some_and(|app| exe_in_protected_dir(&app))
     }
 
     fn installed(&self) -> io::Result<Version> {
@@ -130,12 +137,12 @@ impl Installer for Msi {
     }
 
     fn app_is_open(&self) -> bool {
-        // Windows opens the file of a running program for writing to nobody.
-        let opened = std::fs::OpenOptions::new()
-            .write(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .open(self.app());
-        matches!(opened, Err(err) if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32))
+        // By its name: trying to open its file could wait for whoever holds
+        // that file. If Windows does not tell, better no installation.
+        is_running(APP_EXE).unwrap_or_else(|err| {
+            warn!(%err, "cannot tell whether the app is open");
+            true
+        })
     }
 
     fn is_busy(&self) -> bool {
@@ -173,14 +180,15 @@ impl Installer for Msi {
     }
 
     fn open_app(&self, session: u32) -> io::Result<()> {
-        let app = self.app();
-        if !app.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("{} is not there", app.display()),
-            ));
-        }
+        let app = self
+            .app()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the app is not there"))?;
         start_as_user(&app, session)
+    }
+
+    fn uptime(&self) -> Duration {
+        // SAFETY: the function takes nothing and cannot fail.
+        Duration::from_millis(unsafe { GetTickCount64() })
     }
 }
 
@@ -233,6 +241,32 @@ fn product_info(product: &[u16], what: &str) -> Option<String> {
         return None;
     }
     String::from_utf16(value.get(..len as usize)?).ok()
+}
+
+/// True if a program with the file name `name` runs, in any session.
+fn is_running(name: &str) -> io::Result<bool> {
+    // SAFETY: the function takes no pointers.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a handle just opened for us; `OwnedHandle` closes it once.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let mut process = PROCESSENTRY32W {
+        dwSize: u32::try_from(std::mem::size_of::<PROCESSENTRY32W>()).unwrap_or(u32::MAX),
+        ..PROCESSENTRY32W::default()
+    };
+    // SAFETY: the snapshot is open; `process` is writable and says its size.
+    let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut process) } != 0;
+    while more {
+        let exe = process.szExeFile.split(|&unit| unit == 0).next();
+        if String::from_utf16_lossy(exe.unwrap_or_default()).eq_ignore_ascii_case(name) {
+            return Ok(true);
+        }
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut process) } != 0;
+    }
+    Ok(false)
 }
 
 /// True while Windows Installer carries out an installation, of any program.
@@ -377,7 +411,7 @@ mod tests {
         if products().is_empty() {
             let err = msi.installed().expect_err("nothing is installed");
             assert_eq!(err.kind(), io::ErrorKind::NotFound);
-            assert!(!msi.app_is_open());
+            assert!(!msi.is_safe(), "nobody knows where it is");
             assert!(msi.open_app(0).is_err());
         }
         // Whether something is being installed right now depends on the
@@ -388,12 +422,34 @@ mod tests {
     }
 
     #[test]
-    fn a_running_program_is_open() {
-        let open = Msi {
-            default_app: std::env::current_exe().expect("exe"),
-        };
-        if products().is_empty() {
-            assert!(open.app_is_open(), "this very program");
+    fn only_a_protected_folder_is_safe() {
+        if !products().is_empty() {
+            return;
         }
+        let app = |path: PathBuf| Msi { default_app: path };
+        // The test program lies in a folder of the user, `cmd.exe` does not.
+        assert!(!app(std::env::current_exe().expect("exe")).is_safe());
+        let system = system_dir().expect("system folder");
+        assert!(app(system.join("cmd.exe")).is_safe());
+        assert!(!app(system.join("no-such-app.exe")).is_safe());
+    }
+
+    #[test]
+    fn a_running_program_is_open() {
+        let exe = std::env::current_exe().expect("exe");
+        let name = exe.file_name().and_then(OsStr::to_str).expect("name");
+        assert!(is_running(name).expect("processes"), "this very program");
+        assert!(is_running(&name.to_uppercase()).expect("processes"));
+        assert!(!is_running("no-such-app.exe").expect("processes"));
+    }
+
+    #[test]
+    fn the_uptime_grows() {
+        let msi = Msi {
+            default_app: PathBuf::new(),
+        };
+        let before = msi.uptime();
+        assert!(before > Duration::ZERO);
+        assert!(msi.uptime() >= before);
     }
 }

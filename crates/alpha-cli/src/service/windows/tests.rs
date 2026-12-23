@@ -294,6 +294,51 @@ async fn negative_second_service_cannot_take_the_name() {
 }
 
 #[test]
+fn a_client_that_stays_leaves_the_name_to_the_next_service() {
+    let name = pipe_name();
+    let dir = TempDir::new();
+    let runtime = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime")
+    };
+    let first = runtime();
+    let client = first.block_on(async {
+        let (listener, server) = PipeListener::bind(&name, &[me()]).expect("bind");
+        let store = ProfileStore::open(dir.path().join("store")).expect("store");
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let service = tokio::spawn(serve_until(
+            Service::new(NoTunnels, store),
+            listener,
+            server,
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        let n = name.clone();
+        let client = tokio::task::spawn_blocking(move || {
+            let client = open_client(&n, CLIENT_ACCESS)?;
+            (&client).write_all(b"{\"id\":1,\"method\":\"hello\"}\n")?;
+            BufReader::new(&client).read_line(&mut String::new())?;
+            io::Result::Ok(client)
+        })
+        .await
+        .expect("no panic")
+        .expect("answer");
+        stop.send(()).expect("the service runs");
+        service.await.expect("the service ends");
+        client
+    });
+    drop(first);
+    let next = runtime();
+    let bound = next.block_on(async { PipeListener::bind(&name, &[]).map(drop) });
+    bound.expect("the name is free");
+    drop(client);
+}
+
+#[test]
 fn own_sid_is_a_valid_sid() {
     let sid = current_user_sid().expect("own SID");
     assert!(sid.starts_with("S-1-"), "{sid}");

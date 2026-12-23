@@ -9,7 +9,8 @@
 //! instance with `FILE_FLAG_FIRST_PIPE_INSTANCE`: if another program holds
 //! the name, the service refuses to start instead of sharing it. It always
 //! keeps one instance listening, so the name never becomes free while it
-//! runs.
+//! runs. When it stops, it disconnects its clients: otherwise one that stays
+//! would keep the name from the next service.
 //!
 //! The profiles live in `%ProgramData%\ProtocolAlpha\profiles`; both
 //! directories get the protected DACL [`access::STORE_DIR_SDDL`] (SYSTEM
@@ -28,10 +29,14 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
 use tracing::{debug, info, warn};
 use windows_sys::Win32::Foundation::{
@@ -293,10 +298,64 @@ pub fn pipe_owner(pipe: &impl AsRawHandle) -> io::Result<String> {
     owner_sid(pipe.as_raw_handle(), SE_KERNEL_OBJECT)
 }
 
-/// Creates the instances of the control pipe.
+/// Creates the instances of the control pipe. Once it is dropped, the
+/// service is about to end.
 pub struct PipeListener {
     name: String,
     sddl: String,
+    ended: Arc<AtomicBool>,
+}
+
+impl Drop for PipeListener {
+    fn drop(&mut self) {
+        self.ended.store(true, Ordering::Release);
+    }
+}
+
+/// An instance of the pipe with its client.
+struct ClientPipe {
+    pipe: NamedPipeServer,
+    /// [`PipeListener::ended`].
+    ended: Arc<AtomicBool>,
+}
+
+impl Drop for ClientPipe {
+    fn drop(&mut self) {
+        // An instance exists for as long as either end is open, and with it
+        // the name of the pipe. Only at the end of the service: whatever the
+        // client has not read yet is lost.
+        if self.ended.load(Ordering::Acquire) {
+            let _ = self.pipe.disconnect();
+        }
+    }
+}
+
+impl AsyncRead for ClientPipe {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.pipe).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ClientPipe {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.pipe).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.pipe).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.pipe).poll_shutdown(cx)
+    }
 }
 
 impl PipeListener {
@@ -318,6 +377,7 @@ impl PipeListener {
         let listener = Self {
             name: name.to_owned(),
             sddl,
+            ended: Arc::default(),
         };
         let first = listener.instance(true).map_err(|err| {
             if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
@@ -385,6 +445,10 @@ pub async fn run<R: TunnelRunner>(
                 let client = std::mem::replace(&mut server, next);
                 debug!("control client connected");
                 let session = client_session(&client);
+                let client = ClientPipe {
+                    pipe: client,
+                    ended: Arc::clone(&listener.ended),
+                };
                 tokio::spawn(serve_session(Arc::clone(&service), client, session));
             }
             Err(err) => {
@@ -413,6 +477,8 @@ pub async fn serve_until<R, F>(
     stop.await;
     updates.abort();
     accept.abort();
+    // The listener is gone before the clients are.
+    let _ = accept.await;
     service.shutdown().await;
 }
 

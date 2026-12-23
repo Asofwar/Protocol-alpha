@@ -201,6 +201,10 @@ abstract class WindowsInstaller @Inject constructor(private val processes: ExecO
      * begins; if that fails, nothing is left. Here the removal is a part of the
      * installation, so a failure brings the old version back (ROADMAP.md
      * T-26.2). REINSTALLMODE in `alpha-service.wxi` belongs to it.
+     *
+     * jpackage notes the folder of the app only in the first installation, and
+     * a repair would clear the note. The service needs it for the next version
+     * (crates/alpha-cli/src/service/msi.rs).
      */
     private fun mainWithService(main: String): String = main
         .addAfter("""<ComponentGroupRef Id="Files"/>""", """<ComponentGroupRef Id="AlphaService"/>""")
@@ -208,6 +212,10 @@ abstract class WindowsInstaller @Inject constructor(private val processes: ExecO
         .replaceSingle(
             """<RemoveExistingProducts Before="CostInitialize"/>""",
             """<RemoveExistingProducts After="InstallInitialize"/>""",
+        )
+        .replaceSingle(
+            """<Custom Action="JpSetARPINSTALLLOCATION" After="CostFinalize">Not Installed</Custom>""",
+            """<Custom Action="JpSetARPINSTALLLOCATION" After="CostFinalize"/>""",
         )
 
     private fun String.addAfter(anchor: String, addition: String): String =

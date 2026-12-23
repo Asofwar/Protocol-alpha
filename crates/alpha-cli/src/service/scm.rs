@@ -60,6 +60,10 @@ const START_WAIT: Duration = Duration::from_secs(30);
 /// plus room to end the process.
 const STOP_WAIT: Duration = Duration::from_secs(STOP_TIMEOUT.as_secs() + 5);
 
+/// How long what is still at work gets once the service has stopped. Then the
+/// process ends all the same: an installer waits for that.
+const LINGER: Duration = Duration::from_secs(3);
+
 /// How long `uninstall` waits for the service to stop.
 const UNINSTALL_WAIT: Duration = Duration::from_secs(STOP_WAIT.as_secs() + 10);
 
@@ -91,7 +95,7 @@ pub fn run_dispatcher<R: TunnelRunner>(
             .enable_all()
             .build()?;
         let ready = status.clone();
-        runtime.block_on(win::serve(
+        let result = runtime.block_on(win::serve(
             runner,
             &allowed,
             source,
@@ -101,7 +105,9 @@ pub fn run_dispatcher<R: TunnelRunner>(
                 info!("stop requested by the service manager");
                 status.report(ServiceState::StopPending);
             },
-        ))
+        ));
+        runtime.shutdown_timeout(LINGER);
+        result
     });
     *BODY.lock().unwrap_or_else(PoisonError::into_inner) = Some(body);
     service_dispatcher::start(SERVICE_NAME, ffi_service_main).map_err(|err| {
@@ -413,7 +419,7 @@ mod tests {
 
     #[test]
     fn service_waits_cover_the_tunnel_stop() {
-        assert!(STOP_WAIT > STOP_TIMEOUT);
+        assert!(STOP_WAIT > STOP_TIMEOUT + LINGER);
         assert!(UNINSTALL_WAIT > STOP_WAIT);
         assert!(!SERVICE_NAME.contains([' ', '\\', '/']));
     }

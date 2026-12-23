@@ -11,13 +11,13 @@
 //! again after a failure. So a note in the folder of the updates says which
 //! version is being installed, and the next service finds out how it went
 //! ([`Updates::run`]). A version that failed is not installed by itself
-//! again.
+//! again, unless the computer went off in the middle of it.
 //!
 //! Nothing here is trusted because of where it lies: a package is compared
 //! with the signed SHA-256 right before the installer gets it, and the
 //! folder belongs to the service alone.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -45,11 +45,14 @@ const MAX_STATE_LEN: u64 = 64 * 1024;
 /// What the installer wrote about the last installation.
 const LOG_FILE: &str = "install.log";
 
-/// Start of the names of downloaded packages.
-const PACKAGE_PREFIX: &str = "update-";
+/// Folder of the downloaded packages, in the one of the updates. They keep the
+/// names of the release: Windows Installer remembers the name, and a repair
+/// with the same package under another one would fail (error 1316).
+const PACKAGE_DIR: &str = "packages";
 
-/// A package that is not complete yet.
-const PARTIAL_FILE: &str = "update.part";
+/// A package that is not complete yet. Not a name that a release can use
+/// ([`Package::file_name`]).
+const PARTIAL_FILE: &str = ".part";
 
 /// Name of the update file in a [`Source::folder`].
 const FOLDER_MANIFEST: &str = "clients-v1";
@@ -57,15 +60,22 @@ const FOLDER_MANIFEST: &str = "clients-v1";
 /// How often a condition that has no event is looked at again.
 const POLL: Duration = Duration::from_millis(500);
 
+/// A look at the computer that comes this many times later than it should:
+/// the computer was asleep.
+const SLEPT_TICKS: u32 = 10;
+
 /// Installs packages on this computer. Every call blocks.
 pub trait Installer: Send + Sync + 'static {
     /// Which package of an update file it installs.
     fn target(&self) -> &'static str;
 
-    /// End of a package's file name, with the dot.
-    fn suffix(&self) -> &'static str;
+    /// True if only administrators can change the folder of the app. The
+    /// installer has more rights than the user and must not write where a
+    /// user can lead it astray.
+    fn is_safe(&self) -> bool;
 
-    /// Version of the installed client.
+    /// Version of the installed client; an error if none is installed, such
+    /// as after an installation that was cut off.
     fn installed(&self) -> io::Result<Version>;
 
     /// True while the app runs: its files cannot be replaced.
@@ -80,6 +90,9 @@ pub trait Installer: Send + Sync + 'static {
 
     /// Opens the app for the user of the logon session `session`.
     fn open_app(&self, session: u32) -> io::Result<()>;
+
+    /// Time since the system was started.
+    fn uptime(&self) -> Duration;
 }
 
 /// Why a package was not installed.
@@ -186,6 +199,8 @@ struct Timing {
     idle_for: Duration,
     /// How long an open app has to close after it is told to.
     close_within: Duration,
+    /// How long the installer may take before the service goes on without it.
+    install_within: Duration,
     /// How long the installer that started this service has to end.
     finish_within: Duration,
     /// How often all of this is looked at.
@@ -199,6 +214,7 @@ impl Timing {
         retry_after: Duration::from_secs(30 * 60),
         idle_for: Duration::from_secs(5 * 60),
         close_within: Duration::from_secs(20),
+        install_within: Duration::from_secs(15 * 60),
         finish_within: Duration::from_secs(10 * 60),
         tick: Duration::from_secs(20),
     };
@@ -212,6 +228,17 @@ impl Timing {
         tick: Duration::from_secs(1),
         ..Self::NORMAL
     };
+
+    /// How long nobody has used the service: it was `idle`, and `passed`
+    /// later it still is not in use. The clock goes on while the computer
+    /// sleeps, but whoever wakes it is about to use it.
+    fn idle_after(&self, idle: Duration, passed: Duration) -> Duration {
+        if passed > self.tick * SLEPT_TICKS {
+            Duration::ZERO
+        } else {
+            idle + passed
+        }
+    }
 }
 
 /// The clients connected to the service, with their logon session where
@@ -244,12 +271,9 @@ impl Clients {
         !self.lock().1.is_empty()
     }
 
-    /// The logon sessions with a client, each once.
-    pub(super) fn sessions(&self) -> Vec<u32> {
-        let mut sessions: Vec<u32> = self.lock().1.values().copied().flatten().collect();
-        sessions.sort_unstable();
-        sessions.dedup();
-        sessions
+    /// The logon sessions with a client.
+    pub(super) fn sessions(&self) -> BTreeSet<u32> {
+        self.lock().1.values().copied().flatten().collect()
     }
 }
 
@@ -289,6 +313,9 @@ struct Saved {
     attempt: Option<Attempt>,
     /// The version whose installation failed.
     failed: Option<String>,
+    /// The version whose installation was cut off when the system went down.
+    /// That is no fault of the version, but only once.
+    interrupted: Option<String>,
 }
 
 impl Default for Saved {
@@ -297,6 +324,7 @@ impl Default for Saved {
             automatic: true,
             attempt: None,
             failed: None,
+            interrupted: None,
         }
     }
 }
@@ -307,7 +335,11 @@ struct Attempt {
     version: String,
     /// The logon sessions where the app was open.
     #[serde(default)]
-    sessions: Vec<u32>,
+    sessions: BTreeSet<u32>,
+    /// [`Installer::uptime`] when it started: a shorter one later means that
+    /// the system was started again.
+    #[serde(default)]
+    uptime_ms: u64,
 }
 
 /// The updater of the service.
@@ -324,6 +356,8 @@ pub struct Updates {
     working: tokio::sync::Mutex<()>,
     /// The user wants the new version now.
     asked: AtomicBool,
+    /// An installer is at work, even if nobody waits for it any more.
+    installing: Arc<AtomicBool>,
 }
 
 impl Updates {
@@ -354,11 +388,12 @@ impl Updates {
             dir,
             working: tokio::sync::Mutex::new(()),
             asked: AtomicBool::new(false),
+            installing: Arc::default(),
         };
         let installed = updates.installed().to_string();
         updates.show(|status| {
             status.installed = installed;
-            status.can_install = updates.installer.is_some();
+            status.can_install = updates.can_install();
         });
         updates
     }
@@ -400,42 +435,48 @@ impl Updates {
     /// looks for new versions and installs them, for as long as the setting
     /// allows it. Runs until it is dropped.
     pub(super) async fn run(self: Arc<Self>, usage: Usage) {
-        self.finish_attempt().await;
+        self.finish_attempt(&usage).await;
         let start = Instant::now();
         let mut next_check = start + self.timing.first_check;
         let mut next_download = start;
-        let mut idle_since = None;
+        let mut idle = Duration::ZERO;
         loop {
+            let last = Instant::now();
             sleep(self.timing.tick).await;
             let now = Instant::now();
+            self.show_can_install();
             if !self.saved().automatic {
                 // Turned on again, it looks at once.
-                (next_check, next_download, idle_since) = (now, now, None);
+                (next_check, next_download, idle) = (now, now, Duration::ZERO);
                 continue;
             }
+            // The pause begins when a check or a download has ended, however
+            // long it took.
             if now >= next_check {
-                next_check = match self.check().await {
-                    Ok(()) => now + self.timing.check_every,
-                    Err(_) => now + self.timing.retry_after,
+                let pause = match self.check().await {
+                    Ok(()) => self.timing.check_every,
+                    Err(_) => self.timing.retry_after,
                 };
+                next_check = Instant::now() + pause;
             }
             let Some((version, package)) = self.wanted_by_itself() else {
-                idle_since = None;
+                idle = Duration::ZERO;
                 continue;
             };
             if !self.status().ready {
                 if now >= next_download && self.download(version, &package).await.is_err() {
-                    next_download = now + self.timing.retry_after;
+                    next_download = Instant::now() + self.timing.retry_after;
                 }
                 continue;
             }
             if !self.is_unused(&usage) {
-                idle_since = None;
+                idle = Duration::ZERO;
                 continue;
             }
-            if now.duration_since(*idle_since.get_or_insert(now)) >= self.timing.idle_for {
+            idle = self.timing.idle_after(idle, now.duration_since(last));
+            if idle >= self.timing.idle_for {
                 self.install(&usage, false).await;
-                idle_since = None;
+                idle = Duration::ZERO;
             }
         }
     }
@@ -468,9 +509,9 @@ impl Updates {
         };
         // The release may have been withdrawn since the last check. Without a
         // connection the signature of what is here still holds.
-        match self.look().await {
-            Err(UpdateProblem::Network) | Ok(()) => {}
-            Err(problem) => return Err(problem),
+        let looked = self.look().await;
+        if !matches!(looked, Ok(()) | Err(UpdateProblem::Network)) {
+            return looked;
         }
         let wanted = if asked {
             self.wanted(installer.as_ref())
@@ -478,40 +519,40 @@ impl Updates {
             self.wanted_by_itself()
         };
         let Some((version, package)) = wanted else {
-            // Nothing newer, or nothing for this system.
-            return Ok(());
+            // Nothing newer, or nothing for this system, as far as is known.
+            return looked;
         };
         let path = self.fetch(version, &package).await?;
-        if installer.is_busy() {
+        if installer.is_busy() || self.installing.load(Ordering::Acquire) {
             return Err(UpdateProblem::Busy);
         }
 
         if !asked && !self.is_unused(usage) {
             return Ok(());
         }
-        let sessions = usage.clients.sessions();
+        let mut sessions = usage.clients.sessions();
         self.show(|status| status.phase = UpdatePhase::Installing);
-        let ready = match self.wait_for_the_app(installer.as_ref(), usage).await {
-            // From here on a restart of the service counts as an
-            // installation that ended.
-            Ok(()) => self
-                .save(|saved| {
-                    saved.attempt = Some(Attempt {
-                        version: version.to_string(),
-                        sessions: sessions.clone(),
-                    });
-                })
-                .map_err(|_| UpdateProblem::Disk),
-            Err(problem) => Err(problem),
-        };
+        let closed = self
+            .wait_for_the_app(installer.as_ref(), usage, &mut sessions)
+            .await;
+        // From here on a restart of the service counts as an installation
+        // that ended.
+        let ready = closed.and_then(|()| {
+            self.save(|saved| {
+                saved.attempt = Some(Attempt {
+                    version: version.to_string(),
+                    sessions: sessions.clone(),
+                    uptime_ms: uptime_ms(installer.as_ref()),
+                });
+            })
+            .map_err(|_| UpdateProblem::Disk)
+        });
         if let Err(problem) = ready {
-            let open = usage.clients.sessions();
-            let closed: Vec<u32> = sessions.into_iter().filter(|s| !open.contains(s)).collect();
-            open_apps(installer.as_ref(), &closed);
+            open_apps(installer.as_ref(), &sessions, usage);
             return Err(problem);
         }
         info!(%version, asked, "starting the installer; it restarts this service");
-        let result = self.run_installer(&installer, path).await;
+        let result = self.run_installer(&installer, path, usage).await;
         // Still here: the installer did not get to the service.
         let problem = match &result {
             Ok(()) => None,
@@ -521,34 +562,75 @@ impl Updates {
                 Some(UpdateProblem::Install)
             }
         };
-        self.conclude(problem)
+        self.conclude(problem, usage)
     }
 
     /// Runs the installer on a thread of its own: a runtime that is shut
     /// down waits for its blocking threads, and the installer waits for this
     /// service to stop.
+    ///
+    /// An installer that does not end is left alone; as long as it is there,
+    /// no other one is started.
     async fn run_installer(
         &self,
         installer: &Arc<dyn Installer>,
         package: PathBuf,
+        usage: &Usage,
     ) -> Result<(), InstallError> {
-        let (done, result) = oneshot::channel();
+        let (done, mut result) = oneshot::channel();
         let installer = Arc::clone(installer);
         let log = self.dir.join(LOG_FILE);
-        std::thread::Builder::new()
+        let installing = Arc::clone(&self.installing);
+        installing.store(true, Ordering::Release);
+        let thread = std::thread::Builder::new()
             .name("alpha-update".into())
             .spawn(move || {
-                let _ = done.send(installer.install(&package, &log));
-            })
-            .map_err(|err| InstallError::Failed(err.to_string()))?;
-        result
-            .await
-            .unwrap_or_else(|_| Err(InstallError::Failed("its thread ended".into())))
+                let result = installer.install(&package, &log);
+                installing.store(false, Ordering::Release);
+                let _ = done.send(result);
+            });
+        if let Err(err) = thread {
+            self.installing.store(false, Ordering::Release);
+            return Err(InstallError::Failed(err.to_string()));
+        }
+        let deadline = Instant::now() + self.timing.install_within;
+        loop {
+            tokio::select! {
+                result = &mut result => {
+                    return result
+                        .unwrap_or_else(|_| Err(InstallError::Failed("its thread ended".into())));
+                }
+                () = sleep(POLL) => {}
+            }
+            // An app that is opened only now closes as well.
+            self.note_sessions(usage);
+            if Instant::now() >= deadline {
+                return Err(InstallError::Failed("it does not come to an end".into()));
+            }
+        }
+    }
+
+    /// Adds the logon sessions of the clients connected now to those where
+    /// the app is opened after the installation.
+    fn note_sessions(&self, usage: &Usage) {
+        let open = usage.clients.sessions();
+        let noted = self.saved().attempt;
+        if noted.is_none_or(|attempt| open.is_subset(&attempt.sessions)) {
+            return;
+        }
+        let saved = self.save(|saved| {
+            if let Some(attempt) = &mut saved.attempt {
+                attempt.sessions.extend(open);
+            }
+        });
+        if let Err(err) = saved {
+            warn!(%err, "cannot note where the app is open");
+        }
     }
 
     /// Waits until the installer that started this service, if one did, has
     /// ended, and notes what became of it.
-    async fn finish_attempt(&self) {
+    async fn finish_attempt(&self, usage: &Usage) {
         let _working = self.working.lock().await;
         if self.saved().attempt.is_none() {
             self.show_installed();
@@ -561,41 +643,50 @@ impl Updates {
                 sleep(POLL).await;
             }
         }
-        let result = self.conclude(None);
+        let result = self.conclude(None, usage);
         self.end(result);
     }
 
     /// The installer has ended: compares the installed version with the one
     /// that was to be installed and opens the apps that it closed.
     /// `problem` is what the installer said, if this service heard it.
-    fn conclude(&self, problem: Option<UpdateProblem>) -> Result<(), UpdateProblem> {
+    fn conclude(&self, problem: Option<UpdateProblem>, usage: &Usage) -> Result<(), UpdateProblem> {
         let Some(attempt) = self.saved().attempt else {
             return Ok(());
         };
-        let installed = self.show_installed();
-        let done = attempt
-            .version
-            .parse::<Version>()
-            .is_ok_and(|wanted| installed >= wanted);
+        let wanted = attempt.version.parse::<Version>().ok();
+        // No version at all is no success: the old one may be gone already.
+        let listed = self.listed();
+        let done = matches!((&listed, wanted), (Ok(listed), Some(wanted)) if *listed >= wanted);
+        self.show_installed();
+        let restarted = self
+            .installer
+            .as_ref()
+            .is_some_and(|i| uptime_ms(i.as_ref()) < attempt.uptime_ms);
+        let interrupted = restarted && self.saved().interrupted.as_ref() != Some(&attempt.version);
         let result = if done {
-            info!(%installed, "the new version is installed");
+            info!(version = %attempt.version, "the new version is installed");
+            if wanted.is_some_and(|wanted| Version::current() < wanted) {
+                warn!("this service is still the old one: Windows replaces it when it restarts");
+            }
             Ok(())
         } else {
             let problem = problem.unwrap_or(UpdateProblem::Install);
             warn!(
-                version = %attempt.version, %installed, ?problem,
+                version = %attempt.version, ?listed, ?problem, interrupted,
                 "the new version is not installed; {LOG_FILE} has the details"
             );
             Err(problem)
         };
         let saved = self.save(|saved| {
             saved.attempt = None;
-            saved.failed = match result {
-                Ok(()) => None,
+            match result {
+                Ok(()) => (saved.failed, saved.interrupted) = (None, None),
                 // Tried again as soon as the other installation is over.
-                Err(UpdateProblem::Busy) => saved.failed.take(),
-                Err(_) => Some(attempt.version.clone()),
-            };
+                Err(UpdateProblem::Busy) => {}
+                Err(_) if interrupted => saved.interrupted = Some(attempt.version.clone()),
+                Err(_) => saved.failed = Some(attempt.version.clone()),
+            }
         });
         if let Err(err) = saved {
             warn!(%err, "cannot note how the installation went");
@@ -603,22 +694,32 @@ impl Updates {
         if done {
             self.forget();
             self.clean(None);
+        } else {
+            // This service may not have looked for new versions yet.
+            self.show_can_install();
+            self.show(|status| {
+                status.available.get_or_insert(attempt.version);
+            });
         }
-        if let Some(installer) = &self.installer {
-            open_apps(installer.as_ref(), &attempt.sessions);
+        // After a restart of the system other people may be logged on.
+        if let Some(installer) = self.installer.as_ref().filter(|_| !restarted) {
+            open_apps(installer.as_ref(), &attempt.sessions, usage);
         }
         result
     }
 
     /// Waits until the app is closed, so that its files can be replaced.
+    /// Adds the logon sessions where it was open to `sessions`.
     async fn wait_for_the_app(
         &self,
         installer: &dyn Installer,
         usage: &Usage,
+        sessions: &mut BTreeSet<u32>,
     ) -> Result<(), UpdateProblem> {
         let deadline = Instant::now() + self.timing.close_within;
         loop {
             let open = installer.app_is_open();
+            sessions.extend(usage.clients.sessions());
             if !open && !usage.clients.any() {
                 return Ok(());
             }
@@ -664,10 +765,12 @@ impl Updates {
     /// other versions.
     fn note(&self, newer: Option<Manifest>) {
         let version = newer.as_ref().map(|m| m.version);
-        let can_install = match (&self.installer, &newer) {
-            (Some(installer), Some(m)) => m.packages.contains_key(installer.target()),
-            (installer, _) => installer.is_some(),
+        let package = match (&self.installer, &newer) {
+            (Some(installer), Some(m)) => m.packages.get(installer.target()),
+            _ => None,
         };
+        let can_install = self.can_install() && (newer.is_none() || package.is_some());
+        let keep = package.and_then(Package::file_name).map(str::to_owned);
         let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
         // A release may be signed again with other packages.
         let same = *found == newer;
@@ -678,13 +781,13 @@ impl Updates {
             status.can_install = can_install;
             status.ready &= same;
         });
-        self.clean(version);
+        self.clean(keep.as_deref());
     }
 
     /// Forgets the version that the last check found.
     fn forget(&self) {
         *self.found.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        let can_install = self.installer.is_some();
+        let can_install = self.can_install();
         self.show(|status| {
             status.available = None;
             status.can_install = can_install;
@@ -692,8 +795,29 @@ impl Updates {
         });
     }
 
-    /// The new version and its package for `installer`.
+    /// This service may install versions, not only tell about them. Asked
+    /// anew every time: a service that starts in the course of an
+    /// installation cannot tell yet where the app is.
+    fn can_install(&self) -> bool {
+        self.installer.as_ref().is_some_and(|i| i.is_safe())
+    }
+
+    /// Shows [`Updates::can_install`] until a version is found; then
+    /// [`Updates::note`] knows more.
+    fn show_can_install(&self) {
+        let can_install = self.can_install();
+        self.show(|status| {
+            if status.available.is_none() {
+                status.can_install = can_install;
+            }
+        });
+    }
+
+    /// The new version and its package for `installer`, if it may install it.
     fn wanted(&self, installer: &dyn Installer) -> Option<(Version, Package)> {
+        if !installer.is_safe() {
+            return None;
+        }
         let found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
         let manifest = found.as_ref()?;
         let package = manifest.update_for(installer.target(), self.installed())?;
@@ -732,8 +856,11 @@ impl Updates {
     /// Path of the package on the disk, complete and checked; downloads it
     /// if it is not there.
     async fn fetch(&self, version: Version, package: &Package) -> Result<PathBuf, UpdateProblem> {
-        let suffix = self.installer.as_ref().map_or("", |i| i.suffix());
-        let path = self.dir.join(format!("{PACKAGE_PREFIX}{version}{suffix}"));
+        let dir = self.dir.join(PACKAGE_DIR);
+        let name = package.file_name().ok_or(UpdateProblem::Refused)?;
+        // With the rights of the folder above it.
+        fs::create_dir_all(&dir).map_err(|_| UpdateProblem::Disk)?;
+        let path = dir.join(name);
         if check_file(&path, package).await.is_ok() {
             self.show(|status| status.ready = true);
             return Ok(path);
@@ -743,7 +870,7 @@ impl Updates {
             status.progress = Some(0);
             status.ready = false;
         });
-        let partial = self.dir.join(PARTIAL_FILE);
+        let partial = dir.join(PARTIAL_FILE);
         let result = self.save_package(package, &partial).await;
         let result = match result {
             Ok(()) => check_file(&partial, package)
@@ -780,33 +907,32 @@ impl Updates {
         file.sync_all().await.map_err(FetchError::Write)
     }
 
-    /// Deletes downloaded packages, except the one of version `keep`.
-    fn clean(&self, keep: Option<Version>) {
-        let suffix = self.installer.as_ref().map_or("", |i| i.suffix());
-        let keep = keep.map(|v| format!("{PACKAGE_PREFIX}{v}{suffix}"));
-        let Ok(entries) = fs::read_dir(&self.dir) else {
+    /// Deletes downloaded packages, except the one named `keep`.
+    fn clean(&self, keep: Option<&str>) {
+        let Ok(entries) = fs::read_dir(self.dir.join(PACKAGE_DIR)) else {
             return;
         };
         for entry in entries.filter_map(Result::ok) {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let package = name == PARTIAL_FILE || name.starts_with(PACKAGE_PREFIX);
-            if package && keep.as_deref() != Some(name) {
+            if keep.is_none_or(|keep| entry.file_name() != keep) {
                 let _ = fs::remove_file(entry.path());
             }
         }
     }
 
-    /// Version of the installed client.
+    /// Version of the installed client, as the system lists it.
+    fn listed(&self) -> io::Result<Version> {
+        self.installer
+            .as_ref()
+            .map_or_else(|| Ok(Version::current()), |i| i.installed())
+    }
+
+    /// [`Updates::listed`], or the version of this service, which came with
+    /// the client.
     fn installed(&self) -> Version {
-        match self.installer.as_ref().map(|i| i.installed()) {
-            Some(Ok(version)) => version,
-            Some(Err(err)) => {
-                warn!(%err, "cannot tell the installed version, taking the one of the service");
-                Version::current()
-            }
-            None => Version::current(),
-        }
+        self.listed().unwrap_or_else(|err| {
+            warn!(%err, "cannot tell the installed version, taking the one of the service");
+            Version::current()
+        })
     }
 
     fn show_installed(&self) -> Version {
@@ -855,9 +981,13 @@ impl Updates {
     }
 }
 
-/// Opens the app again in the logon sessions where it was open.
-fn open_apps(installer: &dyn Installer, sessions: &[u32]) {
-    for &session in sessions {
+fn uptime_ms(installer: &dyn Installer) -> u64 {
+    u64::try_from(installer.uptime().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Opens the app again in those of `sessions` where it is not open now.
+fn open_apps(installer: &dyn Installer, sessions: &BTreeSet<u32>, usage: &Usage) {
+    for &session in sessions.difference(&usage.clients.sessions()) {
         if let Err(err) = installer.open_app(session) {
             warn!(session, %err, "cannot open the app again");
         }

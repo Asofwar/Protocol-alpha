@@ -88,9 +88,10 @@ function Invoke-Msi([string] $What, [string[]] $Arguments) {
     Write-Host ('ok: {0} ({1:n1} s)' -f $What, $clock.Elapsed.TotalSeconds)
 }
 
-# The app in "Installed apps" of Windows.
+# The app in "Installed apps" of Windows. An installation may take away an entry
+# between its name and its values.
 function Get-Product {
-    Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+    Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
         Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -eq 'ProtocolAlpha' }
 }
 
@@ -177,6 +178,8 @@ function Assert-Installed(
     [string] $Options = ''
 ) {
     Assert ((Get-ListedVersion) -eq $Listed) "Windows lists version $Listed once"
+    $folder = (Get-Product).InstallLocation
+    Assert ($folder.TrimEnd('\') -eq $App) "Windows knows its folder: $folder"
     Assert (Test-Path "$App\ProtocolAlpha.exe") "the app is in $App"
     Assert (Test-Path "$App\runtime\bin\server\jvm.dll") 'with its runtime'
     Assert ($App -eq $AppDir -or -not (Test-Path "$AppDir\ProtocolAlpha.exe")) 'and nowhere else'
@@ -303,6 +306,18 @@ function Get-App([int] $Session) {
     Get-Process ProtocolAlpha -ErrorAction SilentlyContinue | Where-Object SessionId -eq $Session
 }
 
+# The service opens the app again for the user who has pressed the button.
+function Assert-Reopened {
+    $session = (Get-Process -Id $PID).SessionId
+    if ($session -eq 0) {
+        Write-Host 'skipped: no user is logged on in session 0, so no app is opened there'
+        return
+    }
+    Wait-Until "the app is open again in session $session" { [bool](Get-App $session) }
+    Get-App $session | Stop-Process -Force
+    Wait-Until 'it is closed' { -not (Get-App $session) }
+}
+
 if (Get-ServiceEntry) { throw "the service $ServiceName is installed: uninstall it first" }
 if (@(Get-Product).Count) { throw 'the app is installed: uninstall it first' }
 foreach ($dir in $AppDir, $OtherDir, $HandDir, $StoreDir) {
@@ -399,6 +414,8 @@ allowed_ips = ["10.79.0.0/24"]
     Remove-Item -Recurse -Force $StoreDir, $HandDir
     Invoke-Msi "version $Version is installed" '/i', "`"$Msi`"", "INSTALLDIR=`"$OtherDir`""
     Assert-Installed -App $OtherDir
+    Invoke-Msi 'the installation is repaired' (@('/i', "`"$Msi`"") + $repair)
+    Assert-Installed -App $OtherDir
     Set-StoredProfile
 
     Write-Host '--- the service looks for new versions in a folder of this test'
@@ -415,16 +432,19 @@ allowed_ips = ["10.79.0.0/24"]
     Write-Host '--- the app asks for a version that is only offered, but stays open'
     Publish-Update $next $nextMsi $false
     Wait-Until "the service finds version $next" { ($u = Get-Update) -and $u.available -eq $next }
-    # Windows treats the file of a running program the same way.
-    $running = [IO.File]::Open("$OtherDir\ProtocolAlpha.exe", 'Open', 'Read', 'Read')
+    # The service knows the app by the name of its program. This one never closes.
+    Copy-Item "$env:SystemRoot\System32\cmd.exe" "$WorkDir\ProtocolAlpha.exe"
+    $running = Start-Process "$WorkDir\ProtocolAlpha.exe" '/k' -WindowStyle Hidden -PassThru
     try {
         $problem = Invoke-UpdateButton -Stay
+        Assert (-not $running.HasExited) 'the program is still open'
     } finally {
-        $running.Dispose()
+        $running | Stop-Process -Force
+        $running.WaitForExit()
     }
     Assert ($problem -eq 'app_open') "nothing is installed: $problem"
     Assert-Installed @here
-    Assert-Protected "$UpdatesDir\update-$next.msi"
+    Assert-Protected "$UpdatesDir\packages\ProtocolAlpha-$next-windows-x64.msi"
 
     Write-Host '--- the app asks for it and closes, with the tunnel on'
     Start-Tunnel 'msi-test' $tunnel
@@ -439,27 +459,32 @@ allowed_ips = ["10.79.0.0/24"]
     $state = Get-State
     Assert ($state.state -ne 'down' -and $state.name -eq 'msi-test') "the tunnel is back: $($state.state)"
     $null = Invoke-Service 'down'
-    $session = (Get-Process -Id $PID).SessionId
-    if ($session -eq 0) {
-        Write-Host 'skipped: no user is logged on in session 0, so no app is opened there'
-    } else {
-        Wait-Until "the app is open again in session $session" { [bool](Get-App $session) }
-        Get-App $session | Stop-Process -Force
-        Wait-Until 'it is closed' { -not (Get-App $session) }
-    }
+    Assert-Reopened
 
     Write-Host '--- a version that fails at the very end, while nobody uses the service'
     Publish-Update $broken (New-UpgradeMsi $broken -Fails) $true
     Wait-Until "version $broken has failed" { (Get-FailedUpdate) -eq $broken } 120
     Assert-Installed -Listed $next @here
     Assert ((Get-StoredProfile) -ceq $tunnel) 'the profile is still there'
-    $update = Get-Update
-    Assert ($update.available -eq $broken -and $update.problem -eq 'install') `
-        "the app can say so: $($update | ConvertTo-Json -Compress)"
+    Wait-Until 'the app can say so' {
+        ($u = Get-Update) -and $u.available -eq $broken -and $u.problem -eq 'install'
+    }
     # It would begin after 5 s without a client.
     $log = (Get-Item "$UpdatesDir\install.log").LastWriteTimeUtc
     Start-Sleep 15
     Assert ((Get-Item "$UpdatesDir\install.log").LastWriteTimeUtc -eq $log) 'it is not tried again'
+
+    Write-Host '--- its user tries it all the same, with the tunnel on'
+    Start-Tunnel 'msi-test' $tunnel
+    Invoke-UpdateButton
+    Wait-Until "version $broken has failed again" {
+        ($u = Get-Update) -and $u.phase -eq 'idle' -and $u.problem -eq 'install'
+    } 120
+    Assert-Installed -Listed $next @here
+    $state = Get-State
+    Assert ($state.state -ne 'down' -and $state.name -eq 'msi-test') "the tunnel is back: $($state.state)"
+    $null = Invoke-Service 'down'
+    Assert-Reopened
 
     Write-Host '--- the version that corrects it'
     Publish-Update $fixed (New-UpgradeMsi $fixed) $true
@@ -467,7 +492,13 @@ allowed_ips = ["10.79.0.0/24"]
     Wait-Until 'the service has finished' { ($u = Get-Update) -and $u.phase -eq 'idle' } 60
     Assert-Installed -Listed $fixed @here
     Assert (-not (Get-Update).problem -and -not (Get-FailedUpdate)) 'the failure is forgotten'
-    Assert (@(Get-ChildItem $UpdatesDir -Filter 'update*').Count -eq 0) 'no package is left behind'
+    Assert (@(Get-ChildItem -Force "$UpdatesDir\packages").Count -eq 0) 'no package is left behind'
+
+    # A user has only the file of the release.
+    Remove-Item "$OtherDir\runtime\bin\server\jvm.dll"
+    Invoke-Msi 'the installation is repaired' (
+        @('/i', "`"$ReleaseDir\ProtocolAlpha-$fixed-windows-x64.msi`"") + $repair)
+    Assert-Installed -Listed $fixed @here
 
     Remove-ServiceByHand
     Invoke-Msi 'it is uninstalled without its service' '/x', (Get-Product).PSChildName
