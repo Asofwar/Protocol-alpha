@@ -449,6 +449,7 @@ allowed_ips = ["10.79.0.0/24"]
     }
     Assert ($problem -eq 'app_open') "nothing is installed: $problem"
     Assert-Installed @here
+    Assert-Protected "$UpdatesDir\packages"
     Assert-Protected "$UpdatesDir\packages\ProtocolAlpha-$next-windows-x64.msi"
 
     Write-Host '--- the app asks for it and closes, with the tunnel on'

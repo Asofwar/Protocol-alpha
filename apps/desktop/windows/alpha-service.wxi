@@ -94,12 +94,12 @@ of the app and sets ALPHA_SERVICE_DIR.
         <ServiceControl Id="AlphaServiceStart" Name="ProtocolAlpha"
                         Start="install" Wait="no" />
         <!--
-        Without these the folders stay when the app is uninstalled after an
-        update that failed and was rolled back (../../../scripts/msi-test.ps1).
-        Windows Installer removes them only when they are empty.
+        An update that failed at its end leaves its program here: the rollback
+        cannot delete a file that still runs and renames it to TBD*.tmp
+        (../../../scripts/msi-test.ps1 finds them). Without this line they, and
+        so the folder, would outlive the app. Nobody else puts files here.
         -->
-        <RemoveFolder Id="AlphaServiceDir" Directory="AlphaServiceDir" On="uninstall" />
-        <RemoveFolder Id="AlphaServiceParent" Directory="AlphaServiceParent" On="uninstall" />
+        <RemoveFile Id="AlphaServiceLeftovers" Name="TBD*.tmp" On="uninstall" />
       </Component>
       <Component Id="AlphaServiceWintun" Guid="*">
         <File Id="AlphaServiceWintun" Source="$(env.ALPHA_SERVICE_DIR)\wintun.dll" KeyPath="yes" />
