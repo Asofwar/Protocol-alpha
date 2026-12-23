@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.widget.Toast
 import android.os.SystemClock
+import io.github.asofwar.protocolalpha.BuildConfig
 import io.github.asofwar.protocolalpha.tunnel.AlphaTunnel
 import io.github.asofwar.protocolalpha.tunnel.AndroidTunnelBackend
 import io.github.asofwar.protocolalpha.tunnel.NativeProfileCodec
@@ -21,6 +22,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
@@ -45,6 +47,10 @@ class AlphaApplication : Application() {
         private set
 
     private lateinit var backend: AndroidTunnelBackend
+
+    /** The tunnel that an update of the app interrupts; [BootReceiver] brings it back. */
+    internal lateinit var interrupted: InterruptedTunnel
+        private set
 
     // The controller's work: the main thread, as the screens that share its
     // state; a failure of one job does not cancel the others.
@@ -95,7 +101,9 @@ class AlphaApplication : Application() {
         )
         val settings = JsonSettingsStore(FileBlobStorage(File(noBackupFilesDir, SETTINGS_DIR)))
         backend = AndroidTunnelBackend(this)
-        platform = AndroidPlatformServices(this, backend, scope)
+        val updates = UpdatePrefs(this, BuildConfig.VERSION_NAME)
+        interrupted = InterruptedTunnel(updates) { ApkInstaller.isPending(this) }
+        platform = AndroidPlatformServices(this, backend, scope, updates, interrupted)
         controller = AppController(scope, store, backend, codec, settings, platform)
         AlphaTunnel.configure(
             provider = LastTunnelProvider(store, settings),
@@ -106,6 +114,13 @@ class AlphaApplication : Application() {
         // consent this starts nothing and asks nothing.
         AutoTunnelService.sync(this, settings.settings.value.autoTunnel.enabled)
         TunnelWidget.observe(this)
+        scope.launch {
+            combine(controller.tunnelState, controller.tunnels, ::runningTunnelId)
+                .distinctUntilChanged()
+                .collect(interrupted::onRunning)
+        }
+        registerActivityLifecycleCallbacks(platform.visibility)
+        UpdateJob.sync(this, updates.automatic)
     }
 
     /** Brings the app to the front, as its launcher icon does; for notifications and the tile. */

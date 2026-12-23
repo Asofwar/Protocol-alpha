@@ -604,6 +604,21 @@ class ScreenshotTest {
 
     @OptIn(ExperimentalTestApi::class)
     @Test
+    fun androidDoesNotPromiseToOpenTheAppAgain() = runComposeUiTest {
+        val updater = FakeUpdater(UpdateInfo("0.1.1", available = "0.2.0", reopens = false))
+        val rig = Rig(updater = updater)
+        rig.add("Дом", "203.0.113.10:51820")
+        setContent { AlphaApp(rig.controller) }
+        onNodeWithText(Strings.UPDATE_HINT_ANDROID).assertIsDisplayed()
+        onNodeWithTag("switch-Дом").performClick()
+        waitForIdle()
+        onNodeWithText(Strings.UPDATE_HINT_TUNNEL_ANDROID).assertIsDisplayed()
+        onNodeWithTag("tab-settings").performClick()
+        onNodeWithText(Strings.UPDATE_AUTO_HINT_ANDROID).assertExists()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
     fun whereTheAppCannotInstallItOpensThePage() = runComposeUiTest {
         val updater = FakeUpdater(UpdateInfo("0.1.1", available = "0.2.0", canInstall = false))
         val rig = Rig(FakePlatform.DESKTOP, updater)

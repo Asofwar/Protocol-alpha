@@ -31,6 +31,16 @@
         android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
 
+    <!-- AppUpdater (docs/updates.md): the app installs its own new versions,
+         through the dialogs of Android, or without them on Android 12+ once
+         the user has allowed it to install apps. Nothing else is ever
+         installed. The lint check is about the rules of Google Play, where
+         the store itself updates apps. -->
+    <uses-permission
+        android:name="android.permission.REQUEST_INSTALL_PACKAGES"
+        tools:ignore="RequestInstallPackagesPolicy" />
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
+
     <!-- Tablets without Wi-Fi or GPS can still run the tunnel. -->
     <uses-feature
         android:name="android.hardware.wifi"
@@ -102,6 +112,15 @@
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+
+        <!-- Looks for new versions of the app. -->
+        <service
+            android:name=".app.UpdateJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+        <receiver
+            android:name=".app.UpdateReceiver"
+            android:exported="false" />
 
         <receiver
             android:name=".app.TunnelWidget"

@@ -13,9 +13,10 @@ pub mod fetch;
 pub mod manifest;
 
 use std::fmt;
+use std::path::Path;
 
 use fetch::{FetchError, Fetcher};
-use manifest::{Manifest, ManifestError, UpdateKey};
+use manifest::{Manifest, ManifestError, UpdateKey, Version};
 
 /// Where the newest update file is.
 pub const UPDATE_URL: &str =
@@ -76,4 +77,39 @@ pub async fn latest(
     }
     let file = fetcher.manifest(url).await?;
     Ok(Manifest::open(&file, keys)?)
+}
+
+/// Downloads the package for `target` to `path`, if the newest release has
+/// one and is newer than `installed`. Returns that release, or `None` when
+/// there is nothing to download. Whatever was at `path` is gone after the
+/// call; only `Ok(Some(_))` leaves a file there, the checked package.
+///
+/// # Errors
+///
+/// See [`UpdateError`].
+pub async fn download(
+    fetcher: &Fetcher,
+    url: &str,
+    keys: &[UpdateKey],
+    target: &str,
+    installed: Version,
+    path: &Path,
+) -> Result<Option<Manifest>, UpdateError> {
+    let _ = tokio::fs::remove_file(path).await;
+    let manifest = latest(fetcher, url, keys).await?;
+    let Some(package) = manifest.update_for(target, installed) else {
+        return Ok(None);
+    };
+    let write = async {
+        let mut file = tokio::fs::File::create(path)
+            .await
+            .map_err(FetchError::Write)?;
+        fetcher.package(package, &mut file, |_| {}).await
+    };
+    if let Err(err) = write.await {
+        // Nothing may take a part of a package for the package.
+        let _ = tokio::fs::remove_file(path).await;
+        return Err(err.into());
+    }
+    Ok(Some(manifest))
 }

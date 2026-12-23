@@ -17,8 +17,10 @@
 //!
 //! The tunnel functions block (`startTunnel` may resolve the HTTPS server
 //! name, `stopTunnel` waits for the tunnel thread, `nextEvent` waits for an
-//! event): the app calls them from background threads.
+//! event), and so do the ones for updates: the app calls them from background
+//! threads.
 
+use std::path::Path;
 use std::time::Duration;
 
 use jni::errors::ErrorPolicy;
@@ -34,6 +36,7 @@ use crate::profile::{
     ProfileError, ProfileView,
 };
 use crate::tunnel::{self, StartError};
+use crate::update;
 
 /// Failure of a bridge call, turned into a Java exception by [`ThrowToJava`].
 #[derive(Debug)]
@@ -480,6 +483,39 @@ pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_
                 Some(json) => Ok(JString::from_str(env, json)?),
                 None => Ok(JString::default()),
             }
+        })
+        .resolve::<ThrowToJava>()
+}
+
+/// `NativeBridge.checkUpdate(): String`: asks for the newest version of the
+/// app and blocks until there is an answer (`docs/android.md`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_checkUpdate<
+    'local,
+>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    unowned
+        .with_env(|env| -> Result<_, BridgeError> { Ok(JString::from_str(env, update::check())?) })
+        .resolve::<ThrowToJava>()
+}
+
+/// `NativeBridge.downloadUpdate(path: String): String`: downloads the APK of
+/// the newest version to `path` and blocks until it is there and checked
+/// (`docs/android.md`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_downloadUpdate<
+    'local,
+>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+) -> JString<'local> {
+    unowned
+        .with_env(|env| -> Result<_, BridgeError> {
+            let path = path.try_to_string(env)?;
+            Ok(JString::from_str(env, update::download(Path::new(&path)))?)
         })
         .resolve::<ThrowToJava>()
 }

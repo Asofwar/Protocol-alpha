@@ -1,13 +1,14 @@
 use std::sync::Mutex;
 
+use rand_core::{OsRng, RngCore as _};
 use tokio::io::AsyncReadExt as _;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 use super::*;
 use crate::update::manifest::tests::{sign, TEST_KEY};
-use crate::update::manifest::{ManifestError, WINDOWS_X64_MSI};
-use crate::update::{latest, UpdateError};
+use crate::update::manifest::{ManifestError, ANDROID_APK, WINDOWS_X64_MSI};
+use crate::update::{download, latest, UpdateError};
 
 /// SHA-256 of `abc` (FIPS 180-2).
 const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -22,6 +23,15 @@ struct Server {
 impl Server {
     /// `answers` may use `{port}` for the port of the server.
     async fn start(answers: &[&str]) -> Self {
+        Self::serve(|port| {
+            let with_port = |answer: &&str| answer.replace("{port}", &port.to_string());
+            answers.iter().map(with_port).collect()
+        })
+        .await
+    }
+
+    /// `answers` gets the port of the server.
+    async fn serve(answers: impl FnOnce(u16) -> Vec<String>) -> Self {
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(ck.cert.der().clone()).unwrap();
@@ -35,10 +45,7 @@ impl Server {
         let acceptor = TlsAcceptor::from(Arc::new(config));
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let answers: Vec<String> = answers
-            .iter()
-            .map(|answer| answer.replace("{port}", &port.to_string()))
-            .collect();
+        let answers = answers(port);
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&requests);
         tokio::spawn(async move {
@@ -202,4 +209,93 @@ async fn latest_downloads_and_checks_the_signature() {
         Err(UpdateError::Manifest(ManifestError::NoKeys))
     ));
     assert_eq!(server.requests.lock().unwrap().len(), 2, "nothing asked");
+}
+
+/// The answer with the update file of an Android release on this server.
+fn release(port: u16, version: &str) -> String {
+    let json = format!(
+        r#"{{"format":1,"version":"{version}","automatic":true,"files":{{"{ANDROID_APK}":
+            {{"url":"https://localhost:{port}/a.apk","size":3,"sha256":"{ABC}"}}}}}}"#
+    );
+    ok(&String::from_utf8(sign(&json)).unwrap())
+}
+
+/// A folder of its own for a test, removed at the end.
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("alpha-fetch-{:016x}", OsRng.next_u64()));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn download_leaves_only_a_checked_newer_package() {
+    let dir = TempDir::new();
+    let path = dir.0.join("update.apk");
+    let server = Server::serve(|port| {
+        vec![
+            release(port, "9.0.1"),
+            ok("abc"),
+            // The version that is installed already.
+            release(port, "9.0.0"),
+            // Another file under the address of the package.
+            release(port, "9.0.1"),
+            ok("abd"),
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_owned(),
+            release(port, "9.0.1"),
+        ]
+    })
+    .await;
+    let url = server.url("/clients-v1");
+    let installed = "9.0.0".parse().unwrap();
+    let get = async |path| {
+        download(
+            &server.fetcher,
+            &url,
+            &[TEST_KEY],
+            ANDROID_APK,
+            installed,
+            path,
+        )
+        .await
+    };
+
+    std::fs::write(&path, b"a longer file of an earlier attempt").unwrap();
+    let release = get(&path).await.unwrap().unwrap();
+    assert_eq!(release.version.to_string(), "9.0.1");
+    assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+
+    assert_eq!(get(&path).await.unwrap(), None);
+    assert!(
+        !path.exists(),
+        "an old package must not be taken for a new one"
+    );
+
+    let forged = get(&path).await;
+    assert!(matches!(forged, Err(UpdateError::Fetch(FetchError::Hash))));
+    assert!(!path.exists(), "a refused package stays nowhere");
+
+    std::fs::write(&path, b"abc").unwrap();
+    let missing = get(&path).await;
+    assert!(matches!(
+        missing,
+        Err(UpdateError::Fetch(FetchError::Status(404)))
+    ));
+    assert!(!path.exists());
+
+    let nowhere = dir.0.join("missing").join("update.apk");
+    let unwritable = get(&nowhere).await;
+    assert!(matches!(
+        unwritable,
+        Err(UpdateError::Fetch(FetchError::Write(_)))
+    ));
 }
