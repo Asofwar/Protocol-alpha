@@ -212,7 +212,10 @@ pub fn run(
     // settings go while the interface still exists.
     let installed = Arc::new(Mutex::new(InstalledRoutes::new()));
     install_client_routes(routes, &mut lock_routes(&installed))?;
-    let _dns = LinkDns::apply(ifname, dns);
+    let link_dns = LinkDns::apply(ifname, dns);
+    if !dns.is_empty() && !link_dns.complete {
+        control.dns_failed();
+    }
     // Dropped before the routes, which it may be replacing.
     let late = setup.late_https_addrs();
     let _uplink = UplinkWatch::start(
@@ -242,7 +245,7 @@ pub fn run(
         .enable_all()
         .build()?;
     let result = runtime.block_on(client::run_threaded(setup, Arc::clone(&dev), &control));
-    // `_uplink`, `_dns` and `installed` clean up on drop, after the loop.
+    // `_uplink`, `link_dns` and `installed` clean up on drop, after the loop.
     result.map_err(|e| e as Box<dyn std::error::Error>)
 }
 
@@ -251,7 +254,10 @@ pub fn run(
 /// drops them when the interface goes away.
 struct LinkDns<'a> {
     ifname: &'a str,
+    /// Something was set and is to be reverted.
     applied: bool,
+    /// Every name goes to the servers.
+    complete: bool,
 }
 
 impl<'a> LinkDns<'a> {
@@ -262,6 +268,7 @@ impl<'a> LinkDns<'a> {
         let mut this = Self {
             ifname,
             applied: false,
+            complete: false,
         };
         if dns.is_empty() {
             return this;
@@ -275,6 +282,7 @@ impl<'a> LinkDns<'a> {
             // servers are in place and `revert` on drop removes them.
             this.applied = true;
         }
+        this.complete = true;
         info!(ifname, servers = dns.len(), "DNS of the tunnel is set");
         this
     }

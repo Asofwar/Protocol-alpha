@@ -12,7 +12,7 @@
 //! routes.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use alpha_cli::client::{self, Control, TunnelSetup};
@@ -128,9 +128,10 @@ pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>
 }
 
 /// Brings the tunnel of `setup` up with exactly the DNS servers `dns` on
-/// the adapter and runs it until `control` is stopped; the caller reads its
-/// counters and events through `control` (the desktop service,
-/// `ROADMAP.md` T-20.4). Signals are left to the caller.
+/// the adapter, sends the lookups of all names to them and runs it until
+/// `control` is stopped; the caller reads its counters and events through
+/// `control` (the desktop service, `ROADMAP.md` T-20.4). Signals are left to
+/// the caller.
 pub fn run(
     config: &Config,
     setup: TunnelSetup,
@@ -223,6 +224,15 @@ async fn run_async(
             &mut lock_routes(&installed),
         )?;
     }
+    let _nrpt = match dns {
+        Some(dns) if !dns.is_empty() => NrptRule::apply(dns)
+            .inspect_err(|err| {
+                warn!(%err, "names may still be looked up around the tunnel");
+                control.dns_failed();
+            })
+            .ok(),
+        _ => None,
+    };
     // Dropped before the routes, which it may be replacing.
     let late = setup.late_https_addrs();
     let _uplink = UplinkWatch::start(
@@ -249,8 +259,8 @@ async fn run_async(
     info!(ifname, mtu, "Windows wintun interface is up");
 
     let result = client::run_threaded(setup, dev, control).await;
-    // `_uplink` stops and `installed` removes the routes on drop, after the
-    // loop has ended.
+    // `_uplink` stops, `_nrpt` goes and `installed` removes the routes on
+    // drop, after the loop has ended.
     result.map_err(|e| e as Box<dyn std::error::Error>)
 }
 
@@ -288,6 +298,69 @@ fn set_dns(ifname: &str, dns: &[IpAddr]) -> Result<(), Box<dyn std::error::Error
     }
     if !dns.is_empty() {
         info!(ifname, servers = dns.len(), "DNS servers set on the tunnel");
+    }
+    Ok(())
+}
+
+/// The rule that sends every lookup to the DNS servers of the tunnel (see
+/// [`windows_net::nrpt_add_args`]), removed on drop.
+struct NrptRule;
+
+impl NrptRule {
+    fn apply(dns: &[IpAddr]) -> Result<Self, Box<dyn std::error::Error>> {
+        if run_quiet("reg", &["query", windows_net::NRPT_GROUP_POLICY]).is_ok() {
+            return Err(
+                "a group policy of this computer decides which DNS servers are used".into(),
+            );
+        }
+        // Made first: a failure below also removes the values written so far.
+        let this = Self;
+        for args in windows_net::nrpt_add_args(dns) {
+            run_quiet("reg", &args)?;
+        }
+        reload_dns_client()?;
+        info!(servers = dns.len(), "all names are looked up in the tunnel");
+        Ok(this)
+    }
+}
+
+impl Drop for NrptRule {
+    fn drop(&mut self) {
+        reset_dns();
+    }
+}
+
+/// Removes the rule of [`NrptRule`]. Without one it does nothing.
+pub fn reset_dns() {
+    // `reg` fails when there is no rule.
+    if run_quiet("reg", &windows_net::nrpt_delete_args()).is_ok() {
+        if let Err(err) = reload_dns_client() {
+            warn!(%err, "Windows may use the DNS servers of the tunnel until it restarts");
+        }
+    }
+}
+
+/// Makes the DNS client of Windows read its rules again and forget the
+/// answers it got under the old ones.
+fn reload_dns_client() -> Result<(), Box<dyn std::error::Error>> {
+    run_quiet("sc", &["control", "dnscache", "paramchange"])?;
+    if let Err(err) = run_quiet("ipconfig", &["/flushdns"]) {
+        debug!(%err, "the cached DNS answers stay until they expire");
+    }
+    Ok(())
+}
+
+/// Runs a command whose failure the caller explains, without its output.
+fn run_quiet<A: AsRef<str>>(program: &str, args: &[A]) -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+    let status = Command::new(program)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(format!("`{program} {}` exited with {status}", args.join(" ")).into());
     }
     Ok(())
 }

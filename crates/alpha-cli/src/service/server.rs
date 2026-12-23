@@ -38,6 +38,8 @@ pub trait Tunnel: Send + Sync + 'static {
     fn stop(&self);
     /// Current counters.
     fn stats(&self) -> TunnelStats;
+    /// False when the system does not use the DNS servers of the profile.
+    fn dns_applied(&self) -> bool;
 }
 
 impl Tunnel for Control {
@@ -48,12 +50,20 @@ impl Tunnel for Control {
     fn stats(&self) -> TunnelStats {
         Control::stats(self)
     }
+
+    fn dns_applied(&self) -> bool {
+        Control::dns_applied(self)
+    }
 }
 
 /// Brings tunnels up on this platform.
 pub trait TunnelRunner: Send + Sync + 'static {
     /// The control block of one tunnel.
     type Tunnel: Tunnel;
+
+    /// Undoes what the tunnel of a killed service left in the system. Called
+    /// once, before the first tunnel.
+    fn recover(&self) {}
 
     /// A control block for a tunnel about to start.
     fn prepare(&self) -> Arc<Self::Tunnel>;
@@ -89,8 +99,10 @@ struct Active<T> {
 }
 
 impl<R: TunnelRunner> Service<R> {
-    /// A service with no tunnel running.
+    /// A service with no tunnel running. Blocks for
+    /// [`TunnelRunner::recover`].
     pub fn new(runner: R, store: ProfileStore) -> Arc<Self> {
+        runner.recover();
         Arc::new(Self {
             runner: Arc::new(runner),
             store,
@@ -234,7 +246,11 @@ async fn supervise<R: TunnelRunner>(
             res = &mut run => break res,
             _ = poll.tick() => {
                 let next = match tunnel.stats().transport {
-                    Some(t) => State::Up { name: name.clone(), transport: TransportName::from(t) },
+                    Some(t) => State::Up {
+                        name: name.clone(),
+                        transport: TransportName::from(t),
+                        dns_applied: tunnel.dns_applied(),
+                    },
                     None => State::Connecting { name: name.clone() },
                 };
                 state.send_if_modified(|current| {

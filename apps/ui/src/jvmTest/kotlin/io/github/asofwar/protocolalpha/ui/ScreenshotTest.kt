@@ -463,6 +463,21 @@ class ScreenshotTest {
 
     @OptIn(ExperimentalTestApi::class)
     @Test
+    fun aTunnelWithoutItsDnsSaysSo() = runComposeUiTest {
+        val rig = Rig(FakePlatform.DESKTOP)
+        val entry = rig.add("Дом", "203.0.113.10:51820")
+        rig.backend.force(TunnelState.Up("Дом", Transport.UDP))
+        rig.controller.open(Screen.TunnelDetail(entry.id))
+        setContent { AlphaApp(rig.controller) }
+        waitForIdle()
+        onNodeWithTag("dns-exposed").assertDoesNotExist()
+        rig.backend.force(TunnelState.Up("Дом", Transport.UDP, dnsApplied = false))
+        waitForIdle()
+        onNodeWithText(Strings.DNS_EXPOSED).assertIsDisplayed()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
     fun switchStartsAndStopsTunnel() = runComposeUiTest {
         val rig = Rig()
         rig.add("Дом", "203.0.113.10:51820")

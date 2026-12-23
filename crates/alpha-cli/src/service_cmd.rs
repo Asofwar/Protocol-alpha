@@ -99,6 +99,10 @@ struct PlatformRunner;
 impl TunnelRunner for PlatformRunner {
     type Tunnel = Control;
 
+    fn recover(&self) {
+        crate::platform::recover();
+    }
+
     fn prepare(&self) -> Arc<Control> {
         Control::new()
     }

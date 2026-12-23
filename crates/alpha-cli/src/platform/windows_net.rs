@@ -195,6 +195,40 @@ pub(crate) fn parse_default_gateway_v6(text: &str) -> Option<(Ipv6Addr, u32)> {
     })
 }
 
+/// Rule of the tunnel in the Name Resolution Policy Table of Windows. The
+/// name is fixed: a service that was killed leaves the rule behind, and the
+/// next one finds it.
+const NRPT_RULE: &str = "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Dnscache\\Parameters\\\
+                         DnsPolicyConfig\\{6f1b8a52-8b0e-4f0c-9d57-2f6c1c7a40de}";
+
+/// Rules of a group policy; while this key exists, Windows ignores
+/// [`NRPT_RULE`].
+pub(crate) const NRPT_GROUP_POLICY: &str =
+    "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient\\DnsPolicyConfig";
+
+/// Arguments of the `reg` calls that send the lookups of every name to
+/// `dns`. Without the rule Windows asks the DNS servers of all adapters at
+/// once and takes the first answer, so the names also go around the tunnel.
+/// The values are those of the Group Policy NRPT extension ([MS-GPNRPT]):
+/// `.` covers all names, option 8 stands for plain DNS servers.
+pub(crate) fn nrpt_add_args(dns: &[IpAddr]) -> [Vec<String>; 4] {
+    let servers: Vec<String> = dns.iter().map(IpAddr::to_string).collect();
+    let value = |name: &str, kind: &str, data: &str| {
+        ["add", NRPT_RULE, "/v", name, "/t", kind, "/d", data, "/f"].map(str::to_owned)
+    };
+    [
+        value("Name", "REG_MULTI_SZ", ".").to_vec(),
+        value("GenericDNSServers", "REG_SZ", &servers.join(";")).to_vec(),
+        value("ConfigOptions", "REG_DWORD", "8").to_vec(),
+        value("Version", "REG_DWORD", "2").to_vec(),
+    ]
+}
+
+/// Arguments of the `reg` call that removes the rule of [`nrpt_add_args`].
+pub(crate) fn nrpt_delete_args() -> Vec<String> {
+    ["delete", NRPT_RULE, "/f"].map(str::to_owned).to_vec()
+}
+
 /// One `netsh` call of [`dns_commands`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DnsCommand {
@@ -499,6 +533,30 @@ Persistent Routes:\r
             cmds.iter().map(|c| c.clears).collect::<Vec<_>>(),
             [false, true]
         );
+    }
+
+    /// One rule for the root of the name space: Windows asks only the DNS
+    /// servers of the tunnel, not those of the other adapters.
+    #[test]
+    fn nrpt_rule_sends_every_name_to_the_tunnel_dns() {
+        let key = "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Dnscache\\Parameters\\\
+                   DnsPolicyConfig\\{6f1b8a52-8b0e-4f0c-9d57-2f6c1c7a40de}";
+        let args: Vec<String> = nrpt_add_args(&ips(&["1.1.1.1", "2606:4700:4700::1111"]))
+            .iter()
+            .map(|args| args.join(" "))
+            .collect();
+        assert_eq!(
+            args,
+            [
+                format!("add {key} /v Name /t REG_MULTI_SZ /d . /f"),
+                format!(
+                    "add {key} /v GenericDNSServers /t REG_SZ /d 1.1.1.1;2606:4700:4700::1111 /f"
+                ),
+                format!("add {key} /v ConfigOptions /t REG_DWORD /d 8 /f"),
+                format!("add {key} /v Version /t REG_DWORD /d 2 /f"),
+            ]
+        );
+        assert_eq!(nrpt_delete_args().join(" "), format!("delete {key} /f"));
     }
 
     #[test]

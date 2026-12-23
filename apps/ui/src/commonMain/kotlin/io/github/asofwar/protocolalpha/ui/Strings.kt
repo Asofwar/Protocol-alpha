@@ -27,6 +27,7 @@ object Strings {
     const val STATE_CONNECTING = "Подключение…"
     const val STATE_UP = "Подключено"
     const val STATE_ERROR = "Ошибка"
+    const val DNS_EXPOSED = "DNS из профиля не применён: запросы имён сайтов могут идти мимо туннеля."
     const val AUTO_ON_BADGE = "Автовключение работает"
 
     // Detail

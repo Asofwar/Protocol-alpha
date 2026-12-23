@@ -231,6 +231,14 @@ private fun ProfileStatus(controller: AppController, name: String, id: String, s
             TrafficSwitch(name, mine, "detail-switch") { controller.setTunnelEnabled(id, it) }
         }
         if (mine) {
+            if (state is TunnelState.Up && !state.dnsApplied) {
+                Text(
+                    Strings.DNS_EXPOSED,
+                    Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp).testTag("dns-exposed"),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
             GroupDivider()
             Row {
                 Box(Modifier.weight(1f)) { InfoRow(Strings.RECEIVED, formatBytes(stats.rxBytes)) }

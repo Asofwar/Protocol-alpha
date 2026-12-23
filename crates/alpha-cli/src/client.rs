@@ -166,6 +166,7 @@ pub struct TunnelStats {
 #[derive(Debug)]
 pub struct Control {
     stopping: AtomicBool,
+    dns_ignored: AtomicBool,
     wake: Notify,
     network: Notify,
     rx_bytes: AtomicU64,
@@ -190,6 +191,7 @@ impl Control {
         let (events, _) = broadcast::channel(EVENT_BACKLOG);
         Arc::new(Self {
             stopping: AtomicBool::new(false),
+            dns_ignored: AtomicBool::new(false),
             wake: Notify::new(),
             network: Notify::new(),
             rx_bytes: AtomicU64::new(0),
@@ -210,6 +212,18 @@ impl Control {
     /// replaces the HTTPS connection.
     pub fn network_changed(&self) {
         self.network.notify_one();
+    }
+
+    /// Notes that the system does not use the DNS servers of the profile:
+    /// names may be looked up around the tunnel.
+    pub fn dns_failed(&self) {
+        self.dns_ignored.store(true, Ordering::SeqCst);
+    }
+
+    /// False after [`Control::dns_failed`].
+    #[must_use]
+    pub fn dns_applied(&self) -> bool {
+        !self.dns_ignored.load(Ordering::SeqCst)
     }
 
     /// True while the server leaves handshakes unanswered.

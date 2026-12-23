@@ -138,7 +138,7 @@ class ServiceTunnelBackend(
                 "connecting" -> name?.let { TunnelState.Connecting(it) }
                 "up" -> {
                     val transport = transportOf(json.stringOrNull("transport")) ?: return null
-                    name?.let { TunnelState.Up(it, transport) }
+                    name?.let { TunnelState.Up(it, transport, dnsApplied = !json.isFalse("dns_applied")) }
                 }
                 "error" -> TunnelState.Error(name, json.stringOrNull("message") ?: DesktopStrings.FAILED)
                 else -> null
