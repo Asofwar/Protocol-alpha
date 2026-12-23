@@ -197,10 +197,33 @@ class FakeBackend : TunnelBackend, ExitChecker {
     }
 }
 
+/** Updater that remembers what it was asked and shows what a test puts into [info]. */
+class FakeUpdater(start: UpdateInfo? = UpdateInfo(installed = "0.1.0")) : Updater {
+    override val info = MutableStateFlow(start)
+    val calls = mutableListOf<String>()
+
+    /** When true, every call fails like a desktop service that went away. */
+    var gone = false
+
+    override suspend fun check() = note("check")
+    override suspend fun install() = note("install")
+    override suspend fun openPage() = note("page")
+    override suspend fun setAutomatic(on: Boolean) {
+        note("automatic $on")
+        info.value = info.value?.copy(automatic = on)
+    }
+
+    private fun note(call: String) {
+        if (gone) throw IllegalStateException("the service is not connected")
+        calls += call
+    }
+}
+
 /** Platform with switchable traits and canned answers. */
 class FakePlatform(
     override val traits: PlatformTraits = ANDROID,
     var now: Long = 1_000_030_000L,
+    override val updater: FakeUpdater? = null,
 ) : PlatformServices {
     var vpnAllowed = true
     var clipboard: String? = null

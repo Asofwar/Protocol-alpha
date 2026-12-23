@@ -71,7 +71,7 @@ class Backoff(private val first: Long = 250, private val max: Long = 5_000) {
  *
  * With [subscribe] the connection asks for state events after every connect
  * and puts the current state into [events] too, so a listener never misses a
- * change across a reconnect.
+ * change across a reconnect. The same goes for [updates].
  */
 class ServiceConnection(
     private val connector: Connector,
@@ -83,6 +83,7 @@ class ServiceConnection(
     private val statusState = MutableStateFlow<ServiceStatus>(ServiceStatus.Connecting)
     // The last state is replayed, so a listener that starts late still sees it.
     private val eventFlow = MutableSharedFlow<JsonObject>(replay = 1, extraBufferCapacity = 64)
+    private val updateState = MutableStateFlow<JsonObject?>(null)
     private val nextId = AtomicLong(1)
 
     @Volatile
@@ -96,6 +97,9 @@ class ServiceConnection(
 
     /** `state` events: the `state` object of each, as `{"state":"up",...}`; the last one is replayed. */
     val events: SharedFlow<JsonObject> = eventFlow.asSharedFlow()
+
+    /** What the service last said about new versions of the client; null when it does not look for them. */
+    val updates: StateFlow<JsonObject?> = updateState.asStateFlow()
 
     private val job: Job = scope.launch(Dispatchers.IO) { supervise(this) }
 
@@ -271,7 +275,10 @@ class ServiceConnection(
         }
         if (subscribe) {
             call("subscribe").use { answer ->
-                (answer.result!!["state"] as? JsonObject)?.let { eventFlow.emit(it) }
+                val result = answer.result!!
+                (result["state"] as? JsonObject)?.let { eventFlow.emit(it) }
+                // Otherwise the reader has set it, in order with the events.
+                if (result["update"] !is JsonObject) updateState.value = null
             }
         }
         return version
@@ -317,11 +324,17 @@ class ServiceConnection(
                 answer.close()
                 val state = answer.json["state"] as? JsonObject
                 if (event == "state" && state != null) eventFlow.tryEmit(state)
+                if (event == "update") noteUpdate(answer.json)
                 return
             }
+            answer.result?.let(::noteUpdate)
             val id = answer.id
             val future = if (id != null) pending.remove(id) else null
             if (future == null || !future.complete(answer)) answer.close()
+        }
+
+        private fun noteUpdate(json: JsonObject) {
+            (json["update"] as? JsonObject)?.let { updateState.value = it }
         }
 
         /** Closes the link and fails every pending call with [cause]. */

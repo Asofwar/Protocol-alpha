@@ -516,6 +516,10 @@ pub struct UpdateStatus {
     pub installed: String,
     /// The newer version that the last check found.
     pub available: Option<String>,
+    /// The servers must be updated before this version, or the tunnel will
+    /// not come up again: `"automatic": false` in the signed file. The app
+    /// says so next to its button.
+    pub servers_first: bool,
     /// Whether the service looks for new versions and installs them by
     /// itself; the user's setting.
     pub automatic: bool,

@@ -434,6 +434,17 @@ async fn negative_by_itself_not_what_is_only_offered() {
     sleep(LONG).await;
     assert_eq!(rig.installer.runs(), 0);
     assert!(!updates.status().ready, "not even downloaded");
+    assert!(updates.status().servers_first, "the app warns the user");
+    // Signed again once the servers are ready, or replaced.
+    rig.release_with("0.2.0", true, "0.2.0");
+    updates.check().await.expect("a release");
+    assert!(!updates.status().servers_first);
+    rig.release_with("0.3.0", false, "0.3.0");
+    updates.check().await.expect("a release");
+    assert!(updates.status().servers_first);
+    fs::remove_file(rig.manifest_path()).expect("withdrawn");
+    updates.check().await.expect_err("nothing there");
+    assert!(!updates.status().servers_first);
 }
 
 #[tokio::test]

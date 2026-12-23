@@ -27,7 +27,7 @@ class DesktopApp(
     private val client: ServiceClient,
     /** The controller's work: the UI thread, as the screens that share its state. */
     private val uiScope: CoroutineScope,
-    /** Background work: the backend's event listeners and polls. */
+    /** Background work: the listeners to the service and the backend's polls. */
     ioScope: CoroutineScope,
     configDir: Path = ConfigDir.forThisOs(),
 ) {
@@ -36,7 +36,8 @@ class DesktopApp(
     var window: Frame? = null
 
     private val codec = ServiceProfileCodec(client.data)
-    private val platform = DesktopPlatformServices(client) { window }
+    private val updater = ServiceUpdater(client.control, client.data, ioScope)
+    private val platform = DesktopPlatformServices(client, updater) { window }
     private val backend = ServiceTunnelBackend(client.control, client.data, codec, ioScope)
     private val settings = runCatching { JsonSettingsStore(LocalBlobStorage(configDir)) }
         // An unreadable settings directory must not stop the app; settings then
@@ -47,6 +48,9 @@ class DesktopApp(
 
     /** The controller, once the service answered for the first time. */
     val controller: StateFlow<AppController?> = controllerState.asStateFlow()
+
+    /** Returns once the app has to close, because a new version is about to replace its files. */
+    suspend fun awaitInstallation() = updater.awaitInstallation()
 
     /** Builds the controller if it is not there yet; quietly waits for the next try when the service is gone. */
     suspend fun ensureController() {

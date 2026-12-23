@@ -91,6 +91,16 @@ internal object Symbols {
         lineTo(13f, 16f)
     }
 
+    val download = lineIcon("Download") {
+        moveTo(12f, 3f)
+        lineTo(12f, 15.5f)
+        moveTo(6.5f, 10.5f)
+        lineTo(12f, 16f)
+        lineTo(17.5f, 10.5f)
+        moveTo(5f, 20.5f)
+        lineTo(19f, 20.5f)
+    }
+
     val chevron = lineIcon("Chevron") {
         moveTo(9f, 5f)
         lineTo(16f, 12f)

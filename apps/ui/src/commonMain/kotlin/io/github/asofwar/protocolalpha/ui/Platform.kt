@@ -62,6 +62,9 @@ interface PlatformServices {
     /** Version of the app, for the About section. */
     val appVersion: String
 
+    /** New versions of the app; null where nobody looks for them. */
+    val updater: Updater? get() = null
+
     /** Wall-clock time in milliseconds since the epoch. */
     fun nowMillis(): Long
 

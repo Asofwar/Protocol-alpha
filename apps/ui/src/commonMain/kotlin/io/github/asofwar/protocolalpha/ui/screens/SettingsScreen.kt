@@ -76,6 +76,7 @@ fun SettingsScreen(controller: AppController) {
                 }
                 HintText(Strings.SYSTEM_VPN_HINT, Modifier.padding(horizontal = 12.dp))
             }
+            UpdateSection(controller)
             SectionHeader(Strings.ABOUT)
             ListGroup {
                 Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {

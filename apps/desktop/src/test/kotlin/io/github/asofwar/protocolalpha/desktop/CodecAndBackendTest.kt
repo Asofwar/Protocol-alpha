@@ -321,7 +321,7 @@ class CodecAndBackendTest {
     @Test
     fun platformTraitsOfAComputer() = runBlocking {
         val client = ServiceClient(fake(), scope) { Backoff(10, 40) }
-        val platform = DesktopPlatformServices(client) { null }
+        val platform = DesktopPlatformServices(client, ServiceUpdater(client.control, client.data, scope)) { null }
         val traits = platform.traits
         assertTrue(!traits.isAndroid && !traits.canScanQr && !traits.supportsSplitTunneling && !traits.hasSystemVpnSettings)
         withTimeout(5_000) { client.status.first { it is ServiceStatus.Connected } }
