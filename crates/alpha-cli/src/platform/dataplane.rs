@@ -1320,6 +1320,7 @@ fn transport_supervisor(shared: &Shared, client: &HttpsClient, peer: PeerId, mut
         let Some(Driven {
             https_toggles: toggles,
             reconnect_https,
+            https_replaced: _,
             actions,
             peer_addr,
         }) = driven

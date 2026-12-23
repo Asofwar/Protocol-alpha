@@ -231,7 +231,9 @@ impl Event {
             self,
             Self::Connecting { .. }
                 | Self::NoAnswer { .. }
+                | Self::HttpsConnected { .. }
                 | Self::HttpsFailed { .. }
+                | Self::HttpsLost { .. }
                 | Self::HttpsNoAddress { .. }
                 | Self::DnsNotApplied
                 | Self::SendFailed { .. }
@@ -343,6 +345,8 @@ struct Kept {
     entry: Entry,
     /// The change that wrote the entry last.
     rev: u64,
+    /// The file has an older count of this entry.
+    unsaved: bool,
 }
 
 impl Default for Journal {
@@ -387,6 +391,7 @@ impl Journal {
                     .map(|entry| Kept {
                         rev: entry.seq,
                         entry,
+                        unsaved: false,
                     })
                     .collect(),
                 next_seq: count + 1,
@@ -423,13 +428,17 @@ impl Journal {
             kept.rev = rev;
             kept.entry.count = kept.entry.count.saturating_add(1);
             kept.entry.last_ms = kept.entry.last_ms.max(now);
-            // The disk need not see every one of thousands.
-            if !kept.entry.count.is_power_of_two() {
-                return;
+            // The disk need not see every one of thousands: the final count
+            // follows with the event that ends the row.
+            kept.unsaved = !kept.entry.count.is_power_of_two();
+            if !kept.unsaved {
+                let entry = kept.entry.clone();
+                inner.save(&entry);
             }
-            let entry = kept.entry.clone();
-            inner.save(&entry);
             return;
+        }
+        if !event.repeats() {
+            inner.save_counts();
         }
         let entry = Entry {
             seq: inner.next_seq,
@@ -447,6 +456,7 @@ impl Journal {
         inner.entries.push_back(Kept {
             entry: entry.clone(),
             rev,
+            unsaved: false,
         });
         inner.save(&entry);
     }
@@ -495,6 +505,20 @@ impl Journal {
 }
 
 impl Inner {
+    /// Writes the final counts of the row of repeated events at the end:
+    /// nothing is added to them once another event follows.
+    fn save_counts(&mut self) {
+        let row = self.entries.iter_mut().rev();
+        let mut unsaved: Vec<Entry> = row
+            .take_while(|kept| kept.entry.event.repeats())
+            .filter_map(|kept| std::mem::take(&mut kept.unsaved).then(|| kept.entry.clone()))
+            .collect();
+        unsaved.reverse();
+        for entry in &unsaved {
+            self.save(entry);
+        }
+    }
+
     /// Writes a new or changed entry to the file, if there is one.
     fn save(&mut self, entry: &Entry) {
         let Some(file) = &mut self.file else { return };
@@ -568,8 +592,13 @@ impl JournalFile {
             lines += 1;
         }
         let tmp = self.path.with_extension("tmp");
+        // On the disk before it takes the place of the old one: a power cut
+        // must not leave an empty journal.
         let written = private_file(OpenOptions::new().write(true).truncate(true), &tmp)
-            .and_then(|mut file| file.write_all(&data))
+            .and_then(|mut file| {
+                file.write_all(&data)?;
+                file.sync_all()
+            })
             .and_then(|()| fs::rename(&tmp, &self.path));
         match written {
             Ok(()) => self.lines = lines,

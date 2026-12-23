@@ -151,8 +151,15 @@ if method == "up":
     else:
         sys.exit("the tunnel did not start")
 else:
-    params = {"after": 0} if method == "journal" else None
-    print(json.dumps(call(1, method, params)))
+    if method != "journal":
+        print(json.dumps(call(1, method)))
+        sys.exit()
+    # A long journal comes in pages.
+    page, entries = {"next": 0, "more": True}, {}
+    while page["more"]:
+        page = call(1, "journal", {"after": page["next"]})
+        entries.update((e["seq"], e) for e in page["entries"])
+    print(json.dumps({**page, "entries": list(entries.values())}))
 EOF
 
 # Returns when the service answers: a killed one leaves its socket behind.

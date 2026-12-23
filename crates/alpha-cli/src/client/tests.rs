@@ -870,6 +870,22 @@ impl Story {
         self.news()
     }
 
+    /// A step over HTTPS with the live connection `remote`, which just took
+    /// the place of a dead one if `replaced`.
+    fn over(
+        &mut self,
+        (remote, replaced): (Option<&str>, bool),
+        started: Option<u64>,
+        attempts: u32,
+        addr: &str,
+    ) -> Vec<Event> {
+        self.tracker.https = HttpsLink {
+            remote: remote.map(|r| r.parse().unwrap()),
+            replaced,
+        };
+        self.step(started, attempts, PeerAddr::Https(addr.parse().unwrap()))
+    }
+
     fn news(&self) -> Vec<Event> {
         let events = noted(&self.journal);
         self.journal.clear();
@@ -983,6 +999,89 @@ fn journal_tells_of_another_network() {
         story.step(Some(9), 0, udp),
         [connected(Transport::Udp, UDP)]
     );
+}
+
+/// On HTTPS the session goes on over the connection of the new network:
+/// there is no handshake to tell of its return.
+#[test]
+fn journal_tells_of_another_network_on_https() {
+    let up = connected(Transport::Https, HTTPS);
+    let mut story = Story::new();
+    let live = (Some(HTTPS), false);
+    assert_eq!(
+        story.over(live, Some(1), 0, HTTPS),
+        std::slice::from_ref(&up)
+    );
+    story.tracker.network_changed(&story.control);
+    assert_eq!(story.news(), [Event::NetworkChanged]);
+    // The old connection is being replaced.
+    assert_eq!(story.over((None, false), Some(1), 0, HTTPS), []);
+    assert_eq!(story.over((None, false), Some(1), 0, HTTPS), []);
+    assert_eq!(
+        story.over((Some(HTTPS), true), Some(1), 0, HTTPS),
+        std::slice::from_ref(&up)
+    );
+    // Told once: neither the next step nor the next rekey is news.
+    assert_eq!(story.over(live, Some(1), 0, HTTPS), []);
+    assert_eq!(story.over(live, Some(121), 0, HTTPS), []);
+
+    // After a long sleep the session is over; the next one is news.
+    assert_eq!(story.over((None, false), None, 0, HTTPS), []);
+    assert_eq!(story.over((Some(HTTPS), true), None, 1, HTTPS), []);
+    assert_eq!(story.over(live, Some(900), 0, HTTPS), [up]);
+}
+
+#[test]
+fn journal_tells_of_another_address_of_the_https_server() {
+    const OTHER: &str = "198.51.100.2:443";
+    let mut story = Story::new();
+    story.over((Some(HTTPS), false), Some(1), 0, HTTPS);
+    assert_eq!(
+        story.over((Some(OTHER), false), Some(1), 0, OTHER),
+        [connected(Transport::Https, OTHER)]
+    );
+    assert_eq!(story.over((Some(OTHER), false), Some(121), 0, OTHER), []);
+}
+
+/// Without a connection the handshake is not even sent: the journal has the
+/// reason from the HTTPS client.
+#[test]
+fn negative_a_handshake_without_an_https_connection_is_not_unanswered() {
+    let mut story = Story::new();
+    let live = (Some(HTTPS), false);
+    story.over(live, Some(1), 0, HTTPS);
+    assert_eq!(story.over((None, false), Some(1), 1, HTTPS), []);
+    assert_eq!(story.over((None, false), Some(1), 2, HTTPS), []);
+    // It is trouble all the same.
+    assert_eq!(
+        story.over((None, false), None, 3, HTTPS),
+        [Event::Lost {
+            transport: Transport::Https
+        }]
+    );
+    assert_eq!(
+        story.over(live, Some(9), 0, HTTPS),
+        [connected(Transport::Https, HTTPS)]
+    );
+    // With a connection the server is the one that is silent.
+    story.over(live, Some(9), 1, HTTPS);
+    assert_eq!(
+        story.over(live, Some(9), 2, HTTPS),
+        [no_answer(Transport::Https, HTTPS)]
+    );
+}
+
+#[test]
+fn negative_send_errors_of_the_old_network_are_not_noted() {
+    let (udp, _) = addrs();
+    let mut story = Story::new();
+    story.control.offline();
+    story.control.send_failed(&io::ErrorKind::AddrInUse.into());
+    story.control.network_changed();
+    assert_eq!(story.step(None, 0, udp), [Event::Offline]);
+    // The next one is about this network.
+    story.control.send_failed(&io::ErrorKind::AddrInUse.into());
+    assert_eq!(story.step(None, 0, udp).len(), 1);
 }
 
 #[test]

@@ -251,9 +251,9 @@ impl Control {
         }
     }
 
-    fn note_send_error(&self) {
+    fn take_send_error(&self) -> Option<String> {
         if !self.send_failed.load(Ordering::Relaxed) {
-            return;
+            return None;
         }
         let error = self
             .send_error
@@ -261,6 +261,11 @@ impl Control {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         self.send_failed.store(false, Ordering::Relaxed);
+        error
+    }
+
+    fn note_send_error(&self) {
+        let error = self.take_send_error();
         // Without a network every packet fails, with errors that lead astray:
         // the ones for the server go into the tunnel itself.
         if let Some(error) = error.filter(|_| !self.offline.load(Ordering::Relaxed)) {
@@ -278,6 +283,8 @@ impl Control {
     /// hands again at once instead of waiting for the server's silence, and
     /// replaces the HTTPS connection.
     pub fn network_changed(&self) {
+        // What could not be sent on the old network is no news on this one.
+        self.take_send_error();
         self.offline.store(false, Ordering::Relaxed);
         self.network.notify_one();
     }
@@ -880,13 +887,14 @@ async fn run_inner<T: TunIo>(
                     if let Some(unix_now) = current_tai64n() {
                         actions = https.step(&mut endpoint, now, unix_now);
                     }
+                    tracker.https = https.link;
                 }
                 if let Some(peer) = server {
                     let status = endpoint.handshake_status(now, peer);
                     tracker.observe(status, endpoint.peer_addr(peer), now, SystemTime::now(), control);
                 }
                 if let Some(https) = https.as_mut() {
-                    https.note(control);
+                    https.switch(control);
                 }
                 actions
             }
@@ -981,8 +989,22 @@ struct ClientHttps {
     peer: PeerId,
     sup: Supervisor,
     was_on_https: Option<bool>,
-    /// The last step fell back to HTTPS; the journal is not told yet.
-    turned_on: bool,
+    /// The connection as the last step left it.
+    link: HttpsLink,
+    /// What [`Self::switch`] does after the last step: turn the client on
+    /// or off, in this order, and then replace the connection.
+    toggles: Vec<bool>,
+    reconnect: bool,
+}
+
+/// The HTTPS connection as [`StatusTracker`] needs to know it.
+#[derive(Debug, Clone, Copy, Default)]
+struct HttpsLink {
+    /// Server address of the live connection.
+    remote: Option<SocketAddr>,
+    /// It just took the place of the one that a sleep or a move to another
+    /// network had cut.
+    replaced: bool,
 }
 
 impl ClientHttps {
@@ -1018,13 +1040,15 @@ impl ClientHttps {
             peer: peer.peer,
             sup: Supervisor::new(peer.mode, peer.udp_endpoint),
             was_on_https: None,
-            turned_on: false,
+            link: HttpsLink::default(),
+            toggles: Vec::new(),
+            reconnect: false,
         };
         (https, rx)
     }
 
-    /// One supervisor step (`SPEC.md` §12.8): turns the HTTPS client on or
-    /// off and returns the messages to send.
+    /// One supervisor step (`SPEC.md` §12.8): returns the messages to send,
+    /// to be sent after [`Self::switch`].
     fn step(&mut self, endpoint: &mut Endpoint, now: Duration, unix_now: Tai64n) -> Vec<Action> {
         let https_remote = self.client.remote_addr();
         let Some(driven) =
@@ -1033,14 +1057,12 @@ impl ClientHttps {
         else {
             return Vec::new();
         };
-        for on in driven.https_toggles {
-            // In `https` mode it is on from the start: nothing to tell.
-            self.turned_on |= on && self.sup.mode() == TransportMode::Auto;
-            self.client.set_enabled(on);
-        }
-        if driven.reconnect_https {
-            self.client.reconnect();
-        }
+        self.link = HttpsLink {
+            remote: https_remote.filter(|_| !driven.reconnect_https),
+            replaced: driven.https_replaced,
+        };
+        self.toggles.extend(driven.https_toggles);
+        self.reconnect |= driven.reconnect_https;
         // A successful UDP probe moves the peer inside the endpoint.
         let on_https = driven.peer_addr.map(|a| !a.is_udp());
         if on_https.is_some() && on_https != self.was_on_https {
@@ -1052,11 +1074,19 @@ impl ClientHttps {
         driven.actions
     }
 
-    /// Writes down that the last [`Self::step`] fell back to HTTPS. Called
-    /// after [`StatusTracker::observe`] wrote down why.
-    fn note(&mut self, control: &Control) {
-        if std::mem::take(&mut self.turned_on) {
-            control.note(Event::HttpsOn);
+    /// Turns the HTTPS client on or off as the last [`Self::step`] decided.
+    /// Called after [`StatusTracker::observe`] wrote down why: the client
+    /// has news of its own for the journal as soon as it is on.
+    fn switch(&mut self, control: &Control) {
+        for on in self.toggles.drain(..) {
+            // In `https` mode it is on from the start: nothing to tell.
+            if on && self.sup.mode() == TransportMode::Auto {
+                control.note(Event::HttpsOn);
+            }
+            self.client.set_enabled(on);
+        }
+        if std::mem::take(&mut self.reconnect) {
+            self.client.reconnect();
         }
     }
 }
@@ -1092,6 +1122,8 @@ struct StatusTracker {
     /// The journal is to say when the server answers again, even if nothing
     /// else changed.
     trouble: bool,
+    /// The HTTPS connection, set before [`Self::observe`].
+    https: HttpsLink,
 }
 
 impl StatusTracker {
@@ -1103,6 +1135,7 @@ impl StatusTracker {
             reported: None,
             noted: None,
             trouble: false,
+            https: HttpsLink::default(),
         }
     }
 
@@ -1122,14 +1155,28 @@ impl StatusTracker {
         let probe = status.pending_via.is_some_and(|via| via != addr);
         if status.pending_attempts >= STALLED_ATTEMPTS && self.attempts < STALLED_ATTEMPTS && !probe
         {
-            control.note(Event::NoAnswer {
-                transport,
-                server: address(addr),
-            });
+            // Without a connection nothing reached the server: the HTTPS
+            // client says what is wrong.
+            let sent = match addr {
+                PeerAddr::Udp(_) => true,
+                PeerAddr::Https(remote) => self.https.remote == Some(remote),
+            };
+            if sent {
+                control.note(Event::NoAnswer {
+                    transport,
+                    server: address(addr),
+                });
+            }
             self.trouble = true;
         }
         let started = status.session_started_at;
-        if started.is_some() && started != self.session_started_at {
+        // A session goes on over a new connection of the same transport
+        // without a new handshake.
+        let goes_on = self.noted.is_some_and(|before| {
+            Transport::of(before) == transport
+                && (before != addr || (self.trouble && self.https.replaced))
+        });
+        if started.is_some() && (started != self.session_started_at || goes_on) {
             let before = self.noted.replace(addr);
             match before.map(Transport::of) {
                 Some(from) if from != transport => control.note(Event::Moved {
@@ -1149,6 +1196,10 @@ impl StatusTracker {
             control.note(Event::Lost {
                 transport: Transport::of(lost),
             });
+        }
+        if self.https.replaced && started.is_none() {
+            // The session ended meanwhile: tell when the next one is up.
+            self.trouble = true;
         }
     }
 

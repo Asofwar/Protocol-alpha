@@ -291,6 +291,7 @@ async fn run_inner<T: BlockingTun>(
                         if let Some(unix_now) = current_tai64n() {
                             actions = https.step(&mut endpoint, now, unix_now);
                         }
+                        tracker.https = https.link;
                     }
                     if let Some(peer) = server {
                         seen = Some((endpoint.handshake_status(now, peer), endpoint.peer_addr(peer)));
@@ -302,7 +303,7 @@ async fn run_inner<T: BlockingTun>(
                     tracker.observe(status, addr, now, std::time::SystemTime::now(), control);
                 }
                 if let Some(https) = https.as_mut() {
-                    https.note(control);
+                    https.switch(control);
                 }
                 shared.dispatch(actions);
             }

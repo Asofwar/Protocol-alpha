@@ -88,6 +88,50 @@ fn repeated_events_are_counted_in_one_entry() {
     );
 }
 
+/// A server that takes HTTPS connections but never answers inside them,
+/// all night long.
+#[test]
+fn https_connections_that_lead_nowhere_do_not_push_the_rest_out() {
+    let journal = Journal::new();
+    let server = || "192.0.2.1:443".to_owned();
+    let up = Event::HttpsConnected {
+        server: server(),
+        framing: "h2".into(),
+    };
+    let lost = Event::HttpsLost { server: server() };
+    let silent = Event::NoAnswer {
+        transport: Transport::Https,
+        server: server(),
+    };
+    let start = Event::Start { restored: false };
+    journal.note_at(None, start.clone(), 0);
+    let night = 2 * MAX_ENTRIES as u64;
+    for i in 0..night {
+        for event in [&up, &silent, &lost] {
+            journal.note_at(None, event.clone(), i * 30_000);
+        }
+    }
+    let mut expected = vec![
+        (start, 1),
+        (up.clone(), night),
+        (silent, night),
+        (lost.clone(), night),
+    ];
+    assert_eq!(all(&journal), expected);
+
+    // In between the tunnel worked: what comes after is told anew.
+    let connected = Event::Connected {
+        transport: Transport::Https,
+        server: server(),
+    };
+    for event in [&up, &connected, &lost, &up] {
+        journal.note_at(None, event.clone(), night * 30_000);
+    }
+    expected[1].1 += 1;
+    expected.extend([(connected, 1), (lost, 1), (up, 1)]);
+    assert_eq!(all(&journal), expected);
+}
+
 #[test]
 fn a_repeat_after_a_long_quiet_time_is_a_new_entry() {
     let journal = Journal::new();
@@ -154,7 +198,8 @@ fn a_page_fits_in_a_line_of_the_control_channel() {
                 server: long.clone(),
                 framing: long.clone(),
             },
-            i,
+            // Too far apart to be counted in one entry.
+            i * (REPEAT_WITHIN_MS + 1),
         );
     }
     let mut seqs = Vec::new();
@@ -217,6 +262,26 @@ fn the_journal_survives_a_restart() {
         let mode = fs::metadata(dir.file()).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
+}
+
+#[test]
+fn the_last_count_and_time_reach_the_file() {
+    let dir = TempDir::new();
+    let journal = Journal::open(dir.file());
+    // Counts that are not written on the way.
+    for i in 1..=7 {
+        journal.note_at(Some("home"), no_answer("192.0.2.1:1"), i);
+        journal.note_at(Some("home"), failed("no route"), i * 10);
+    }
+    journal.note_at(None, Event::ServiceStopped, 100);
+    let before = journal.read(0).entries;
+    drop(journal);
+
+    let mut after = Journal::open(dir.file()).read(0).entries;
+    after.sort_by_key(|e| e.seq);
+    assert_eq!(after, before);
+    let seen: Vec<_> = after.iter().map(|e| (e.count, e.last_ms)).collect();
+    assert_eq!(seen, [(7, 7), (7, 70), (1, 100)]);
 }
 
 #[test]

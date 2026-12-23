@@ -91,6 +91,8 @@ pub struct Driven {
     pub https_toggles: Vec<bool>,
     /// Replace the HTTPS connection (`HttpsClient::reconnect`).
     pub reconnect_https: bool,
+    /// The connection asked for by an earlier `reconnect_https` is up.
+    pub https_replaced: bool,
     /// Messages to send (handshakes the step started), like the actions of
     /// any other `Endpoint` call.
     pub actions: Vec<Action>,
@@ -131,6 +133,8 @@ pub struct Supervisor {
     /// The HTTPS connection is being replaced after a sleep or a move: an
     /// Init sent before went into the dead one.
     replacing: bool,
+    /// The last step found the new connection up.
+    replaced: bool,
 }
 
 impl Supervisor {
@@ -149,6 +153,7 @@ impl Supervisor {
             last_step: None,
             moved: false,
             replacing: false,
+            replaced: false,
         }
     }
 
@@ -178,6 +183,7 @@ impl Supervisor {
             .replace(input.now)
             .is_some_and(|last| input.now.saturating_sub(last) >= LONG_SLEEP);
         let moved = std::mem::take(&mut self.moved);
+        self.replaced = false;
         if (slept || moved) && self.https_enabled {
             // `input` still shows the dead connection; act on the next step.
             self.replacing = true;
@@ -273,6 +279,7 @@ impl Supervisor {
                 }
             }
         }
+        out.https_replaced = self.replaced;
         out.peer_addr = endpoint.peer_addr(peer);
         Some(out)
     }
@@ -299,6 +306,7 @@ impl Supervisor {
             return false;
         };
         let replaced = std::mem::take(&mut self.replacing);
+        self.replaced = replaced;
         let handshake =
             !input.status.has_session && (replaced || input.status.pending_attempts == 0);
         let moved = input.peer_addr != Some(PeerAddr::Https(remote));

@@ -10,12 +10,13 @@ use tokio::sync::broadcast;
 use alpha_core::StaticKeyPair;
 
 use crate::client::tests::{
-    client_setup, free_udp_port, ipv4_packet, ipv6_loopback_available, public_b64, server_setup,
-    start_https_server, CLIENT_KEY, SERVER_KEY,
+    client_setup, free_udp_port, ipv4_packet, ipv6_loopback_available, noted, public_b64,
+    server_setup, start_https_server, with_journal, CLIENT_KEY, SERVER_KEY,
 };
 use crate::client::{Transport, TunnelStats};
 use crate::clock::tests::Sleeper;
 use crate::config::parse_and_validate_config;
+use crate::journal::Event;
 
 const WAIT: Duration = Duration::from_secs(15);
 
@@ -701,11 +702,16 @@ fn negative_a_tun_read_that_stop_does_not_wake_keeps_no_one_waiting() {
 
 /// Client of the HTTPS server at `localhost:port` with this CA file.
 fn https_client_setup(port: u16, ca: &std::path::Path) -> TunnelSetup {
+    https_setup(port, ca, "https", None)
+}
+
+fn https_setup(port: u16, ca: &std::path::Path, transport: &str, udp: Option<&str>) -> TunnelSetup {
+    let endpoint = udp.map_or_else(String::new, |addr| format!("endpoint = \"{addr}\"\n"));
     // A literal TOML string: Windows temp paths contain backslashes.
     let config = parse_and_validate_config(&format!(
         "[interface]\nprivate_key_file = \"/unused\"\naddress = [\"10.77.0.2/32\"]\n\n\
-         [[peer]]\npublic_key = \"{server}\"\nhttps_endpoint = \"localhost:{port}\"\n\
-         https_ca_file = '{ca}'\ntransport = \"https\"\nallowed_ips = [\"10.77.0.0/24\"]\n",
+         [[peer]]\npublic_key = \"{server}\"\nhttps_endpoint = \"localhost:{port}\"\n{endpoint}\
+         https_ca_file = '{ca}'\ntransport = \"{transport}\"\nallowed_ips = [\"10.77.0.0/24\"]\n",
         server = public_b64(SERVER_KEY),
         ca = ca.display(),
     ))
@@ -803,7 +809,7 @@ async fn https_tunnel_works_soon_after_a_network_change() {
     let mut server = start_https_server().await;
     let relay = TcpRelay::start(server.port);
     let (tun, ends) = channel_tun();
-    let control = Control::new();
+    let (control, journal) = with_journal();
     let mut events = control.subscribe();
     let client = spawn(
         https_client_setup(relay.port, &server.ca_file),
@@ -833,9 +839,72 @@ async fn https_tunnel_works_soon_after_a_network_change() {
             ),
         }
     }
+    // The journal follows with the next step of the supervisor.
+    let address = format!("127.0.0.1:{}", relay.port);
+    let up = [
+        Event::HttpsConnected {
+            server: address.clone(),
+            framing: "websocket".into(),
+        },
+        Event::Connected {
+            transport: Transport::Https,
+            server: address,
+        },
+    ];
+    while noted(&journal).last() != up.last() || noted(&journal).len() < 6 {
+        assert!(Instant::now() < deadline, "{:?}", noted(&journal));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let told = noted(&journal);
+    assert_eq!(told[1..3], up);
+    assert_eq!(told[3], Event::NetworkChanged);
+    assert_eq!(told[4..], up);
 
     control.stop();
     assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
+}
+
+/// UDP is blocked: the journal gives the reason for HTTPS before it tells
+/// how HTTPS goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn journal_of_a_fallback_to_https() {
+    let server = start_https_server().await;
+    let silent = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp = silent.local_addr().unwrap().to_string();
+    let setup = https_setup(server.port, &server.ca_file, "auto", Some(&udp));
+
+    let (tun, ends) = channel_tun();
+    let (control, journal) = with_journal();
+    let mut events = control.subscribe();
+    let client = spawn(setup, tun, Arc::clone(&control));
+    ends.send.send(up_packet(b"hello")).unwrap();
+    while !matches!(next_event(&mut events).await, TunnelEvent::Up { .. }) {}
+    control.stop();
+    assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
+
+    let https = format!("127.0.0.1:{}", server.port);
+    assert_eq!(
+        noted(&journal),
+        [
+            Event::Connecting {
+                udp: Some(udp.clone()),
+                https: Some(format!("localhost:{}", server.port)),
+            },
+            Event::NoAnswer {
+                transport: Transport::Udp,
+                server: udp,
+            },
+            Event::HttpsOn,
+            Event::HttpsConnected {
+                server: https.clone(),
+                framing: "websocket".into(),
+            },
+            Event::Connected {
+                transport: Transport::Https,
+                server: https,
+            },
+        ]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

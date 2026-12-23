@@ -27,6 +27,7 @@ use hyper::{header, Method, Request, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::CertificateError;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::time::Instant;
@@ -643,16 +644,15 @@ impl ConnectError {
             ConnectError::Timeout => (HttpsFailure::Timeout, None, None),
             ConnectError::Tcp(e) => (HttpsFailure::Tcp, None, Some(e.to_string())),
             ConnectError::Tls(e) => {
-                let certificate = e
-                    .get_ref()
-                    .and_then(|inner| inner.downcast_ref::<rustls::Error>())
-                    .is_some_and(|e| matches!(e, rustls::Error::InvalidCertificate(_)));
-                let reason = if certificate {
-                    HttpsFailure::Certificate
-                } else {
-                    HttpsFailure::Tls
-                };
-                (reason, None, Some(e.to_string()))
+                let inner = e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>());
+                match inner {
+                    Some(rustls::Error::InvalidCertificate(why)) => (
+                        HttpsFailure::Certificate,
+                        None,
+                        Some(certificate_error(why)),
+                    ),
+                    _ => (HttpsFailure::Tls, None, Some(e.to_string())),
+                }
             }
             ConnectError::WebSocket(WsError::Http(response)) => {
                 (HttpsFailure::Status, Some(response.status().as_u16()), None)
@@ -672,6 +672,21 @@ impl ConnectError {
             status,
             detail,
         }
+    }
+}
+
+/// Why the certificate is not accepted. Unlike the text of rustls it leaves
+/// out the time of the attempt, which would make every failure look new.
+fn certificate_error(error: &CertificateError) -> String {
+    match error {
+        CertificateError::ExpiredContext { not_after, .. } => {
+            format!("certificate expired at {} (UNIX)", not_after.as_secs())
+        }
+        CertificateError::NotValidYetContext { not_before, .. } => format!(
+            "certificate not valid before {} (UNIX)",
+            not_before.as_secs()
+        ),
+        other => rustls::Error::InvalidCertificate(other.clone()).to_string(),
     }
 }
 
@@ -1169,8 +1184,16 @@ mod tests {
     }
 
     async fn start_server_with(timeouts: Timeouts, http2: bool) -> Server {
-        let certs = TempDir::new("cert");
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        start_server_as(ck, timeouts, http2).await
+    }
+
+    async fn start_server_as(
+        ck: rcgen::CertifiedKey<rcgen::KeyPair>,
+        timeouts: Timeouts,
+        http2: bool,
+    ) -> Server {
+        let certs = TempDir::new("cert");
         let cert_path = certs.0.join("cert.pem");
         let key_path = certs.0.join("key.pem");
         std::fs::write(&cert_path, ck.cert.pem()).unwrap();
@@ -1687,13 +1710,13 @@ mod tests {
     }
 
     /// Runs a client with a journal against `port` until the journal has
-    /// `count` entries and returns them.
+    /// counted `count` events and returns its entries.
     async fn journal_of(
         port: u16,
         path: &str,
         tls: Arc<rustls::ClientConfig>,
         framing: HttpsFraming,
-        count: usize,
+        count: u64,
     ) -> Vec<Event> {
         let (tx, _rx) = sync_channel(64);
         let settings = HttpsClientSettings {
@@ -1709,7 +1732,8 @@ mod tests {
         let tunnel = TunnelJournal::new(Arc::clone(&journal), "test");
         let client = spawn_client(settings, tx, fast_timing(), Some(tunnel));
         client.set_enabled(true);
-        wait_for("journal", || journal.read(0).entries.len() >= count).await;
+        let counted = || journal.read(0).entries.iter().map(|e| e.count).sum::<u64>();
+        wait_for("journal", || counted() >= count).await;
         let entries = journal.read(0).entries;
         let text = serde_json::to_string(&entries).unwrap();
         assert!(!text.contains(path.trim_start_matches('/')), "{text}");
@@ -1765,6 +1789,48 @@ mod tests {
         assert_eq!(failure(events), (HttpsFailure::Tls, None, true));
     }
 
+    /// The error text of rustls holds the time of the attempt: with it no
+    /// two failures would be the same.
+    #[tokio::test]
+    async fn failures_of_an_outdated_certificate_are_counted_in_one_entry() {
+        for (from, to, text) in [
+            (2000, 2001, "certificate expired at 978307200 (UNIX)"),
+            (
+                3000,
+                3001,
+                "certificate not valid before 32503680000 (UNIX)",
+            ),
+        ] {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+            params.not_before = rcgen::date_time_ymd(from, 1, 1);
+            params.not_after = rcgen::date_time_ymd(to, 1, 1);
+            let cert = params.self_signed(&key).unwrap();
+            let ck = rcgen::CertifiedKey {
+                cert,
+                signing_key: key,
+            };
+            let server = start_server_as(ck, Timeouts::default(), false).await;
+            let started = std::time::Instant::now();
+            let events = journal_of(
+                server.hub.local_addr().port(),
+                &server.ws_path,
+                trusting(&server.cert_der),
+                HttpsFraming::WebSocket,
+                // More than a second of attempts.
+                9,
+            )
+            .await;
+            assert!(started.elapsed() > Duration::from_secs(1));
+            let expected = Event::HttpsFailed {
+                reason: HttpsFailure::Certificate,
+                status: None,
+                detail: Some(text.into()),
+            };
+            assert_eq!(events, [expected]);
+        }
+    }
+
     #[tokio::test]
     async fn the_journal_tells_of_a_connection_that_is_cut() {
         let server = start_server(Timeouts::default()).await;
@@ -1789,7 +1855,7 @@ mod tests {
         .await;
         let server = relay_addr.to_string();
         assert_eq!(
-            events[..2],
+            events,
             [
                 Event::HttpsConnected {
                     server: server.clone(),
