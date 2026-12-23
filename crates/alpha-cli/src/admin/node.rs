@@ -274,7 +274,8 @@ fn upstream(dir: &Path, node: &Node, from: &Invitation) -> Result<()> {
 }
 
 // The disposable CA signs just this link's IP certificate. Only its public
-// certificate travels with the invitation. No public DNS or ACME needed.
+// certificate travels with the invitation. No public DNS or ACME needed. A
+// scanner sees the certificate, so nothing in it names this program.
 fn link_certificate(dir: &Path, ip: IpAddr) -> Result<String> {
     let openssl = |args: &[&str]| checked(Command::new("openssl").current_dir(dir).args(args));
     let ca = dir.join("link-ca.key");
@@ -289,7 +290,7 @@ fn link_certificate(dir: &Path, ip: IpAddr) -> Result<String> {
         "-days",
         "3651",
         "-subj",
-        "/CN=Alpha link CA",
+        "/CN=Root CA",
         "-addext",
         "basicConstraints=critical,CA:TRUE",
         "-addext",
@@ -308,7 +309,7 @@ fn link_certificate(dir: &Path, ip: IpAddr) -> Result<String> {
         "ec_paramgen_curve:prime256v1",
         "-nodes",
         "-subj",
-        "/CN=Alpha link",
+        &format!("/CN={ip}"),
         "-keyout",
         "link.key",
         "-out",
@@ -324,8 +325,6 @@ fn link_certificate(dir: &Path, ip: IpAddr) -> Result<String> {
         "link-ca.pem",
         "-CAkey",
         "link-ca.key",
-        "-set_serial",
-        "1",
         "-days",
         "3650",
         "-extfile",
@@ -787,5 +786,29 @@ mod tests {
         let cfg = config::load_and_check_config(&exit.0.join("pa-up.toml")).unwrap();
         assert!(cfg.peers[0].https_ca_file.is_some() && cfg.peers[0].endpoint.is_none());
         assert!(!entry.0.join("link-ca.key").exists());
+    }
+
+    /// Anyone who connects to the port of a link reads its certificate.
+    #[test]
+    fn the_certificate_of_a_link_does_not_name_the_program() {
+        let shown = |dir: &Path| {
+            let out = Command::new("openssl")
+                .current_dir(dir)
+                .args(["x509", "-in", "link.pem", "-noout"])
+                .args(["-subject", "-issuer", "-serial", "-nameopt", "RFC2253"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let ip: IpAddr = "203.0.113.5".parse().unwrap();
+        let (one, two) = (Temp::new(), Temp::new());
+        link_certificate(&one.0, ip).unwrap();
+        link_certificate(&two.0, ip).unwrap();
+        let (one, two) = (shown(&one.0), shown(&two.0));
+        assert!(!one.to_lowercase().contains("alpha"), "{one}");
+        assert!(one.contains("subject=CN=203.0.113.5"), "{one}");
+        // The serial number is random, as it is everywhere else.
+        assert_ne!(one, two);
     }
 }
