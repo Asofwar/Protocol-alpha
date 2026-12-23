@@ -4,8 +4,11 @@ that `./gradlew :desktop:packageWindowsInstaller` builds, installed like a user
 would. Checks:
 - it replaces version 0.1.0, whose MSI held only the app, and takes over a
   service installed by hand; the profiles stay;
-- the service runs from its own folder in Program Files as SYSTEM, for the user
-  who ran the installer, comes back after a crash and creates the adapter;
+- the service runs from its own folder in Program Files, which only
+  administrators can change, as SYSTEM, for the user who ran the installer,
+  comes back after a crash and creates the adapter;
+- a repair and an upgrade keep the users whom an administrator added, the
+  upgrade also while another program has the service open;
 - a repair brings a removed service back;
 - it uninstalls, with and without the service, and leaves the profiles;
 - it installs on a computer that had nothing.
@@ -28,12 +31,19 @@ $ErrorActionPreference = 'Stop'
 . $PSScriptRoot\windows\service-client.ps1
 
 $ServiceName = 'ProtocolAlpha'
+$UpgradeCode = '{0F8A61EA-62F3-40F3-85D4-926C66F05D4E}'
 $AppDir = Join-Path $env:ProgramFiles 'ProtocolAlpha'
 $ServiceDir = Join-Path $AppDir 'service'
 $HandDir = Join-Path $env:ProgramFiles 'Protocol Alpha'
 $StoreDir = Join-Path $env:ProgramData 'ProtocolAlpha'
 $WorkDir = Join-Path ([IO.Path]::GetTempPath()) "alpha-msi-$PID"
 $Me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+# The Administrators group, in the place of a second user.
+$Added = 'S-1-5-32-544'
+# Who may be able to change the files of the service: SYSTEM, administrators
+# and the installer of Windows. "Creator owner" is a placeholder of theirs.
+$Trusted = 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-0',
+    'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
 
 $Release = 'https://github.com/Asofwar/Protocol-alpha/releases/download/v0.1.0'
 $OldMsi = @{
@@ -74,21 +84,71 @@ function Get-Product {
         Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -eq 'ProtocolAlpha' }
 }
 
+# The installer as the one of version $Next: another number and other codes, by
+# which Windows Installer tells a new version. The files stay the same.
+function New-UpgradeMsi([string] $Next) {
+    $path = Join-Path $WorkDir "next-$Next.msi"
+    Copy-Item $Msi $path
+    $com = { param($Object, $Kind, $Name, $Arguments) [__ComObject].InvokeMember($Name, $Kind, $null, $Object, $Arguments) }
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    # 1: write, and only when committed.
+    $database = & $com $installer InvokeMethod OpenDatabase @($path, 1)
+    $code = "{$([Guid]::NewGuid().ToString().ToUpperInvariant())}"
+    foreach ($sql in @(
+            "UPDATE ``Property`` SET ``Value``='$Next' WHERE ``Property``='ProductVersion'"
+            "UPDATE ``Property`` SET ``Value``='$code' WHERE ``Property``='ProductCode'"
+            "DELETE FROM ``Upgrade`` WHERE ``ActionProperty``='JP_UPGRADABLE_FOUND'"
+            # 257: any version below, with its features.
+            'INSERT INTO `Upgrade` (`UpgradeCode`,`VersionMax`,`Attributes`,`ActionProperty`) ' +
+                "VALUES ('$UpgradeCode','$Next',257,'JP_UPGRADABLE_FOUND')"
+        )) {
+        $view = & $com $database InvokeMethod OpenView @($sql)
+        $null = & $com $view InvokeMethod Execute $null
+        $null = & $com $view InvokeMethod Close $null
+        $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($view)
+    }
+    $summary = & $com $database GetProperty SummaryInformation @(1)
+    # 9: the package code, which tells apart files, not versions.
+    $null = & $com $summary SetProperty Property @(9, "{$([Guid]::NewGuid().ToString().ToUpperInvariant())}")
+    $null = & $com $summary InvokeMethod Persist $null
+    $null = & $com $database InvokeMethod Commit $null
+    foreach ($object in $summary, $database, $installer) {
+        $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($object)
+    }
+    $path
+}
+
 function Get-ServiceEntry { Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" }
 
 function Test-Answer { try { [bool](Get-State) } catch { $false } }
 
+# Nobody without administrator rights can change $Path, a file or folder of the
+# service that runs as SYSTEM.
+function Assert-Protected([string] $Path) {
+    # Write, append, attributes, delete, permissions, owner; generic write and all.
+    $write = 0x500D0156
+    $sid = [Security.Principal.SecurityIdentifier]
+    $acl = Get-Acl $Path
+    $writers = @($acl.GetAccessRules($true, $true, $sid) |
+        Where-Object { $_.AccessControlType -eq 'Allow' -and ([int]$_.FileSystemRights -band $write) } |
+        ForEach-Object { $_.IdentityReference.Value }) + $acl.GetOwner($sid).Value | Sort-Object -Unique
+    $others = @($writers | Where-Object { $_ -notin $Trusted })
+    Assert ($others.Count -eq 0) "only administrators can change ${Path}: $writers"
+}
+
 # Everything the installer is to set up.
-function Assert-Installed {
+function Assert-Installed([string] $Listed = $Version, [string[]] $Users = $Me) {
     $product = @(Get-Product)
-    Assert ($product.Count -eq 1 -and $product[0].DisplayVersion -eq $Version) "Windows lists version $Version once"
+    Assert ($product.Count -eq 1 -and $product[0].DisplayVersion -eq $Listed) "Windows lists version $Listed once"
     Assert (Test-Path "$AppDir\ProtocolAlpha.exe") 'the app is there'
     foreach ($file in 'alpha.exe', 'wintun.dll', 'wintun-LICENSE.txt') {
         Assert (Test-Path "$ServiceDir\$file") "service\$file is there"
+        Assert-Protected "$ServiceDir\$file"
     }
+    Assert-Protected $ServiceDir
     Wait-Until 'the service answers' { Test-Answer }
     $service = Get-ServiceEntry
-    $command = "`"$ServiceDir\alpha.exe`" service run --allow-sid $Me"
+    $command = "`"$ServiceDir\alpha.exe`" service run" + -join ($Users | ForEach-Object { " --allow-sid $_" })
     Assert ($service.PathName -eq $command) "its command is $($service.PathName)"
     Assert ($service.StartName -eq 'LocalSystem') "it runs as $($service.StartName)"
     Assert ($service.StartMode -eq 'Auto') 'it starts with Windows'
@@ -172,14 +232,36 @@ allowed_ips = ["10.79.0.0/24"]
     Stop-Process -Id $killed -Force
     Wait-Until 'Windows starts the service again' { (Test-Answer) -and (Get-ServiceEntry).ProcessId -ne $killed }
 
-    Write-Host '--- a repair, as the button of the installer does it'
+    Write-Host '--- a repair, as the button of the installer does it, after a user was added'
+    $repair = 'REINSTALL=ALL', 'REINSTALLMODE=ecmus'
+    & "$ServiceDir\alpha.exe" service uninstall | Out-Host
+    & "$ServiceDir\alpha.exe" service install --allow-sid $Me --allow-sid $Added | Out-Host
+    Assert ($LASTEXITCODE -eq 0) 'an administrator adds a user'
+    Invoke-Msi 'the installation is repaired' (@('/i', "`"$Msi`"") + $repair)
+    Assert-Installed -Users $Me, $Added
+
+    Write-Host '--- the next version, while a program such as services.msc has the service open'
+    $major, $minor, $patch = $Version -split '\.'
+    $next = "$major.$minor.$(1 + $patch)"
+    $nextMsi = New-UpgradeMsi $next
+    $open = [ServiceProcess.ServiceController]::new($ServiceName)
+    try {
+        Assert (-not $open.ServiceHandle.IsInvalid) 'the service is open'
+        Invoke-Msi "version $next is installed" '/i', "`"$nextMsi`""
+        Assert-Installed -Listed $next -Users $Me, $Added
+    } finally {
+        $open.Dispose()
+    }
+    Assert ((Get-StoredProfile) -ceq $tunnel) 'the profile is still there'
+
+    Write-Host '--- a repair after the service was removed'
     & "$ServiceDir\alpha.exe" service uninstall | Out-Host
     Assert (-not (Get-ServiceEntry)) 'the service is removed by hand'
-    Invoke-Msi 'the installation is repaired' '/i', "`"$Msi`"", 'REINSTALL=ALL', 'REINSTALLMODE=ecmus'
-    Assert-Installed
+    Invoke-Msi 'the installation is repaired' (@('/i', "`"$nextMsi`"") + $repair)
+    Assert-Installed -Listed $next
 
     Write-Host '--- the app is uninstalled'
-    Invoke-Msi "version $Version is uninstalled" '/x', "`"$Msi`""
+    Invoke-Msi "version $next is uninstalled" '/x', "`"$nextMsi`""
     Assert-Uninstalled
     Assert (Test-Path "$HandDir\alpha.exe") 'the folder made by hand is untouched'
     Assert (Test-Path "$StoreDir\profiles") 'the profiles stay'
