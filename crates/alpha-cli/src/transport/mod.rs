@@ -3,6 +3,7 @@
 //! The UDP transport lives in the data plane; this module holds the
 //! HTTPS/WebSocket transport, which knows nothing about the protocol itself.
 
+mod certificate;
 #[cfg(target_os = "linux")]
 mod delay;
 pub mod https;
