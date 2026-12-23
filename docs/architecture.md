@@ -141,6 +141,7 @@ flowchart LR
 | `transport::select` | `Supervisor`: выбор транспорта на клиенте (см. ниже). |
 | `client` | Переносимый клиентский цикл для Windows, macOS и Android на потоках ОС (`run_threaded`) и прежний цикл на `tokio` (`run`), см. ниже, и `apply_peer_pq_keys`, общая для всех платформ передача ключей ML-KEM в `Endpoint`. |
 | `diagnose` | `alpha diagnose`: шаги DNS, TCP, TLS, сайт-заглушка, рукопожатие по UDP и HTTPS, вердикт (SPEC.md, раздел 12.9). |
+| `update` | Обновления клиентов (T-26): `manifest` проверяет подпись и разбирает файл обновления, `fetch` скачивает его и пакеты по HTTPS с пределами по размеру и времени. Формат описан в [updates.md](updates.md). |
 | `profile` | Профиль приложений: конфиг `alpha-cli` с ключами внутри (base64) и настройками Android `dns`, `included_apps`, `excluded_apps`. Проверяется теми же правилами, что `alpha check-config`, плюс правила приложения (ровно один сервер, без серверных полей). Ключи ML-KEM в нём тоже есть (`pq_private_key`, `pq_public_key`, T-21.2). Его читают мост Android и будущая служба `alpha service` (T-20.4). |
 | `clock` | `TunnelClock`: монотонное время для таймеров протокола, которое идёт и во время сна устройства (T-24.3). `Instant` из стандартной библиотеки на Linux, Android, macOS и iOS во сне стоит, и после долгого сна клиент слал бы пакеты в сеанс, который сервер уже забыл. На Linux и Android часы читают `CLOCK_BOOTTIME`, на системах Apple `CLOCK_MONOTONIC_RAW`, на Windows хватает `Instant`. |
 | `udp_family` | Семейство адресов UDP-сокета (T-23.8): сервер слушает `[::]` с выключенным `IPV6_V6ONLY` (без IPv6 в системе `0.0.0.0`), клиент открывает сокет в семействе адреса сервера. IPv4-адрес, пришедший на IPv6-сокет как `::ffff:a.b.c.d`, циклы переводят обратно в IPv4 (`canonical`) до передачи в ядро протокола, а при отправке переводят в такую форму (`for_socket`), так что один клиент всегда виден под одним адресом. |
@@ -149,7 +150,7 @@ flowchart LR
 
 | Файл | Что делает |
 |---|---|
-| `main.rs` | Команды `genkey`, `pubkey`, `genpsk`, `genpqkey`, `pqpubkey`, `check-config`, `up`, `down`, `diagnose` (на `clap`), логи через `tracing` с уровнем из `RUST_LOG`. Описание команд: [Команды alpha](cli.md). |
+| `main.rs` | Команды `genkey`, `pubkey`, `genpsk`, `genpqkey`, `pqpubkey`, `check-config`, `up`, `down`, `diagnose`, `service`, `update` (на `clap`), логи через `tracing` с уровнем из `RUST_LOG`. Описание команд: [Команды alpha](cli.md). |
 | `platform/mod.rs` | Выбирает реализацию `up` и `down` по ОС, имя интерфейса по умолчанию `alpha0`. |
 | `platform/linux.rs` | Подготовка туннеля на Linux: ключи X25519, ML-KEM и PSK, `Endpoint`, UDP-сокеты с буферами 4 МиБ и TUN с offload (если ядро его не даёт, обычный TUN), у сервера по сокету и очереди TUN на конвейер (см. ниже), адреса и маршруты через `ip`, слушатель или клиент HTTPS на своём небольшом рантайме `tokio`, файл `/run/alpha-<интерфейс>.pid` для `alpha down`. Затем запускает конвейер данных. |
 | `platform/pidfile.rs` | PID-файл `alpha up` на Linux и macOS: процесс держит на нём блокировку `flock`, пока работает; `alpha down` шлёт сигнал только процессу, который держит файл, а файл от убитого процесса `alpha up` перезаписывает. |

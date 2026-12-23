@@ -4,6 +4,7 @@
 
 mod platform;
 mod service_cmd;
+mod update_cmd;
 
 // Shared with the library (and through it with other clients, such as the
 // Android bridge); `crate::config` and friends keep working in `platform`.
@@ -165,6 +166,12 @@ enum Command {
         #[command(subcommand)]
         command: service_cmd::ServiceCommand,
     },
+    /// Look for a new version, or check a signed update file
+    /// (docs/updates.md).
+    Update {
+        #[command(subcommand)]
+        command: update_cmd::UpdateCommand,
+    },
 }
 
 fn main() -> ExitCode {
@@ -281,6 +288,9 @@ fn run(cmd: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
             // Logging is set up by the command: a Windows service has no
             // stderr and logs to a file.
             service_cmd::run(command)?;
+        }
+        Command::Update { command } => {
+            outln!("{}", update_cmd::run(command)?)?;
         }
     }
     Ok(ExitCode::SUCCESS)
