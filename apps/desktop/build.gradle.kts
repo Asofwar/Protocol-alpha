@@ -5,9 +5,16 @@
 //
 // `./gradlew :desktop:run` starts it; `./gradlew :desktop:packageDistributionForCurrentOS`
 // builds the installer of the current OS (T-20.5c): MSI on Windows, DMG on
-// macOS, DEB and RPM on Linux. The workflow desktop-packages.yml builds them in
-// CI and for releases.
+// macOS, DEB and RPM on Linux. The MSI also installs the service (T-25.1, see
+// WindowsInstaller below). The workflow desktop-packages.yml builds them in CI
+// and for releases.
+import java.net.URI
+import java.nio.file.FileSystems
+import java.nio.file.Files
+import javax.inject.Inject
+import org.gradle.process.ExecOperations
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
+import org.jetbrains.compose.desktop.application.tasks.AbstractJPackageTask
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -84,8 +91,8 @@ compose.desktop {
                 menuGroup = "Protocol Alpha"
                 menu = true
                 shortcut = true
-                // Per machine, into Program Files. A fixed code lets a newer MSI
-                // replace the installed version.
+                // Per machine, into Program Files: the MSI installs a service. A
+                // fixed code lets a newer MSI replace the installed version.
                 perUserInstall = false
                 upgradeUuid = "0f8a61ea-62f3-40f3-85d4-926c66f05d4e"
             }
@@ -109,9 +116,156 @@ compose.desktop {
     }
 }
 
+/**
+ * Builds the MSI with the app and `alpha service` in it (ROADMAP.md T-25.1).
+ *
+ * The Compose plugin packs only the app, and its `packageMsi` leaves no way to
+ * add to the WiX sources of jpackage: it passes a resource directory of its own
+ * and empties it before each run. So this task runs jpackage on the same app
+ * image with the settings of `packageMsi` and [wixSources].
+ */
+abstract class WindowsInstaller @Inject constructor(private val processes: ExecOperations) : DefaultTask() {
+    /** The app as `createDistributable` leaves it. */
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val appImage: DirectoryProperty
+
+    /** `alpha.exe`, `wintun.dll` and `wintun-LICENSE.txt`; [build] says which one is missing. */
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val serviceFiles: DirectoryProperty
+
+    /** `alpha-service.wxi`, the service as WiX describes it, and `overrides.wxi`. */
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val wixSources: DirectoryProperty
+
+    /** What jpackage is told about the package itself. */
+    @get:Input
+    abstract val packageArguments: ListProperty<String>
+
+    /** The JDK whose jpackage runs: the one that runs Gradle. */
+    @get:Input
+    abstract val javaHome: Property<String>
+
+    /** Where the MSI goes. */
+    @get:OutputDirectory
+    abstract val destinationDir: DirectoryProperty
+
+    /** Builds the MSI. */
+    @TaskAction
+    fun build() {
+        val service = serviceFiles.get().asFile
+        for (name in listOf("alpha.exe", "wintun.dll", "wintun-LICENSE.txt")) {
+            require(service.resolve(name).isFile) {
+                "the installer needs $name in $service (docs/development.md)"
+            }
+        }
+        destinationDir.get().asFile.listFiles()?.forEach { it.deleteRecursively() }
+        val resources = temporaryDir.resolve("resources")
+        resources.deleteRecursively()
+        resources.mkdirs()
+        wixSources.get().asFile.resolve("overrides.wxi").copyTo(resources.resolve("overrides.wxi"))
+        resources.resolve("main.wxs").writeText(mainWithService(jpackageMain()))
+
+        processes.exec {
+            commandLine(
+                listOf(File(javaHome.get(), "bin/jpackage.exe").path, "--type", "msi") +
+                    listOf("--app-image", appImage.get().asFile.path) +
+                    listOf("--resource-dir", resources.path) +
+                    listOf("--dest", destinationDir.get().asFile.path) +
+                    packageArguments.get(),
+            )
+            // WiX, which jpackage looks for in PATH; the Compose plugin reads
+            // the same variable.
+            System.getenv("WIX_PATH")?.let { wix ->
+                environment("PATH", wix + File.pathSeparator + System.getenv("PATH").orEmpty())
+            }
+            environment("ALPHA_SERVICE_DIR", service.path)
+            environment("ALPHA_SERVICE_WXI", wixSources.get().asFile.resolve("alpha-service.wxi").path)
+        }
+    }
+
+    /** The WiX source that jpackage of this JDK starts from. */
+    private fun jpackageMain(): String = Files.readString(
+        FileSystems.getFileSystem(URI("jrt:/"))
+            .getPath("modules", "jdk.jpackage", "jdk", "jpackage", "internal", "resources", "main.wxs"),
+    )
+
+    /**
+     * [main] with the service: its component group in the feature of the app,
+     * and `alpha-service.wxi`, which defines the group, behind the product,
+     * where WiX allows fragments.
+     */
+    private fun mainWithService(main: String): String = main
+        .addAfter("""<ComponentGroupRef Id="Files"/>""", """<ComponentGroupRef Id="AlphaService"/>""")
+        .addAfter("</Product>", "<?include \$(env.ALPHA_SERVICE_WXI) ?>")
+
+    private fun String.addAfter(anchor: String, addition: String): String {
+        check(split(anchor).size == 2) {
+            "main.wxs of this JDK's jpackage has no single $anchor: adapt WindowsInstaller to it"
+        }
+        return replace(anchor, "$anchor\n$addition")
+    }
+}
+
+// The Compose plugin adds its tasks after this script is evaluated, too.
+afterEvaluate {
+    val onWindows = System.getProperty("os.name").startsWith("Windows")
+    val packageMsi = tasks.named<AbstractJPackageTask>("packageMsi") { enabled = false }
+    val packageWindowsInstaller = tasks.register<WindowsInstaller>("packageWindowsInstaller") {
+        group = "compose desktop"
+        description = "Builds the MSI with the app and the service"
+        onlyIf("an MSI can be built only on Windows") { onWindows }
+        dependsOn("createDistributable")
+        val msi = packageMsi.get()
+        appImage.set(msi.appImage.dir(msi.packageName))
+        // Filled as docs/development.md says.
+        serviceFiles.set(
+            layout.projectDirectory.dir(
+                providers.gradleProperty("alphaServiceDir").orElse("../../target/windows-service"),
+            ),
+        )
+        wixSources.set(layout.projectDirectory.dir("windows"))
+        javaHome.set(msi.javaHome)
+        destinationDir.set(msi.destinationDir)
+        packageArguments.set(
+            provider {
+                buildList {
+                    fun option(name: String, value: Provider<String>) {
+                        value.orNull?.let { addAll(listOf(name, it)) }
+                    }
+                    fun flag(name: String, value: Provider<Boolean>) {
+                        if (value.getOrElse(false)) add(name)
+                    }
+                    option("--name", msi.packageName)
+                    option("--app-version", msi.packageVersion)
+                    option("--description", msi.packageDescription)
+                    option("--vendor", msi.packageVendor)
+                    option("--icon", msi.iconFile.map { it.asFile.path })
+                    option("--win-upgrade-uuid", msi.winUpgradeUuid)
+                    option("--win-menu-group", msi.winMenuGroup)
+                    flag("--win-menu", msi.winMenu)
+                    flag("--win-shortcut", msi.winShortcut)
+                    flag("--win-dir-chooser", msi.winDirChooser)
+                    check(!msi.winPerUserInstall.getOrElse(false)) { "a service needs an MSI per machine" }
+                }
+            },
+        )
+    }
+    tasks.named("packageDistributionForCurrentOS") { dependsOn(packageWindowsInstaller) }
+}
+
+// The version for the About section.
+val versionResource = tasks.register<WriteProperties>("versionResource") {
+    destinationFile.set(layout.buildDirectory.file("generated/version/protocol-alpha.properties"))
+    property("version", workspaceVersion)
+}
+
 // Use the Linux launcher artwork for the window and service screen too.
 tasks.processResources {
     from("icons/protocol-alpha.png")
+    from(versionResource)
 }
 
 tasks.test {

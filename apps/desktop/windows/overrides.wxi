@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+Variables of jpackage's main.wxs, set by the task `packageWindowsInstaller` in
+../build.gradle.kts.
+-->
+<Include>
+  <!--
+  Windows Installer 5.0, part of Windows since 7: the ServiceConfig element in
+  alpha-service.wxi needs it.
+  -->
+  <?define JpInstallerVersion=500 ?>
+</Include>

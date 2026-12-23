@@ -249,5 +249,5 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             "${kind[@]}" \
             --title "Protocol Alpha $GITHUB_REF_NAME" \
-            --notes "${about}Программа alpha для Linux x86_64, Windows x86_64 и macOS на Apple silicon; для Windows нужен wintun.dll, см. docs/windows.md. Настольное приложение: MSI для Windows, DMG для macOS, DEB и RPM для Linux; оно работает через службу alpha service, см. docs/desktop-app.md. Сервер с панелью ставится отдельно, см. docs/console.md. Приложение для Android: APK, подписан ключом владельца, см. docs/android.md. Установщики для компьютеров не подписаны. Контрольные суммы в SHA256SUMS. Лицензия: MIT или Apache-2.0 на выбор." \
+            --notes "${about}Архив alpha: Linux x86_64, Windows x86_64 (к нему нужен wintun.dll, см. docs/windows.md) и macOS на Apple silicon. Настольное приложение: MSI для Windows ставит и службу с wintun.dll, больше ничего не нужно. Для DMG, DEB и RPM службу alpha service ставят отдельно, см. docs/desktop-app.md. Сервер с панелью ставится отдельно, см. docs/console.md. Приложение для Android: APK, подписан ключом владельца, см. docs/android.md. Установщики для компьютеров не подписаны. Контрольные суммы в SHA256SUMS. Лицензия: MIT или Apache-2.0 на выбор." \
             --verify-tag

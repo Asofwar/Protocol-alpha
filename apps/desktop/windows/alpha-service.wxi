@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+The part of the MSI that jpackage cannot make (docs/desktop-app.md): `alpha
+service` with its driver library, registered and started by the installer.
+
+The task `packageWindowsInstaller` in ../build.gradle.kts includes this file
+behind the product in jpackage's main.wxs, adds the group below to the feature
+of the app and sets ALPHA_SERVICE_DIR.
+-->
+<Include xmlns="http://schemas.microsoft.com/wix/2006/wi"
+         xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
+  <Fragment>
+    <!--
+    Always below Program Files, wherever the user puts the app itself: the
+    service runs as SYSTEM, so only administrators may be able to change its
+    files (docs/desktop-service.md). An id that is not all upper case cannot be
+    set from the msiexec command line either.
+    -->
+    <DirectoryRef Id="ProgramFiles64Folder">
+      <Directory Id="AlphaServiceParent" Name="ProtocolAlpha">
+        <Directory Id="AlphaServiceDir" Name="service" />
+      </Directory>
+    </DirectoryRef>
+
+    <!-- The command of the service that is there before the installation. -->
+    <Property Id="ALPHA_SERVICE_COMMAND" Secure="yes">
+      <RegistrySearch Id="AlphaServiceCommand" Root="HKLM"
+                      Key="SYSTEM\CurrentControlSet\Services\ProtocolAlpha"
+                      Name="ImagePath" Type="raw" Win64="yes" />
+    </Property>
+    <InstallExecuteSequence>
+      <!--
+      A service that already runs from our folder keeps its command, and with it
+      the users who may use it: a repair or an upgrade by somebody else must not
+      hand them the profiles, nor drop users whom an administrator added.
+      -->
+      <InstallServices>NOT (ALPHA_SERVICE_COMMAND ~&gt;&lt; AlphaServiceDir)</InstallServices>
+      <!--
+      The old version leaves the service to the new one. Deleted, it would stay
+      "marked for deletion" while a program such as services.msc has it open; the
+      new version could not create it again, and the old one would be gone.
+      -->
+      <DeleteServices>NOT UPGRADINGPRODUCTCODE</DeleteServices>
+    </InstallExecuteSequence>
+
+    <ComponentGroup Id="AlphaService" Directory="AlphaServiceDir">
+      <Component Id="AlphaServiceExe" Guid="*">
+        <File Id="AlphaServiceExe" Source="$(env.ALPHA_SERVICE_DIR)\alpha.exe" KeyPath="yes" />
+        <!--
+        The same service as `alpha service install` makes
+        (crates/alpha-cli/src/service/scm.rs); one installed that way is taken
+        over. UserSID is the user who runs the installer, not SYSTEM, which
+        carries it out: that user may use the service, as with the command.
+        Applied only as InstallServices below says.
+        -->
+        <ServiceInstall Id="AlphaService"
+                        Name="ProtocolAlpha"
+                        DisplayName="Protocol Alpha"
+                        Description="Keeps the Protocol Alpha profiles and runs the tunnel the desktop app asks for."
+                        Type="ownProcess"
+                        Start="auto"
+                        ErrorControl="normal"
+                        Arguments="service run --allow-sid [UserSID]"
+                        Vital="yes">
+          <!--
+          Restart after a failure. The restart action of Windows Installer
+          itself fails with "access denied" (error 1939), hence `util`, which
+          knows only one delay for all restarts.
+          -->
+          <util:ServiceConfig FirstFailureActionType="restart"
+                              SecondFailureActionType="restart"
+                              ThirdFailureActionType="restart"
+                              RestartServiceDelayInSeconds="5"
+                              ResetPeriodInDays="1" />
+          <!-- Also when the service ends by itself with an error. -->
+          <ServiceConfig FailureActionsWhen="failedToStopOrReturnedError"
+                         OnInstall="yes" OnReinstall="yes" />
+        </ServiceInstall>
+        <ServiceControl Id="AlphaServiceStop" Name="ProtocolAlpha"
+                        Stop="both" Remove="uninstall" Wait="yes" />
+        <!--
+        Without waiting: if the service cannot start, the app says so and stays
+        installed, instead of the whole installation being rolled back.
+        -->
+        <ServiceControl Id="AlphaServiceStart" Name="ProtocolAlpha"
+                        Start="install" Wait="no" />
+      </Component>
+      <Component Id="AlphaServiceWintun" Guid="*">
+        <File Id="AlphaServiceWintun" Source="$(env.ALPHA_SERVICE_DIR)\wintun.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="AlphaServiceWintunLicense" Guid="*">
+        <File Id="AlphaServiceWintunLicense" Source="$(env.ALPHA_SERVICE_DIR)\wintun-LICENSE.txt" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Include>
