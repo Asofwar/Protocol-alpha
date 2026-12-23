@@ -163,11 +163,14 @@ route DELETE 203.0.113.10
 Программа настраивает адрес и маршруты командами `netsh` и `route`. Для конфига выше это равносильно:
 
 ```powershell
+netsh interface ipv4 set interface interface=alpha0 dadtransmits=0 store=active
 netsh interface ipv4 add address name=alpha0 address=10.77.0.2 mask=255.255.255.255
 route ADD 203.0.113.10 MASK 255.255.255.255 192.168.1.1      # до сервера мимо туннеля
 netsh interface ipv4 add route 0.0.0.0/1 alpha0 store=active
 netsh interface ipv4 add route 128.0.0.0/1 alpha0 store=active
 ```
+
+Первая команда выключает поиск такого же адреса в сети: в туннеле других узлов нет, а Windows несколько секунд не давала бы пользоваться адресом.
 
 Без `store=active` команда `netsh` сохраняет маршрут и после перезагрузки, а шлюз к тому времени может быть другим.
 
@@ -176,7 +179,7 @@ netsh interface ipv4 add route 128.0.0.0/1 alpha0 store=active
 - **IPv6.** С `::/0` в `allowed_ips` в туннель идут `::/1` и `8000::/1` (`netsh interface ipv6 add route ::/1 alpha0 store=active`). Своего IPv6 у сети может не быть: шлюз IPv6 нужен, только если сервер указан IPv6-адресом. Тогда программа находит IPv6-маршрут по умолчанию в выводе `netsh interface ipv6 show route` и запоминает его шлюз и номер физического интерфейса. Маршрут до IPv6-адреса сервера ставится явно через этот интерфейс: `netsh interface ipv6 add route prefix=<адрес>/128 interface=<номер> nexthop=<шлюз>`. Это важно, потому что IPv6-шлюз обычно адрес вида `fe80::1`, который имеет смысл только на своём интерфейсе. Маршрут по умолчанию без шлюза (только с именем интерфейса) не подходит; если другого нет, `alpha up` завершится ошибкой `full tunnel ::/0 requested, but no IPv6 default gateway found`. Сборки до T-24.1 требовали шлюз IPv6 всегда и в сети без IPv6 не запускались с `::/0`.
 - **Остальные префиксы** из `allowed_ips` добавляются как `netsh interface ipv4 add route <префикс> alpha0 store=active` (или `ipv6` для IPv6).
 
-Работает ли `::/0` на Windows: по коду да. Команды `netsh` для IPv6 составлены правильно. Выбор маршрутов, разбор вывода `route PRINT` и `netsh` и обходной маршрут проверены unit-тестами в `platform/windows_net.rs`, но выбор шлюза по метрике на настоящей Windows пока не проверялся. Сквозного теста с настоящим Wintun в CI нет, ни для IPv4, ни для IPv6 (см. «Сборка и проверка в CI»), и проверка IPv6 на живой системе нигде не описана, так что считайте IPv6 на Windows непроверенным. Кроме того:
+Адреса, маршруты для `0.0.0.0/0` и `::/0`, DNS и их снятие CI проверяет на настоящей Windows с драйвером Wintun (`scripts/service-test.ps1`, см. «Сборка и проверка в CI»). У машины CI нет своего IPv6, поэтому сервер с IPv6-адресом и выбор шлюза из нескольких сетей проверены только unit-тестами в `platform/windows_net.rs`. Кроме того:
 
 - IPv6-адрес из `address` назначается командой `netsh interface ipv6 add address interface=alpha0 address=<адрес>/<длина>`, с длиной префикса из конфига (например `fd77::2/128`). Без длины `netsh` считает адрес частью сети `/64`, так делали сборки до T-23.7. Если `netsh` откажется принять длину, программа пишет в журнал предупреждение `netsh refused the IPv6 prefix length` и назначает адрес по-старому, без длины.
 - Внешний UDP-сокет открывается в семействе адреса `endpoint`, так что сервер можно указать и IPv6-адресом. Цикл с IPv6-сокетом проверяют тесты на `::1`, но не сквозной тест с Wintun.
@@ -268,7 +271,7 @@ Remove-Item -Recurse -Force C:\alpha
 
 ## Сборка и проверка в CI
 
-CI на каждый PR собирает проект на `windows-latest` и запускает там `cargo clippy --workspace --all-targets -- -D warnings` и `cargo test --workspace` (job `windows` в `.github/workflows/ci.yml`). Сквозного теста с настоящим Wintun в CI нет: для него нужны драйвер и права администратора, поэтому работу адаптера и маршрутов на Windows проверяют вручную. Сборка из исходников на Windows описана в [Установке](install.md).
+CI на каждый PR собирает проект на `windows-latest` и запускает там `cargo clippy --workspace --all-targets -- -D warnings` и `cargo test --workspace` (job `windows` в `.github/workflows/ci.yml`). Туннель с настоящим Wintun проверяет `scripts/service-test.ps1` (job `wintun` в `.github/workflows/e2e.yml`): он ставит службу настольного приложения, поднимает через неё туннель и сверяет адаптер, адреса, маршруты и DNS. Смену сети и сон на Windows проверяют вручную. Сборка из исходников на Windows описана в [Установке](install.md).
 
 ## См. также
 

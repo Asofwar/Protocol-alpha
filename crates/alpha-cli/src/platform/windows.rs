@@ -188,6 +188,11 @@ async fn run_async(
             .build_sync()?,
     );
 
+    for family in ["ipv4", "ipv6"] {
+        if let Err(err) = run_cmd("netsh", &no_address_probe_args(ifname, family)) {
+            warn!(%err, "the addresses of the tunnel may take a few seconds to work");
+        }
+    }
     for addr in &config.interface.address {
         match addr {
             IpNet::V4(net) => {
@@ -384,6 +389,22 @@ fn validate_ifname(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
         return Err("invalid interface name".into());
     }
     Ok(())
+}
+
+/// `netsh` arguments that turn off the search for a duplicate address on
+/// `ifname`. Nobody else is on the tunnel, and an IPv4 address cannot be used
+/// for the first seconds, while Windows waits for an answer
+/// (`ROADMAP.md` T-24.2).
+fn no_address_probe_args(ifname: &str, family: &str) -> Vec<String> {
+    vec![
+        "interface".to_owned(),
+        family.to_owned(),
+        "set".to_owned(),
+        "interface".to_owned(),
+        format!("interface={ifname}"),
+        "dadtransmits=0".to_owned(),
+        "store=active".to_owned(),
+    ]
 }
 
 /// `netsh` arguments that add the IPv6 address `net` to `ifname`, as

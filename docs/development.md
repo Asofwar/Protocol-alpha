@@ -151,6 +151,7 @@ sudo bash scripts/netns-test.sh
 sudo bash scripts/obfs-probe-test.sh
 sudo bash scripts/https-fallback-test.sh
 sudo bash scripts/threaded-loop-test.sh
+sudo bash scripts/service-test.sh
 ```
 
 | Скрипт | Что проверяет |
@@ -159,10 +160,12 @@ sudo bash scripts/threaded-loop-test.sh
 | `scripts/obfs-probe-test.sh` | Устойчивость к активному зондированию: шлёт серверу 10 000 случайных UDP-датаграмм длиной 0–1450 байт и через `tcpdump` проверяет, что сервер не ответил ни на одну (SPEC.md, раздел 6.6). |
 | `scripts/https-fallback-test.sh` | Транспорт HTTPS (SPEC.md, раздел 12): а) при открытом UDP туннель идёт по UDP; б) когда `nft` режет UDP-порт сервера, клиент с `transport = "auto"` переходит на HTTPS (с кадрированием по умолчанию это HTTP/2, затем отдельно с `https_framing = "websocket"`) и туннель снова работает, не дольше 45 секунд; в) зонды на порт 443 по HTTP/1.1 и HTTP/2 получают обычный сайт-заглушку (200 на `/`, 404 на случайный путь, одинаковый набор заголовков, ни слова о протоколе), а TCP-соединение на UDP-порт не получает ничего. Тестовый УЦ создаётся `openssl` во временном каталоге, клиент доверяет ему через `https_ca_file`. |
 | `scripts/threaded-loop-test.sh` | Клиентский цикл на потоках ОС (`client::run_threaded`), на котором работают клиенты Windows, macOS и Android, на настоящем TUN Linux через `examples/portable_loop.rs`: пинг, 16 МиБ случайных данных в обе стороны без изменений (SHA-256), остановка по SIGTERM быстрее 1.5 с с удалением интерфейса. |
+| `scripts/service-test.sh` | Служба настольного приложения (`alpha service run`): туннель через канал управления, данные в обе стороны, возвращение туннеля после `kill -9` службы, переход в другую сеть, снятие маршрутов. |
+| `scripts/service-test.ps1` | То же на Windows с драйвером Wintun, без пространств имён: ставит службу, поднимает раздельный и полный туннель, сверяет адаптер, адреса, маршруты и DNS, убивает службу и ждёт возвращения туннеля. Запускайте на машине, где приложение не установлено, из PowerShell 7 с правами администратора, рядом с `alpha.exe` нужен `wintun.dll`. Около минуты у компьютера не будет сети. |
 
-Скрипты удаляют пространства имён и временные файлы при выходе, в том числе при ошибке. Имена пространств фиксированные, поэтому запускайте скрипты по одному. Сквозных тестов на самих Windows (Wintun) и macOS (`utun`) нет: для них нужны драйвер и права администратора. Их общий цикл проверяет `threaded-loop-test.sh` на Linux.
+Скрипты удаляют пространства имён и временные файлы при выходе, в том числе при ошибке. Имена пространств фиксированные, поэтому запускайте скрипты по одному. Сквозного теста на macOS (`utun`) нет, его делают вручную.
 
-В CI их запускает workflow `e2e.yml` (job `netns` на `ubuntu-latest`): на PR и push в `main`, если изменились `crates/**`, `scripts/**` или сам workflow, и вручную.
+В CI их запускает workflow `e2e.yml` (job `netns` на `ubuntu-latest`, `wintun` на `windows-latest`): на PR и push в `main`, если изменились `crates/**`, `scripts/**` или сам workflow, и вручную.
 
 ## Замеры скорости
 
@@ -262,7 +265,7 @@ cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warn
 | Файл | Когда запускается | Что делает |
 |---|---|---|
 | `ci.yml` | Каждый PR и push в `main`; вручную | Job `check` (Ubuntu): три обязательные проверки. Job `windows`: clippy и тесты на `windows-latest`. Job `macos` (по запросу, см. ниже): clippy `alpha-cli` и тесты `alpha-core` и `alpha-cli` на `macos-latest`, те же, что перед сборкой релиза для macOS (тесты дескриптора в `alpha-android` рассчитаны на сокеты Linux и на macOS не проходят). Job `apps`: сборка `libalpha_android.so` через `cargo-ndk`, сборка и тесты Gradle-проекта `apps/`, проверка `.so` в AAR модуля `:tunnel`. |
-| `e2e.yml` | PR и push в `main`, если изменились `crates/**`, `scripts/**` или сам workflow; вручную | Собирает `alpha` и пример `portable_loop`, запускает четыре сквозных теста в netns через `sudo`. |
+| `e2e.yml` | PR и push в `main`, если изменились `crates/**`, `scripts/**` или сам workflow; вручную | Собирает `alpha` и пример `portable_loop`, запускает сквозные тесты в netns через `sudo`. Job `wintun` проверяет службу на Windows с настоящим Wintun. |
 | `supply-chain.yml` | PR, меняющий `Cargo.toml`, `Cargo.lock`, `deny.toml`, `.cargo/audit.toml` или сам workflow; push в `main`; каждый понедельник в 04:17 UTC; вручную | `cargo-deny` (уязвимости RustSec, лицензии, источники, запреты по `deny.toml`) и `cargo audit --deny warnings`. Еженедельный запуск ловит новые уязвимости в старых зависимостях. |
 | `fuzz-nightly.yml` | Каждую ночь в 02:23 UTC; вручную | Каждая fuzz-цель по 10 минут, падения выкладываются артефактами. На PR не запускается. |
 | `release.yml` | Push тега `v*`; PR, меняющий сам workflow; вручную | Сборка и публикация релиза, см. ниже. Без тега это пробный прогон: всё то же, но вместо публикации job `dry-run` проверяет архивы и запускает собранный `alpha`. |
