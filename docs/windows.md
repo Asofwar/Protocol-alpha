@@ -163,11 +163,14 @@ route DELETE 203.0.113.10
 Программа настраивает адрес и маршруты командами `netsh` и `route`. Для конфига выше это равносильно:
 
 ```powershell
+netsh interface ipv4 set interface interface=alpha0 dadtransmits=0 store=active
 netsh interface ipv4 add address name=alpha0 address=10.77.0.2 mask=255.255.255.255
 route ADD 203.0.113.10 MASK 255.255.255.255 192.168.1.1      # до сервера мимо туннеля
 netsh interface ipv4 add route 0.0.0.0/1 alpha0 store=active
 netsh interface ipv4 add route 128.0.0.0/1 alpha0 store=active
 ```
+
+Первая команда выключает поиск такого же адреса в сети: в туннеле других узлов нет, а Windows несколько секунд не давала бы пользоваться адресом.
 
 Без `store=active` команда `netsh` сохраняет маршрут и после перезагрузки, а шлюз к тому времени может быть другим.
 

@@ -199,6 +199,9 @@ allowed_ips = ["0.0.0.0/0", "::/0"]
     Wait-Until 'the server is up' { Test-Adapter $ServerAdapter }
     Start-Tunnel 'split' $split
     Wait-Until 'the route into the tunnel is there' { Get-TunnelRoute '10.79.0.0/24' }
+    # Windows must not hold it back to look for a duplicate.
+    $address = Get-NetIPAddress -InterfaceAlias $Adapter -IPAddress '10.77.0.2'
+    Assert ($address.AddressState -eq 'Preferred') "the address works at once ($($address.AddressState))"
     $udp = [Net.Sockets.UdpClient]::new()
     Wait-Until 'the tunnel is up over UDP' {
         # Nobody has this address: the packets end in the server's adapter.
