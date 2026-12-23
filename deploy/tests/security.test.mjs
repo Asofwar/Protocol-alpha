@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {securityView, enrollmentView, factorRequest, loginBody} from "../../crates/alpha-cli/src/admin/web/security.mjs";
+import {securityView, enrollmentView, factorRequest, loginBody, pauseText, codeNotice} from "../../crates/alpha-cli/src/admin/web/security.mjs";
 
 const sample = "A".repeat(32);
 const uri = "otpauth://totp/Protocol%20Alpha:admin?secret=" + sample + "&issuer=Protocol%20Alpha&algorithm=SHA1&digits=6&period=30";
@@ -40,4 +40,22 @@ test("the active state asks for both credentials, no seed in status view", () =>
   assert.match(on,/one-time-code/);
   assert.match(on,/type="password"/);
   assert.ok(!on.includes(sample));
+});
+
+test("the pause is told in words that fit its length", () => {
+  assert.match(pauseText(1),/через 1 с\./);
+  assert.match(pauseText(59),/через 59 с\./);
+  assert.match(pauseText(60),/через 1 мин\./);
+  assert.match(pauseText(61),/через 2 мин\./);
+  assert.match(pauseText(3600),/через 60 мин\./);
+  for (const bad of [undefined,null,0,-1,1.5,"60",1e9]) assert.match(pauseText(bad),/Подождите минуту/);
+});
+
+test("only wrong codes entered elsewhere raise the alarm", () => {
+  assert.equal(codeNotice(0,0),"");
+  assert.equal(codeNotice(2,2),"");
+  assert.equal(codeNotice(undefined,0),"");
+  assert.match(codeNotice(7,2),/кодов: 5\./);
+  assert.match(codeNotice(7,2),/sudo alphactl reset-access/);
+  assert.doesNotMatch(codeNotice("<b>",0),/</);
 });

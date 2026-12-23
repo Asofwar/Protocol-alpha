@@ -47,3 +47,19 @@ export function factorRequest(op, key, code) {
 export function loginBody(key, code) {
   return code ? key.trim() + "\n" + code : key.trim();
 }
+
+// The server tells the seconds until it accepts another code.
+export function pauseText(wait) {
+  if (!Number.isSafeInteger(wait) || wait < 1 || wait > 3600)
+    return "Слишком много неверных кодов. Подождите минуту и введите новый код.";
+  const left = wait < 60 ? wait + " с" : Math.ceil(wait/60) + " мин";
+  return "Слишком много неверных кодов. Повторите с новым кодом через " + left + ".";
+}
+
+// Wrong codes since the last login, except those entered on this page.
+export function codeNotice(total, own) {
+  const others = Number.isSafeInteger(total) ? total - own : 0;
+  if (others < 1) return "";
+  return '<p>После прошлого входа кто-то подтвердил ключ и ввёл неверных одноразовых кодов: ' + others + '.</p>' +
+    '<p>Если это были не вы, ваш ключ знает посторонний. Выполните на сервере <code dir="ltr">sudo alphactl reset-access</code> и заново настройте вход.</p>';
+}

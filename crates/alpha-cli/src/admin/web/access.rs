@@ -35,6 +35,7 @@ struct Public<'a> {
 
 #[path = "factors.rs"]
 mod factors;
+use factors::Way;
 
 #[cfg(feature = "panel-passkeys")]
 #[path = "keys.rs"]
@@ -45,7 +46,7 @@ pub(super) struct Access {
     totp: super::super::totp::Totp,
     #[cfg(feature = "panel-passkeys")]
     keys: Option<super::super::passkeys::Passkeys>,
-    failures: VecDeque<Instant>,
+    attempts: factors::Attempts,
 }
 
 // Only a coarse label. Do not store or return arbitrary header contents.
@@ -152,7 +153,7 @@ impl State {
         } else {
             Event::LoginToken
         };
-        if let Some(reply) = access.verify(code) {
+        if let Some(reply) = access.verify(Way::Admin, code) {
             // Asking the browser for its second factor is not a failed login.
             return if code.is_empty() {
                 reply
@@ -160,8 +161,15 @@ impl State {
                 event.mark(reply)
             };
         }
+        event.mark(self.admit(&mut access, headers))
+    }
+
+    /// Start a session. The answer tells how many wrong codes came since the
+    /// last login: after the right key they mean that someone else has it.
+    fn admit(&self, access: &mut Access, headers: &HeaderMap) -> Reply {
         let secret = access.create(value(headers, "user-agent"));
-        event.mark(self.set_cookie(&secret, SESSION))
+        let body = serde_json::json!({"wrong_codes":access.attempts.report()});
+        self.set_cookie(&secret, SESSION, body.to_string())
     }
 
     // The check and mutation share a lock, including after a slow POST.

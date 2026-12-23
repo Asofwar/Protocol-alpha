@@ -106,24 +106,49 @@ fn only_bad_admin_tokens_mark_unauthorized_replies() {
 }
 
 #[test]
-fn failed_logins_share_a_budget_and_cannot_flush_operator_history() {
+fn anonymous_failures_share_a_budget_and_cannot_flush_operator_history() {
     let dir = Temp::new();
     let mut audit = Audit::open(&dir.0);
     assert!(audit.record(Event::LoginToken, Outcome::Denied));
     for _ in 0..300 {
         assert!(!audit.record(Event::LoginPasskey, Outcome::Denied));
-        assert!(!audit.record(Event::LoginTotp, Outcome::Unknown));
+        assert!(!audit.record(Event::LoginToken, Outcome::Unknown));
     }
     assert_eq!(audit.entries.len(), 1);
     audit.record(Event::LoginTotp, Outcome::Ok);
     assert_eq!(audit.entries.len(), 2);
     audit.path = None;
     for _ in 0..250 {
-        audit.last_failure = None;
+        audit.last_failure = [None; 2];
         audit.record(Event::LoginToken, Outcome::Denied);
     }
     assert_eq!(audit.entries.len(), 17);
-    assert!(audit.entries.iter().any(|e| !e.failed_login()));
+    assert!(audit.entries.iter().any(|e| e.failed_login().is_none()));
+}
+
+#[test]
+fn anonymous_noise_never_hides_a_wrong_code_after_the_right_key() {
+    let mut audit = Audit::default();
+    let codes = |audit: &Audit| {
+        let wrong = |e: &&Entry| e.failed_login() == Some(Failure::Code);
+        audit.entries.iter().filter(wrong).count()
+    };
+    audit.record(Event::LoginToken, Outcome::Denied);
+    audit.record(Event::LoginTotp, Outcome::Denied);
+    assert_eq!(codes(&audit), 1);
+    audit.record(Event::LoginPasskeyTotp, Outcome::Denied);
+    assert_eq!(codes(&audit), 1);
+    for _ in 0..250 {
+        audit.last_failure = [None; 2];
+        audit.record(Event::LoginToken, Outcome::Denied);
+        audit.record(Event::LoginPasskey, Outcome::Denied);
+    }
+    assert_eq!(codes(&audit), 1);
+    for _ in 0..250 {
+        audit.last_failure = [None; 2];
+        audit.record(Event::LoginTotp, Outcome::Denied);
+    }
+    assert_eq!((codes(&audit), audit.entries.len()), (16, 32));
 }
 
 #[test]
