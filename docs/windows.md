@@ -33,7 +33,7 @@ icacls C:\alpha /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI
 
 ### 2. `alpha.exe`
 
-Готовых сборок пока нет (см. [Установка](install.md)). Соберите `alpha.exe` из исходников на Windows и скопируйте `target\release\alpha.exe` в `C:\alpha`. Когда появятся релизы, достаточно будет скачать архив `alpha-vX.Y.Z-x86_64-pc-windows-msvc.zip`, сверить его сумму из `SHA256SUMS` и скопировать из него `alpha.exe`.
+Скачайте со страницы [Releases](https://github.com/Asofwar/Protocol-alpha/releases) архив `alpha-vX.Y.Z-x86_64-pc-windows-msvc.zip`, сверьте его сумму с `SHA256SUMS` ([Готовые сборки](install.md#готовые-сборки)) и скопируйте из него `alpha.exe` в `C:\alpha`. Можно собрать программу и [из исходников](install.md#сборка-из-исходников), тогда файл лежит в `target\release\alpha.exe`.
 
 ### 3. `wintun.dll`
 
