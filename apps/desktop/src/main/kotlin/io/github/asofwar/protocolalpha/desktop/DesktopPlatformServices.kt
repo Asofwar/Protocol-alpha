@@ -21,6 +21,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.util.Properties
 
 /**
  * [PlatformServices] of a computer: AWT file dialogs and clipboard, and the
@@ -108,8 +109,14 @@ class DesktopPlatformServices(
 
     /** Facts of this platform. */
     companion object {
-        /** Version shown in the About section; the same as the Android app's. */
-        const val APP_VERSION = "0.1.0"
+        /**
+         * Version shown in the About section: the workspace version of
+         * Cargo.toml, which the build writes into a resource.
+         */
+        val APP_VERSION: String =
+            checkNotNull(DesktopPlatformServices::class.java.getResourceAsStream("/protocol-alpha.properties"))
+                .use { file -> Properties().apply { load(file) } }
+                .getProperty("version")
 
         /** What a computer supports for now. */
         val TRAITS = PlatformTraits(

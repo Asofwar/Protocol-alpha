@@ -381,6 +381,30 @@ mod tests {
     }
 
     #[test]
+    fn the_msi_registers_the_same_service() {
+        // The installer of the desktop app has its own description of it.
+        let wxi = include_str!("../../../../apps/desktop/windows/alpha-service.wxi");
+        let service = wxi
+            .split_once("<ServiceInstall ")
+            .and_then(|(_, rest)| rest.split_once("</ServiceInstall>"))
+            .expect("one ServiceInstall")
+            .0;
+        let user = AllowedSid::parse("S-1-5-21-1-2-3-1001").expect("valid SID");
+        let arguments = access::service_launch_args(std::slice::from_ref(&user))
+            .join(" ")
+            .replace(user.as_str(), "[UserSID]");
+        for (attribute, value) in [
+            ("Name", SERVICE_NAME),
+            ("DisplayName", DISPLAY_NAME),
+            ("Description", DESCRIPTION),
+            ("Arguments", &arguments),
+        ] {
+            let expected = format!(" {attribute}=\"{value}\"");
+            assert!(service.contains(&expected), "no{expected} in the MSI");
+        }
+    }
+
+    #[test]
     fn service_waits_cover_the_tunnel_stop() {
         assert!(STOP_WAIT > STOP_TIMEOUT);
         assert!(UNINSTALL_WAIT > STOP_WAIT);

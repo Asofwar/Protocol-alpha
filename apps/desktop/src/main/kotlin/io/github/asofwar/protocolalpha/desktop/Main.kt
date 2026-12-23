@@ -103,7 +103,7 @@ private fun ServicePage(status: ServiceStatus) {
                                 )
                                 if (status.reason == Unavailability.NOT_INSTALLED) {
                                     Text(
-                                        DesktopStrings.DOCS_HINT,
+                                        DesktopStrings.installHint(),
                                         style = MaterialTheme.typography.bodyMedium,
                                         textAlign = TextAlign.Center,
                                     )

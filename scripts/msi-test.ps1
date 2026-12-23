@@ -1,0 +1,210 @@
+<#
+Test of the Windows installer of the desktop app (ROADMAP.md T-25.1): the MSI
+that `./gradlew :desktop:packageWindowsInstaller` builds, installed like a user
+would. Checks:
+- it replaces version 0.1.0, whose MSI held only the app, and takes over a
+  service installed by hand; the profiles stay;
+- the service runs from its own folder in Program Files as SYSTEM, for the user
+  who ran the installer, comes back after a crash and creates the adapter;
+- a repair brings a removed service back;
+- it uninstalls, with and without the service, and leaves the profiles;
+- it installs on a computer that had nothing.
+
+Requires an elevated PowerShell 7 and the network for the files of version
+0.1.0. It refuses to run where the app or the service is installed. CI runs it
+in `.github/workflows/desktop-packages.yml`.
+
+  scripts\msi-test.ps1 -Msi dist\ProtocolAlpha-0.1.1-windows-x64.msi -Version 0.1.1
+#>
+param(
+    [Parameter(Mandatory)] [string] $Msi,
+    [Parameter(Mandatory)] [string] $Version,
+    # Where the installer took the service from; only wintun.dll is used.
+    [string] $ServiceFiles = 'target\windows-service'
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+. $PSScriptRoot\windows\service-client.ps1
+
+$ServiceName = 'ProtocolAlpha'
+$AppDir = Join-Path $env:ProgramFiles 'ProtocolAlpha'
+$ServiceDir = Join-Path $AppDir 'service'
+$HandDir = Join-Path $env:ProgramFiles 'Protocol Alpha'
+$StoreDir = Join-Path $env:ProgramData 'ProtocolAlpha'
+$WorkDir = Join-Path ([IO.Path]::GetTempPath()) "alpha-msi-$PID"
+$Me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+
+$Release = 'https://github.com/Asofwar/Protocol-alpha/releases/download/v0.1.0'
+$OldMsi = @{
+    Name = 'ProtocolAlpha-0.1.0-windows-x64.msi'
+    Sha256 = '7baf9c6d3c2f4d5b3a6b32ce7b3e72d9b76686b9d836589b06424394e52fa13f'
+}
+$OldAlpha = @{
+    Name = 'alpha-v0.1.0-x86_64-pc-windows-msvc.zip'
+    Sha256 = 'ce59358be95197157f9ef5fddf4bb4c9c15e671ff4efb9b9e5305b9cd7037fa8'
+}
+
+function Get-ReleaseFile([hashtable] $File) {
+    $path = Join-Path $WorkDir $File.Name
+    Invoke-WebRequest "$Release/$($File.Name)" -OutFile $path -MaximumRetryCount 3 -RetryIntervalSec 5
+    Assert ((Get-FileHash $path -Algorithm SHA256).Hash -eq $File.Sha256) "$($File.Name) has the published SHA-256"
+    $path
+}
+
+# Runs Windows Installer without a window. 0 and nothing else is a success:
+# 3010 would mean that files were in use and Windows must restart.
+function Invoke-Msi([string] $What, [string[]] $Arguments) {
+    $log = Join-Path $WorkDir "msi-$([Guid]::NewGuid()).log"
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $process = Start-Process msiexec.exe -Wait -PassThru `
+        -ArgumentList ($Arguments + '/qn', '/norestart', '/l*v', "`"$log`"")
+    if ($process.ExitCode -ne 0) {
+        Get-Content $log | Select-String 'Error \d|Return value 3|ServiceConfig|ProtocolAlpha\.|MainEngineThread' |
+            Select-Object -Last 60 | Out-Host
+        Get-Content $log -Tail 120 | Out-Host
+        throw "${What}: msiexec exited with $($process.ExitCode)"
+    }
+    Write-Host ('ok: {0} ({1:n1} s)' -f $What, $clock.Elapsed.TotalSeconds)
+}
+
+# The app in "Installed apps" of Windows.
+function Get-Product {
+    Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+        Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -eq 'ProtocolAlpha' }
+}
+
+function Get-ServiceEntry { Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" }
+
+function Test-Answer { try { [bool](Get-State) } catch { $false } }
+
+# Everything the installer is to set up.
+function Assert-Installed {
+    $product = @(Get-Product)
+    Assert ($product.Count -eq 1 -and $product[0].DisplayVersion -eq $Version) "Windows lists version $Version once"
+    Assert (Test-Path "$AppDir\ProtocolAlpha.exe") 'the app is there'
+    foreach ($file in 'alpha.exe', 'wintun.dll', 'wintun-LICENSE.txt') {
+        Assert (Test-Path "$ServiceDir\$file") "service\$file is there"
+    }
+    Wait-Until 'the service answers' { Test-Answer }
+    $service = Get-ServiceEntry
+    $command = "`"$ServiceDir\alpha.exe`" service run --allow-sid $Me"
+    Assert ($service.PathName -eq $command) "its command is $($service.PathName)"
+    Assert ($service.StartName -eq 'LocalSystem') "it runs as $($service.StartName)"
+    Assert ($service.StartMode -eq 'Auto') 'it starts with Windows'
+    Assert ($service.ServiceType -eq 'Own Process') 'it has a process of its own'
+    Assert ($service.DisplayName -eq 'Protocol Alpha') 'it has its name'
+    Assert ($service.Description -like 'Keeps the Protocol Alpha profiles*') 'it has its description'
+    Assert ((Invoke-Service 'hello').version -eq $Version) "it is version $Version"
+
+    $failure = (sc.exe qfailure $ServiceName) -join "`n"
+    Assert ([regex]::Matches($failure, 'RESTART -- Delay = 5000 ').Count -eq 3 -and $failure -match ': 86400') `
+        "it starts again after a failure:`n$failure"
+    $flag = Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName"
+    Assert ($flag.PSObject.Properties['FailureActionsOnNonCrashFailures'] -and
+        $flag.FailureActionsOnNonCrashFailures -eq 1) 'also when it ends with an error'
+}
+
+function Assert-Uninstalled {
+    Assert (@(Get-Product).Count -eq 0) 'Windows does not list the app'
+    Assert (-not (Get-ServiceEntry)) 'the service is gone'
+    Assert (-not (Test-Path $AppDir)) "$AppDir is gone"
+}
+
+function Get-StoredProfile {
+    [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String((Invoke-Service 'store_get' @{ id = 'msi-test' }).data_b64))
+}
+
+if (Get-ServiceEntry) { throw "the service $ServiceName is installed: uninstall it first" }
+if (@(Get-Product).Count) { throw 'the app is installed: uninstall it first' }
+foreach ($dir in $AppDir, $HandDir, $StoreDir) {
+    if (Test-Path $dir) { throw "$dir exists" }
+}
+$Msi = (Resolve-Path $Msi).Path
+$wintun = (Resolve-Path (Join-Path $ServiceFiles 'wintun.dll')).Path
+
+$passed = $false
+try {
+    $null = New-Item -ItemType Directory $WorkDir
+
+    Write-Host '--- version 0.1.0 with a service installed by hand'
+    $old = Get-ReleaseFile $OldMsi
+    $zip = Get-ReleaseFile $OldAlpha
+    Invoke-Msi 'version 0.1.0 is installed' '/i', "`"$old`""
+    Expand-Archive $zip $WorkDir
+    $null = New-Item -ItemType Directory $HandDir
+    Copy-Item (Join-Path $WorkDir 'alpha-v0.1.0-x86_64-pc-windows-msvc\alpha.exe'), $wintun $HandDir
+    & "$HandDir\alpha.exe" service install | Out-Host
+    Assert ($LASTEXITCODE -eq 0) 'its service is installed'
+    Wait-Until 'the old service answers' { Test-Answer }
+    Assert ((Invoke-Service 'hello').version -eq '0.1.0') 'it is version 0.1.0'
+    # Nobody has this address (RFC 5737, RFC 1918): the tunnel starts and waits.
+    $keys = Invoke-Service 'key_generate'
+    $tunnel = @"
+[interface]
+private_key = "$($keys.private_key_b64)"
+address = ["10.77.0.2/32"]
+
+[[peer]]
+public_key = "$((Invoke-Service 'key_generate').public_key)"
+endpoint = "203.0.113.10:51820"
+allowed_ips = ["10.79.0.0/24"]
+"@
+    $null = Invoke-Service 'store_put' @{
+        id = 'msi-test'
+        data_b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($tunnel))
+    }
+
+    Write-Host "--- version $Version over it"
+    Invoke-Msi "version $Version is installed" '/i', "`"$Msi`""
+    Assert-Installed
+    Assert ((Get-StoredProfile) -ceq $tunnel) 'the profile is still there'
+
+    Write-Host '--- the tunnel'
+    Start-Tunnel 'msi-test' $tunnel
+    Wait-Until 'the service creates the adapter' {
+        [bool](Get-NetAdapter -Name 'alpha-gui' -IncludeHidden -ErrorAction SilentlyContinue)
+    }
+    $null = Invoke-Service 'down'
+
+    Write-Host '--- the process of the service is killed'
+    $killed = (Get-ServiceEntry).ProcessId
+    Stop-Process -Id $killed -Force
+    Wait-Until 'Windows starts the service again' { (Test-Answer) -and (Get-ServiceEntry).ProcessId -ne $killed }
+
+    Write-Host '--- a repair, as the button of the installer does it'
+    & "$ServiceDir\alpha.exe" service uninstall | Out-Host
+    Assert (-not (Get-ServiceEntry)) 'the service is removed by hand'
+    Invoke-Msi 'the installation is repaired' '/i', "`"$Msi`"", 'REINSTALL=ALL', 'REINSTALLMODE=ecmus'
+    Assert-Installed
+
+    Write-Host '--- the app is uninstalled'
+    Invoke-Msi "version $Version is uninstalled" '/x', "`"$Msi`""
+    Assert-Uninstalled
+    Assert (Test-Path "$HandDir\alpha.exe") 'the folder made by hand is untouched'
+    Assert (Test-Path "$StoreDir\profiles") 'the profiles stay'
+
+    Write-Host '--- a computer that had nothing'
+    Remove-Item -Recurse -Force $StoreDir, $HandDir
+    Invoke-Msi "version $Version is installed" '/i', "`"$Msi`""
+    Assert-Installed
+    & "$ServiceDir\alpha.exe" service uninstall | Out-Host
+    Invoke-Msi 'it is uninstalled without its service' '/x', "`"$Msi`""
+    Assert-Uninstalled
+    $passed = $true
+} finally {
+    if (-not $passed) {
+        Get-ServiceEntry | Format-List * | Out-Host
+        Get-Content "$StoreDir\service.log" -ErrorAction SilentlyContinue | Out-Host
+    }
+    # The checks above made sure that nothing of it existed before.
+    foreach ($product in Get-Product) {
+        Start-Process msiexec.exe -Wait -ArgumentList '/x', $product.PSChildName, '/qn', '/norestart'
+    }
+    if (Get-ServiceEntry) {
+        Stop-Service $ServiceName -Force -ErrorAction Continue
+        sc.exe delete $ServiceName
+    }
+    Remove-Item -Recurse -Force $WorkDir, $AppDir, $HandDir, $StoreDir -ErrorAction SilentlyContinue
+}
+Write-Host 'msi-test.ps1 OK'

@@ -161,7 +161,8 @@ sudo bash scripts/service-test.sh
 | `scripts/https-fallback-test.sh` | Транспорт HTTPS (SPEC.md, раздел 12): а) при открытом UDP туннель идёт по UDP; б) когда `nft` режет UDP-порт сервера, клиент с `transport = "auto"` переходит на HTTPS (с кадрированием по умолчанию это HTTP/2, затем отдельно с `https_framing = "websocket"`) и туннель снова работает, не дольше 45 секунд; в) зонды на порт 443 по HTTP/1.1 и HTTP/2 получают обычный сайт-заглушку (200 на `/`, 404 на случайный путь, одинаковый набор заголовков, ни слова о протоколе), а TCP-соединение на UDP-порт не получает ничего. Тестовый УЦ создаётся `openssl` во временном каталоге, клиент доверяет ему через `https_ca_file`. |
 | `scripts/threaded-loop-test.sh` | Клиентский цикл на потоках ОС (`client::run_threaded`), на котором работают клиенты Windows, macOS и Android, на настоящем TUN Linux через `examples/portable_loop.rs`: пинг, 16 МиБ случайных данных в обе стороны без изменений (SHA-256), остановка по SIGTERM быстрее 1.5 с с удалением интерфейса. |
 | `scripts/service-test.sh` | Служба настольного приложения (`alpha service run`): туннель через канал управления, данные в обе стороны, возвращение туннеля после `kill -9` службы, переход в другую сеть, снятие маршрутов. |
-| `scripts/service-test.ps1` | То же на Windows с драйвером Wintun, без пространств имён: ставит службу, поднимает раздельный и полный туннель, сверяет адаптер, адреса, маршруты и DNS, убивает службу и ждёт возвращения туннеля. Запускайте на машине, где приложение не установлено, из PowerShell 7 с правами администратора, рядом с `alpha.exe` нужен `wintun.dll`. Около минуты у компьютера не будет сети. |
+| `scripts/service-test.ps1` | То же на Windows с драйвером Wintun, без пространств имён: ставит службу, поднимает раздельный и полный туннель, сверяет адаптер, адреса, маршруты и DNS, убивает службу и ждёт возвращения туннеля. Запускайте на машине, где приложение не установлено, из PowerShell 7 с правами администратора, рядом с `alpha.exe` нужен `wintun.dll` (его скачивает `scripts/windows/get-wintun.ps1`). Около минуты у компьютера не будет сети. |
+| `scripts/msi-test.ps1` | Установщик для Windows: установка поверх версии 0.1.0 и поставленной вручную службы, файлы и настройки службы, сохранность профиля, адаптер туннеля, перезапуск после сбоя, восстановление, удаление, установка на чистый компьютер. Те же требования, что у предыдущего скрипта. Запускается в `desktop-packages.yml`. |
 
 Скрипты удаляют пространства имён и временные файлы при выходе, в том числе при ошибке. Имена пространств фиксированные, поэтому запускайте скрипты по одному. Сквозного теста на macOS (`utun`) нет, его делают вручную.
 
@@ -269,7 +270,7 @@ cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warn
 | `supply-chain.yml` | PR, меняющий `Cargo.toml`, `Cargo.lock`, `deny.toml`, `.cargo/audit.toml` или сам workflow; push в `main`; каждый понедельник в 04:17 UTC; вручную | `cargo-deny` (уязвимости RustSec, лицензии, источники, запреты по `deny.toml`) и `cargo audit --deny warnings`. Еженедельный запуск ловит новые уязвимости в старых зависимостях. |
 | `fuzz-nightly.yml` | Каждую ночь в 02:23 UTC; вручную | Каждая fuzz-цель по 10 минут, падения выкладываются артефактами. На PR не запускается. |
 | `release.yml` | Push тега `v*`; PR, меняющий сам workflow; вручную | Сборка и публикация релиза, см. ниже. Без тега это пробный прогон: всё то же, но вместо публикации job `dry-run` проверяет архивы и запускает собранный `alpha`. |
-| `desktop-packages.yml` | PR, меняющий `apps/**`, корневой `Cargo.toml` или сам workflow; вызывается из `release.yml` | Установщики настольного приложения на трёх ОС: MSI (Windows), DMG (macOS на Apple silicon, на PR только по запросу), DEB и RPM (Linux). На Linux ставит DEB и запускает приложение на 20 с под `xvfb`. Пакеты выкладываются артефактами `desktop-*`. |
+| `desktop-packages.yml` | PR, меняющий `apps/**`, корневой `Cargo.toml`, код службы, `scripts/windows/**`, `scripts/msi-test.ps1` или сам workflow; вызывается из `release.yml` | Установщики настольного приложения на трёх ОС: MSI со службой (Windows, его проверяет `scripts/msi-test.ps1`), DMG (macOS на Apple silicon, на PR только по запросу), DEB и RPM (Linux). На Linux ставит DEB и запускает приложение на 20 с под `xvfb`. Пакеты выкладываются артефактами `desktop-*`. |
 | `claude-review.yml` | PR открыт, получил коммит, переведён из черновика или открыт заново (кроме черновиков) | Снимает метку `ready-to-merge`, затем Claude проверяет PR по CLAUDE.md, SPEC.md и ROADMAP.md и ставит метку слияния. Без настроенного ключа Claude пропускается. |
 | `claude.yml` | Комментарий с `@claude` в issue или PR, новое или назначенное issue с `@claude` | Передаёт просьбу Claude, например «возьми следующую задачу из ROADMAP.md». Срабатывает только на текст владельца репозитория. |
 | `ci-autofix.yml` | Workflow CI упал на PR | Пишет в PR комментарий с упавшим шагом и строками ошибки. Если настроен ключ Claude, делает одну попытку исправить сбой коммитом `[autofix]` в ту же ветку. |
@@ -344,8 +345,8 @@ cargo audit --deny warnings
 
 ```bash
 git checkout main && git pull
-git tag -a v0.1.0 -m "Protocol Alpha v0.1.0"
-git push origin v0.1.0
+git tag -a vX.Y.Z -m "Protocol Alpha vX.Y.Z"
+git push origin vX.Y.Z
 ```
 
 3. Workflow для Linux (`x86_64-unknown-linux-gnu`, собирается на Ubuntu 22.04 ради старой glibc), Windows (`x86_64-pc-windows-msvc`) и macOS (`aarch64-apple-darwin`):
@@ -357,11 +358,22 @@ git push origin v0.1.0
    - параллельно `desktop-packages.yml` собирает установщики настольного приложения (версия берётся из того же `Cargo.toml`);
    - считает `SHA256SUMS` и создаёт GitHub Release «Protocol Alpha <тег>» со всеми файлами. Версии до 1.0 он отмечает как пробные (Pre-release). В пробном прогоне вместо этого job `dry-run` проверяет, что в каждом архиве есть программа, лицензии и документация, что установщиков ровно по одному, и запускает `alpha` для Linux на более новой Ubuntu.
 
-`wintun.dll` в архив Windows не входит, его скачивают отдельно ([Windows](windows.md)). Сборок для Mac на Intel, Android и Linux на ARM в релизе нет. Установщики и бинарники не подписаны.
+`wintun.dll` входит в MSI, но не в архив `alpha` для Windows, туда его скачивают отдельно ([Windows](windows.md)). Сборок для Mac на Intel, Android и Linux на ARM в релизе нет. Установщики и бинарники не подписаны.
 
 ### Установщики настольного приложения
 
-Их собирает плагин Compose (`jpackage` из JDK 21 runner'а) задачей `./gradlew :desktop:packageDistributionForCurrentOS`, каждый на своей ОС: настройки лежат в `compose.desktop.application.nativeDistributions` в `apps/desktop/build.gradle.kts`. Для MSI нужен WiX 3: workflow скачивает выпуск `wix3112rtm`, сверяет его SHA-256 и передаёт плагину через переменную `WIX_PATH`, а скачивание WiX самим плагином (без проверки суммы) выключено флагом `-Pcompose.desktop.application.downloadWix=false`. У MSI постоянный `upgradeUuid`: новая версия заменяет установленную, менять его нельзя. На 20.12.2026 ни одного релиза и ни одного тега ещё не выпущено, версия workspace `0.1.0`.
+Их собирает плагин Compose (`jpackage` из JDK 21 runner'а) задачей `./gradlew :desktop:packageDistributionForCurrentOS`, каждый на своей ОС: настройки лежат в `compose.desktop.application.nativeDistributions` в `apps/desktop/build.gradle.kts`. Для MSI нужен WiX 3: workflow скачивает выпуск `wix3112rtm`, сверяет его SHA-256 и передаёт плагину через переменную `WIX_PATH`, а скачивание WiX самим плагином (без проверки суммы) выключено флагом `-Pcompose.desktop.application.downloadWix=false`. У MSI постоянный `upgradeUuid`: новая версия заменяет установленную, менять его нельзя. Windows Installer отказывается ставить другую сборку той же версии, поэтому перед проверкой обновления версию нужно поднять.
+
+MSI собирает своя задача `packageWindowsInstaller` в том же файле: плагин Compose не даёт добавить в MSI службу. Задача берёт у `jpackage` его шаблон `main.wxs` и подключает к нему `apps/desktop/windows/alpha-service.wxi`, где описана служба. Имя, описание и параметры запуска службы должны совпадать с `alpha service install`, за этим следит тест в `crates/alpha-cli/src/service/scm.rs`. Файлы службы задача ждёт в `target/windows-service` (другую папку задаёт `-PalphaServiceDir`). Сборка MSI на Windows из корня репозитория, в PowerShell 7:
+
+```powershell
+cargo build --release --locked --bin alpha
+scripts\windows\get-wintun.ps1 target\windows-service
+copy target\release\alpha.exe target\windows-service
+$env:WIX_PATH = "C:\wix311"                        # папка с candle.exe и light.exe
+cd apps
+.\gradlew :desktop:packageWindowsInstaller "-Pcompose.desktop.application.downloadWix=false"
+```
 
 Исходник значка для всех платформ хранится в [protocol-alpha.svg](../apps/desktop/icons/protocol-alpha.svg). После правки рисунка выполните в корне репозитория `uv run apps/desktop/icons/make_icons.py`. Скрипт обновит слои значка Android, силуэт для уведомлений и быстрых настроек, а также файлы PNG, ICO и ICNS. Добавьте их в коммит вместе с исходником. Для обычной сборки приложений Python не нужен.
 
