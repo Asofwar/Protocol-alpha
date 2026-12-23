@@ -213,7 +213,12 @@ function Assert-Installed(
 function Assert-Uninstalled {
     Assert (@(Get-Product).Count -eq 0) 'Windows does not list the app'
     Wait-ServiceGone 'the service is gone'
-    foreach ($dir in $AppDir, $OtherDir) { Assert (-not (Test-Path $dir)) "$dir is gone" }
+    $dirs = $AppDir, $OtherDir
+    # What is left says why, so all of it before the first failure.
+    Get-Item $dirs -ErrorAction SilentlyContinue | ForEach-Object {
+        $_; Get-ChildItem -Recurse -Force $_
+    } | ForEach-Object FullName | Out-Host
+    foreach ($dir in $dirs) { Assert (-not (Test-Path $dir)) "$dir is gone" }
 }
 
 function Get-StoredProfile {

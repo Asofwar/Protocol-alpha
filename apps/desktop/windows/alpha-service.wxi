@@ -93,6 +93,13 @@ of the app and sets ALPHA_SERVICE_DIR.
         -->
         <ServiceControl Id="AlphaServiceStart" Name="ProtocolAlpha"
                         Start="install" Wait="no" />
+        <!--
+        Without these the folders stay when the app is uninstalled after an
+        update that failed and was rolled back (../../../scripts/msi-test.ps1).
+        Windows Installer removes them only when they are empty.
+        -->
+        <RemoveFolder Id="AlphaServiceDir" Directory="AlphaServiceDir" On="uninstall" />
+        <RemoveFolder Id="AlphaServiceParent" Directory="AlphaServiceParent" On="uninstall" />
       </Component>
       <Component Id="AlphaServiceWintun" Guid="*">
         <File Id="AlphaServiceWintun" Source="$(env.ALPHA_SERVICE_DIR)\wintun.dll" KeyPath="yes" />
