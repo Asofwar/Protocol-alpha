@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use alpha_cli::client::{self, Control, InterruptibleTun, TunnelSetup};
@@ -37,6 +37,11 @@ use alpha_cli::transport::select::{Supervisor, TransportMode};
 /// server's receive queue overflowed under one bulk TCP flow (7% of
 /// datagrams dropped in `scripts/bench-netns.sh`) and throughput fell.
 const UDP_SOCKET_BUFFER: usize = 4 << 20;
+
+/// The mark on every route we add, a protocol number without a name in
+/// `/etc/iproute2/rt_protos`: tells the route that a killed client left
+/// behind from one of the user.
+const ROUTE_PROTO: [&str; 2] = ["proto", "164"];
 
 /// One route that `alpha up` adds with `ip`: its address family and the
 /// arguments after `ip route add` (destination, `via`, `dev`).
@@ -72,9 +77,10 @@ impl Route {
         }
     }
 
-    /// The `ip` arguments for `verb` (`add`, `replace` or `del`). The family option
-    /// goes before the object, `ip -6 route add ...`: after `route add`,
-    /// iproute2 takes `-6` for the destination and fails.
+    /// The `ip` arguments for `verb` (`add`, `replace` or `del`), with the
+    /// mark [`ROUTE_PROTO`] of our routes unless it deletes any such route.
+    /// The family option goes before the object, `ip -6 route add ...`:
+    /// after `route add`, iproute2 takes `-6` for the destination and fails.
     fn ip_args(&self, verb: &str) -> Vec<String> {
         let mut argv = Vec::with_capacity(self.args.len() + 3);
         if self.v6 {
@@ -83,7 +89,31 @@ impl Route {
         argv.push("route".to_owned());
         argv.push(verb.to_owned());
         argv.extend(self.args.iter().cloned());
+        if verb != "del" {
+            argv.extend(ROUTE_PROTO.map(str::to_owned));
+        }
         argv
+    }
+
+    /// Whether it leads to one address: the way to a server.
+    fn is_host(&self) -> bool {
+        self.args
+            .first()
+            .and_then(|dest| dest.parse::<IpNet>().ok())
+            .is_some_and(|dest| dest.prefix_len() == dest.max_prefix_len())
+    }
+
+    /// Deletes this route if a client that was killed left it behind; one
+    /// of the user has another protocol and stays.
+    fn clear_leftover(&self) {
+        let mut argv = self.ip_args("del");
+        argv.extend(ROUTE_PROTO.map(str::to_owned));
+        // Fails when there is nothing to delete, the usual case.
+        let _ = Command::new("ip")
+            .args(argv)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 }
 
@@ -99,6 +129,9 @@ impl InstalledRoutes {
     }
 
     fn add_route(&mut self, route: Route) -> Result<(), Box<dyn std::error::Error>> {
+        if route.is_host() {
+            route.clear_leftover();
+        }
         run_ip_cmd(&route.ip_args("add"), &[])?;
         self.routes.push(route);
         Ok(())
@@ -311,7 +344,7 @@ fn resolvectl_args(ifname: &str, dns: &[IpAddr]) -> [Vec<String>; 2] {
 fn run_resolvectl(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let status = Command::new("resolvectl")
         .args(args)
-        .stdin(std::process::Stdio::null())
+        .stdin(Stdio::null())
         .status()
         .map_err(|err| format!("cannot run resolvectl (is systemd-resolved installed?): {err}"))?;
     if !status.success() {
@@ -925,7 +958,9 @@ fn run_ip_cmd(prefix: &[String], args: &[String]) -> Result<(), Box<dyn std::err
     Ok(())
 }
 
-/// A host route already present in the main table belongs to the user.
+/// The route to `ip` outside the tunnel, `None` if nothing is to be added:
+/// a host route already present in the main table belongs to the user,
+/// unless a killed client of ours left it there.
 fn endpoint_route(ip: IpAddr) -> std::io::Result<Option<Route>> {
     if ip.is_ipv6() && !ipv6_available() {
         return Ok(None);
@@ -943,13 +978,23 @@ fn endpoint_route(ip: IpAddr) -> std::io::Result<Option<Route>> {
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     };
-    if !lookup("show", IpNet::from(ip).to_string())?
-        .trim()
-        .is_empty()
-    {
-        return Ok(None);
+    let shown = lookup("show", IpNet::from(ip).to_string())?;
+    if !shown.trim().is_empty() {
+        return Ok(leftover_route(ip, &shown));
     }
     parse_endpoint_route(ip, &lookup("get", ip.to_string())?)
+}
+
+/// The route to `ip` that a killed client of ours left behind, from
+/// `ip route show <ip>`. `None` if it, or another one, is not ours.
+fn leftover_route(ip: IpAddr, shown: &str) -> Option<Route> {
+    let mut lines = shown.lines().filter(|line| !line.trim().is_empty());
+    let line = lines.next()?;
+    let words: Vec<&str> = line.split_whitespace().collect();
+    if lines.next().is_some() || !words.windows(2).any(|pair| pair == ROUTE_PROTO) {
+        return None;
+    }
+    parse_endpoint_route(ip, line).ok().flatten()
 }
 
 fn parse_endpoint_route(ip: IpAddr, output: &str) -> std::io::Result<Option<Route>> {
@@ -1148,12 +1193,15 @@ mod tests {
         // `ip route add -6 ::/1 ...` fails in iproute2 ("any valid prefix is
         // expected rather than "-6""); `ip -6 route add ::/1 ...` works.
         let route = Route::dev(net("::/1"), "alpha0");
-        assert_eq!(route.ip_args("add"), argv("-6 route add ::/1 dev alpha0"));
+        assert_eq!(
+            route.ip_args("add"),
+            argv("-6 route add ::/1 dev alpha0 proto 164")
+        );
         assert_eq!(route.ip_args("del"), argv("-6 route del ::/1 dev alpha0"));
         let route = Route::dev(net("10.77.0.0/24"), "alpha0");
         assert_eq!(
             route.ip_args("add"),
-            argv("route add 10.77.0.0/24 dev alpha0")
+            argv("route add 10.77.0.0/24 dev alpha0 proto 164")
         );
     }
 
@@ -1188,10 +1236,10 @@ mod tests {
         assert_eq!(
             commands(&routes, "add"),
             [
-                argv("route add 198.51.100.5/32 dev wan"),
-                argv("-6 route add 2001:db8:4::5/128 dev wan"),
-                argv("route add 10.0.0.0/8 dev alpha0"),
-                argv("-6 route add fd77::/64 dev alpha0"),
+                argv("route add 198.51.100.5/32 dev wan proto 164"),
+                argv("-6 route add 2001:db8:4::5/128 dev wan proto 164"),
+                argv("route add 10.0.0.0/8 dev alpha0 proto 164"),
+                argv("-6 route add fd77::/64 dev alpha0 proto 164"),
             ]
         );
     }
@@ -1213,7 +1261,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             commands(&routes, "add"),
-            [argv("route add 10.77.0.5/32 dev alpha0")]
+            [argv("route add 10.77.0.5/32 dev alpha0 proto 164")]
         );
     }
 
@@ -1243,6 +1291,53 @@ mod tests {
         assert!(parse_endpoint_route(v4, "unreachable").is_err());
     }
 
+    /// A killed client leaves its route to the server behind. It must be
+    /// told from one of the user, which is left alone.
+    #[test]
+    fn a_leftover_route_to_the_server_is_ours_again() {
+        let v4 = "198.51.100.1".parse().unwrap();
+        let v6 = "2001:db8::8".parse().unwrap();
+        for (ip, shown, want) in [
+            (
+                v4,
+                "198.51.100.1 via 192.0.2.1 dev eth0 proto 164 onlink \n",
+                Some(Route::via(v4, "192.0.2.1", "eth0")),
+            ),
+            (
+                v4,
+                "198.51.100.1 dev eth0 proto 164 scope link \n",
+                Some(Route::dev(IpNet::from(v4), "eth0")),
+            ),
+            (
+                v6,
+                "2001:db8::8 via fe80::1 dev wan6 proto 164 metric 1024 onlink pref medium\n",
+                Some(Route::via(v6, "fe80::1", "wan6")),
+            ),
+            (v4, "198.51.100.1 via 192.0.2.1 dev eth0 \n", None),
+            (
+                v4,
+                "198.51.100.1 via 192.0.2.1 dev eth0 proto static \n",
+                None,
+            ),
+            (
+                v4,
+                "198.51.100.1 via 192.0.2.1 dev eth0 metric 164 \n",
+                None,
+            ),
+            // Ours next to one of the user.
+            (
+                v4,
+                "198.51.100.1 via 192.0.2.1 dev eth0 proto 164 onlink \n\
+                 198.51.100.1 via 192.0.2.7 dev eth0 metric 50 \n",
+                None,
+            ),
+            (v4, "", None),
+            (v4, "proto\n", None),
+        ] {
+            assert_eq!(leftover_route(ip, shown), want, "{shown}");
+        }
+    }
+
     #[test]
     fn full_tunnel_routes_for_both_families() {
         let gw4 = ("192.0.2.1".to_owned(), "eth0".to_owned());
@@ -1260,12 +1355,12 @@ mod tests {
         assert_eq!(
             commands(&routes, "add"),
             vec![
-                argv("route add 203.0.113.10/32 via 192.0.2.1 dev eth0 onlink"),
-                argv("route add 0.0.0.0/1 dev alpha0"),
-                argv("route add 128.0.0.0/1 dev alpha0"),
-                argv("-6 route add 2001:db8::10/128 via fe80::1 dev eth0 onlink"),
-                argv("-6 route add ::/1 dev alpha0"),
-                argv("-6 route add 8000::/1 dev alpha0"),
+                argv("route add 203.0.113.10/32 via 192.0.2.1 dev eth0 onlink proto 164"),
+                argv("route add 0.0.0.0/1 dev alpha0 proto 164"),
+                argv("route add 128.0.0.0/1 dev alpha0 proto 164"),
+                argv("-6 route add 2001:db8::10/128 via fe80::1 dev eth0 onlink proto 164"),
+                argv("-6 route add ::/1 dev alpha0 proto 164"),
+                argv("-6 route add 8000::/1 dev alpha0 proto 164"),
             ]
         );
     }
@@ -1282,8 +1377,8 @@ mod tests {
         assert_eq!(
             commands(&routes, "add"),
             vec![
-                argv("route add 10.77.0.0/24 dev alpha0"),
-                argv("-6 route add fd77::/64 dev alpha0"),
+                argv("route add 10.77.0.0/24 dev alpha0 proto 164"),
+                argv("-6 route add fd77::/64 dev alpha0 proto 164"),
             ]
         );
     }
@@ -1319,11 +1414,11 @@ mod tests {
         assert_eq!(
             commands(&routes, "add"),
             vec![
-                argv("route add 203.0.113.10/32 via 192.0.2.1 dev eth0 onlink"),
-                argv("route add 0.0.0.0/1 dev alpha0"),
-                argv("route add 128.0.0.0/1 dev alpha0"),
-                argv("-6 route add ::/1 dev alpha0"),
-                argv("-6 route add 8000::/1 dev alpha0"),
+                argv("route add 203.0.113.10/32 via 192.0.2.1 dev eth0 onlink proto 164"),
+                argv("route add 0.0.0.0/1 dev alpha0 proto 164"),
+                argv("route add 128.0.0.0/1 dev alpha0 proto 164"),
+                argv("-6 route add ::/1 dev alpha0 proto 164"),
+                argv("-6 route add 8000::/1 dev alpha0 proto 164"),
             ]
         );
     }
@@ -1346,10 +1441,10 @@ mod tests {
         assert_eq!(
             commands(&routes, "add"),
             vec![
-                argv("route add 198.51.100.5/32 via 192.0.2.1 dev out4 onlink"),
-                argv("-6 route add 2001:db8:4::5/128 via fe80::1 dev out6 onlink"),
-                argv("route add 198.51.100.0/24 dev alpha0"),
-                argv("-6 route add 2001:db8:4::/48 dev alpha0"),
+                argv("route add 198.51.100.5/32 via 192.0.2.1 dev out4 onlink proto 164"),
+                argv("-6 route add 2001:db8:4::5/128 via fe80::1 dev out6 onlink proto 164"),
+                argv("route add 198.51.100.0/24 dev alpha0 proto 164"),
+                argv("-6 route add 2001:db8:4::/48 dev alpha0 proto 164"),
             ]
         );
     }

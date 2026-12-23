@@ -39,7 +39,7 @@ impl InstalledRoutes {
     }
 
     fn add_route(&mut self, route: RouteCommand) -> Result<(), Box<dyn std::error::Error>> {
-        run_cmd(route.program, &route.add)?;
+        install_route(&route)?;
         self.routes.push(route);
         Ok(())
     }
@@ -95,13 +95,22 @@ impl Router for ServerRoutes {
         if let Err(err) = run_cmd(old.program, &old.delete) {
             debug!(%err, "the old route to the server was not there");
         }
-        run_cmd(new.program, &new.add)?;
+        install_route(new)?;
         info!(route = %new.add.join(" "), "route to the server renewed");
         if let Some(slot) = installed.routes.iter_mut().find(|route| *route == old) {
             slot.clone_from(new);
         }
         Ok(())
     }
+}
+
+/// Adds `route`, in place of one that a killed service left behind.
+fn install_route(route: &RouteCommand) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(clear) = &route.clear {
+        // Fails when there is nothing to delete, the usual case.
+        let _ = run_quiet("route", clear);
+    }
+    run_cmd(route.program, &route.add)
 }
 
 fn lock_routes(routes: &Mutex<InstalledRoutes>) -> MutexGuard<'_, InstalledRoutes> {

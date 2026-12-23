@@ -243,21 +243,28 @@ pub(crate) struct RouteArgs {
     pub(crate) add: Vec<String>,
     /// Arguments of `route` that delete it again.
     pub(crate) delete: Vec<String>,
+    /// Arguments of `route` that delete whatever leads to the same address,
+    /// run before `add`: a killed service leaves its route to the server
+    /// behind. `None` for routes that go with the interface.
+    pub(crate) clear: Option<Vec<String>>,
 }
 
 impl RouteArgs {
     fn new(spec: Vec<String>) -> Self {
-        let with = |cmd: &str| {
-            ["-n".to_owned(), cmd.to_owned()]
-                .into_iter()
-                .chain(spec.iter().cloned())
-                .collect()
-        };
         Self {
-            add: with("add"),
-            delete: with("delete"),
+            add: route_args("add", &spec),
+            delete: route_args("delete", &spec),
+            clear: None,
         }
     }
+}
+
+/// `route -n <cmd> <spec>`.
+fn route_args(cmd: &str, spec: &[String]) -> Vec<String> {
+    ["-n".to_owned(), cmd.to_owned()]
+        .into_iter()
+        .chain(spec.iter().cloned())
+        .collect()
 }
 
 /// Route of `dest` (`net/len`) straight into the utun interface.
@@ -285,6 +292,8 @@ pub(crate) fn bypass_route(
         "-host".to_owned(),
         server.to_string(),
     ];
+    // Without a gateway `route` deletes the one there is.
+    let clear = route_args("delete", &spec);
     match &default.gateway {
         Some(gateway) => spec.push(gateway.clone()),
         None => {
@@ -292,7 +301,10 @@ pub(crate) fn bypass_route(
             spec.push(default.interface.clone());
         }
     }
-    Ok(RouteArgs::new(spec))
+    Ok(RouteArgs {
+        clear: Some(clear),
+        ..RouteArgs::new(spec)
+    })
 }
 
 /// `route` arguments that print the default route of `family`.
@@ -679,6 +691,27 @@ destination: default
         );
 
         assert!(bypass_route(ip("2001:db8::10"), &v4).is_err());
+    }
+
+    /// A service that was killed leaves the route to its server behind,
+    /// maybe through the gateway of another network.
+    #[test]
+    fn only_a_route_to_a_server_replaces_a_leftover() {
+        let v4 = parse_default_route(DEFAULT_V4, Family::V4).unwrap();
+        let v6 = parse_default_route(DEFAULT_V6, Family::V6).unwrap();
+        let clear = |route: RouteArgs| route.clear.map(|args| args.join(" "));
+        assert_eq!(
+            clear(bypass_route(ip("203.0.113.10"), &v4).unwrap()).as_deref(),
+            Some("-n delete -inet -host 203.0.113.10")
+        );
+        assert_eq!(
+            clear(bypass_route(ip("2001:db8::10"), &v6).unwrap()).as_deref(),
+            Some("-n delete -inet6 -host 2001:db8::10")
+        );
+        assert_eq!(
+            clear(interface_route(Family::V4, "0.0.0.0/1", "utun5")),
+            None
+        );
     }
 
     #[test]

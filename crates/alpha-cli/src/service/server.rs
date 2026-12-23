@@ -1,7 +1,7 @@
 //! The service state and one client connection (`ROADMAP.md` T-20.4).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -27,6 +27,13 @@ pub const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How often the state of a running tunnel is refreshed from its counters.
 const STATE_POLL: Duration = Duration::from_millis(500);
+
+/// Pause before a tunnel that failed starts again; it doubles with every
+/// failure in a row, up to [`MAX_RETRY_DELAY`].
+const RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// Longest pause between two starts of a tunnel.
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// Most answers and events queued for one client before the service stops
 /// reading its requests.
@@ -84,18 +91,62 @@ pub trait TunnelRunner: Send + Sync + 'static {
 /// every client sees.
 pub struct Service<R: TunnelRunner> {
     runner: Arc<R>,
-    store: ProfileStore,
+    store: Arc<ProfileStore>,
     slot: Mutex<Option<Active<R::Tunnel>>>,
     state: watch::Sender<State>,
     clients: Arc<Semaphore>,
     stop_timeout: Duration,
+    retry_delay: Duration,
     /// Set by [`Service::shutdown`]; `up` refuses to start a tunnel after it.
     closing: AtomicBool,
 }
 
 struct Active<T> {
-    tunnel: Arc<T>,
+    running: Arc<Running<T>>,
     task: JoinHandle<()>,
+}
+
+/// The tunnel of a supervisor. After a failure another one takes its place.
+struct Running<T> {
+    tunnel: StdMutex<Arc<T>>,
+    /// Written with `tunnel` locked, so no tunnel starts after a stop.
+    stopping: watch::Sender<bool>,
+}
+
+impl<T: Tunnel> Running<T> {
+    fn new(tunnel: Arc<T>) -> Self {
+        Self {
+            tunnel: StdMutex::new(tunnel),
+            stopping: watch::Sender::new(false),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Arc<T>> {
+        self.tunnel.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn stop(&self) {
+        let tunnel = self.lock();
+        self.stopping.send_replace(true);
+        tunnel.stop();
+    }
+
+    /// Puts `next` in place of the failed tunnel; false after a stop.
+    fn replace(&self, next: Arc<T>) -> bool {
+        let mut tunnel = self.lock();
+        *tunnel = next;
+        !self.is_stopping()
+    }
+
+    fn is_stopping(&self) -> bool {
+        *self.stopping.borrow()
+    }
+
+    /// Waits for `delay`, or less if the tunnel is to stop.
+    async fn pause(&self, delay: Duration) {
+        let mut stopping = self.stopping.subscribe();
+        let _ = tokio::time::timeout(delay, stopping.wait_for(|stop| *stop)).await;
+    }
 }
 
 impl<R: TunnelRunner> Service<R> {
@@ -105,21 +156,28 @@ impl<R: TunnelRunner> Service<R> {
         runner.recover();
         Arc::new(Self {
             runner: Arc::new(runner),
-            store,
+            store: Arc::new(store),
             slot: Mutex::new(None),
             state: watch::channel(State::Down).0,
             clients: Arc::new(Semaphore::new(MAX_CLIENTS)),
             stop_timeout: STOP_TIMEOUT,
+            retry_delay: RETRY_DELAY,
             closing: AtomicBool::new(false),
         })
     }
 
-    /// Like [`Service::new`] with another limit than [`STOP_TIMEOUT`] for a
-    /// tunnel to stop.
-    pub fn with_stop_timeout(runner: R, store: ProfileStore, stop_timeout: Duration) -> Arc<Self> {
+    /// Like [`Service::new`] with other limits than [`STOP_TIMEOUT`] for a
+    /// tunnel to stop and one second before a failed one starts again.
+    pub fn with_limits(
+        runner: R,
+        store: ProfileStore,
+        stop_timeout: Duration,
+        retry_delay: Duration,
+    ) -> Arc<Self> {
         let mut service = Self::new(runner, store);
         if let Some(s) = Arc::get_mut(&mut service) {
             s.stop_timeout = stop_timeout;
+            s.retry_delay = retry_delay;
         }
         service
     }
@@ -146,23 +204,64 @@ impl<R: TunnelRunner> Service<R> {
             return Err("the service is stopping".into());
         }
         stop_active(&mut slot, self.stop_timeout).await?;
-        let tunnel = self.runner.prepare();
+        if let Err(err) = self.store.remember(&name, &profile) {
+            warn!(%name, %err, "the tunnel will not come back after a restart");
+        }
+        *slot = Some(self.start(name, profile, false));
+        Ok(())
+    }
+
+    /// Brings back the tunnel that ran when the service, or the computer,
+    /// went down. Called once clients are served.
+    pub async fn restore(&self) {
+        let mut slot = self.slot.lock().await;
+        // A client may have been faster.
+        if slot.is_some() || self.closing.load(Ordering::Acquire) {
+            return;
+        }
+        match self.store.remembered() {
+            Ok(Some((name, profile))) => {
+                info!(%name, "bringing the tunnel back");
+                *slot = Some(self.start(name, profile, true));
+            }
+            Ok(None) => {}
+            Err(err) => warn!(%err, "cannot tell which tunnel was running"),
+        }
+    }
+
+    fn start(
+        &self,
+        name: String,
+        profile: Zeroizing<Vec<u8>>,
+        restored: bool,
+    ) -> Active<R::Tunnel> {
+        let running = Arc::new(Running::new(self.runner.prepare()));
         self.state
             .send_replace(State::Connecting { name: name.clone() });
-        let task = tokio::spawn(supervise(
-            Arc::clone(&self.runner),
-            Arc::clone(&tunnel),
+        let supervisor = Supervisor {
+            runner: Arc::clone(&self.runner),
+            store: Arc::clone(&self.store),
+            running: Arc::clone(&running),
             profile,
             name,
-            self.state.clone(),
-        ));
-        *slot = Some(Active { tunnel, task });
-        Ok(())
+            state: self.state.clone(),
+            retry_delay: self.retry_delay,
+        };
+        let task = tokio::spawn(supervisor.run(restored));
+        Active { running, task }
+    }
+
+    /// Notes that the user wants no tunnel.
+    fn forget(&self) {
+        if let Err(err) = self.store.forget() {
+            warn!(%err, "the stopped tunnel may come back after a restart");
+        }
     }
 
     /// Stops the running tunnel, if any, and waits until it cleaned up.
     pub async fn down(&self) -> Result<(), String> {
         let mut slot = self.slot.lock().await;
+        self.forget();
         stop_active(&mut slot, self.stop_timeout).await?;
         // A tunnel that failed on its own leaves its error in the state; an
         // explicit `down` clears it. No event when it is already down.
@@ -183,12 +282,15 @@ impl<R: TunnelRunner> Service<R> {
             return Stats::default();
         };
         match slot.as_ref() {
-            Some(active) if !active.task.is_finished() => Stats::from(&active.tunnel.stats()),
+            Some(active) if !active.task.is_finished() => {
+                Stats::from(&active.running.lock().stats())
+            }
             _ => Stats::default(),
         }
     }
 
-    /// Stops the tunnel when the service itself shuts down.
+    /// Stops the tunnel when the service itself shuts down. The next
+    /// service brings it back ([`Service::restore`]).
     /// Connections still open afterwards may ask for status, but `up` is
     /// refused from now on.
     pub async fn shutdown(&self) {
@@ -214,7 +316,7 @@ async fn stop_active<T: Tunnel>(
     let Some(active) = slot.take() else {
         return Ok(());
     };
-    active.tunnel.stop();
+    active.running.stop();
     let mut task = active.task;
     match tokio::time::timeout(timeout, &mut task).await {
         Ok(_) => Ok(()),
@@ -222,7 +324,7 @@ async fn stop_active<T: Tunnel>(
             // Keep it in the slot: the next `up` or `down` waits again
             // instead of starting a second tunnel next to a stuck one.
             *slot = Some(Active {
-                tunnel: active.tunnel,
+                running: active.running,
                 task,
             });
             Err("the running tunnel did not stop in time".into())
@@ -231,60 +333,107 @@ async fn stop_active<T: Tunnel>(
 }
 
 /// Runs one tunnel and keeps the shared state in step with it.
-async fn supervise<R: TunnelRunner>(
+struct Supervisor<R: TunnelRunner> {
     runner: Arc<R>,
-    tunnel: Arc<R::Tunnel>,
+    store: Arc<ProfileStore>,
+    running: Arc<Running<R::Tunnel>>,
     profile: Zeroizing<Vec<u8>>,
     name: String,
     state: watch::Sender<State>,
-) {
-    let run_tunnel = Arc::clone(&tunnel);
-    let mut run = tokio::task::spawn_blocking(move || runner.run(profile, &run_tunnel));
-    let mut poll = tokio::time::interval(STATE_POLL);
-    let result = loop {
-        tokio::select! {
-            res = &mut run => break res,
-            _ = poll.tick() => {
-                let next = match tunnel.stats().transport {
-                    Some(t) => State::Up {
-                        name: name.clone(),
-                        transport: TransportName::from(t),
-                        dns_applied: tunnel.dns_applied(),
-                    },
-                    None => State::Connecting { name: name.clone() },
-                };
-                state.send_if_modified(|current| {
-                    if *current == next {
-                        false
-                    } else {
-                        *current = next;
-                        true
-                    }
+    retry_delay: Duration,
+}
+
+impl<R: TunnelRunner> Supervisor<R> {
+    /// Runs the tunnel until it is stopped. One that has worked, or was
+    /// `restored` after a restart, starts again when it fails: the computer
+    /// may just have no network yet, and without the tunnel its traffic
+    /// would go out unprotected. One that fails on its first start ends in
+    /// [`State::Error`], for the user to correct.
+    async fn run(self, restored: bool) {
+        let name = &self.name;
+        let mut worked = restored;
+        let mut delay = self.retry_delay;
+        loop {
+            let tunnel = Arc::clone(&self.running.lock());
+            let (result, was_up) = self.run_once(tunnel).await;
+            if was_up {
+                worked = true;
+                delay = self.retry_delay;
+            }
+            let Err(message) = result else {
+                break;
+            };
+            warn!(%name, err = %message, "tunnel failed");
+            if self.running.is_stopping() {
+                break;
+            }
+            if !worked {
+                if let Err(err) = self.store.forget() {
+                    warn!(%err, "the failed tunnel may come back after a restart");
+                }
+                self.state.send_replace(State::Error {
+                    name: self.name,
+                    message,
                 });
+                return;
+            }
+            self.show(State::Connecting { name: name.clone() });
+            self.running.pause(delay).await;
+            delay = delay.saturating_mul(2).min(MAX_RETRY_DELAY);
+            if !self.running.replace(self.runner.prepare()) {
+                break;
             }
         }
-    };
-    let next = match result {
-        Ok(Ok(())) => {
-            info!(%name, "tunnel stopped");
-            State::Down
-        }
-        Ok(Err(err)) => {
-            warn!(%name, %err, "tunnel failed");
-            State::Error {
-                name,
-                message: err.to_string(),
+        info!(%name, "tunnel stopped");
+        self.state.send_replace(State::Down);
+    }
+
+    /// Runs `tunnel` to its end. Returns why it failed, and whether it had a
+    /// session with the server.
+    async fn run_once(&self, tunnel: Arc<R::Tunnel>) -> (Result<(), String>, bool) {
+        let runner = Arc::clone(&self.runner);
+        let profile = self.profile.clone();
+        let run_tunnel = Arc::clone(&tunnel);
+        let mut run = tokio::task::spawn_blocking(move || runner.run(profile, &run_tunnel));
+        let mut poll = tokio::time::interval(STATE_POLL);
+        let mut was_up = false;
+        let result = loop {
+            tokio::select! {
+                res = &mut run => break res,
+                _ = poll.tick() => {
+                    let name = self.name.clone();
+                    self.show(match tunnel.stats().transport {
+                        Some(t) => {
+                            was_up = true;
+                            State::Up {
+                                name,
+                                transport: TransportName::from(t),
+                                dns_applied: tunnel.dns_applied(),
+                            }
+                        }
+                        None => State::Connecting { name },
+                    });
+                }
             }
-        }
-        Err(join) => {
-            warn!(%name, %join, "tunnel thread panicked");
-            State::Error {
-                name,
-                message: "the tunnel stopped unexpectedly".into(),
+        };
+        let result = match result {
+            Ok(result) => result.map_err(|err| err.to_string()),
+            Err(join) => {
+                warn!(name = %self.name, %join, "tunnel thread panicked");
+                Err("the tunnel stopped unexpectedly".into())
             }
-        }
-    };
-    state.send_replace(next);
+        };
+        (result, was_up)
+    }
+
+    /// Publishes `next` unless the state is that already.
+    fn show(&self, next: State) {
+        self.state.send_if_modified(|current| {
+            let changed = *current != next;
+            *current = next;
+            changed
+        });
+    }
 }
 
 /// Serves one client until it disconnects, sends a line longer than
