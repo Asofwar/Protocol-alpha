@@ -11,7 +11,7 @@ case ${1:-status} in
     status|doctor|login|metrics-key|restore|update|rollback) ;;
     *)
         exec 7>/run/lock/alpha-console.lock
-        if [[ $1 == remove || $1 == reset-access ]]; then flock -n 7; else flock -sn 7; fi || fail 'Узел уже обновляется.'
+        if [[ $1 == remove || $1 == reset-access || $1 == update-caddy ]]; then flock -n 7; else flock -sn 7; fi || fail 'Узел уже обновляется.'
         ;;
 esac
 read -r role pool _ previous _ <"$conf/network"
@@ -157,6 +157,57 @@ reset_access() (
     starting=true
     start_panel || fail 'Не удалось запустить панель после смены ключей.'
     stopped=false
+)
+
+# The panel domain is served by a copy of Caddy that apt does not know of,
+# so apt never updates it. The package comes from the repositories of this
+# server and apt checks its signature, as during the installation.
+caddy_ready() {
+    local domain reply
+    domain=$(<"$conf/domain")
+    reply=$(curl -qfsS --noproxy '*' --resolve "$domain:80:127.0.0.1" --connect-timeout 2 --max-time 5 \
+        --retry 8 --retry-delay 1 --retry-connrefused --output /dev/null \
+        --write-out '%{http_code} %{redirect_url}' "http://$domain/") || return 1
+    [[ $reply == "308 https://$domain/" && -n $(ss -H -lnt 'sport = :443') ]] || return 1
+    systemctl is-active --quiet alpha-tls.service
+}
+finish_caddy() {
+    local rc=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+    if $replaced; then
+        if ! { mv -fT -- "$lib/caddy.previous" "$lib/caddy" && systemctl restart alpha-tls.service && caddy_ready; }; then
+            echo 'Прежняя версия Caddy тоже не отвечает. Проверьте журнал alpha-tls.' >&2
+            exit 2
+        fi
+        echo 'Новая версия Caddy не ответила. Вновь работает прежняя.' >&2
+        rc=1
+    fi
+    rm -f -- "$lib/caddy.next" "$lib/caddy.previous"
+    rm -rf --one-file-system -- "$download"
+    exit "$rc"
+}
+update_caddy() (
+    download=$(mktemp -d /var/tmp/alpha-caddy.XXXXXXXXXX)
+    replaced=false
+    trap finish_caddy EXIT
+    trap 'exit 1' HUP INT TERM
+    apt-get -o Acquire::Retries=3 update
+    (cd "$download" && apt-get download caddy && dpkg-deb -x ./caddy_*.deb ./pkg) || fail 'Не удалось загрузить пакет caddy.'
+    if cmp -s "$download/pkg/usr/bin/caddy" "$lib/caddy"; then
+        echo "В репозиториях сервера нет более новой сборки Caddy. Установлена $("$lib/caddy" version | cut -d' ' -f1)."
+        exit 0
+    fi
+    install -m 755 "$download/pkg/usr/bin/caddy" "$lib/caddy.next"
+    "$lib/caddy.next" validate --config "$conf/Caddyfile" --adapter caddyfile >/dev/null 2>&1 ||
+        fail 'Новая версия Caddy не принимает настройки сайта. Прежняя продолжает работать.'
+    echo "Caddy $("$lib/caddy" version | cut -d' ' -f1) → $("$lib/caddy.next" version | cut -d' ' -f1)"
+    cp -p -- "$lib/caddy" "$lib/caddy.previous"
+    replaced=true
+    mv -fT -- "$lib/caddy.next" "$lib/caddy"
+    if ! systemctl restart alpha-tls.service || ! caddy_ready; then exit 1; fi
+    replaced=false
+    echo 'Панель открывается через новую версию Caddy.'
 )
 
 tcp_buffers() {
@@ -369,6 +420,12 @@ case "${1:-status}" in
         confirm 'Сохранить копию и сменить версию Alpha? При обновлении туннеля связь ненадолго прервётся.'
         systemd-run --quiet --wait --pipe --collect --unit=alpha-upgrade "$lib/upgrade.sh" "$@"
         ;;
+    update-caddy)
+        [[ $# == 1 ]] || fail 'Команда update-caddy не принимает параметры.'
+        [[ -s $conf/domain && -x $lib/caddy ]] || fail 'На этом узле нет панели со своим доменом.'
+        confirm 'Загрузить Caddy из репозиториев apt и перезапустить HTTPS панели? Туннели продолжат работать.'
+        update_caddy
+        ;;
     restore)
         [[ ${2:-} == /* && $# -le 3 ]] || fail 'Укажите полный путь к архиву и при необходимости путь к ключу.'
         confirm 'На время восстановления соединения прервутся. Доступ получат все клиенты, активные на дату копии, даже если их позже отключили. Ключи входа и метрик изменятся.'
@@ -401,5 +458,5 @@ case "${1:-status}" in
         rm -f /usr/local/sbin/alphactl
         echo "Управляемые службы удалены."
         ;;
-    *) fail 'Команды — status, doctor, speedtest, exit, transport, probe, login, metrics-key, reset-tokens, reset-access, invite, forget-invite, routes, backup, verify, restore, update, rollback, backup-recipient, remove.' ;;
+    *) fail 'Команды — status, doctor, speedtest, exit, transport, probe, login, metrics-key, reset-tokens, reset-access, invite, forget-invite, routes, backup, verify, restore, update, update-caddy, rollback, backup-recipient, remove.' ;;
 esac
