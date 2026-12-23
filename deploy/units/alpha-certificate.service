@@ -1,0 +1,41 @@
+[Unit]
+Description=Protocol Alpha certificate for the tunnel over HTTPS
+Before=alpha-managed@pa-users.service
+
+[Service]
+StateDirectory=alpha-certificate
+StateDirectoryMode=0700
+ExecStartPre=/usr/local/lib/alpha-console/alpha-admin certificate --once
+ExecStart=/usr/local/lib/alpha-console/alpha-admin certificate
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectHome=yes
+ProtectSystem=strict
+# Read the files of the account that Caddy runs under, nothing more.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+UMask=0077
+LimitCORE=0
+ProtectKernelTunables=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# A call outside the list fails instead of killing the service.
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

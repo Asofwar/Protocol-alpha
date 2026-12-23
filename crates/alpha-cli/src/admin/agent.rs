@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::{
-    bounded, checked,
+    bounded, certificate, checked,
     metrics::Meter,
     node::{self, Node, Public},
     now, read_json,
@@ -181,6 +181,11 @@ pub(super) struct Changed {
 
 fn issue(node: &Node, slot: u8) -> Result<(Public, Zeroizing<String>)> {
     let server = node.server.as_ref().ok_or("not a client listener")?;
+    let https = match node::split_address(&node.domain) {
+        (host, Some(_)) => Some(format!("{host}:443")),
+        _ => None,
+    };
+    let transport = if https.is_some() { "auto" } else { "udp" };
     let key = profile::generate_private_key();
     let pq = profile::generate_pq_private_key();
     let public = Public {
@@ -202,9 +207,9 @@ fn issue(node: &Node, slot: u8) -> Result<(Public, Zeroizing<String>)> {
                 public_key: server.key.clone(),
                 pq_public_key: Some(server.pq.clone()),
                 endpoint: node.endpoint,
-                https_endpoint: None,
+                https_endpoint: https,
                 https_path: None,
-                transport: Some("udp".into()),
+                transport: Some(transport.into()),
                 allowed_ips: vec!["0.0.0.0/0".parse()?, "::/0".parse()?],
                 keepalive: Some(25),
             },
@@ -224,6 +229,12 @@ fn config_text(dir: &Path, node: &Node, registry: &Registry) -> Result<String> {
         &format!("\"{}/24\", \"{}/80\"", node.ipv4(1), node.ipv6(1)),
         Some(port),
     );
+    if node::split_address(&node.domain).1.is_some() {
+        let file = certificate::FILE;
+        body.push_str(&format!(
+            "\n[https]\nlisten = \"[::]:443\"\ncert_file = \"{file}\"\nkey_file = \"{file}\"\n"
+        ));
+    }
     // Older releases compare the generated profile with the saved one on
     // rollback. Do not let them silently ignore an active subscription.
     if registry.clients.iter().any(Client::limited) {
@@ -285,6 +296,14 @@ pub(super) fn check_registry(dir: &Path, node: &Node) -> Result<()> {
         return Err("inconsistent profile registry".into());
     }
     Ok(())
+}
+
+/// Settings for a changed panel address in a copy of the node's directory
+/// that is about to take its place.
+pub(super) fn relocate(dir: &Path, node: &Node) -> Result<()> {
+    let state: Registry = read_json(&dir.join(REGISTRY))?;
+    let body = config_text(Path::new(super::ROOT), node, &state)?;
+    super::atomic(&dir.join("pa-users.toml"), body.as_bytes())
 }
 
 pub(super) fn restore(dir: &Path) -> Result<()> {
@@ -829,6 +848,25 @@ mod tests {
         apply(&node, &mut state, offer(10, true)).unwrap();
         state.clients[0].offer.as_mut().unwrap().until = now();
         assert!(apply(&node, &mut state, claim(11)).is_err());
+    }
+
+    #[test]
+    fn profiles_offer_https_only_when_the_tunnel_has_port_443() {
+        let (_tmp, mut node, _) = fixture();
+        let peer = |node: &Node| {
+            let (_, text) = issue(node, 2).unwrap();
+            let profile = Profile::from_toml(&text).unwrap();
+            let peer = &profile.view().peer;
+            (peer.transport.clone(), peer.https_endpoint.clone())
+        };
+        assert_eq!(peer(&node), (Some("udp".into()), None));
+        node.domain = "panel.example.org".into();
+        assert_eq!(peer(&node), (Some("udp".into()), None));
+        node.domain = "panel.example.org:8443".into();
+        assert_eq!(
+            peer(&node),
+            (Some("auto".into()), Some("panel.example.org:443".into()))
+        );
     }
 
     #[test]

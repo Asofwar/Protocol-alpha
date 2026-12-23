@@ -15,7 +15,7 @@ use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use super::{agent, atomic, bounded, checked, save_json, tokens, Result, PORT};
+use super::{agent, atomic, bounded, certificate, checked, save_json, tokens, Result, PORT};
 
 const MAX_INVITE: usize = 4000;
 const MAX_HOP: u8 = 8;
@@ -68,7 +68,7 @@ pub(super) struct Options {
     #[arg(long, default_value = "1.1.1.1")]
     dns: Ipv4Addr,
     #[arg(long, default_value = "")]
-    domain: String,
+    pub(super) domain: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -151,6 +151,110 @@ pub(super) fn valid_domain(name: &str) -> bool {
                     && s.bytes()
                         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
             }))
+}
+
+/// The panel's address: a domain, or `domain:port` when the tunnel over
+/// HTTPS takes port 443 of the domain and the panel has a port of its own.
+pub(super) fn split_address(address: &str) -> (&str, Option<u16>) {
+    match address.split_once(':') {
+        Some((host, port)) => (host, port.parse().ok()),
+        None => (address, None),
+    }
+}
+
+/// Ports from 1024 up that browsers refuse to open: the "bad ports" of the
+/// Fetch standard. `deploy/setup.sh` has the same list.
+fn blocked_by_browsers(port: u16) -> bool {
+    matches!(
+        port,
+        1719 | 1720 | 1723 | 2049 | 3659 | 4045 | 4190 | 5060 | 5061 | 6000 | 6566 | 6665
+            ..=6669 | 6679 | 6697 | 10080
+    )
+}
+
+pub(super) fn valid_address(address: &str) -> bool {
+    let (host, port) = split_address(address);
+    valid_domain(host)
+        && match port {
+            // Only the canonical form: browsers send no other one.
+            Some(port) => {
+                !host.is_empty()
+                    && port >= 1024
+                    && port != PORT
+                    && !blocked_by_browsers(port)
+                    && address == format!("{host}:{port}")
+            }
+            None => address == host,
+        }
+}
+
+/// Settings of Caddy, which serves the panel and gets the certificate. They
+/// name no authority: which ones Caddy asks by itself depends on its version,
+/// and with a list of our own it would forget a certificate from another one.
+/// Caddy may first try the check of the domain on port 443, where the tunnel
+/// is, and then passes the one on port 80.
+pub(super) fn caddyfile(address: &str) -> String {
+    let (host, port) = split_address(address);
+    let (global, redirect) = match port {
+        Some(port) => (
+            format!("\thttps_port {port}\n\tauto_https disable_redirects\n"),
+            // The site on port 443 does not name its server, so neither does
+            // the way to it. Caddy's own redirect would.
+            "http:// {\n\theader -Server\n\tredir https://{host}{uri} 308\n}\n",
+        ),
+        None => (String::new(), ""),
+    };
+    format!(
+        "{{\n\tadmin off\n{global}}}\n{redirect}{host} {{\n\treverse_proxy 127.0.0.1:{PORT}\n}}\n"
+    )
+}
+
+/// Give port 443 to the tunnel and `port` to the panel, or port 443 back to
+/// the panel. Works on a private copy of the node's files.
+pub(super) fn move_panel(dir: &Path, port: Option<u16>) -> Result<()> {
+    let mut node: Node = super::read_json(&dir.join("node.json"))?;
+    let (host, _) = split_address(&node.domain);
+    if host.is_empty() {
+        return Err("the panel has no domain".into());
+    }
+    let address = port.map_or_else(|| host.to_owned(), |port| format!("{host}:{port}"));
+    let reserve = match fs::read_to_string(dir.join("reserve/port")) {
+        Ok(text) => Some(text.trim().parse::<u16>()?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let taken = [
+        node.endpoint.map(|e| e.port()),
+        node.next.map(|e| e.port()),
+        reserve,
+    ];
+    if !valid_address(&address) || (port.is_some() && taken.contains(&port)) {
+        return Err("this port cannot serve the panel".into());
+    }
+    node.domain = address;
+    let list = fs::read_to_string(dir.join("services"))?;
+    let mut services = Vec::new();
+    for name in list.lines().filter(|name| *name != certificate::SERVICE) {
+        if port.is_some() && name == "alpha-managed@pa-users" {
+            services.push(certificate::SERVICE);
+        }
+        services.push(name);
+    }
+    save_json(&dir.join("node.json"), &node)?;
+    panel(dir, &node)?;
+    agent::relocate(dir, &node)?;
+    atomic(
+        &dir.join("services"),
+        format!("{}\n", services.join("\n")).as_bytes(),
+    )
+}
+
+fn panel(dir: &Path, node: &Node) -> Result<()> {
+    atomic(&dir.join("domain"), node.domain.as_bytes())?;
+    if !node.domain.is_empty() {
+        atomic(&dir.join("Caddyfile"), caddyfile(&node.domain).as_bytes())?;
+    }
+    Ok(())
 }
 
 pub(super) fn valid_pool(pool: Ipv4Net) -> bool {
@@ -237,7 +341,11 @@ pub(super) fn peer(keys: &Public, prefixes: &str) -> String {
 }
 
 pub(super) fn tunnel(dir: &Path, name: &str, body: &str) -> Result<()> {
-    let cfg = config::parse_and_validate_config(body)?;
+    let mut cfg = config::parse_and_validate_config(body)?;
+    if name == super::USERS {
+        // Its service writes the certificate before the tunnel starts.
+        cfg.https = None;
+    }
     config::check_config_files(&cfg)?;
     atomic(&dir.join(format!("{name}.toml")), body.as_bytes())
 }
@@ -422,8 +530,9 @@ pub(super) fn create(
     };
     let pool = parent.as_ref().map_or(pool, |i| i.pool);
     let hop = parent.as_ref().map_or(1, |i| i.hop + 1);
+    let web = split_address(&domain).1;
     if role.users() != endpoint.is_some() || role.downstream() != next.is_some()
-        || !valid_domain(&domain) || (!role.users() && !domain.is_empty())
+        || !valid_address(&domain) || (!role.users() && !domain.is_empty())
         || !valid_pool(pool) || pool.contains(&dns) || dns.is_unspecified() || dns.is_loopback()
         || dns.is_multicast() || dns.is_broadcast() || dns.is_link_local() || dns.is_private()
         || [endpoint,next,reserve].into_iter().flatten().any(|ep| !endpoint_ok(ep)
@@ -431,6 +540,7 @@ pub(super) fn create(
             || ep.port() == PORT)
         || reserve.is_some_and(|r|role!=Role::Entry || [endpoint,next].into_iter().flatten().any(|ep|ep.port()==r.port()))
         || endpoint.zip(next).is_some_and(|(a,b)| a.port()==b.port())
+        || (web.is_some() && [endpoint,next,reserve].into_iter().flatten().any(|ep| Some(ep.port()) == web))
         || (next.is_some() && hop > MAX_HOP) {
         return Err("invalid role, endpoint, subnet, DNS or domain".into());
     }
@@ -466,14 +576,7 @@ pub(super) fn create(
     if role.users() {
         tokens(dir)?;
         agent::initialize(dir, &node)?;
-        atomic(&dir.join("domain"), node.domain.as_bytes())?;
-        if !node.domain.is_empty() {
-            let file = format!(
-                "{{\n\tadmin off\n}}\n{} {{\n\treverse_proxy 127.0.0.1:{PORT}\n}}\n",
-                node.domain
-            );
-            atomic(&dir.join("Caddyfile"), file.as_bytes())?;
-        }
+        panel(dir, &node)?;
     }
     // Only validated scalar values enter the shell helper. Never source a file
     // containing user names, domains, arbitrary shell words or keys.
@@ -641,6 +744,130 @@ mod tests {
         assert!(received.as_slice() == invite.as_bytes());
         assert!(!path.exists());
         assert!(take_invite(&entry.0).is_err());
+    }
+
+    #[test]
+    fn the_panel_address_is_a_domain_with_an_optional_port() {
+        for good in ["", "panel.example.org", "panel.example.org:8443"] {
+            assert!(valid_address(good), "{good}");
+        }
+        for bad in [
+            ":8443",
+            "panel.example.org:",
+            "panel.example.org:443",
+            "panel.example.org:08443",
+            "panel.example.org:+8443",
+            "panel.example.org:8787",
+            "panel.example.org:65536",
+            "panel.example.org:8443:1",
+            "panel.example.org:8443/",
+            "192.0.2.1:8443",
+            // Browsers do not open these.
+            "panel.example.org:5060",
+            "panel.example.org:6000",
+            "panel.example.org:6667",
+            "panel.example.org:10080",
+        ] {
+            assert!(!valid_address(bad), "{bad}");
+        }
+        assert_eq!(
+            split_address("panel.example.org:8443"),
+            ("panel.example.org", Some(8443))
+        );
+        assert_eq!(
+            split_address("panel.example.org"),
+            ("panel.example.org", None)
+        );
+    }
+
+    #[test]
+    fn the_tunnel_takes_port_443_when_the_panel_has_its_own() {
+        let node = |address: &str, port: u16| {
+            let tmp = Temp::new();
+            let mut opts = sample(Role::Entry);
+            opts.domain = address.into();
+            opts.endpoint = Some(SocketAddr::new("192.0.2.2".parse().unwrap(), port));
+            create(&tmp.0, opts, &[][..]).map(|_| tmp)
+        };
+        let old = node("panel.example.org", 30100).unwrap();
+        let text = |dir: &Temp, name: &str| fs::read_to_string(dir.0.join(name)).unwrap();
+        assert_eq!(
+            text(&old, "Caddyfile"),
+            "{\n\tadmin off\n}\npanel.example.org {\n\treverse_proxy 127.0.0.1:8787\n}\n"
+        );
+        assert!(!text(&old, "pa-users.toml").contains("[https]"));
+
+        let new = node("panel.example.org:9443", 30100).unwrap();
+        assert_eq!(text(&new, "domain"), "panel.example.org:9443");
+        let site = text(&new, "Caddyfile");
+        assert!(site.contains("\thttps_port 9443\n") && site.contains("\npanel.example.org {\n"));
+        // Port 80 leads to the site on 443, which does not name Caddy.
+        assert!(site.contains("\tauto_https disable_redirects\n"));
+        assert!(
+            site.contains("\nhttp:// {\n\theader -Server\n\tredir https://{host}{uri} 308\n}\n")
+        );
+        // Naming an authority would drop the others, and with them a
+        // certificate that the panel already has.
+        assert!(!site.contains("issuer"));
+        let https = config::parse_and_validate_config(&text(&new, "pa-users.toml"))
+            .unwrap()
+            .https
+            .unwrap();
+        assert_eq!(https.effective_listen(), "[::]:443".parse().unwrap());
+        assert_eq!(https.cert_file, Path::new(certificate::FILE));
+        assert_eq!(https.key_file, Path::new(certificate::FILE));
+
+        // Ports of the clients (HTTP/3 of the panel) and of the next server.
+        assert!(node("panel.example.org:30100", 30100).is_err());
+        assert!(node("panel.example.org:8443", 30100).is_err());
+    }
+
+    #[test]
+    fn the_panel_moves_between_443_and_its_own_port() {
+        let tmp = Temp::new();
+        let mut opts = sample(Role::Entry);
+        opts.domain = "panel.example.org".into();
+        opts.reserve = Some("192.0.2.2:9444".parse().unwrap());
+        create(&tmp.0, opts, &[][..]).unwrap();
+        let services = "alpha-network\nalpha-managed@pa-down\nalpha-managed@pa-users\nalpha-tls\n";
+        fs::write(tmp.0.join("services"), services).unwrap();
+        let read = || {
+            [
+                "node.json",
+                "domain",
+                "Caddyfile",
+                "pa-users.toml",
+                "services",
+            ]
+            .map(|name| fs::read_to_string(tmp.0.join(name)).unwrap())
+            .map(|text| text.replace(&tmp.0.display().to_string(), super::super::ROOT))
+        };
+        let before = read();
+        for taken in [443, 8787, 30100, 8443, 9444] {
+            assert!(move_panel(&tmp.0, Some(taken)).is_err(), "{taken}");
+            assert_eq!(read(), before);
+        }
+        move_panel(&tmp.0, Some(9443)).unwrap();
+        let [node, domain, site, users, list] = read();
+        assert!(node.contains("panel.example.org:9443") && domain == "panel.example.org:9443");
+        assert!(site.contains("https_port 9443") && users.contains("[https]"));
+        assert_eq!(
+            list,
+            services.replace(
+                "alpha-managed@pa-users",
+                "alpha-certificate\nalpha-managed@pa-users"
+            )
+        );
+        move_panel(&tmp.0, Some(9445)).unwrap();
+        assert_eq!(read()[4], list);
+        move_panel(&tmp.0, None).unwrap();
+        assert_eq!(read(), before);
+
+        // Without a domain there is no certificate to serve.
+        let bare = Temp::new();
+        create(&bare.0, sample(Role::Server), &[][..]).unwrap();
+        fs::write(bare.0.join("services"), services).unwrap();
+        assert!(move_panel(&bare.0, Some(9443)).is_err());
     }
 
     #[test]

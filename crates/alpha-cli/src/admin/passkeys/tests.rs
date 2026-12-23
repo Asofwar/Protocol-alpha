@@ -211,6 +211,39 @@ fn names_and_key_count_are_bounded() {
     assert!(keys.start_registration(&session, "Tablet").is_err());
 }
 
+/// Moving the panel to its own port and back keeps the keys: browsers bind
+/// them to the domain. The origin in an answer still has the exact port.
+#[test]
+fn keys_stay_when_the_panel_changes_its_port() {
+    const AT: &str = "https://panel.example.test:8443";
+    let dir = Temp::new();
+    let mut device = register(&mut Passkeys::open(&dir.0, RP).unwrap());
+    let mut sign = |keys: &mut Passkeys, origin: &str| {
+        let request = keys.start_login(None).unwrap();
+        assert_eq!(request["publicKey"]["rpId"], RP);
+        let ticket = request["ticket"].as_str().unwrap().to_owned();
+        let answer = device
+            .do_authentication(
+                Url::parse(origin).unwrap(),
+                serde_json::from_value(request).unwrap(),
+            )
+            .unwrap();
+        keys.finish_login(&ticket, &serde_json::to_vec(&answer).unwrap())
+    };
+    let mut moved = Passkeys::open(&dir.0, "panel.example.test:8443").unwrap();
+    assert!(sign(&mut moved, "https://panel.example.test").is_err());
+    sign(&mut moved, AT).unwrap();
+    let session = random_token();
+    let mut second = SoftPasskey::new(true);
+    let (ticket, answer) = begin(&mut moved, &mut second, &session, AT);
+    moved
+        .finish_registration(&session, &ticket, &answer)
+        .unwrap();
+    let mut back = Passkeys::open(&dir.0, RP).unwrap();
+    assert!(sign(&mut back, AT).is_err());
+    sign(&mut back, "https://panel.example.test").unwrap();
+}
+
 #[test]
 fn non_private_corrupt_or_foreign_files_do_not_reset_keys() {
     use std::{

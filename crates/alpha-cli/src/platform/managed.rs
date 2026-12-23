@@ -18,7 +18,7 @@ use super::{
     linux::{run_up, Network},
 };
 use crate::{
-    config::{load_and_check_config, Config},
+    config::{load_and_check_config, Config, HttpsFileConfig},
     keys::{parse_pq_public_key_b64, parse_public_key_b64},
 };
 use alpha_core::endpoint::ResponderPeer;
@@ -40,6 +40,7 @@ pub(crate) fn run() -> Result<()> {
 pub(super) struct Pool {
     addresses: Vec<IpNet>,
     port: u16,
+    https: Option<HttpsFileConfig>,
     routes: Vec<Vec<IpNet>>,
 }
 
@@ -68,6 +69,7 @@ impl Pool {
         Ok(Self {
             addresses: cfg.interface.address.clone(),
             port,
+            https: cfg.https.clone(),
             routes,
         })
     }
@@ -80,7 +82,7 @@ impl Pool {
         if cfg.interface.address != self.addresses
             || cfg.interface.listen_port != Some(self.port)
             || cfg.interface.pq_private_key_file.is_none()
-            || cfg.https.is_some()
+            || cfg.https != self.https
         {
             return Err("only the peer list may change".into());
         }
@@ -202,5 +204,23 @@ mod tests {
         assert!(pool.slots(&cfg).is_err());
         cfg.interface.address[0] = "10.84.0.1/16".parse().unwrap();
         assert!(Pool::new(&cfg).is_err());
+    }
+
+    #[test]
+    fn the_https_listener_stays_as_it_started() {
+        let with = |section: &str| {
+            let mut cfg = config();
+            cfg.https = (!section.is_empty()).then(|| toml::from_str(section).unwrap());
+            cfg
+        };
+        let one = "cert_file = \"/a.pem\"\nkey_file = \"/a.pem\"\n";
+        let other = "cert_file = \"/b.pem\"\nkey_file = \"/b.pem\"\n";
+        let pool = Pool::new(&with(one)).unwrap();
+        assert!(pool.slots(&with(one)).is_ok());
+        assert!(pool.slots(&with(other)).is_err());
+        assert!(pool.slots(&with("")).is_err());
+        let pool = Pool::new(&with("")).unwrap();
+        assert!(pool.slots(&with("")).is_ok());
+        assert!(pool.slots(&with(one)).is_err());
     }
 }

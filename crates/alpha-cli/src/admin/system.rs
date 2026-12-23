@@ -19,6 +19,8 @@ use zeroize::Zeroizing;
 mod agent;
 #[path = "budget.rs"]
 mod budget;
+#[path = "certificate.rs"]
+mod certificate;
 #[path = "delivery.rs"]
 mod delivery;
 #[path = "directory.rs"]
@@ -104,6 +106,22 @@ enum Mode {
     ResetTokens,
     /// Render a checked tunnel configuration from the committed registry.
     Render,
+    /// Keep a copy of the domain's certificate for the tunnel over HTTPS.
+    Certificate {
+        /// Return after the first look.
+        #[arg(long)]
+        once: bool,
+        /// Print the systemd unit of this service.
+        #[arg(long, conflicts_with = "once")]
+        unit: bool,
+    },
+    /// Move the panel to its own port, so the tunnel takes port 443, or back
+    /// to port 443. Changes a copy of the node's directory.
+    MovePanel {
+        path: std::path::PathBuf,
+        #[arg(long)]
+        port: Option<u16>,
+    },
     /// Inspect an isolated copy before it can replace the working configuration.
     CheckArchive {
         path: std::path::PathBuf,
@@ -177,6 +195,15 @@ pub(super) fn run() -> Result<()> {
         Mode::Web => unreachable!(),
         Mode::ResetTokens => tokens(dir),
         Mode::Render => agent::restore(dir),
+        Mode::Certificate { unit: true, .. } => {
+            io::stdout()
+                .lock()
+                .write_all(certificate::UNIT.as_bytes())?;
+            Ok(())
+        }
+        Mode::Certificate { once, .. } => certificate::serve(once),
+        Mode::MovePanel { path, port } => node::move_panel(&path, port)
+            .map_err(|_| "Выберите для панели другой свободный порт от 1024. Порты вроде 5060, 6000 и 10080 не открывают браузеры.".into()),
         #[cfg(target_env = "gnu")]
         Mode::SwapArchive { path } => recovery::swap(dir, &path),
         Mode::CheckArchive {

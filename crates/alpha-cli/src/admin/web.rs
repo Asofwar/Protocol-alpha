@@ -640,7 +640,7 @@ pub(super) async fn serve() -> Result<()> {
         audit: Arc::new(tokio::sync::Mutex::new(Audit::open(&dir))),
         visitors: visitors::Visitors::default(),
     });
-    if app.admin.len() != 43 || app.metrics.len() != 43 || !node::valid_domain(&app.domain) {
+    if app.admin.len() != 43 || app.metrics.len() != 43 || !node::valid_address(&app.domain) {
         return Err("invalid credentials".into());
     }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, PORT)).await?;
@@ -730,6 +730,16 @@ mod tests {
         assert!(!prod.trusted(&headers, true));
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
         assert!(prod.trusted(&headers, true));
+        // A panel on its own port. The site on 443 is another origin.
+        let moved = fixture("admin.example.org:8443");
+        assert!(!moved.trusted(&headers, false) && !moved.trusted(&headers, true));
+        headers.insert("host", HeaderValue::from_static("admin.example.org:8443"));
+        assert!(!moved.trusted(&headers, true) && !prod.trusted(&headers, true));
+        headers.insert(
+            "origin",
+            HeaderValue::from_static("https://admin.example.org:8443"),
+        );
+        assert!(moved.trusted(&headers, true) && !prod.trusted(&headers, true));
     }
 
     #[test]

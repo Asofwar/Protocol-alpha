@@ -1,7 +1,7 @@
 //! Offline validation of the installer's own configuration. Reject paths
 //! outside the snapshot before asking the normal key and TLS loaders to read.
 use super::{
-    agent, directory,
+    agent, certificate, directory,
     node::{self, Node, Role},
     observation::RESERVE,
     read_json, Result, ROOT,
@@ -80,6 +80,11 @@ fn tunnel(
             )?;
         }
     }
+    if stem == "pa-users" {
+        // Settings are compared with the generated ones. The certificate is
+        // not in the copy, the node gets a new one.
+        cfg.https = None;
+    }
     if let Some(tls) = &mut cfg.https {
         require(
             stem == "pa-down"
@@ -120,7 +125,7 @@ pub(super) fn check(dir: &Path) -> Result<()> {
     require(version.trim().len() == 40 && version.trim().bytes().all(|b| b.is_ascii_hexdigit()))?;
     require(
         node::valid_pool(node.pool)
-            && node::valid_domain(&node.domain)
+            && node::valid_address(&node.domain)
             && node.role.users() == node.endpoint.is_some()
             && node.role.downstream() == node.next.is_some()
             && node
@@ -232,18 +237,13 @@ pub(super) fn check(dir: &Path) -> Result<()> {
         agent::check_registry(dir, &node)?;
         tunnel(dir, "pa-users.toml", "pa-users", Some(ep.port()), &node, 0)?;
         directory::read(dir)?;
+        if node::split_address(&node.domain).1.is_some() {
+            services.push(certificate::SERVICE);
+        }
         services.extend(["alpha-managed@pa-users", "alpha-agent", "alpha-web"]);
     }
     if !node.domain.is_empty() {
-        require(
-            node.role.users()
-                && text("Caddyfile")?
-                    == format!(
-                        "{{\n\tadmin off\n}}\n{} {{\n\treverse_proxy 127.0.0.1:{}\n}}\n",
-                        node.domain,
-                        super::PORT
-                    ),
-        )?;
+        require(node.role.users() && text("Caddyfile")? == node::caddyfile(&node.domain))?;
         services.push("alpha-tls");
     }
     if exists("delegated") {
@@ -322,6 +322,47 @@ mod tests {
             let path = dir.join(name);
             let saved = fs::read(&path).unwrap();
             fs::write(&path, bytes).unwrap();
+            assert!(check(dir).is_err(), "accepted altered {name}");
+            fs::write(&path, saved).unwrap();
+        }
+        check(dir).unwrap();
+    }
+
+    #[test]
+    fn archive_recovers_a_node_with_the_panel_on_its_own_port() {
+        let tmp = super::super::tests::Temp::new();
+        let dir = &tmp.0;
+        let mut opts = node::sample(Role::Server);
+        opts.domain = "panel.example.org".into();
+        node::create(dir, opts, &[][..]).unwrap();
+        fs::write(dir.join("version"), "1".repeat(40)).unwrap();
+        fs::write(
+            dir.join("services"),
+            "alpha-network\nalpha-managed@pa-users\nalpha-agent\nalpha-web\nalpha-tls\nalpha-observer\n",
+        )
+        .unwrap();
+        let live = || {
+            let users = dir.join("pa-users.toml");
+            let text = fs::read_to_string(&users).unwrap();
+            fs::write(&users, text.replace(&dir.display().to_string(), ROOT)).unwrap();
+        };
+        live();
+        check(dir).unwrap();
+        // The certificate is not in the copy: Caddy gets a new one.
+        node::move_panel(dir, Some(8443)).unwrap();
+        live();
+        check(dir).unwrap();
+        for (name, from, to) in [
+            ("pa-users.toml", "[::]:443", "[::]:444"),
+            ("pa-users.toml", "site.pem", "other.pem"),
+            ("Caddyfile", "https_port 8443", "https_port 8444"),
+            ("domain", ":8443", ""),
+            ("services", "alpha-certificate\n", ""),
+        ] {
+            let path = dir.join(name);
+            let saved = fs::read_to_string(&path).unwrap();
+            assert!(saved.contains(from));
+            fs::write(&path, saved.replace(from, to)).unwrap();
             assert!(check(dir).is_err(), "accepted altered {name}");
             fs::write(&path, saved).unwrap();
         }

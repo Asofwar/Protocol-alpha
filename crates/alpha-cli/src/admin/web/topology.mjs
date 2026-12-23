@@ -229,7 +229,7 @@ export function pendingLink(state,reserve = false) {
 export function commandFor(state, role, address = "", link = "https", reserve = false) {
   const index = pendingLink(state,reserve);
   if (index === null || !["exit","relay"].includes(role) ||
-      !["https","udp"].includes(link) || (state.domain && !/^[a-z0-9.-]+$/.test(state.domain))) return "";
+      !["https","udp"].includes(link) || (state.domain && !/^[a-z0-9.-]+(:[0-9]+)?$/.test(state.domain))) return "";
   const panel = state.domain || "127.0.0.1:8787";
   const run = /^[0-9a-f]{40}$/.test(state.version)
     ? `curl -fsSL https://raw.githubusercontent.com/Asofwar/Protocol-alpha/${state.version}/deploy/install.sh | sudo bash -s -- ${state.version}`

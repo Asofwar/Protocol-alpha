@@ -15,8 +15,18 @@ test("the code is only in the fragment, with an explicit Android recipient",()=>
     assert.throws(()=>clientLink(host,code));
   }
   for(const link of [url.slice(0,-1),url+";",url.replace("https","http"),url.replace("#","?x=#"),
-    url.replace("alpha","a@alpha"),url.replace("invite","other"),url.replace("/invite",":444/invite")]) {
+    url.replace("alpha","a@alpha"),url.replace("invite","other"),url.replace("/invite",":444/invite"),url.replace("/invite",":08443/invite")]) {
     assert.equal(parseLink(link),null);
+  }
+});
+test("the panel may have a port of its own",()=>{
+  const link=url.replace(domain,domain+":8443");
+  assert.equal(clientLink(domain+":8443",code),link);
+  const ticket=parseLink(link);
+  assert.deepEqual(ticket,{domain:domain+":8443",code});
+  assert.match(androidIntent(ticket),/;S\.server=alpha\.example\.org:8443;S\.code=/);
+  for(const port of ["","443","80","08443","65536","8443:1","8443/","x"]) {
+    assert.throws(()=>clientLink(domain+":"+port,code));
   }
 });
 test("opening a link does not redeem it and the download stays same-origin",async()=>{
