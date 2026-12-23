@@ -355,7 +355,7 @@ git push origin v0.1.0
    - собирает `cargo build --release --locked --bin alpha`;
    - упаковывает `alpha-<тег>-<цель>.tar.gz` (Linux, macOS) или `.zip` (Windows): бинарник, `README.md`, `SPEC.md`, `SECURITY.md`, `LICENSE-MIT`, `LICENSE-APACHE` и все `docs/*.md`;
    - параллельно `desktop-packages.yml` собирает установщики настольного приложения (версия берётся из того же `Cargo.toml`);
-   - считает `SHA256SUMS` и создаёт GitHub Release «Protocol Alpha <тег>» со всеми файлами. В пробном прогоне вместо этого job `dry-run` проверяет, что в каждом архиве есть программа, лицензии и документация, что установщиков ровно по одному, и запускает `alpha` для Linux на более новой Ubuntu.
+   - считает `SHA256SUMS` и создаёт GitHub Release «Protocol Alpha <тег>» со всеми файлами. Версии до 1.0 он отмечает как пробные (Pre-release). В пробном прогоне вместо этого job `dry-run` проверяет, что в каждом архиве есть программа, лицензии и документация, что установщиков ровно по одному, и запускает `alpha` для Linux на более новой Ubuntu.
 
 `wintun.dll` в архив Windows не входит, его скачивают отдельно ([Windows](windows.md)). Сборок для Mac на Intel, Android и Linux на ARM в релизе нет. Установщики и бинарники не подписаны.
 

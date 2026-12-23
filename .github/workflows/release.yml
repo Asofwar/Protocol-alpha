@@ -102,6 +102,8 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/desktop-packages.yml
+    with:
+      macos: true
 
   # Everything `publish` does except the release itself: checksums, plus a
   # look inside each archive for the program and the licence files.
@@ -175,8 +177,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          kind=() about=
+          if [[ "$GITHUB_REF_NAME" == v0.* ]]; then
+            kind=(--prerelease)
+            about="Пробная версия: независимого аудита криптографии ещё не было. "
+          fi
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" \
+            "${kind[@]}" \
             --title "Protocol Alpha $GITHUB_REF_NAME" \
-            --notes "Программа alpha для Linux x86_64, Windows x86_64 и macOS на Apple silicon; для Windows нужен wintun.dll, см. docs/windows.md. Настольное приложение: MSI для Windows, DMG для macOS, DEB и RPM для Linux; оно работает через службу alpha service, см. docs/desktop-app.md. Установщики не подписаны. Контрольные суммы в SHA256SUMS. Лицензия: MIT или Apache-2.0 на выбор." \
+            --notes "${about}Программа alpha для Linux x86_64, Windows x86_64 и macOS на Apple silicon; для Windows нужен wintun.dll, см. docs/windows.md. Настольное приложение: MSI для Windows, DMG для macOS, DEB и RPM для Linux; оно работает через службу alpha service, см. docs/desktop-app.md. Сервер с панелью ставится отдельно, см. docs/console.md. Установщики не подписаны. Контрольные суммы в SHA256SUMS. Лицензия: MIT или Apache-2.0 на выбор." \
             --verify-tag

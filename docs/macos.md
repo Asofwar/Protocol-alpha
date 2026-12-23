@@ -11,7 +11,7 @@ cargo build --release -p alpha-cli
 sudo install -m 0755 target/release/alpha /usr/local/bin/alpha
 ```
 
-Когда выйдет релиз, для Mac на Apple silicon можно взять готовый `alpha` из архива `alpha-vX.Y.Z-aarch64-apple-darwin.tar.gz` ([Установка](install.md#готовые-сборки)); Gatekeeper не пропускает неподписанный файл из интернета, поэтому после проверки суммы снимите с него метку карантина: `xattr -d com.apple.quarantine alpha`.
+Для Mac на Apple silicon можно взять готовый `alpha` из архива релиза `alpha-vX.Y.Z-aarch64-apple-darwin.tar.gz` ([Установка](install.md#готовые-сборки)); Gatekeeper не пропускает неподписанный файл из интернета, поэтому после проверки суммы снимите с него метку карантина: `xattr -d com.apple.quarantine alpha`.
 
 ## Ключи и конфигурация
 
