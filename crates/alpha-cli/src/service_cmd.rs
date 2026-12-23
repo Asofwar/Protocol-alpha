@@ -70,6 +70,27 @@ pub struct RunArgs {
     #[cfg(target_os = "windows")]
     #[arg(long)]
     pub(crate) console: bool,
+    /// Folder with an update file and its packages, in place of the releases
+    /// of the project (scripts/msi-test.ps1).
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    #[arg(long, value_name = "DIR", requires = "update_key", hide = true)]
+    pub(crate) update_dir: Option<std::path::PathBuf>,
+    /// Public key in base64 that signed the update file in --update-dir.
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    #[arg(long, value_name = "BASE64", requires = "update_dir", hide = true)]
+    pub(crate) update_key: Option<alpha_cli::update::manifest::UpdateKey>,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+impl RunArgs {
+    /// Where the service looks for new versions of the client.
+    fn update_source(&self) -> alpha_cli::service::updates::Source {
+        use alpha_cli::service::updates::Source;
+        match (&self.update_dir, self.update_key) {
+            (Some(dir), Some(key)) => Source::folder(dir.clone(), key),
+            _ => Source::releases(),
+        }
+    }
 }
 
 /// `--allow-sid`: a strictly checked SID that Windows accepts.
@@ -146,6 +167,7 @@ fn run_service(args: RunArgs) -> Result<(), Box<dyn Error>> {
     use std::path::Path;
 
     use alpha_cli::service::store::ProfileStore;
+    use alpha_cli::service::updates::Updates;
     use alpha_cli::service::{defaults, unix, Service};
     use tracing::{error, info, warn};
 
@@ -178,7 +200,17 @@ fn run_service(args: RunArgs) -> Result<(), Box<dyn Error>> {
             store = d.store_dir,
             "alpha service is running"
         );
-        let service = Service::new(PlatformRunner, store);
+        let mut service = Service::new(PlatformRunner, store);
+        match unix::private_dir(Path::new(d.updates_dir)) {
+            // The packages of Linux and macOS hold only the app, so there is
+            // nothing here that the service could install.
+            Ok(()) => {
+                let updates = Updates::new(args.update_source(), None, d.updates_dir.into());
+                service = service.with_updates(updates);
+            }
+            // The tunnels work without it.
+            Err(err) => warn!(%err, "no folder for updates: this service does not look for them"),
+        }
         unix::serve_until(service, listener, socket, async {
             if let Err(err) = unix::termination().await {
                 error!(%err, "cannot wait for signals");
@@ -198,8 +230,9 @@ fn run_service(args: RunArgs) -> Result<(), Box<dyn Error>> {
 fn run_service(args: RunArgs) -> Result<(), Box<dyn Error>> {
     use alpha_cli::service::{scm, windows};
 
+    let source = args.update_source();
     if !args.console {
-        scm::run_dispatcher(PlatformRunner, args.allow_sid)?;
+        scm::run_dispatcher(PlatformRunner, args.allow_sid, source)?;
         return Ok(());
     }
     crate::init_logging();
@@ -209,6 +242,7 @@ fn run_service(args: RunArgs) -> Result<(), Box<dyn Error>> {
     runtime.block_on(windows::serve(
         PlatformRunner,
         &args.allow_sid,
+        source,
         || {},
         async {
             let _ = tokio::signal::ctrl_c().await;

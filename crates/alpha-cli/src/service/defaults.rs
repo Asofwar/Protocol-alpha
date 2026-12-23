@@ -13,6 +13,8 @@ pub struct UnixDefaults {
     pub group: &'static str,
     /// Directory of the stored profiles, readable by root only.
     pub store_dir: &'static str,
+    /// Directory of the notes about new versions of the client.
+    pub updates_dir: &'static str,
 }
 
 /// Defaults on Linux: the group `alpha` is created by the administrator
@@ -21,6 +23,7 @@ pub const LINUX: UnixDefaults = UnixDefaults {
     socket: "/run/alpha/control.sock",
     group: "alpha",
     store_dir: "/var/lib/alpha/profiles",
+    updates_dir: "/var/lib/alpha/updates",
 };
 
 /// Defaults on macOS: every administrator of the Mac (group `admin`) may
@@ -29,6 +32,7 @@ pub const MACOS: UnixDefaults = UnixDefaults {
     socket: "/var/run/alpha/control.sock",
     group: "admin",
     store_dir: "/Library/Application Support/ProtocolAlpha/profiles",
+    updates_dir: "/Library/Application Support/ProtocolAlpha/updates",
 };
 
 /// Defaults for `os` as in [`std::env::consts::OS`]; `None` where the
@@ -48,6 +52,10 @@ pub const PIPE_NAME: &str = r"\\.\pipe\ProtocolAlpha\control";
 /// Directories of the profile store below `%ProgramData%` on Windows. Both
 /// get a DACL for SYSTEM and administrators only.
 pub const WINDOWS_STORE_DIRS: [&str; 2] = ["ProtocolAlpha", "profiles"];
+
+/// Directories of downloaded updates below `%ProgramData%` on Windows, with
+/// the same DACL.
+pub const WINDOWS_UPDATES_DIRS: [&str; 2] = ["ProtocolAlpha", "updates"];
 
 /// `%ProgramData%` when the variable is not set.
 pub const WINDOWS_PROGRAM_DATA: &str = r"C:\ProgramData";
@@ -78,8 +86,9 @@ mod tests {
         assert_eq!(PIPE_NAME, "\\\\.\\pipe\\ProtocolAlpha\\control");
         assert!(PIPE_NAME.starts_with(r"\\.\pipe\"), "a local pipe");
         assert_eq!(WINDOWS_STORE_DIRS, ["ProtocolAlpha", "profiles"]);
-        for dir in WINDOWS_STORE_DIRS {
-            assert!(!dir.contains(['\\', '/', ':']) && dir != "..");
+        assert_eq!(WINDOWS_UPDATES_DIRS, ["ProtocolAlpha", "updates"]);
+        for dir in WINDOWS_STORE_DIRS.iter().chain(&WINDOWS_UPDATES_DIRS) {
+            assert!(!dir.contains(['\\', '/', ':']) && *dir != "..");
         }
     }
 
@@ -89,6 +98,7 @@ mod tests {
         for d in [LINUX, MACOS] {
             let socket_dir = std::path::Path::new(d.socket).parent().expect("dir");
             assert!(!std::path::Path::new(d.store_dir).starts_with(socket_dir));
+            assert!(!std::path::Path::new(d.updates_dir).starts_with(socket_dir));
         }
     }
 }
