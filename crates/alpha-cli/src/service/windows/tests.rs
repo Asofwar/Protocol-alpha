@@ -15,6 +15,7 @@ use zeroize::Zeroizing;
 
 use super::*;
 use crate::client::{ClientError, Control};
+use crate::service::serve_connection;
 
 /// What the desktop app asks for when it opens the pipe.
 const CLIENT_ACCESS: u32 = GENERIC_READ | FILE_WRITE_DATA;

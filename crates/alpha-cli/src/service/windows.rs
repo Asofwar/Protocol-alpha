@@ -52,12 +52,15 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
     READ_CONTROL,
 };
+use windows_sys::Win32::System::Pipes::GetNamedPipeClientSessionId;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use super::access::{self, AllowedSid};
 use super::defaults;
-use super::server::{serve_connection, Service, TunnelRunner};
+use super::msi::Msi;
+use super::server::{serve_session, Service, TunnelRunner};
 use super::store::ProfileStore;
+use super::updates::{Installer, Source, Updates};
 
 /// Pause after a failed accept, so a broken pipe cannot spin the loop.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
@@ -67,7 +70,7 @@ const MAX_WIDE_LEN: usize = 32 * 1024;
 
 /// `text` as a NUL-terminated UTF-16 string. Refuses an interior NUL,
 /// which would cut the name short.
-fn wide(text: &OsStr) -> io::Result<Vec<u16>> {
+pub(super) fn wide(text: &OsStr) -> io::Result<Vec<u16>> {
     let mut out: Vec<u16> = text.encode_wide().collect();
     if out.contains(&0) {
         return Err(io::Error::new(
@@ -353,6 +356,14 @@ impl PipeListener {
     }
 }
 
+/// The logon session of the client connected to `pipe`.
+fn client_session(pipe: &impl AsRawHandle) -> Option<u32> {
+    let mut session = 0;
+    // SAFETY: the pipe is open and `session` is a valid out pointer.
+    let known = unsafe { GetNamedPipeClientSessionId(pipe.as_raw_handle(), &mut session) } != 0;
+    known.then_some(session)
+}
+
 /// Accepts clients until the task is dropped, always keeping one instance
 /// of the pipe listening. `server` is the instance from
 /// [`PipeListener::bind`].
@@ -373,7 +384,8 @@ pub async fn run<R: TunnelRunner>(
             Ok(next) => {
                 let client = std::mem::replace(&mut server, next);
                 debug!("control client connected");
-                tokio::spawn(serve_connection(Arc::clone(&service), client));
+                let session = client_session(&client);
+                tokio::spawn(serve_session(Arc::clone(&service), client, session));
             }
             Err(err) => {
                 warn!(%err, "cannot create another pipe instance; client dropped");
@@ -397,17 +409,20 @@ pub async fn serve_until<R, F>(
 {
     let accept = tokio::spawn(run(Arc::clone(&service), listener, server));
     service.restore().await;
+    let updates = tokio::spawn(Arc::clone(&service).run_updates());
     stop.await;
+    updates.abort();
     accept.abort();
     service.shutdown().await;
 }
 
 /// Runs the service until `stop`: opens the profile store, binds the pipe
 /// for `allowed` and calls `ready` once clients can connect. Errors before
-/// that end it.
+/// that end it. New versions of the client come from `source`.
 pub async fn serve<R, F>(
     runner: R,
     allowed: &[AllowedSid],
+    source: Source,
     ready: impl FnOnce(),
     stop: F,
 ) -> io::Result<()>
@@ -426,7 +441,15 @@ where
     if allowed.is_empty() {
         warn!("no --allow-sid: only elevated administrators can use the service");
     }
-    let service = Service::new(runner, store);
+    let mut service = Service::new(runner, store);
+    match updates_dir() {
+        Ok(dir) => {
+            let msi = Msi::of_this_service().map(|msi| Box::new(msi) as Box<dyn Installer>);
+            service = service.with_updates(Updates::new(source, msi, dir));
+        }
+        // The tunnels work without it.
+        Err(err) => warn!(%err, "no folder for updates: this service does not look for them"),
+    }
     ready();
     serve_until(service, listener, server, stop).await;
     info!("alpha service stopped");
@@ -475,6 +498,12 @@ pub fn service_dir() -> io::Result<PathBuf> {
 pub fn open_default_store() -> io::Result<ProfileStore> {
     let dir = secure_dirs(&program_data(), &defaults::WINDOWS_STORE_DIRS)?;
     ProfileStore::open(dir)
+}
+
+/// The folder of downloaded updates, secured as the store: nobody but SYSTEM
+/// and administrators can put a package there for the installer.
+fn updates_dir() -> io::Result<PathBuf> {
+    secure_dirs(&program_data(), &defaults::WINDOWS_UPDATES_DIRS)
 }
 
 /// Creates `base\parts[0]\parts[1]...` with the DACL

@@ -38,6 +38,7 @@ use windows_sys::Win32::Foundation::{
 
 use super::access::{self, AllowedSid};
 use super::server::{TunnelRunner, STOP_TIMEOUT};
+use super::updates::Source;
 use super::windows as win;
 
 /// Name of the service in the SCM (`sc query ProtocolAlpha`).
@@ -80,7 +81,11 @@ define_windows_service!(ffi_service_main, service_main);
 /// Runs the service under the SCM: blocks until it stopped. Fails with
 /// `NotConnected` when the process was not started by the SCM (from a
 /// console instead).
-pub fn run_dispatcher<R: TunnelRunner>(runner: R, allowed: Vec<AllowedSid>) -> io::Result<()> {
+pub fn run_dispatcher<R: TunnelRunner>(
+    runner: R,
+    allowed: Vec<AllowedSid>,
+    source: Source,
+) -> io::Result<()> {
     let body: Body = Box::new(move |status, mut stop| {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -89,6 +94,7 @@ pub fn run_dispatcher<R: TunnelRunner>(runner: R, allowed: Vec<AllowedSid>) -> i
         runtime.block_on(win::serve(
             runner,
             &allowed,
+            source,
             move || ready.report(ServiceState::Running),
             async move {
                 let _ = stop.wait_for(|stopping| *stopping).await;
@@ -375,7 +381,8 @@ mod tests {
     fn negative_dispatcher_outside_the_service_manager_explains_itself() {
         // A test process is not started by the SCM: the dispatcher refuses
         // at once, and nothing is installed or started.
-        let err = run_dispatcher(NoTunnels, Vec::new()).expect_err("not under the SCM");
+        let err = run_dispatcher(NoTunnels, Vec::new(), Source::releases())
+            .expect_err("not under the SCM");
         assert_eq!(err.kind(), io::ErrorKind::NotConnected, "{err}");
         assert!(err.to_string().contains("--console"), "{err}");
     }

@@ -13,6 +13,9 @@
 //! The service also answers the key and profile calls of the desktop GUI
 //! ([`codec`]), which has no Rust core of its own (`ROADMAP.md` T-20.5).
 //!
+//! It also looks for new versions of the client and, where it came with the
+//! Windows installer, installs them ([`updates`], `ROADMAP.md` T-26.2).
+//!
 //! The protocol is one JSON object per line ([`protocol`]). Key material
 //! travels base64-encoded, so the JSON parser can borrow it from the line
 //! without copies, and every buffer that held it is zeroized
@@ -25,6 +28,8 @@ pub mod codec;
 pub mod defaults;
 #[cfg(any(target_os = "macos", test))]
 pub mod launchd;
+#[cfg(windows)]
+pub mod msi;
 pub mod protocol;
 pub mod runner;
 mod server;
@@ -38,7 +43,10 @@ pub mod systemd;
 pub mod scm;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod unix;
+pub mod updates;
 #[cfg(windows)]
 pub mod windows;
 
-pub use server::{serve_connection, Service, Tunnel, TunnelRunner, MAX_CLIENTS, STOP_TIMEOUT};
+pub use server::{
+    serve_connection, serve_session, Service, Tunnel, TunnelRunner, MAX_CLIENTS, STOP_TIMEOUT,
+};

@@ -22,6 +22,15 @@ fn simple_methods() {
         ("subscribe", |r| matches!(r, Request::Subscribe)),
         ("down", |r| matches!(r, Request::Down)),
         ("store_list", |r| matches!(r, Request::StoreList)),
+        ("update_status", |r| {
+            matches!(r, Request::Update(UpdateRequest::Status))
+        }),
+        ("update_check", |r| {
+            matches!(r, Request::Update(UpdateRequest::Check))
+        }),
+        ("update_install", |r| {
+            matches!(r, Request::Update(UpdateRequest::Install))
+        }),
     ] {
         for line in [
             format!(r#"{{"id":3,"method":"{method}"}}"#),
@@ -109,6 +118,11 @@ fn negative_bad_requests_keep_the_id() {
         r#"{"id":5,"method":"store_get","params":{}}"#.to_owned(),
         r#"{"id":5,"method":"store_get","params":{"id":7}}"#.to_owned(),
         r#"{"id":5,"method":"store_put","params":{"id":"a"}}"#.to_owned(),
+        // Nobody but the release says what is installed.
+        r#"{"id":5,"method":"update_install","params":{"version":"1.0.0"}}"#.to_owned(),
+        r#"{"id":5,"method":"update_set_automatic"}"#.to_owned(),
+        r#"{"id":5,"method":"update_set_automatic","params":{"automatic":1}}"#.to_owned(),
+        r#"{"id":5,"method":"update_set_automatic","params":{"automatic":true,"x":1}}"#.to_owned(),
     ] {
         assert_eq!(bad(&line).id, Some(5), "{line}");
     }
@@ -203,6 +217,63 @@ fn states_and_events() {
             name: "a".into(),
             message: "m".into()
         }
+    );
+}
+
+#[test]
+fn updates_and_their_events() {
+    for on in [true, false] {
+        let line =
+            format!(r#"{{"id":6,"method":"update_set_automatic","params":{{"automatic":{on}}}}}"#);
+        let Ok((6, Request::Update(UpdateRequest::SetAutomatic(automatic)))) = parse(&line) else {
+            panic!("{line}");
+        };
+        assert_eq!(automatic, on);
+    }
+    // The desktop app reads these names.
+    let status = UpdateStatus {
+        installed: "0.1.0".into(),
+        available: Some("0.2.0".into()),
+        automatic: true,
+        can_install: true,
+        ready: false,
+        phase: UpdatePhase::Downloading,
+        progress: Some(42),
+        checked_ms: Some(1_700_000_000_000),
+        problem: None,
+    };
+    let line = update_event_line(&status);
+    assert_eq!(
+        String::from_utf8_lossy(&line),
+        concat!(
+            r#"{"event":"update","update":{"installed":"0.1.0","available":"0.2.0","#,
+            r#""automatic":true,"can_install":true,"ready":false,"phase":"downloading","#,
+            r#""progress":42,"checked_ms":1700000000000,"problem":null}}"#,
+            "\n"
+        )
+    );
+    let names = |values: &[UpdatePhase]| serde_json::to_string(values).expect("json");
+    assert_eq!(
+        names(&[
+            UpdatePhase::Idle,
+            UpdatePhase::Checking,
+            UpdatePhase::Installing,
+            UpdatePhase::Finishing
+        ]),
+        r#"["idle","checking","installing","finishing"]"#
+    );
+    assert_eq!(
+        serde_json::to_string(&[
+            UpdateProblem::Network,
+            UpdateProblem::Missing,
+            UpdateProblem::Refused,
+            UpdateProblem::Disk,
+            UpdateProblem::AppOpen,
+            UpdateProblem::Busy,
+            UpdateProblem::Install
+        ])
+        .expect("json"),
+        r#"["network","missing","refused","disk","app_open","busy","install"]"#
     );
 }
 

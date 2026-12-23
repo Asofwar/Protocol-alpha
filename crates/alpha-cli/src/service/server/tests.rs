@@ -6,8 +6,11 @@ use base64::Engine;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream};
 
+use super::super::updates::{InstallError, Installer, Source};
 use super::*;
 use crate::client::Transport;
+use crate::update::manifest::tests::{sign, TEST_KEY};
+use crate::update::manifest::Version;
 
 /// A tunnel that "connects" at once and runs until stopped.
 #[derive(Default)]
@@ -707,4 +710,146 @@ async fn codec_over_the_channel() {
         json!([])
     );
     assert_eq!(rig.service.state(), State::Down);
+}
+
+/// An installer that cannot install, but could.
+struct NoInstaller;
+
+impl Installer for NoInstaller {
+    fn target(&self) -> &'static str {
+        "windows-x64-msi"
+    }
+
+    fn suffix(&self) -> &'static str {
+        ".msi"
+    }
+
+    fn installed(&self) -> std::io::Result<Version> {
+        "0.1.0".parse().map_err(std::io::Error::other)
+    }
+
+    fn app_is_open(&self) -> bool {
+        false
+    }
+
+    fn is_busy(&self) -> bool {
+        true
+    }
+
+    fn install(&self, _: &std::path::Path, _: &std::path::Path) -> Result<(), InstallError> {
+        unreachable!("the system is busy")
+    }
+
+    fn open_app(&self, _: u32) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Puts version 9.0.0 into a folder of `rig` and lets its service take new
+/// versions from there.
+fn with_updates(rig: Rig, installer: Option<Box<dyn Installer>>) -> Rig {
+    let dir = rig.dir.0.join("updates");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let json = concat!(
+        r#"{"format":1,"version":"9.0.0","automatic":true,"files":{"windows-x64-msi":"#,
+        r#"{"url":"https://example.com/a.msi","size":3,"sha256":"#,
+        r#""ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}}}"#
+    );
+    std::fs::write(dir.join("clients-v1"), sign(json)).expect("write");
+    std::fs::write(dir.join("a.msi"), "abc").expect("write");
+    let updates = Updates::new(Source::folder(dir.clone(), TEST_KEY), installer, dir);
+    let _ = Arc::clone(&rig.service).with_updates(updates);
+    rig
+}
+
+/// The next update event that `want` is true for.
+async fn update_event(client: &mut Client, want: impl Fn(&Value) -> bool) -> Value {
+    loop {
+        let event = match client.events.pop_front() {
+            Some(event) => event,
+            None => client.recv().await.expect("connection open"),
+        };
+        assert_eq!(event["event"], "update", "{event}");
+        if want(&event["update"]) {
+            return event["update"].clone();
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_app_follows_a_check_and_an_installation() {
+    let rig = with_updates(Rig::new(), Some(Box::new(NoInstaller)));
+    let mut client = rig.connect();
+    let first = client.call("subscribe", Value::Null).await;
+    assert_eq!(first["result"]["state"], json!({"state": "down"}));
+    let update = &first["result"]["update"];
+    assert_eq!(update["installed"], "0.1.0");
+    assert_eq!(update["available"], Value::Null);
+    assert_eq!(update["phase"], "idle");
+
+    let answer = client.call("update_check", Value::Null).await;
+    assert_eq!(answer["result"]["update"]["installed"], "0.1.0");
+    let found = update_event(&mut client, |u| {
+        u["phase"] == "idle" && u["checked_ms"].is_u64()
+    })
+    .await;
+    assert_eq!(found["available"], "9.0.0");
+    assert_eq!(found["can_install"], true);
+
+    client.call("update_install", Value::Null).await;
+    let busy = update_event(&mut client, |u| u["phase"] == "idle").await;
+    assert_eq!(busy["problem"], "busy");
+    assert_eq!(busy["ready"], true, "downloaded all the same");
+    let status = client.call("update_status", Value::Null).await;
+    assert_eq!(status["result"]["update"], busy);
+}
+
+#[tokio::test]
+async fn the_setting_reaches_every_app() {
+    let rig = with_updates(Rig::new(), Some(Box::new(NoInstaller)));
+    let mut one = rig.connect();
+    let mut other = rig.connect();
+    other.call("subscribe", Value::Null).await;
+    let answer = one
+        .call("update_set_automatic", json!({"automatic": false}))
+        .await;
+    assert_eq!(answer["result"]["update"]["automatic"], false);
+    let seen = update_event(&mut other, |_| true).await;
+    assert_eq!(seen["automatic"], false);
+}
+
+#[tokio::test]
+async fn negative_updates_that_the_service_cannot_install() {
+    // It only tells about them.
+    let rig = with_updates(Rig::new(), None);
+    let mut client = rig.connect();
+    let answer = client.call("update_install", Value::Null).await;
+    assert_eq!(answer["error"], "this service cannot install updates");
+
+    // It knows nothing of them, and does not mention them either.
+    let rig = Rig::new();
+    let mut client = rig.connect();
+    for method in ["update_status", "update_check", "update_install"] {
+        let answer = client.call(method, Value::Null).await;
+        assert_eq!(
+            answer["error"], "this service does not look for updates",
+            "{method}"
+        );
+    }
+    let sub = client.call("subscribe", Value::Null).await;
+    assert_eq!(sub["result"], json!({"state": {"state": "down"}}));
+}
+
+#[tokio::test]
+async fn a_connected_client_counts_until_it_leaves() {
+    let rig = Rig::new();
+    let (ours, theirs) = tokio::io::duplex(1024);
+    let session = tokio::spawn(serve_session(Arc::clone(&rig.service), theirs, Some(3)));
+    let mut client = Client::new(ours);
+    client.call("hello", Value::Null).await;
+    let usage = rig.service.usage();
+    assert_eq!(usage.clients.sessions(), [3]);
+    drop(client);
+    session.await.expect("session");
+    assert_eq!(usage.clients.sessions(), [] as [u32; 0]);
 }

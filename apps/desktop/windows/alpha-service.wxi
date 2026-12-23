@@ -22,6 +22,15 @@ of the app and sets ALPHA_SERVICE_DIR.
       </Directory>
     </DirectoryRef>
 
+    <!--
+    Every file of this version is installed, whatever is there. Windows
+    Installer looks at the files while the old version is still in place and
+    would leave out those that it takes for the same or newer; then the removal
+    of the old version takes them away (RemoveExistingProducts in
+    ../build.gradle.kts), and they would be missing.
+    -->
+    <Property Id="REINSTALLMODE" Value="amus" />
+
     <!-- The command of the service that is there before the installation. -->
     <Property Id="ALPHA_SERVICE_COMMAND" Secure="yes">
       <RegistrySearch Id="AlphaServiceCommand" Root="HKLM"

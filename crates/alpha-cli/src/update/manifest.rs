@@ -169,6 +169,21 @@ pub struct Package {
     pub sha256: [u8; digest::SHA256_OUTPUT_LEN],
 }
 
+impl Package {
+    /// The last part of the URL as a file name: ASCII letters, digits, `.`,
+    /// `_` and `-`, not starting with a dot. `None` if it is anything else.
+    #[must_use]
+    pub fn file_name(&self) -> Option<&str> {
+        let name = self.url.rsplit('/').next()?;
+        let plain = !name.is_empty()
+            && !name.starts_with('.')
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+        plain.then_some(name)
+    }
+}
+
 /// The contents of an update file: the newest release for the clients.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {

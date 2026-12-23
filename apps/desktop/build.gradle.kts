@@ -196,16 +196,28 @@ abstract class WindowsInstaller @Inject constructor(private val processes: ExecO
      * [main] with the service: its component group in the feature of the app,
      * and `alpha-service.wxi`, which defines the group, behind the product,
      * where WiX allows fragments.
+     *
+     * jpackage removes the old version before the installation of the new one
+     * begins; if that fails, nothing is left. Here the removal is a part of the
+     * installation, so a failure brings the old version back (ROADMAP.md
+     * T-26.2). REINSTALLMODE in `alpha-service.wxi` belongs to it.
      */
     private fun mainWithService(main: String): String = main
         .addAfter("""<ComponentGroupRef Id="Files"/>""", """<ComponentGroupRef Id="AlphaService"/>""")
         .addAfter("</Product>", "<?include \$(env.ALPHA_SERVICE_WXI) ?>")
+        .replaceSingle(
+            """<RemoveExistingProducts Before="CostInitialize"/>""",
+            """<RemoveExistingProducts After="InstallInitialize"/>""",
+        )
 
-    private fun String.addAfter(anchor: String, addition: String): String {
-        check(split(anchor).size == 2) {
-            "main.wxs of this JDK's jpackage has no single $anchor: adapt WindowsInstaller to it"
+    private fun String.addAfter(anchor: String, addition: String): String =
+        replaceSingle(anchor, "$anchor\n$addition")
+
+    private fun String.replaceSingle(old: String, new: String): String {
+        check(split(old).size == 2) {
+            "main.wxs of this JDK's jpackage has no single $old: adapt WindowsInstaller to it"
         }
-        return replace(anchor, "$anchor\n$addition")
+        return replace(old, new)
     }
 }
 
