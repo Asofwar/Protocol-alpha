@@ -130,6 +130,12 @@ class MainActivity : ComponentActivity(), ActivityHost {
         app.offerInvitation(ticket)
     }
 
+    override fun onStart() {
+        super.onStart()
+        // The list of tunnels says the same.
+        UpdateNotice.cancel(this)
+    }
+
     override fun onResume() {
         super.onResume()
         app.platform.refreshAccess()

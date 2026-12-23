@@ -88,4 +88,15 @@ internal object NativeBridge {
      */
     @JvmStatic
     external fun nextEvent(handle: Long, timeoutMs: Long): String?
+
+    /** Asks for the newest version of the app ([AppUpdateJson]). Blocks, so never on the main thread. */
+    @JvmStatic
+    external fun checkUpdate(): String
+
+    /**
+     * Downloads the APK of the newest version to [path] and checks it
+     * ([AppUpdateJson]). Blocks for as long as the download takes.
+     */
+    @JvmStatic
+    external fun downloadUpdate(path: String): String
 }

@@ -21,4 +21,7 @@
     <string name="widget_start">Подключить</string>
     <string name="widget_stop">Отключить</string>
     <string name="widget_open">Открыть</string>
+    <string name="update_channel">Новые версии</string>
+    <string name="update_notification_title">Вышла версия %1$s</string>
+    <string name="update_notification_text">Откройте приложение, чтобы обновить его</string>
 </resources>

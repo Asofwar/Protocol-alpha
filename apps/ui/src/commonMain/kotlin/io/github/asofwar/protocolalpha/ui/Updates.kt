@@ -65,6 +65,8 @@ data class UpdateInfo(
     val problem: UpdateProblem? = null,
     /** The servers must be updated before [available], or the tunnel will not come up again. */
     val serversFirst: Boolean = false,
+    /** After an installation the app opens again; on Android the user opens it. */
+    val reopens: Boolean = true,
 ) {
     /** Nothing is going on, so the buttons work. */
     val isIdle: Boolean get() = phase == UpdatePhase.IDLE
@@ -81,7 +83,7 @@ data class UpdateInfo(
         UpdatePhase.IDLE -> problem?.let(Strings::updateProblem)
         UpdatePhase.CHECKING -> Strings.UPDATE_CHECKING
         UpdatePhase.DOWNLOADING -> Strings.updateDownloading(progress ?: 0)
-        UpdatePhase.INSTALLING -> Strings.UPDATE_INSTALLING
+        UpdatePhase.INSTALLING -> if (reopens) Strings.UPDATE_INSTALLING else Strings.UPDATE_INSTALLING_ANDROID
         UpdatePhase.FINISHING -> Strings.UPDATE_FINISHING
     }
 
@@ -89,15 +91,16 @@ data class UpdateInfo(
     fun hint(tunnelActive: Boolean): String = when {
         serversFirst -> Strings.UPDATE_HINT_SERVERS
         !canInstall -> Strings.UPDATE_HINT_PAGE
-        tunnelActive -> Strings.UPDATE_HINT_TUNNEL
-        else -> Strings.UPDATE_HINT
+        reopens -> if (tunnelActive) Strings.UPDATE_HINT_TUNNEL else Strings.UPDATE_HINT
+        else -> if (tunnelActive) Strings.UPDATE_HINT_TUNNEL_ANDROID else Strings.UPDATE_HINT_ANDROID
     }
 
     /** What the switch for [automatic] means as it stands. */
     fun automaticHint(): String = when {
         !automatic -> Strings.UPDATE_OFF_HINT
         !canInstall -> Strings.UPDATE_NOTIFY_HINT
-        else -> Strings.UPDATE_AUTO_HINT
+        reopens -> Strings.UPDATE_AUTO_HINT
+        else -> Strings.UPDATE_AUTO_HINT_ANDROID
     }
 }
 

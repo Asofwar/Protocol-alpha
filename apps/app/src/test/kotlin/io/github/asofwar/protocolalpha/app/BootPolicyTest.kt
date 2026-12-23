@@ -22,11 +22,11 @@ class BootPolicyTest {
 
     @Test
     fun autoTunnelingComesBackAfterBootAndUpdate() {
-        assertEquals(Decision.AutoTunnel, BootPolicy.decide(Trigger.BOOT, auto, tunnels, vpnAllowed = true))
-        assertEquals(Decision.AutoTunnel, BootPolicy.decide(Trigger.UPDATE, auto, tunnels, vpnAllowed = true))
+        assertEquals(Decision.AutoTunnel(), BootPolicy.decide(Trigger.BOOT, auto, tunnels, vpnAllowed = true))
+        assertEquals(Decision.AutoTunnel(), BootPolicy.decide(Trigger.UPDATE, auto, tunnels, vpnAllowed = true))
         // It wins over start on boot: its rules pick the tunnel.
         val both = auto.copy(startOnBoot = true, lastTunnelId = "b2")
-        assertEquals(Decision.AutoTunnel, BootPolicy.decide(Trigger.BOOT, both, tunnels, vpnAllowed = true))
+        assertEquals(Decision.AutoTunnel(), BootPolicy.decide(Trigger.BOOT, both, tunnels, vpnAllowed = true))
     }
 
     @Test
@@ -43,6 +43,23 @@ class BootPolicyTest {
         val settings = AppSettings(startOnBoot = true, lastTunnelId = "b2")
         assertEquals(Decision.Nothing, BootPolicy.decide(Trigger.UPDATE, settings, tunnels, vpnAllowed = true))
         assertEquals(Decision.Nothing, BootPolicy.decide(Trigger.BOOT, settings, emptyList(), vpnAllowed = true))
+    }
+
+    @Test
+    fun anUpdateBringsBackTheTunnelItInterrupted() {
+        val last = AppSettings(lastTunnelId = "a1")
+        fun after(trigger: Trigger, id: String?, settings: AppSettings = last, vpn: Boolean = true) =
+            BootPolicy.decide(trigger, settings, tunnels, vpnAllowed = vpn, interrupted = id)
+        assertEquals(Decision.StartTunnel("b2"), after(Trigger.UPDATE, "b2"))
+        assertEquals(Decision.Nothing, after(Trigger.UPDATE, null, last.copy(startOnBoot = true)))
+        assertEquals(Decision.Nothing, after(Trigger.UPDATE, "deleted"))
+        assertEquals(Decision.Nothing, after(Trigger.UPDATE, "b2", vpn = false))
+        // The rules may want no tunnel here, but the user did.
+        assertEquals(Decision.AutoTunnel(resume = "b2"), after(Trigger.UPDATE, "b2", auto))
+        assertEquals(Decision.AutoTunnel(), after(Trigger.UPDATE, "deleted", auto))
+        // A reboot is not an update: the settings decide.
+        assertEquals(Decision.Nothing, after(Trigger.BOOT, "b2"))
+        assertEquals(Decision.AutoTunnel(), after(Trigger.BOOT, "b2", auto))
     }
 
     @Test

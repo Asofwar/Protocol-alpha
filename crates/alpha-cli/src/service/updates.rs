@@ -1030,7 +1030,9 @@ async fn check_file(path: &Path, package: &Package) -> Result<(), FetchError> {
     .unwrap_or_else(|err| Err(FetchError::Write(io::Error::other(err))))
 }
 
-fn problem_of(err: &UpdateError) -> UpdateProblem {
+/// What the user hears about `err`; also for the Android app.
+#[must_use]
+pub fn problem_of(err: &UpdateError) -> UpdateProblem {
     match err {
         UpdateError::Fetch(err) => problem_of_fetch(err),
         UpdateError::Manifest(_) => UpdateProblem::Refused,

@@ -23,4 +23,7 @@
     <string name="widget_start">Connect</string>
     <string name="widget_stop">Disconnect</string>
     <string name="widget_open">Open app</string>
+    <string name="update_channel">New versions</string>
+    <string name="update_notification_title">Version %1$s is available</string>
+    <string name="update_notification_text">Open the app to update it</string>
 </resources>

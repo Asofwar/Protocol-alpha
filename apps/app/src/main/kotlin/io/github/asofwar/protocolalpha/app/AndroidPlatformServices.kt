@@ -12,6 +12,7 @@ import android.database.Cursor
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.location.LocationManager
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
@@ -23,12 +24,15 @@ import io.github.asofwar.protocolalpha.BuildConfig
 import io.github.asofwar.protocolalpha.R
 import io.github.asofwar.protocolalpha.autotunnel.Network
 import io.github.asofwar.protocolalpha.tunnel.AndroidTunnelBackend
+import io.github.asofwar.protocolalpha.tunnel.NativeAppUpdates
 import io.github.asofwar.protocolalpha.ui.AppInfo
 import io.github.asofwar.protocolalpha.ui.AppSettings
 import io.github.asofwar.protocolalpha.ui.PickedFile
 import io.github.asofwar.protocolalpha.ui.PlatformServices
 import io.github.asofwar.protocolalpha.ui.PlatformTraits
 import io.github.asofwar.protocolalpha.ui.WifiAccess
+import io.github.asofwar.protocolalpha.ui.isActive
+import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -40,8 +44,10 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * What [AndroidPlatformServices] needs from the activity on screen: launchers
@@ -97,6 +103,8 @@ internal class AndroidPlatformServices(
     private val backend: AndroidTunnelBackend,
     // The app's main-thread scope, for work that outlives a call (asking for the VPN consent).
     private val scope: CoroutineScope,
+    updateMemory: UpdateMemory,
+    interrupted: InterruptedTunnel,
 ) : PlatformServices {
     private val context: Context = context.applicationContext
 
@@ -139,6 +147,30 @@ internal class AndroidPlatformServices(
 
     override val appVersion: String = BuildConfig.VERSION_NAME
 
+    /** Installs new versions; [UpdateReceiver] brings it Android's answers. */
+    val installer: ApkInstaller = ApkInstaller(
+        this.context,
+        show = {
+            visibility.awaitVisible()
+            openActivity(it)
+        },
+        onBegin = interrupted::onInstall,
+        onLateFailure = { updater.onLateFailure(it) },
+    )
+
+    override val updater: AppUpdater = AppUpdater(
+        installed = appVersion,
+        updates = NativeAppUpdates(),
+        installer = installer,
+        memory = updateMemory,
+        file = File(this.context.cacheDir, "update.apk"),
+        browse = { openActivity(Intent(Intent.ACTION_VIEW, Uri.parse(RELEASES_URL))) },
+        onAutomatic = { UpdateJob.sync(this.context, it) },
+    )
+
+    /** Whether an activity of the app is on the screen. */
+    val visibility = Visibility { scope.launch { updater.onVisible() } }
+
     override val wifiAccess: StateFlow<WifiAccess> = access.asStateFlow()
 
     override val currentWifiName: StateFlow<String?> = monitor.wifiName
@@ -151,6 +183,11 @@ internal class AndroidPlatformServices(
      * runs: the id of the tunnel started by hand, or null after a stop.
      */
     val manualToggles: SharedFlow<String?> = toggles.asSharedFlow()
+
+    /** Returns once the auto-tunnel service listens to [manualToggles], or after [timeoutMs]. */
+    suspend fun awaitAutoTunnel(timeoutMs: Long) {
+        withTimeoutOrNull(timeoutMs) { toggles.subscriptionCount.first { it > 0 } }
+    }
 
     init {
         monitor.start()
@@ -458,6 +495,15 @@ internal class AndroidPlatformServices(
         }
     }
 
+    /** The work of [UpdateJob]; returns the version to tell the user about. */
+    suspend fun updateInBackground(): String? = updater.runInBackground {
+        Surroundings(
+            tunnelActive = backend.state.value.isActive,
+            appVisible = visibility.isVisible,
+            metered = context.getSystemService(ConnectivityManager::class.java)?.isActiveNetworkMetered != false,
+        )
+    }
+
     // Helpers
 
     private fun currentWifiAccess(): WifiAccess =
@@ -509,6 +555,8 @@ internal class AndroidPlatformServices(
     }
 
     private companion object {
+        const val RELEASES_URL = "https://github.com/Asofwar/Protocol-alpha/releases"
+
         // ClipDescription.EXTRA_IS_SENSITIVE before Android 13, which some keyboards read.
         const val LEGACY_EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
 
