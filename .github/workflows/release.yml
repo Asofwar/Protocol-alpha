@@ -2,13 +2,18 @@ name: Release
 
 # Builds `alpha` for Linux x86_64, Windows x86_64 and macOS on Apple silicon
 # when a `v*` tag is pushed, with the installers of the desktop app from
-# desktop-packages.yml, and publishes them as a GitHub release (ROADMAP T-11,
-# T-20.5c).
+# desktop-packages.yml and the Android app, and publishes them as a GitHub
+# release (ROADMAP T-11, T-20.5c, T-24.13).
 #
-# A pull request that changes this file, and a manual run, go through the same
+# A pull request that changes this file or sign-apk.sh, and a manual run, go through the same
 # tests, builds and packages as a tag, then check the archives and stop before
 # the release: the `dry-run` job runs instead of `publish`. So a broken release
 # shows up before the first tag, not after it.
+#
+# The key that signs the Android app is in the `release` environment, which
+# only a `v*` tag may use: no pull request can read it. The dry run signs with
+# a throwaway key instead. The script that signs is in .github/, because a pull
+# request that changes anything there is merged by the owner only.
 
 on:
   push:
@@ -16,10 +21,18 @@ on:
   pull_request:
     paths:
       - ".github/workflows/release.yml"
+      - ".github/scripts/sign-apk.sh"
   workflow_dispatch:
 
 permissions:
   contents: read
+
+# A new commit on a pull request stops the dry run of the previous one, which
+# would hold two of the few macOS runners for nothing. Every other run has a
+# group of its own, so a release is never cancelled.
+concurrency:
+  group: release-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -105,17 +118,60 @@ jobs:
     with:
       macos: true
 
-  # Everything `publish` does except the release itself: checksums, plus a
-  # look inside each archive for the program and the licence files.
-  dry-run:
-    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-    needs: [build, desktop]
+  # The Android app, unsigned. The signing key is left to `publish`, so that
+  # neither Gradle nor its plugins ever run next to it.
+  android:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # Checks gradle-wrapper.jar against the checksums Gradle publishes.
+      - uses: gradle/actions/wrapper-validation@0723195856401067f7a2779048b490ace7a47d7c # v5
+      # As the `apps` job of ci.yml, which also tests this code.
+      - name: Install Rust Android targets and cargo-ndk
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add aarch64-linux-android x86_64-linux-android
+          cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Build libalpha_android.so
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME"
+          cargo ndk -t arm64-v8a -t x86_64 -o apps/tunnel/build/rustJniLibs build --release --locked -p alpha-android
+      - name: Build the APK
+        working-directory: apps
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          ./gradlew :app:assembleRelease :app:checkReleaseApkAbis --no-daemon --stacktrace
+      - name: Collect the APK
+        run: |
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          mkdir dist
+          cp apps/app/build/outputs/apk/release/app-release-unsigned.apk \
+            "dist/ProtocolAlpha-$version-android-unsigned.apk"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: android-unsigned
+          path: dist/*.apk
+          if-no-files-found: error
+
+  # Everything `publish` does except the release itself: the signature of the
+  # APK and checksums, plus a look inside each archive for the program and the
+  # licence files.
+  dry-run:
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    needs: [build, desktop, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
+      - name: Sign the APK with a throwaway key
+        run: |
+          unsigned="$(echo dist/*-unsigned.apk)"
+          .github/scripts/sign-apk.sh --test-key "$unsigned" "${unsigned%-unsigned.apk}.apk"
+          rm "$unsigned"
       - name: Checksums
         run: |
           cd dist
@@ -141,7 +197,7 @@ jobs:
           done
           n() { compgen -G "$1" | wc -l; }
           for pattern in 'alpha-*-x86_64-unknown-linux-gnu.tar.gz' 'alpha-*-x86_64-pc-windows-msvc.zip' \
-                         'alpha-*-aarch64-apple-darwin.tar.gz' '*.msi' '*.dmg' '*.deb' '*.rpm'; do
+                         'alpha-*-aarch64-apple-darwin.tar.gz' '*.msi' '*.dmg' '*.deb' '*.rpm' '*.apk'; do
             [[ "$(n "$pattern")" -eq 1 ]] || { echo "expected one $pattern" >&2; ls -l; exit 1; }
           done
           ls -l
@@ -159,15 +215,31 @@ jobs:
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, desktop]
+    needs: [build, desktop, android]
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
+      - name: Sign the APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          # The owner's certificate, public in every signed APK (docs/android.md).
+          ANDROID_CERT_SHA256: 6ea242b7c4e741a01110ea466203488944f94ba30a0eef840d52aae163dd65ba
+        run: |
+          unsigned="$(echo dist/*-unsigned.apk)"
+          .github/scripts/sign-apk.sh "$unsigned" "${unsigned%-unsigned.apk}.apk"
+          rm "$unsigned"
       - name: Checksums
         run: |
           cd dist
@@ -186,5 +258,5 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             "${kind[@]}" \
             --title "Protocol Alpha $GITHUB_REF_NAME" \
-            --notes "${about}Программа alpha для Linux x86_64, Windows x86_64 и macOS на Apple silicon; для Windows нужен wintun.dll, см. docs/windows.md. Настольное приложение: MSI для Windows, DMG для macOS, DEB и RPM для Linux; оно работает через службу alpha service, см. docs/desktop-app.md. Сервер с панелью ставится отдельно, см. docs/console.md. Установщики не подписаны. Контрольные суммы в SHA256SUMS. Лицензия: MIT или Apache-2.0 на выбор." \
+            --notes "${about}Архив alpha: Linux x86_64, Windows x86_64 (к нему нужен wintun.dll, см. docs/windows.md) и macOS на Apple silicon. Настольное приложение: MSI для Windows ставит и службу с wintun.dll, больше ничего не нужно. Для DMG, DEB и RPM службу alpha service ставят отдельно, см. docs/desktop-app.md. Сервер с панелью ставится отдельно, см. docs/console.md. Приложение для Android: APK, подписан ключом владельца, см. docs/android.md. Установщики для компьютеров не подписаны. Контрольные суммы в SHA256SUMS. Лицензия: MIT или Apache-2.0 на выбор." \
             --verify-tag

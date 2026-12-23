@@ -59,9 +59,10 @@ android {
 
     buildTypes {
         release {
-            // R8 stays off until a release PR adds signing and a check on a
-            // device: shrinking bugs (JNI names, reflection in serialization)
-            // show only at run time, and nothing here can run the APK yet.
+            // No signing here: release.yml signs the APK after the build
+            // (.github/scripts/sign-apk.sh), so Gradle never sees the key.
+            // R8 stays off until a check on a device: shrinking bugs (JNI
+            // names, reflection in serialization) show only at run time.
             // :tunnel already ships the keep rule for its JNI bridge.
             isMinifyEnabled = false
         }
