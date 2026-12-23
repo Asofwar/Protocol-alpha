@@ -39,6 +39,15 @@ build() {
     runuser -u "$worker" -- env -i PATH="$PATH" HOME="$work" HOST_TRIPLE="$host" PROJECT="$project" REV="$rev" \
         CARGO_BUILD_JOBS=2 CARGO_HOME="$work/.cargo" RUSTUP_HOME="$work/.rustup" bash -euo pipefail <<'BUILD'
 cd "$HOME"
+# GitHub also serves commits of forks and of unmerged pull requests by their
+# SHA from this address. Only the commits of main are fetched, without files.
+git init -q --bare history
+git -C history remote add origin "$PROJECT"
+git -C history -c protocol.version=2 fetch -q --no-tags --filter=tree:0 origin refs/heads/main
+if ! git -C history merge-base --is-ancestor "$REV" FETCH_HEAD 2>/dev/null; then
+    echo "Коммита $REV нет в ветке main. Проверьте SHA. Пробную сборку можно поставить из пакета deploy/build.sh." >&2
+    exit 1
+fi
 git init -q source
 cd source
 git -c protocol.version=2 fetch -q --no-tags --depth=1 "$PROJECT" "$REV"
