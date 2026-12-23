@@ -188,6 +188,9 @@ pub struct HttpsClientSettings {
     /// routes exactly these addresses around a full tunnel; a later DNS
     /// answer could point into the tunnel itself. Empty: resolve `host`.
     pub addrs: Vec<SocketAddr>,
+    /// Where the addresses come from if there are none yet, see
+    /// [`Self::wait_for_addrs`].
+    pub late_addrs: Option<watch::Receiver<Vec<SocketAddr>>>,
     /// Secret WebSocket path including the leading `/`, see
     /// [`super::https::ws_path`].
     pub ws_path: String,
@@ -196,6 +199,35 @@ pub struct HttpsClientSettings {
     pub tls: Arc<rustls::ClientConfig>,
     /// Framing inside TLS: HTTP/2 stream or WebSocket.
     pub framing: HttpsFraming,
+}
+
+/// A server name whose addresses were not known at the start: whoever looks
+/// it up later sends them, not empty, into `found`, once they have routes
+/// around the tunnel.
+pub struct LateAddrs {
+    /// Name to look up.
+    pub host: String,
+    /// Port of the addresses.
+    pub port: u16,
+    /// Takes the addresses. Dropped without any, HTTPS stays off.
+    pub found: watch::Sender<Vec<SocketAddr>>,
+}
+
+impl HttpsClientSettings {
+    /// Without `addrs`, makes the client wait for those sent into the
+    /// returned handle instead of looking the name up on every connection.
+    pub fn wait_for_addrs(&mut self) -> Option<LateAddrs> {
+        if !self.addrs.is_empty() {
+            return None;
+        }
+        let (found, late) = watch::channel(Vec::new());
+        self.late_addrs = Some(late);
+        Some(LateAddrs {
+            host: self.host.clone(),
+            port: self.port,
+            found,
+        })
+    }
 }
 
 /// Timers of the connection manager, split out so tests can shorten them.
@@ -394,16 +426,35 @@ async fn until_enabled(rx: &mut watch::Receiver<bool>) -> bool {
     }
 }
 
+/// The addresses sent into [`LateAddrs::found`]; `None` if the handle of
+/// the client or of the addresses was dropped before they came.
+async fn wait_for_late_addrs(
+    late: &mut watch::Receiver<Vec<SocketAddr>>,
+    enabled: &mut watch::Receiver<bool>,
+) -> Option<Vec<SocketAddr>> {
+    let handle_dropped = async { while enabled.changed().await.is_ok() {} };
+    tokio::select! {
+        found = late.wait_for(|addrs| !addrs.is_empty()) => found.ok().map(|addrs| addrs.clone()),
+        () = handle_dropped => None,
+    }
+}
+
 /// Connection manager: one connection at a time while enabled, reconnect
 /// with exponential backoff (`SPEC.md` §12.5).
 async fn manager(
-    settings: HttpsClientSettings,
+    mut settings: HttpsClientSettings,
     inbound: SyncSender<(SocketAddr, Vec<u8>)>,
     timing: Timing,
     live: Arc<Mutex<Live>>,
     mut enabled: watch::Receiver<bool>,
     reconnect: Arc<Notify>,
 ) {
+    if let Some(mut late) = settings.late_addrs.take() {
+        let Some(addrs) = wait_for_late_addrs(&mut late, &mut enabled).await else {
+            return;
+        };
+        settings.addrs = addrs;
+    }
     let mut backoff = timing.backoff_min;
     let mut first = 0usize;
     loop {
@@ -1109,6 +1160,7 @@ mod tests {
             host: "localhost".to_string(),
             port: server.hub.local_addr().port(),
             addrs: Vec::new(),
+            late_addrs: None,
             ws_path: path.to_string(),
             tls,
             framing,
@@ -1223,6 +1275,7 @@ mod tests {
             host: "localhost".to_string(),
             port: 9,
             addrs: Vec::new(),
+            late_addrs: None,
             ws_path: "/x".to_string(),
             tls: client_tls_config(),
             framing: HttpsFraming::WebSocket,
@@ -1476,6 +1529,37 @@ mod tests {
         assert_ne!(first, second);
     }
 
+    /// The name (`localhost`, which would lead to the server) is not looked
+    /// up by the client itself: its answer has no route around the tunnel.
+    #[tokio::test]
+    async fn late_addrs_are_waited_for() {
+        let server = start_server(Timeouts::default()).await;
+        let (tx, _rx) = sync_channel(64);
+        let mut settings = HttpsClientSettings {
+            host: "localhost".to_string(),
+            port: server.hub.local_addr().port(),
+            addrs: Vec::new(),
+            late_addrs: None,
+            ws_path: server.ws_path.clone(),
+            tls: trusting(&server.cert_der),
+            framing: HttpsFraming::WebSocket,
+        };
+        let late = settings.wait_for_addrs().expect("no address yet");
+        assert_eq!(
+            (late.host.as_str(), late.port),
+            ("localhost", settings.port)
+        );
+        let client = start_client_with_timing(settings.clone(), tx, fast_timing());
+        client.set_enabled(true);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!client.is_connected());
+        late.found.send(vec![server.hub.local_addr()]).unwrap();
+        wait_for("connection", || client.is_connected()).await;
+
+        settings.addrs = vec![server.hub.local_addr()];
+        assert!(settings.wait_for_addrs().is_none(), "nothing to wait for");
+    }
+
     #[tokio::test]
     async fn fixed_addrs_replace_name_resolution() {
         let server = start_server(Timeouts::default()).await;
@@ -1486,6 +1570,7 @@ mod tests {
                 host: "localhost".to_string(),
                 port,
                 addrs,
+                late_addrs: None,
                 ws_path: server.ws_path.clone(),
                 tls: trusting(&server.cert_der),
                 framing: HttpsFraming::WebSocket,
@@ -1654,6 +1739,7 @@ mod tests {
             host: "localhost".to_string(),
             port: addr.port(),
             addrs: vec![addr],
+            late_addrs: None,
             ws_path: "/x".to_string(),
             tls: client_tls_config(),
             framing,
@@ -1985,6 +2071,7 @@ mod tests {
             host: "localhost".to_string(),
             port: addr.port(),
             addrs: vec![addr],
+            late_addrs: None,
             ws_path: "/tunnel".to_string(),
             tls: trusting(cert),
             framing: HttpsFraming::H2,
@@ -2042,6 +2129,7 @@ mod tests {
             host: "localhost".into(),
             port: address.port(),
             addrs: vec![first.hub.local_addr(), address],
+            late_addrs: None,
             ws_path: second.ws_path.clone(),
             tls,
             framing: HttpsFraming::H2,
@@ -2068,6 +2156,7 @@ mod tests {
             host: "localhost".into(),
             port: good.port(),
             addrs: vec![bad, good],
+            late_addrs: None,
             ws_path: server.ws_path.clone(),
             tls: trusting(&server.cert_der),
             framing: HttpsFraming::H2,

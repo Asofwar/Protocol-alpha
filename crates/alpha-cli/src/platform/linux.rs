@@ -24,7 +24,7 @@ use crate::keys::{
 };
 use crate::platform::dataplane::{self, HttpsSide, Queue};
 use crate::platform::pidfile::{self, PidFile};
-use crate::platform::uplink::{Router, UplinkWatch};
+use crate::platform::uplink::{Router, Tunnel, UplinkWatch};
 use crate::platform::{https_client_settings, pid_file_path, HTTPS_INBOUND_DEPTH};
 use crate::routing::RoutingTable;
 use alpha_cli::transport::https::{
@@ -144,6 +144,10 @@ impl Router for ServerRoutes {
         Ok(parse_outside_route(server, &text, &self.ifname))
     }
 
+    fn add(&mut self, route: &Route) -> Result<(), Box<dyn std::error::Error>> {
+        lock_routes(&self.installed).add_route(route.clone())
+    }
+
     fn replace(&mut self, old: &Route, new: &Route) -> Result<(), Box<dyn std::error::Error>> {
         let mut installed = lock_routes(&self.installed);
         run_ip_cmd(&new.ip_args("replace"), &[])?;
@@ -173,7 +177,7 @@ pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>
 /// and no PID file is written: `alpha down` does not reach this tunnel.
 pub fn run(
     config: &Config,
-    setup: TunnelSetup,
+    mut setup: TunnelSetup,
     dns: &[IpAddr],
     ifname: &str,
     control: Arc<Control>,
@@ -210,14 +214,19 @@ pub fn run(
     install_client_routes(routes, &mut lock_routes(&installed))?;
     let _dns = LinkDns::apply(ifname, dns);
     // Dropped before the routes, which it may be replacing.
+    let late = setup.late_https_addrs();
     let _uplink = UplinkWatch::start(
         ServerRoutes {
             ifname: ifname.to_owned(),
             installed: Arc::clone(&installed),
         },
-        setup.server_addrs(),
+        Tunnel {
+            addresses: &config.interface.address,
+            allowed: setup.allowed_ips(),
+            servers: setup.server_addrs(),
+            late,
+        },
         &lock_routes(&installed).routes,
-        config.interface.address.iter().map(IpNet::addr).collect(),
         {
             let control = Arc::clone(&control);
             move || control.is_stalled()
@@ -347,6 +356,7 @@ pub(super) fn run_up(
     let mut server_endpoints = Vec::new();
     // The peer reached over HTTPS too (config validation allows one).
     let mut https_peer = None;
+    let mut late = None;
     for (idx, peer) in config.peers.iter().enumerate() {
         let public_key = parse_public_key_b64(&peer.public_key)?;
         let psk = match &peer.psk_file {
@@ -368,6 +378,9 @@ pub(super) fn run_up(
                 Network::Netifd(link) => link.https_addresses(settings.addrs),
             };
             server_endpoints.extend(settings.addrs.iter().map(SocketAddr::ip));
+            if matches!(&network, Network::Standalone) {
+                late = settings.wait_for_addrs();
+            }
             https_peer = Some((PeerId(idx), mode, peer.endpoint, settings));
         }
         allowed_lists.push(peer.allowed_ips.clone());
@@ -418,7 +431,7 @@ pub(super) fn run_up(
         }
         RoutingTable::new(pool.routes())
     } else {
-        RoutingTable::new(allowed_lists)
+        RoutingTable::new(allowed_lists.clone())
     };
 
     let bind_addr = alpha_cli::client::udp_bind_addr(&config);
@@ -513,9 +526,13 @@ pub(super) fn run_up(
                 ifname: ifname.to_owned(),
                 installed: Arc::clone(&installed),
             },
-            &server_endpoints,
+            Tunnel {
+                addresses: &config.interface.address,
+                allowed: &allowed_lists,
+                servers: &server_endpoints,
+                late,
+            },
             &lock_routes(&installed).routes,
-            config.interface.address.iter().map(IpNet::addr).collect(),
             move || stalled.is_stalled(),
             move || moved.network_changed(),
         )?)

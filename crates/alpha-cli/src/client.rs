@@ -39,7 +39,7 @@ use crate::routing::RoutingTable;
 use crate::transport::https::ws_path;
 use crate::transport::https_client::{
     client_tls_config, client_tls_config_with_ca_file, start_client, HttpsClient,
-    HttpsClientSettings,
+    HttpsClientSettings, LateAddrs,
 };
 use crate::transport::select::{Supervisor, TransportMode};
 use crate::udp_family;
@@ -62,6 +62,10 @@ const TUN_BUF_SLACK: usize = 64;
 
 /// Most events a slow subscriber may fall behind before it misses some.
 const EVENT_BACKLOG: usize = 64;
+
+/// How long a tunnel in `auto` mode waits at the start for the addresses of
+/// the HTTPS server before it starts over UDP without them.
+const AUTO_RESOLVE_WAIT: Duration = Duration::from_secs(3);
 
 /// Unanswered Init messages after which the server counts as silent: one
 /// may simply be lost.
@@ -464,6 +468,13 @@ impl TunnelSetup {
         &self.server_addrs
     }
 
+    /// The HTTPS server name if it had no address at the start
+    /// ([`https_client_settings`]). The caller must look it up and route the
+    /// answers around the tunnel; the HTTPS transport waits for them.
+    pub fn late_https_addrs(&mut self) -> Option<LateAddrs> {
+        self.https.as_mut()?.settings.wait_for_addrs()
+    }
+
     /// `allowed_ips` of each peer, in config order: the routes of a client.
     #[must_use]
     pub fn allowed_ips(&self) -> &[Vec<IpNet>] {
@@ -521,7 +532,8 @@ pub fn udp_bind_addr(config: &Config) -> SocketAddr {
 /// Settings of the HTTPS transport client for `peer`, or `None` when the
 /// peer is not reached over HTTPS (`transport = "udp"` or no
 /// `https_endpoint`, `SPEC.md` §12.8). Resolves the server name once, see
-/// [`resolve_https_endpoint`].
+/// [`resolve_https_endpoint`]. In `auto` mode with a UDP address a name
+/// without an answer leaves `addrs` empty: the tunnel starts over UDP.
 pub fn https_client_settings(
     peer: &PeerFileConfig,
     server_public: &[u8; 32],
@@ -531,10 +543,19 @@ pub fn https_client_settings(
     else {
         return Ok(None);
     };
+    let addrs = if peer.endpoint.is_some() && peer.effective_transport() == TransportMode::Auto {
+        resolve_in_time(https, AUTO_RESOLVE_WAIT).unwrap_or_else(|err| {
+            warn!(%err, "no address of the HTTPS server yet, starting over UDP");
+            Vec::new()
+        })
+    } else {
+        resolve_https_endpoint(https)?
+    };
     Ok(Some(HttpsClientSettings {
         host: https.host.clone(),
         port: https.port,
-        addrs: resolve_https_endpoint(https)?,
+        addrs,
+        late_addrs: None,
         ws_path: peer
             .https_path
             .clone()
@@ -600,6 +621,23 @@ pub fn resolve_https_endpoint(https: &HttpsEndpoint) -> Result<Vec<SocketAddr>, 
         return Err("https_endpoint host resolves to no address".into());
     }
     Ok(addrs)
+}
+
+/// [`resolve_https_endpoint`] on a thread of its own, given up after `wait`:
+/// without an answer from the DNS servers the system's lookup takes long.
+fn resolve_in_time(https: &HttpsEndpoint, wait: Duration) -> Result<Vec<SocketAddr>, ClientError> {
+    let (tx, answer) = std::sync::mpsc::channel();
+    let https = https.clone();
+    std::thread::Builder::new()
+        .name("alpha-dns".into())
+        .spawn(move || {
+            // Nobody listens any more after `wait`.
+            let _ = tx.send(resolve_https_endpoint(&https));
+        })?;
+    match answer.recv_timeout(wait) {
+        Ok(result) => result,
+        Err(_) => Err("no answer to the lookup of the https_endpoint host".into()),
+    }
 }
 
 /// Runs the tunnel until [`Control::stop`] or a fatal error, on the current
