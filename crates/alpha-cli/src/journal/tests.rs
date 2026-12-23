@@ -169,8 +169,19 @@ fn an_https_connection_and_its_failure_do_not_hide_behind_each_other() {
     note("b", &up);
     note("a", &refused);
     expected.last_mut().unwrap().1 += 1;
-    expected.push((up, 1));
+    expected.push((up.clone(), 1));
     assert_eq!(all(&journal), expected);
+
+    // A whole night of that: only so many entries, the rest is counted.
+    for _ in 0..MAX_ENTRIES {
+        note("a", &up);
+        note("a", &refused);
+    }
+    let told = all(&journal);
+    assert_eq!(told[0].0, up);
+    assert_eq!(told.len(), MAX_ROW);
+    let counted: u64 = told.iter().map(|(_, count)| count).sum();
+    assert_eq!(counted, 11 + 2 * MAX_ENTRIES as u64);
 }
 
 #[test]

@@ -9,7 +9,7 @@ use tokio::time::timeout;
 
 use crate::clock::tests::Sleeper;
 use crate::config::parse_and_validate_config;
-use crate::journal::Journal;
+use crate::journal::{HttpsFailure, Journal};
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -868,17 +868,30 @@ impl Story {
     }
 
     fn see(&mut self, status: Option<HandshakeStatus>, addr: PeerAddr) -> Vec<Event> {
+        self.see_quietly(status, addr);
+        self.news()
+    }
+
+    /// Like [`Self::see`]; what is new stays in the journal.
+    fn see_quietly(&mut self, status: Option<HandshakeStatus>, addr: PeerAddr) {
         self.at += 1;
         let now = Duration::from_secs(self.at);
         self.tracker
             .observe(status, Some(addr), now, UNIX_EPOCH + now, &self.control);
-        self.news()
     }
 
     /// A step over HTTPS while the connection is down.
     fn cut(&mut self, started: Option<u64>, attempts: u32) -> Vec<Event> {
         self.tracker.https = None;
         self.see(status(started, attempts), addrs().1)
+    }
+
+    /// The second Init of a handshake is sent and stays without an answer
+    /// for a step.
+    fn stalls(&mut self, started: Option<u64>, addr: PeerAddr) -> Vec<Event> {
+        assert_eq!(self.step(started, 1, addr), []);
+        assert_eq!(self.step(started, 2, addr), [], "maybe just sent");
+        self.step(started, 2, addr)
     }
 
     fn news(&self) -> Vec<Event> {
@@ -900,7 +913,10 @@ fn journal_tells_of_a_blocked_udp_and_the_way_back() {
     let (udp, https) = addrs();
     let mut story = Story::new();
     assert_eq!(story.step(None, 1, udp), []);
+    // The supervisor turns to HTTPS at once: there is no later step.
+    story.tracker.falls_back = true;
     assert_eq!(story.step(None, 2, udp), [no_answer(Transport::Udp, UDP)]);
+    story.tracker.falls_back = false;
     assert_eq!(story.step(None, 3, udp), [], "told once per handshake");
     assert_eq!(story.step(None, 1, https), []);
     assert_eq!(
@@ -936,11 +952,7 @@ fn journal_tells_of_a_lost_connection_and_its_return() {
         [connected(Transport::Udp, UDP)]
     );
     // The server is silent, first with the old session still there.
-    assert_eq!(story.step(Some(1), 1, udp), []);
-    assert_eq!(
-        story.step(Some(1), 2, udp),
-        [no_answer(Transport::Udp, UDP)]
-    );
+    assert_eq!(story.stalls(Some(1), udp), [no_answer(Transport::Udp, UDP)]);
     assert_eq!(
         story.step(None, 9, udp),
         [Event::Lost {
@@ -953,15 +965,39 @@ fn journal_tells_of_a_lost_connection_and_its_return() {
         [connected(Transport::Udp, UDP)]
     );
     // It answers after a while within one session.
-    assert_eq!(
-        story.step(Some(7), 2, udp),
-        [no_answer(Transport::Udp, UDP)]
-    );
+    assert_eq!(story.stalls(Some(7), udp), [no_answer(Transport::Udp, UDP)]);
     assert_eq!(story.step(Some(7), 0, udp), [], "given up, not answered");
     assert_eq!(
         story.step(Some(10), 0, udp),
         [connected(Transport::Udp, UDP)]
     );
+    // The session ends in the same second as the server is known silent.
+    story.step(Some(10), 1, udp);
+    assert_eq!(
+        story.step(None, 2, udp),
+        [
+            no_answer(Transport::Udp, UDP),
+            Event::Lost {
+                transport: Transport::Udp
+            }
+        ]
+    );
+}
+
+/// One Init got lost and the answer to the second one is on its way.
+#[test]
+fn negative_a_lost_packet_is_no_news() {
+    let (udp, https) = addrs();
+    for addr in [udp, https] {
+        let mut story = Story::new();
+        story.step(Some(1), 0, addr);
+        for rekey in 1..5 {
+            let old = Some(rekey * 120);
+            story.step(old, 0, addr);
+            assert_eq!(story.step(old, 1, addr), []);
+            assert_eq!(story.step(old, 2, addr), []);
+        }
+    }
 }
 
 #[test]
@@ -986,10 +1022,20 @@ fn journal_tells_of_another_network() {
     // Nothing can be sent then: no news.
     story.control.send_failed(&io::ErrorKind::AddrInUse.into());
     assert_eq!(story.step(Some(1), 0, udp), []);
+    // It is not the server's fault either.
+    assert_eq!(story.stalls(Some(1), udp), []);
+    assert_eq!(story.step(Some(1), 3, udp), []);
+    assert_eq!(
+        story.step(None, 9, udp),
+        [Event::Lost {
+            transport: Transport::Udp
+        }]
+    );
     story.control.network_changed();
     story.tracker.network_changed(&story.control);
     assert_eq!(story.news(), [Event::NetworkChanged]);
-    assert_eq!(story.step(Some(1), 1, udp), []);
+    // On the new network a silent server is told of again.
+    assert_eq!(story.stalls(None, udp), [no_answer(Transport::Udp, UDP)]);
     assert_eq!(
         story.step(Some(9), 0, udp),
         [connected(Transport::Udp, UDP)]
@@ -1020,28 +1066,61 @@ fn journal_tells_of_another_network_on_https() {
     assert_eq!(story.step(Some(900), 0, https), up);
 }
 
-/// The HTTPS client tells of the cut and of the new connection, this entry
-/// says that the tunnel works again. It also ends the row of repeated
-/// events: the next cut is told anew.
+/// The HTTPS client tells of a cut and of the new connection. The server
+/// may have started anew: that the old session has time left does not mean
+/// that the tunnel works.
 #[test]
-fn journal_tells_when_the_tunnel_works_after_a_cut() {
+fn negative_a_short_cut_is_left_to_the_https_client() {
     let (_, https) = addrs();
-    let up = [connected(Transport::Https, HTTPS)];
     let mut story = Story::new();
     story.step(Some(1), 0, https);
-    // The session goes on.
     assert_eq!(story.cut(Some(1), 0), []);
-    assert_eq!(story.step(Some(1), 0, https), up);
     assert_eq!(story.step(Some(1), 0, https), []);
-    // The server started anew and answers the first handshake.
-    assert_eq!(story.cut(Some(1), 1), []);
-    assert_eq!(story.step(Some(1), 1, https), [], "not answered yet");
-    assert_eq!(story.step(Some(30), 0, https), up);
-    // Connections that come and go while the tunnel is idle are no news.
+    assert_eq!(story.step(Some(1), 1, https), []);
+    assert_eq!(story.step(Some(30), 0, https), []);
+    // Neither are connections news that come and go while the tunnel is
+    // idle; the end of that is.
     for _ in 0..3 {
         assert_eq!(story.cut(None, 0), []);
         assert_eq!(story.step(None, 0, https), []);
     }
+    assert_eq!(
+        story.step(Some(900), 0, https),
+        [connected(Transport::Https, HTTPS)]
+    );
+}
+
+/// Something on the way cuts the connection once a minute, day and night.
+#[test]
+fn cuts_of_a_working_tunnel_do_not_push_the_rest_out() {
+    let (_, https) = addrs();
+    let mut story = Story::new();
+    story.step(Some(1), 0, https);
+    story.control.note(Event::NetworkChanged);
+    for minute in 1..2_000 {
+        let started = Some(minute / 2 * 120);
+        story.control.note(Event::HttpsLost {
+            server: HTTPS.into(),
+        });
+        story.tracker.https = None;
+        story.see_quietly(status(started, 0), https);
+        if minute % 3 == 0 {
+            story.control.note(Event::HttpsFailed {
+                reason: HttpsFailure::Timeout,
+                status: None,
+                detail: None,
+            });
+        }
+        story.control.note(Event::HttpsConnected {
+            server: HTTPS.into(),
+            framing: "h2".into(),
+        });
+        story.tracker.https = Some(HTTPS.parse().unwrap());
+        story.see_quietly(status(started, 0), https);
+    }
+    let told = noted(&story.journal);
+    assert_eq!(told[0], Event::NetworkChanged);
+    assert!(told.len() < 60, "{}", told.len());
 }
 
 #[test]
@@ -1068,9 +1147,8 @@ fn negative_a_new_connection_to_a_silent_server_is_not_connected() {
     for next in [https, other] {
         let mut story = Story::new();
         story.step(Some(1), 0, https);
-        story.step(Some(1), 1, https);
         assert_eq!(
-            story.step(Some(1), 2, https),
+            story.stalls(Some(1), https),
             [no_answer(Transport::Https, HTTPS)]
         );
         story.tracker.network_changed(&story.control);
@@ -1105,8 +1183,7 @@ fn negative_a_handshake_without_an_https_connection_is_not_unanswered() {
         [connected(Transport::Https, HTTPS)]
     );
     // With a connection the server is the one that is silent.
-    story.step(Some(9), 1, https);
-    assert_eq!(story.step(Some(9), 2, https), silent);
+    assert_eq!(story.stalls(Some(9), https), silent);
     assert_eq!(story.step(Some(9), 3, https), [], "told once per handshake");
 
     // The connection comes back in the middle of a handshake: the server
@@ -1118,12 +1195,12 @@ fn negative_a_handshake_without_an_https_connection_is_not_unanswered() {
     assert_eq!(story.cut(Some(1), 2), []);
     assert_eq!(story.step(Some(1), 3, https), []);
     assert_eq!(story.step(Some(1), 4, https), []);
+    assert_eq!(story.step(Some(1), 5, https), []);
     assert_eq!(story.step(Some(1), 5, https), silent);
     assert_eq!(story.step(Some(1), 6, https), []);
     // The next handshake is told of again.
     assert_eq!(story.step(None, 0, https).len(), 1);
-    assert_eq!(story.step(None, 1, https), []);
-    assert_eq!(story.step(None, 2, https), silent);
+    assert_eq!(story.stalls(None, https), silent);
 }
 
 #[test]

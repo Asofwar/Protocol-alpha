@@ -888,6 +888,7 @@ async fn run_inner<T: TunIo>(
                         actions = https.step(&mut endpoint, now, unix_now);
                     }
                     tracker.https = https.link;
+                    tracker.falls_back = https.toggles.contains(&true);
                 }
                 if let Some(peer) = server {
                     let status = endpoint.handshake_status(now, peer);
@@ -1113,10 +1114,13 @@ struct StatusTracker {
     /// [`Self::observe`], and the one of the step before.
     https: Option<SocketAddr>,
     https_before: Option<SocketAddr>,
+    /// The supervisor gives up on UDP in this step and turns HTTPS on, set
+    /// before [`Self::observe`].
+    falls_back: bool,
     /// The HTTPS connection in `noted` was cut since.
     cut: bool,
-    /// Inits of the pending handshake that may have had no HTTPS connection
-    /// to go out on.
+    /// Inits of the pending handshake that may have had no network or no
+    /// HTTPS connection to go out on.
     unsent: u32,
     /// The journal says that the pending handshake has no answer.
     told: bool,
@@ -1136,6 +1140,7 @@ impl StatusTracker {
             trouble: false,
             https: None,
             https_before: None,
+            falls_back: false,
             cut: false,
             unsent: 0,
             told: false,
@@ -1169,23 +1174,26 @@ impl StatusTracker {
             self.unanswered = false;
         }
         // A session goes on over a new connection of the same transport
-        // without a new handshake.
+        // without a new handshake. After a short cut that is no news: the
+        // HTTPS client told of it, and the server may have started anew.
         let goes_on = started.is_some()
             && !self.unanswered
             && (status.pending_attempts == 0 || probe)
             && is_up(addr, self.https)
             && self.noted.is_some_and(|before| {
-                Transport::of(before) == transport && (before != addr || self.cut)
+                Transport::of(before) == transport && (before != addr || (self.trouble && self.cut))
             });
         if new_session || goes_on {
             let before = self.noted.replace(addr);
+            // The tunnel had no session for a while, after a sleep say.
+            let back = self.cut && self.session_started_at.is_none();
             match before.map(Transport::of) {
                 Some(from) if from != transport => control.note(Event::Moved {
                     from,
                     to: transport,
                     server: address(addr),
                 }),
-                _ if self.trouble || self.cut || before != Some(addr) => {
+                _ if self.trouble || back || before != Some(addr) => {
                     control.note(Event::Connected {
                         transport,
                         server: address(addr),
@@ -1204,8 +1212,8 @@ impl StatusTracker {
     }
 
     /// Tells once per handshake that the server does not answer it. An Init
-    /// without an HTTPS connection to go out on does not count: the HTTPS
-    /// client says what is wrong then.
+    /// without a network or an HTTPS connection to go out on does not count:
+    /// the journal has the reason from others then.
     fn note_no_answer(
         &mut self,
         status: &HandshakeStatus,
@@ -1221,17 +1229,27 @@ impl StatusTracker {
         }
         // The connection may have come up after the last Init: it has to be
         // there for two steps.
-        if !(is_up(addr, self.https) && is_up(addr, https_before)) {
+        if control.offline.load(Ordering::Relaxed)
+            || !(is_up(addr, self.https) && is_up(addr, https_before))
+        {
             self.unsent = attempts;
         }
         if probe {
             return;
         }
-        if attempts >= STALLED_ATTEMPTS && self.attempts < STALLED_ATTEMPTS {
+        // The answer to the last Init may be on its way: wait for the next
+        // step, unless this one already draws the conclusion.
+        let ended = status.session_started_at.is_none() && self.session_started_at.is_some();
+        let decided = self.falls_back || ended;
+        let stalled = |now: u32, before: u32| {
+            now >= STALLED_ATTEMPTS && (before >= STALLED_ATTEMPTS || decided)
+        };
+        if stalled(attempts, self.attempts) {
             self.trouble = true;
             self.unanswered = true;
         }
-        if attempts.saturating_sub(self.unsent) >= STALLED_ATTEMPTS && !self.told {
+        let sent = |attempts: u32| attempts.saturating_sub(self.unsent);
+        if stalled(sent(attempts), sent(self.attempts)) && !self.told {
             self.told = true;
             control.note(Event::NoAnswer {
                 transport: Transport::of(addr),

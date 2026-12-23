@@ -39,6 +39,11 @@ const PAGE_BYTES: usize = 64 * 1024;
 /// older than this.
 const REPEAT_WITHIN_MS: u64 = 10 * 60 * 1000;
 
+/// Entries of repeated events in a row above which an event is counted in an
+/// older entry even if a newer one says the opposite: a connection that goes
+/// up and down all night must not push everything else out.
+const MAX_ROW: usize = 50;
+
 /// Lines in the file above which it is written anew: a repeated event adds
 /// a line of its own.
 const MAX_LINES: usize = 2 * MAX_ENTRIES;
@@ -427,13 +432,19 @@ impl Journal {
         let inner = &mut *inner;
         inner.rev += 1;
         let rev = inner.rev;
+        let row = inner
+            .entries
+            .iter()
+            .rev()
+            .take_while(|kept| kept.entry.event.repeats())
+            .count();
         let again = inner
             .entries
             .iter_mut()
             .rev()
             .take_while(|kept| kept.entry.event.repeats())
             .filter(|kept| kept.entry.tunnel.as_deref() == tunnel)
-            .take_while(|kept| !kept.entry.event.undoes(&event))
+            .take_while(|kept| row >= MAX_ROW || !kept.entry.event.undoes(&event))
             .find(|kept| kept.entry.event == event)
             .filter(|kept| now.saturating_sub(kept.entry.last_ms) <= REPEAT_WITHIN_MS);
         if let Some(kept) = again {

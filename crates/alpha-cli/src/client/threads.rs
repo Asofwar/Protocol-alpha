@@ -292,6 +292,7 @@ async fn run_inner<T: BlockingTun>(
                             actions = https.step(&mut endpoint, now, unix_now);
                         }
                         tracker.https = https.link;
+                        tracker.falls_back = https.toggles.contains(&true);
                     }
                     if let Some(peer) = server {
                         seen = Some((endpoint.handshake_status(now, peer), endpoint.peer_addr(peer)));
