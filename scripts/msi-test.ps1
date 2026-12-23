@@ -91,8 +91,9 @@ function New-UpgradeMsi([string] $Next) {
     Copy-Item $Msi $path
     $com = { param($Object, $Kind, $Name, $Arguments) [__ComObject].InvokeMember($Name, $Kind, $null, $Object, $Arguments) }
     $installer = New-Object -ComObject WindowsInstaller.Installer
-    # 1: write, and only when committed.
-    $database = & $com $installer InvokeMethod OpenDatabase @($path, 1)
+    # 1: write, and only when committed. Join-Path wraps its result in an object
+    # that COM does not take for a string.
+    $database = & $com $installer InvokeMethod OpenDatabase @([string]$path, 1)
     $code = "{$([Guid]::NewGuid().ToString().ToUpperInvariant())}"
     foreach ($sql in @(
             "UPDATE ``Property`` SET ``Value``='$Next' WHERE ``Property``='ProductVersion'"
