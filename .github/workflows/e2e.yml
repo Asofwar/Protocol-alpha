@@ -4,12 +4,14 @@ on:
   pull_request:
     paths:
       - "crates/**"
+      - "deploy/**"
       - "scripts/**"
       - ".github/workflows/e2e.yml"
   push:
     branches: [main]
     paths:
       - "crates/**"
+      - "deploy/**"
       - "scripts/**"
       - ".github/workflows/e2e.yml"
   workflow_dispatch:
@@ -49,6 +51,27 @@ jobs:
         run: sudo bash scripts/threaded-loop-test.sh
       - name: Run desktop service tunnel test
         run: sudo bash scripts/service-test.sh
+
+  # A server from the package: network rules, the switch of the panel's port
+  # on stand-ins, then a real installation with clients. The last test takes
+  # the network away for about two minutes and gives it back.
+  server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Rust (version from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Install the packages of a server
+        run: sudo apt-get update && sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl ca-certificates iproute2 iputils-ping nftables openssl age qrencode python3
+      - name: Build the package
+        run: bash deploy/build.sh "$RUNNER_TEMP/package"
+      - name: Check network rules
+        run: sudo ALPHA_ADMIN="$RUNNER_TEMP/package/alpha-admin" bash deploy/tests/network.sh
+      - name: Check HTTPS on and off with stand-ins
+        run: sudo ALPHA_ADMIN="$RUNNER_TEMP/package/alpha-admin" bash deploy/tests/https.sh
+      - name: Install a server and connect clients
+        run: sudo DISPOSABLE=1 bash deploy/tests/server.sh "$RUNNER_TEMP/package"
 
   # The desktop service with the real Wintun driver (ROADMAP T-24.2). The
   # test takes the network away for about a minute, so nothing runs after it.

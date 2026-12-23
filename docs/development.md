@@ -165,7 +165,7 @@ sudo bash scripts/service-test.sh
 
 Скрипты удаляют пространства имён и временные файлы при выходе, в том числе при ошибке. Имена пространств фиксированные, поэтому запускайте скрипты по одному. Сквозного теста на macOS (`utun`) нет, его делают вручную.
 
-В CI их запускает workflow `e2e.yml` (job `netns` на `ubuntu-latest`, `wintun` на `windows-latest`): на PR и push в `main`, если изменились `crates/**`, `scripts/**` или сам workflow, и вручную.
+В CI их запускает workflow `e2e.yml` (job `netns` на `ubuntu-latest`, `server` на `ubuntu-24.04`, `wintun` на `windows-latest`): на PR и push в `main`, если изменились `crates/**`, `deploy/**`, `scripts/**` или сам workflow, и вручную.
 
 ## Замеры скорости
 
@@ -265,7 +265,7 @@ cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warn
 | Файл | Когда запускается | Что делает |
 |---|---|---|
 | `ci.yml` | Каждый PR и push в `main`; вручную | Job `check` (Ubuntu): три обязательные проверки. Job `windows`: clippy и тесты на `windows-latest`. Job `macos` (по запросу, см. ниже): clippy `alpha-cli` и тесты `alpha-core` и `alpha-cli` на `macos-latest`, те же, что перед сборкой релиза для macOS (тесты дескриптора в `alpha-android` рассчитаны на сокеты Linux и на macOS не проходят). Job `apps`: сборка `libalpha_android.so` через `cargo-ndk`, сборка и тесты Gradle-проекта `apps/`, проверка `.so` в AAR модуля `:tunnel`. |
-| `e2e.yml` | PR и push в `main`, если изменились `crates/**`, `scripts/**` или сам workflow; вручную | Собирает `alpha` и пример `portable_loop`, запускает сквозные тесты в netns через `sudo`. Job `wintun` проверяет службу на Windows с настоящим Wintun. |
+| `e2e.yml` | PR и push в `main`, если изменились `crates/**`, `deploy/**`, `scripts/**` или сам workflow; вручную | Собирает `alpha` и пример `portable_loop`, запускает сквозные тесты в netns через `sudo`. Job `server` собирает пакет сервера, ставит его на чистую машину и подключает клиентов (`deploy/tests/server.sh`). Job `wintun` проверяет службу на Windows с настоящим Wintun. |
 | `supply-chain.yml` | PR, меняющий `Cargo.toml`, `Cargo.lock`, `deny.toml`, `.cargo/audit.toml` или сам workflow; push в `main`; каждый понедельник в 04:17 UTC; вручную | `cargo-deny` (уязвимости RustSec, лицензии, источники, запреты по `deny.toml`) и `cargo audit --deny warnings`. Еженедельный запуск ловит новые уязвимости в старых зависимостях. |
 | `fuzz-nightly.yml` | Каждую ночь в 02:23 UTC; вручную | Каждая fuzz-цель по 10 минут, падения выкладываются артефактами. На PR не запускается. |
 | `release.yml` | Push тега `v*`; PR, меняющий сам workflow; вручную | Сборка и публикация релиза, см. ниже. Без тега это пробный прогон: всё то же, но вместо публикации job `dry-run` проверяет архивы и запускает собранный `alpha`. |
