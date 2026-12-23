@@ -15,6 +15,7 @@ use zeroize::Zeroizing;
 
 use super::*;
 use crate::client::{ClientError, Control};
+use crate::journal::TunnelJournal;
 
 /// What the desktop app asks for when it opens the pipe.
 const CLIENT_ACCESS: u32 = GENERIC_READ | FILE_WRITE_DATA;
@@ -24,7 +25,7 @@ struct NoTunnels;
 impl TunnelRunner for NoTunnels {
     type Tunnel = Control;
 
-    fn prepare(&self) -> Arc<Control> {
+    fn prepare(&self, _journal: TunnelJournal) -> Arc<Control> {
         Control::new()
     }
 

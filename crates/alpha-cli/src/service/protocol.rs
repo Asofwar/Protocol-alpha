@@ -22,6 +22,8 @@
 //! | `store_get` | `{"id"}` | `{"data_b64"}` |
 //! | `store_put` | `{"id", "data_b64"}` | `{}` |
 //! | `store_delete` | `{"id"}` | `{}` |
+//! | `journal` | `{"after"}` | [`crate::journal::Page`] |
+//! | `journal_clear` | | `{}` |
 //! | `key_generate` | | `{"private_key_b64", "public_key"}` |
 //! | `key_public` | `{"private_key_b64"}` | `{"public_key"}` |
 //! | `pq_key_generate` | | `{"pq_private_key_b64", "pq_public_key"}` |
@@ -111,6 +113,13 @@ pub enum Request {
         /// Profile id.
         id: String,
     },
+    /// Entries of the connection journal ([`crate::journal`]).
+    Journal {
+        /// Only those that changed after this: `next` of the last answer.
+        after: u64,
+    },
+    /// Forget every entry of the connection journal.
+    JournalClear,
     /// A key or profile call of the desktop GUI ([`super::codec`]).
     Codec(CodecRequest),
 }
@@ -198,6 +207,12 @@ struct PutParams<'a> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct JournalParams {
+    after: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct KeyParams<'a> {
     private_key_b64: &'a str,
 }
@@ -277,6 +292,11 @@ pub fn parse_request(line: &[u8]) -> Result<(u64, Request), BadRequest> {
                 id: p.id.into_owned(),
             }
         }
+        "journal" => {
+            let p: JournalParams = params(envelope.params).map_err(&bad)?;
+            Request::Journal { after: p.after }
+        }
+        "journal_clear" => no_params(envelope.params).map(|()| Request::JournalClear)?,
         "key_generate" => {
             no_params(envelope.params).map(|()| Request::Codec(CodecRequest::KeyGenerate))?
         }

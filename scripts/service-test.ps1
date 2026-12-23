@@ -11,7 +11,8 @@ Installs the service like a user would and drives it over its named pipe
   route is stored for the next start of Windows;
 - the tunnel comes back after the service is stopped and after its process
   is killed, without a second route to the server;
-- after `down` everything is gone, and a restarted service stays down.
+- after `down` everything is gone, and a restarted service stays down;
+- the connection journal tells all of that and holds no key.
 
 The computer has no network while the full tunnel is up, about a minute.
 Requires an elevated PowerShell 7 and `wintun.dll` next to alpha.exe. It
@@ -204,6 +205,17 @@ allowed_ips = ["0.0.0.0/0", "::/0"]
     Wait-Until 'the service answers' { try { [bool](Get-State) } catch { $false } }
     Start-Sleep -Seconds 1
     Assert ((Get-State).state -eq 'down' -and -not (Test-Adapter)) 'the next service starts without a tunnel'
+
+    Write-Host '--- the connection journal'
+    $journal = Invoke-Service 'journal' @{ after = 0 }
+    $journal.entries | ForEach-Object { "$($_.level) x$($_.count) $($_.event | ConvertTo-Json -Compress)" } | Out-Host
+    $codes = @($journal.entries | Sort-Object seq | ForEach-Object { $_.event.code })
+    $starts = @($journal.entries | Where-Object { $_.event.code -eq 'start' } | ForEach-Object { $_.event.restored })
+    Assert ("$starts" -eq 'False False True True') "it tells of every start ($starts)"
+    Assert ($codes -contains 'connected' -and $codes[-1] -eq 'service_started') 'it tells of the connection'
+    Assert (-not ($journal | ConvertTo-Json -Depth 5).Contains($clientKey)) 'it holds no key'
+    $null = Invoke-Service 'journal_clear'
+    Assert (@((Invoke-Service 'journal' @{ after = 0 }).entries).Count -eq 0) 'it can be cleared'
 
     Invoke-Alpha 'service', 'uninstall' | Out-Host
     Assert (-not (Get-Service $ServiceName -ErrorAction SilentlyContinue)) 'the service is uninstalled'

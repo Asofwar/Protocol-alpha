@@ -22,6 +22,7 @@ fn simple_methods() {
         ("subscribe", |r| matches!(r, Request::Subscribe)),
         ("down", |r| matches!(r, Request::Down)),
         ("store_list", |r| matches!(r, Request::StoreList)),
+        ("journal_clear", |r| matches!(r, Request::JournalClear)),
     ] {
         for line in [
             format!(r#"{{"id":3,"method":"{method}"}}"#),
@@ -33,6 +34,35 @@ fn simple_methods() {
             assert!(check(&request), "{line}");
         }
     }
+}
+
+#[test]
+fn journal_requests() {
+    let line = r#"{"id":4,"method":"journal","params":{"after":17}}"#;
+    assert!(matches!(
+        parse(line),
+        Ok((4, Request::Journal { after: 17 }))
+    ));
+    for params in [
+        r#"{}"#,
+        r#"{"after":-1}"#,
+        r#"{"after":"1"}"#,
+        r#"{"after":1.5}"#,
+        r#"{"after":18446744073709551616}"#,
+        r#"{"after":1,"tunnel":"home"}"#,
+        "7",
+    ] {
+        let line = format!(r#"{{"id":4,"method":"journal","params":{params}}}"#);
+        let bad = bad(&line);
+        assert_eq!(
+            (bad.id, bad.message.as_str()),
+            (Some(4), "malformed params")
+        );
+    }
+    assert_eq!(
+        bad(r#"{"id":4,"method":"journal"}"#).message,
+        "missing params"
+    );
 }
 
 #[test]

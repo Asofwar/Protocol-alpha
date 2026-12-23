@@ -9,6 +9,7 @@ use std::error::Error;
 use std::sync::Arc;
 
 use alpha_cli::client::{ClientError, Control};
+use alpha_cli::journal::TunnelJournal;
 use alpha_cli::service::TunnelRunner;
 use clap::{Args, Subcommand};
 use zeroize::Zeroizing;
@@ -103,8 +104,8 @@ impl TunnelRunner for PlatformRunner {
         crate::platform::recover();
     }
 
-    fn prepare(&self) -> Arc<Control> {
-        Control::new()
+    fn prepare(&self, journal: TunnelJournal) -> Arc<Control> {
+        Control::with_journal(journal)
     }
 
     fn run(&self, profile: Zeroizing<Vec<u8>>, tunnel: &Arc<Control>) -> Result<(), ClientError> {
@@ -514,8 +515,9 @@ mod tests {
     fn negative_bad_profile_fails_before_the_tunnel() {
         // Parsing comes first, so this needs no root and changes nothing.
         let profile = Zeroizing::new(b"not a profile".to_vec());
+        let journal = TunnelJournal::new(Arc::default(), "test");
         let err = PlatformRunner
-            .run(profile, &PlatformRunner.prepare())
+            .run(profile, &PlatformRunner.prepare(journal))
             .expect_err("not a profile");
         assert!(!err.to_string().is_empty());
     }

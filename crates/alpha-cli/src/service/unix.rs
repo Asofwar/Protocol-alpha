@@ -210,6 +210,7 @@ mod tests {
 
     use super::*;
     use crate::client::{ClientError, Control};
+    use crate::journal::TunnelJournal;
     use crate::service::store::ProfileStore;
 
     struct NoTunnels;
@@ -217,7 +218,7 @@ mod tests {
     impl TunnelRunner for NoTunnels {
         type Tunnel = Control;
 
-        fn prepare(&self) -> Arc<Control> {
+        fn prepare(&self, _journal: TunnelJournal) -> Arc<Control> {
             Control::new()
         }
 

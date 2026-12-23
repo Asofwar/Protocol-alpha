@@ -21,7 +21,7 @@ use ipnet::IpNet;
 use tracing::{debug, info, warn};
 use tun_rs::DeviceBuilder;
 
-use super::uplink::{Router, Tunnel, UplinkWatch};
+use super::uplink::{Router, Tunnel, Uplink, UplinkWatch};
 use super::windows_net::{self, RouteCommand};
 use crate::config::Config;
 
@@ -266,7 +266,7 @@ async fn run_async(
         },
         {
             let control = Arc::clone(control);
-            move || control.network_changed()
+            move |uplink: Uplink| uplink.tell(&control)
         },
     )?;
 

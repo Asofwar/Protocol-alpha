@@ -17,6 +17,7 @@ use super::protocol::{
 };
 use super::store::ProfileStore;
 use crate::client::{ClientError, Control, TunnelStats};
+use crate::journal::{Event, Journal, TunnelJournal};
 
 /// Most clients connected at once; more wait for a free slot.
 pub const MAX_CLIENTS: usize = 16;
@@ -34,6 +35,10 @@ const RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Longest pause between two starts of a tunnel.
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// File of the connection journal in the directory of the store, which only
+/// the service account can read. Not a profile: it has no suffix.
+const JOURNAL_FILE: &str = "journal";
 
 /// Most answers and events queued for one client before the service stops
 /// reading its requests.
@@ -72,8 +77,9 @@ pub trait TunnelRunner: Send + Sync + 'static {
     /// once, before the first tunnel.
     fn recover(&self) {}
 
-    /// A control block for a tunnel about to start.
-    fn prepare(&self) -> Arc<Self::Tunnel>;
+    /// A control block for a tunnel about to start, which writes to
+    /// `journal`.
+    fn prepare(&self, journal: TunnelJournal) -> Arc<Self::Tunnel>;
 
     /// Parses `profile`, creates the TUN device and routes and runs the
     /// tunnel until [`Tunnel::stop`] or a fatal error. Blocking: the service
@@ -92,6 +98,7 @@ pub trait TunnelRunner: Send + Sync + 'static {
 pub struct Service<R: TunnelRunner> {
     runner: Arc<R>,
     store: Arc<ProfileStore>,
+    journal: Arc<Journal>,
     slot: Mutex<Option<Active<R::Tunnel>>>,
     state: watch::Sender<State>,
     clients: Arc<Semaphore>,
@@ -154,9 +161,17 @@ impl<R: TunnelRunner> Service<R> {
     /// [`TunnelRunner::recover`].
     pub fn new(runner: R, store: ProfileStore) -> Arc<Self> {
         runner.recover();
+        let journal = Journal::open(store.dir().join(JOURNAL_FILE));
+        journal.note(
+            None,
+            Event::ServiceStarted {
+                version: env!("CARGO_PKG_VERSION").into(),
+            },
+        );
         Arc::new(Self {
             runner: Arc::new(runner),
             store: Arc::new(store),
+            journal: Arc::new(journal),
             slot: Mutex::new(None),
             state: watch::channel(State::Down).0,
             clients: Arc::new(Semaphore::new(MAX_CLIENTS)),
@@ -235,7 +250,9 @@ impl<R: TunnelRunner> Service<R> {
         profile: Zeroizing<Vec<u8>>,
         restored: bool,
     ) -> Active<R::Tunnel> {
-        let running = Arc::new(Running::new(self.runner.prepare()));
+        let journal = TunnelJournal::new(Arc::clone(&self.journal), &name);
+        journal.note(Event::Start { restored });
+        let running = Arc::new(Running::new(self.runner.prepare(journal.clone())));
         self.state
             .send_replace(State::Connecting { name: name.clone() });
         let supervisor = Supervisor {
@@ -244,6 +261,7 @@ impl<R: TunnelRunner> Service<R> {
             running: Arc::clone(&running),
             profile,
             name,
+            journal,
             state: self.state.clone(),
             retry_delay: self.retry_delay,
         };
@@ -296,7 +314,9 @@ impl<R: TunnelRunner> Service<R> {
     pub async fn shutdown(&self) {
         let mut slot = self.slot.lock().await;
         self.closing.store(true, Ordering::Release);
-        if let Err(err) = stop_active(&mut slot, self.stop_timeout).await {
+        let stopped = stop_active(&mut slot, self.stop_timeout).await;
+        self.journal.note(None, Event::ServiceStopped);
+        if let Err(err) = stopped {
             warn!(%err, "tunnel did not stop cleanly on shutdown");
             return;
         }
@@ -339,6 +359,7 @@ struct Supervisor<R: TunnelRunner> {
     running: Arc<Running<R::Tunnel>>,
     profile: Zeroizing<Vec<u8>>,
     name: String,
+    journal: TunnelJournal,
     state: watch::Sender<State>,
     retry_delay: Duration,
 }
@@ -364,6 +385,9 @@ impl<R: TunnelRunner> Supervisor<R> {
                 break;
             };
             warn!(%name, err = %message, "tunnel failed");
+            self.journal.note(Event::Failed {
+                error: message.clone(),
+            });
             if self.running.is_stopping() {
                 break;
             }
@@ -378,13 +402,20 @@ impl<R: TunnelRunner> Supervisor<R> {
                 return;
             }
             self.show(State::Connecting { name: name.clone() });
+            self.journal.note(Event::Retry {
+                delay_secs: delay.as_secs(),
+            });
             self.running.pause(delay).await;
             delay = delay.saturating_mul(2).min(MAX_RETRY_DELAY);
-            if !self.running.replace(self.runner.prepare()) {
+            if !self
+                .running
+                .replace(self.runner.prepare(self.journal.clone()))
+            {
                 break;
             }
         }
         info!(%name, "tunnel stopped");
+        self.journal.note(Event::Stopped);
         self.state.send_replace(State::Down);
     }
 
@@ -606,6 +637,11 @@ async fn answer<R: TunnelRunner>(
             Ok(()) => ok_line(id, &Empty {}),
             Err(err) => error_line(Some(id), &err.to_string()),
         },
+        Request::Journal { after } => ok_line(id, &service.journal.read(after)),
+        Request::JournalClear => {
+            service.journal.clear();
+            ok_line(id, &Empty {})
+        }
         // Pure and quick (no I/O; ML-KEM key generation takes well under a
         // millisecond), so it runs on this task.
         Request::Codec(request) => codec::answer(id, request),

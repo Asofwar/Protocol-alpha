@@ -16,7 +16,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alpha_core::endpoint::{
@@ -32,13 +32,14 @@ use tracing::{debug, info, warn};
 
 use crate::clock::TunnelClock;
 use crate::config::{peer_pq_public_keys, Config, HttpsEndpoint, PeerFileConfig};
+use crate::journal::{Event, TunnelJournal};
 use crate::keys::{
     parse_public_key_b64, read_pq_private_key_file, read_private_key_file, read_psk_file, KeyError,
 };
 use crate::routing::RoutingTable;
 use crate::transport::https::ws_path;
 use crate::transport::https_client::{
-    client_tls_config, client_tls_config_with_ca_file, start_client, HttpsClient,
+    client_tls_config, client_tls_config_with_ca_file, start_client_with_journal, HttpsClient,
     HttpsClientSettings, LateAddrs,
 };
 use crate::transport::select::{Supervisor, TransportMode};
@@ -98,7 +99,8 @@ impl TunIo for tun_rs::AsyncDevice {
 }
 
 /// Transport the tunnel runs on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Transport {
     /// UDP with the noise obfuscation (`SPEC.md` §6).
     Udp,
@@ -113,6 +115,13 @@ impl Transport {
         } else {
             Self::Https
         }
+    }
+}
+
+/// `ip:port` of the server, for the journal.
+fn address(addr: PeerAddr) -> String {
+    match addr {
+        PeerAddr::Udp(addr) | PeerAddr::Https(addr) => addr.to_string(),
     }
 }
 
@@ -173,6 +182,13 @@ pub struct Control {
     tx_bytes: AtomicU64,
     status: Mutex<Status>,
     events: broadcast::Sender<TunnelEvent>,
+    journal: Option<TunnelJournal>,
+    /// The packet loop could not send a packet since the last check, see
+    /// [`Control::send_failed`].
+    send_failed: AtomicBool,
+    send_error: Mutex<Option<String>>,
+    /// Between [`Control::offline`] and [`Control::network_changed`].
+    offline: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -188,6 +204,17 @@ impl Control {
     /// A control block for a tunnel that has not started yet.
     #[must_use]
     pub fn new() -> Arc<Self> {
+        Self::build(None)
+    }
+
+    /// Like [`Control::new`], for a tunnel that writes down in `journal`
+    /// how the connection goes.
+    #[must_use]
+    pub fn with_journal(journal: TunnelJournal) -> Arc<Self> {
+        Self::build(Some(journal))
+    }
+
+    fn build(journal: Option<TunnelJournal>) -> Arc<Self> {
         let (events, _) = broadcast::channel(EVENT_BACKLOG);
         Arc::new(Self {
             stopping: AtomicBool::new(false),
@@ -198,7 +225,47 @@ impl Control {
             tx_bytes: AtomicU64::new(0),
             status: Mutex::new(Status::default()),
             events,
+            journal,
+            send_failed: AtomicBool::new(false),
+            send_error: Mutex::new(None),
+            offline: AtomicBool::new(false),
         })
+    }
+
+    /// Adds `event` to the journal, if the tunnel has one.
+    fn note(&self, event: Event) {
+        if let Some(journal) = &self.journal {
+            journal.note(event);
+        }
+    }
+
+    /// Notes that the system refused to send a packet to the server. Cheap
+    /// enough for every packet: only the first error between two checks of
+    /// [`StatusTracker`] is kept.
+    fn send_failed(&self, err: &io::Error) {
+        if self.journal.is_some() && !self.send_failed.swap(true, Ordering::Relaxed) {
+            *self
+                .send_error
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(err.to_string());
+        }
+    }
+
+    fn note_send_error(&self) {
+        if !self.send_failed.load(Ordering::Relaxed) {
+            return;
+        }
+        let error = self
+            .send_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        self.send_failed.store(false, Ordering::Relaxed);
+        // Without a network every packet fails, with errors that lead astray:
+        // the ones for the server go into the tunnel itself.
+        if let Some(error) = error.filter(|_| !self.offline.load(Ordering::Relaxed)) {
+            self.note(Event::SendFailed { error });
+        }
     }
 
     /// Asks the loop to stop; it returns after cleaning up. Idempotent.
@@ -211,6 +278,7 @@ impl Control {
     /// hands again at once instead of waiting for the server's silence, and
     /// replaces the HTTPS connection.
     pub fn network_changed(&self) {
+        self.offline.store(false, Ordering::Relaxed);
         self.network.notify_one();
     }
 
@@ -218,6 +286,13 @@ impl Control {
     /// names may be looked up around the tunnel.
     pub fn dns_failed(&self) {
         self.dns_ignored.store(true, Ordering::SeqCst);
+        self.note(Event::DnsNotApplied);
+    }
+
+    /// Notes that no network of the computer leads to the server.
+    pub fn offline(&self) {
+        self.offline.store(true, Ordering::Relaxed);
+        self.note(Event::Offline);
     }
 
     /// False after [`Control::dns_failed`].
@@ -326,6 +401,17 @@ struct HttpsPeer {
     mode: TransportMode,
     udp_endpoint: Option<SocketAddr>,
     settings: HttpsClientSettings,
+}
+
+impl HttpsPeer {
+    /// Name and port of the server for the journal.
+    fn server(&self) -> String {
+        let (host, port) = (&self.settings.host, self.settings.port);
+        match host.parse::<IpAddr>() {
+            Ok(ip) => SocketAddr::new(ip, port).to_string(),
+            Err(_) => format!("{host}:{port}"),
+        }
+    }
 }
 
 /// Everything the loop needs, built from a [`Config`] and its keys.
@@ -501,6 +587,24 @@ impl TunnelSetup {
         self.role
     }
 
+    /// Writes down where the tunnel looks for the server.
+    fn note_servers(&self, control: &Control) {
+        let udp = match &self.https {
+            Some(https) if https.mode == TransportMode::Https => None,
+            Some(https) => https.udp_endpoint.map(PeerAddr::Udp),
+            None => self.server.and_then(|id| self.endpoint.peer_addr(id)),
+        };
+        control.note(Event::Connecting {
+            udp: udp.map(address),
+            https: self.https.as_ref().map(HttpsPeer::server),
+        });
+        if let Some(https) = self.https.as_ref().filter(|h| h.settings.addrs.is_empty()) {
+            control.note(Event::HttpsNoAddress {
+                host: https.settings.host.clone(),
+            });
+        }
+    }
+
     /// Tunnel MTU.
     #[must_use]
     pub fn mtu(&self) -> u16 {
@@ -674,6 +778,9 @@ async fn run_inner<T: TunIo>(
     tun: &T,
     control: &Arc<Control>,
 ) -> Result<(), ClientError> {
+    if setup.server.is_some() {
+        setup.note_servers(control);
+    }
     let TunnelSetup {
         mut endpoint,
         routing,
@@ -693,7 +800,7 @@ async fn run_inner<T: TunIo>(
     let mut https = match https {
         Some(peer) => {
             let mode = peer.mode;
-            let https = ClientHttps::start(peer)?;
+            let https = ClientHttps::start(peer, control)?;
             info!(?mode, "HTTPS transport client ready");
             Some(https)
         }
@@ -762,6 +869,7 @@ async fn run_inner<T: TunIo>(
                     https.sup.network_changed();
                     second.reset_immediately();
                 }
+                tracker.network_changed(control);
                 let (Some(peer), Some(unix_now)) = (server, current_tai64n()) else { continue };
                 handshake_after_move(&mut endpoint, peer, clock.now(), unix_now)
             }
@@ -776,6 +884,9 @@ async fn run_inner<T: TunIo>(
                 if let Some(peer) = server {
                     let status = endpoint.handshake_status(now, peer);
                     tracker.observe(status, endpoint.peer_addr(peer), now, SystemTime::now(), control);
+                }
+                if let Some(https) = https.as_mut() {
+                    https.note(control);
                 }
                 actions
             }
@@ -817,6 +928,7 @@ impl<T: TunIo> Outputs<'_, T> {
                     let to = udp_family::for_socket(dst, self.udp_v6);
                     if let Err(err) = self.udp.send_to(&bytes, to).await {
                         warn!(addr = %dst, %err, "failed to send UDP datagram");
+                        self.control.send_failed(&err);
                     }
                 }
                 Action::SendDatagram {
@@ -869,14 +981,16 @@ struct ClientHttps {
     peer: PeerId,
     sup: Supervisor,
     was_on_https: Option<bool>,
+    /// The last step fell back to HTTPS; the journal is not told yet.
+    turned_on: bool,
 }
 
 impl ClientHttps {
     /// Starts the client on the current tokio runtime, initially disabled;
     /// the supervisor turns it on.
-    fn start(peer: HttpsPeer) -> io::Result<Self> {
-        let (mut https, rx) = Self::start_blocking(peer);
-        // `start_client` hands messages to a std channel so that packet
+    fn start(peer: HttpsPeer, control: &Arc<Control>) -> io::Result<Self> {
+        let (mut https, rx) = Self::start_blocking(peer, control);
+        // The client hands messages to a std channel so that packet
         // threads can block on it; this thread moves them into the tokio
         // loop. It ends when the client or the loop goes away.
         let (fwd, inbound) = mpsc::channel(HTTPS_INBOUND_DEPTH);
@@ -895,15 +1009,16 @@ impl ClientHttps {
 
     /// Like [`Self::start`], but returns the received messages on a std
     /// channel for a packet thread to block on.
-    fn start_blocking(peer: HttpsPeer) -> (Self, HttpsInbound) {
+    fn start_blocking(peer: HttpsPeer, control: &Arc<Control>) -> (Self, HttpsInbound) {
         let (tx, rx) = std::sync::mpsc::sync_channel(HTTPS_INBOUND_DEPTH);
-        let client = start_client(peer.settings, tx);
+        let client = start_client_with_journal(peer.settings, tx, control.journal.clone());
         let https = Self {
             client,
             inbound: None,
             peer: peer.peer,
             sup: Supervisor::new(peer.mode, peer.udp_endpoint),
             was_on_https: None,
+            turned_on: false,
         };
         (https, rx)
     }
@@ -919,6 +1034,8 @@ impl ClientHttps {
             return Vec::new();
         };
         for on in driven.https_toggles {
+            // In `https` mode it is on from the start: nothing to tell.
+            self.turned_on |= on && self.sup.mode() == TransportMode::Auto;
             self.client.set_enabled(on);
         }
         if driven.reconnect_https {
@@ -933,6 +1050,14 @@ impl ClientHttps {
             self.was_on_https = on_https;
         }
         driven.actions
+    }
+
+    /// Writes down that the last [`Self::step`] fell back to HTTPS. Called
+    /// after [`StatusTracker::observe`] wrote down why.
+    fn note(&mut self, control: &Control) {
+        if std::mem::take(&mut self.turned_on) {
+            control.note(Event::HttpsOn);
+        }
     }
 }
 
@@ -954,14 +1079,19 @@ async fn recv_https(https: &mut Option<ClientHttps>) -> Option<(SocketAddr, Vec<
     }
 }
 
-/// Turns the once-a-second handshake state of the server into events and
-/// the status in [`Control`].
+/// Turns the once-a-second handshake state of the server into events, the
+/// status in [`Control`] and entries of the journal.
 #[derive(Debug)]
 struct StatusTracker {
     server: Option<PeerId>,
     session_started_at: Option<Duration>,
     attempts: u32,
     reported: Option<Transport>,
+    /// The connection the journal says is up.
+    noted: Option<PeerAddr>,
+    /// The journal is to say when the server answers again, even if nothing
+    /// else changed.
+    trouble: bool,
 }
 
 impl StatusTracker {
@@ -971,6 +1101,54 @@ impl StatusTracker {
             session_started_at: None,
             attempts: 0,
             reported: None,
+            noted: None,
+            trouble: false,
+        }
+    }
+
+    /// The computer moved to another network.
+    fn network_changed(&mut self, control: &Control) {
+        control.note(Event::NetworkChanged);
+        self.trouble = true;
+    }
+
+    /// Writes down what changed since the last call. An idle tunnel lets
+    /// its session end and makes a new one with the next packet: that is no
+    /// event.
+    fn note(&mut self, status: &HandshakeStatus, addr: Option<PeerAddr>, control: &Control) {
+        let Some(addr) = addr else { return };
+        let transport = Transport::of(addr);
+        // A probe of UDP beside a working HTTPS connection may fail.
+        let probe = status.pending_via.is_some_and(|via| via != addr);
+        if status.pending_attempts >= STALLED_ATTEMPTS && self.attempts < STALLED_ATTEMPTS && !probe
+        {
+            control.note(Event::NoAnswer {
+                transport,
+                server: address(addr),
+            });
+            self.trouble = true;
+        }
+        let started = status.session_started_at;
+        if started.is_some() && started != self.session_started_at {
+            let before = self.noted.replace(addr);
+            match before.map(Transport::of) {
+                Some(from) if from != transport => control.note(Event::Moved {
+                    from,
+                    to: transport,
+                    server: address(addr),
+                }),
+                _ if self.trouble || before != Some(addr) => control.note(Event::Connected {
+                    transport,
+                    server: address(addr),
+                }),
+                _ => {}
+            }
+            self.trouble = false;
+        } else if started.is_none() && self.session_started_at.is_some() && self.trouble {
+            let lost = self.noted.take().unwrap_or(addr);
+            control.note(Event::Lost {
+                transport: Transport::of(lost),
+            });
         }
     }
 
@@ -985,7 +1163,9 @@ impl StatusTracker {
         if self.server.is_none() {
             return;
         }
+        control.note_send_error();
         let Some(status) = status else { return };
+        self.note(&status, addr, control);
         let transport = addr.map(Transport::of);
         let mut st = control.lock_status();
         st.endpoint = addr.map(|a| a.to_string());
