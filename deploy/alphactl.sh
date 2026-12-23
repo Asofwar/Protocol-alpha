@@ -8,7 +8,7 @@ lib=/usr/local/lib/alpha-console
 fail() { echo "$*" >&2; exit 1; }
 ((EUID==0)) || fail 'Запустите через sudo.'
 case ${1:-status} in
-    status|doctor|login|metrics-key|restore|update|rollback) ;;
+    status|doctor|login|metrics-key|restore|update|rollback|https) ;;
     *)
         exec 7>/run/lock/alpha-console.lock
         if [[ $1 == remove || $1 == reset-access || $1 == update-caddy ]]; then flock -n 7; else flock -sn 7; fi || fail 'Узел уже обновляется.'
@@ -31,6 +31,7 @@ panel() {
     domain=$(<"$conf/domain")
     if [[ -n $domain ]]; then
         echo "Панель — https://$domain/"
+        if [[ $domain == *:* ]]; then echo "Клиенты подключаются по UDP и по HTTPS через ${domain%:*}:443."; fi
     else
         echo 'На компьютере откройте туннель, подставив свой логин и адрес сервера.'
         echo 'ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 user@server'
@@ -163,12 +164,14 @@ reset_access() (
 # so apt never updates it. The package comes from the repositories of this
 # server and apt checks its signature, as during the installation.
 caddy_ready() {
-    local domain reply
-    domain=$(<"$conf/domain")
+    local address domain reply port=443
+    address=$(<"$conf/domain")
+    domain=${address%:*}
+    if [[ $address == *:* ]]; then port=${address##*:}; fi
     reply=$(curl -qfsS --noproxy '*' --resolve "$domain:80:127.0.0.1" --connect-timeout 2 --max-time 5 \
         --retry 8 --retry-delay 1 --retry-connrefused --output /dev/null \
         --write-out '%{http_code} %{redirect_url}' "http://$domain/") || return 1
-    [[ $reply == "308 https://$domain/" && -n $(ss -H -lnt 'sport = :443') ]] || return 1
+    [[ $reply == "308 https://$domain/" && -n $(ss -H -lnt "sport = :$port") ]] || return 1
     systemctl is-active --quiet alpha-tls.service
 }
 finish_caddy() {
@@ -426,6 +429,38 @@ case "${1:-status}" in
         confirm 'Загрузить Caddy из репозиториев apt и перезапустить HTTPS панели? Туннели продолжат работать.'
         update_caddy
         ;;
+    https)
+        [[ -e $conf/domain ]] || fail 'На этом узле нет панели.'
+        address=$(<"$conf/domain")
+        [[ -n $address ]] || fail 'Для HTTPS нужен домен. Панель этого узла открывается через SSH.'
+        case "${2:-}" in
+            '')
+                (($#<2)) || fail 'Укажите on или off.'
+                if [[ $address == *:* ]]; then
+                    echo "HTTPS для клиентов включён на порту 443. Панель — https://$address/"
+                else
+                    echo "HTTPS для клиентов выключен. Порт 443 занимает панель. Включить — sudo alphactl https on"
+                fi
+                ;;
+            on)
+                port=${3:-8443}
+                [[ $# -le 3 && $port =~ ^[1-9][0-9]{3,4}$ && $port -ge 1024 && $port -lt 65536 ]] || fail 'Выберите порт панели от 1024 до 65535.'
+                [[ $address != *":$port" ]] || fail "HTTPS уже включён, панель открывается на порту $port."
+                confirm "Порт 443 займёт VPN, панель переедет на https://${address%:*}:$port/. Сначала откройте TCP $port в правилах хостинга. Соединения клиентов ненадолго прервутся. Выданные профили продолжат работать по UDP."
+                systemd-run --quiet --wait --pipe --collect --unit=alpha-restore "$lib/restore.sh" --https "$port"
+                echo "HTTPS включён. Панель — https://${address%:*}:$port/"
+                echo 'Чтобы клиент мог подключаться по HTTPS, выдайте ему новый профиль.'
+                ;;
+            off)
+                [[ $# == 2 ]] || fail 'Команда https off не принимает другие параметры.'
+                [[ $address == *:* ]] || fail 'HTTPS для клиентов уже выключен.'
+                confirm "Панель вернётся на https://${address%:*}/. Соединения клиентов ненадолго прервутся. Профили с HTTPS продолжат работать по UDP, клиенты в режиме «только HTTPS» отключатся."
+                systemd-run --quiet --wait --pipe --collect --unit=alpha-restore "$lib/restore.sh" --https off
+                echo "HTTPS выключен. Панель — https://${address%:*}/"
+                ;;
+            *) fail 'Укажите on или off.' ;;
+        esac
+        ;;
     restore)
         [[ ${2:-} == /* && $# -le 3 ]] || fail 'Укажите полный путь к архиву и при необходимости путь к ключу.'
         confirm 'На время восстановления соединения прервутся. Доступ получат все клиенты, активные на дату копии, даже если их позже отключили. Ключи входа и метрик изменятся.'
@@ -448,15 +483,17 @@ case "${1:-status}" in
         confirm "Остановить и удалить управляемые службы и конфигурацию этого узла? Резервная копия останется в /var/backups."
         backup
         for ((i=${#services[@]}-1;i>=0;i--)); do systemctl disable --now "${services[i]}.service"; done
-        rm -f /etc/systemd/system/alpha-{agent,web,tls,network,managed@,observer,echo,links,transport@,exit}.service
+        # An interrupted `https off` may have left this one out of the list.
+        if [[ -e /etc/systemd/system/alpha-certificate.service ]]; then systemctl disable --now alpha-certificate.service; fi
+        rm -f /etc/systemd/system/alpha-{agent,web,tls,certificate,network,managed@,observer,echo,links,transport@,exit}.service
         systemctl daemon-reload
         if [[ -e $conf/domain ]]; then groupdel alpha-console; fi
-        rm -rf --one-file-system "$conf" "$lib"
+        rm -rf --one-file-system "$conf" "$lib" /var/lib/alpha-certificate
         if [[ -d /var/lib/alpha-releases && ! -L /var/lib/alpha-releases && -f /var/lib/alpha-releases/previous/SHA256SUMS ]]; then
             rm -rf --one-file-system -- /var/lib/alpha-releases/previous
         fi
         rm -f /usr/local/sbin/alphactl
         echo "Управляемые службы удалены."
         ;;
-    *) fail 'Команды — status, doctor, speedtest, exit, transport, probe, login, metrics-key, reset-tokens, reset-access, invite, forget-invite, routes, backup, verify, restore, update, update-caddy, rollback, backup-recipient, remove.' ;;
+    *) fail 'Команды — status, doctor, speedtest, exit, transport, probe, login, metrics-key, reset-tokens, reset-access, invite, forget-invite, routes, backup, verify, restore, https, update, update-caddy, rollback, backup-recipient, remove.' ;;
 esac

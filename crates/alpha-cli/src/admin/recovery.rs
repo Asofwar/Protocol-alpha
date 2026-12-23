@@ -276,6 +276,9 @@ pub(super) fn swap(live: &Path, staged: &Path) -> Result<()> {
                 .iter()
                 .all(|p| p.is_dir() && !p.is_symlink()),
     )?;
+    // The caller deletes the old tree after this. Without a sync a power cut
+    // could leave the new one with empty files.
+    sync_tree(staged)?;
     let root = fs::File::open(parent)?;
     let work = fs::File::open(dir)?;
     renameat2(
@@ -287,6 +290,22 @@ pub(super) fn swap(live: &Path, staged: &Path) -> Result<()> {
     )?;
     root.sync_all()?;
     work.sync_all()?;
+    Ok(())
+}
+
+/// Writes a tree of files and directories through to the disk.
+#[cfg(target_env = "gnu")]
+fn sync_tree(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            sync_tree(&entry.path())?;
+        } else if kind.is_file() {
+            fs::File::open(entry.path())?.sync_all()?;
+        }
+    }
+    fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
 

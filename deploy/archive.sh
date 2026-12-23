@@ -72,8 +72,11 @@ seal() {
     else
         echo "Получатель архива — $public" >&2
     fi
-    # A partial write never gets the final name, nor can it replace another file.
+    # A partial write never gets the final name, nor can it replace another
+    # file. The caller may delete what is in the archive right after this.
+    sync -- "$tmp"
     ln -- "$tmp" "$file"
+    sync -- "$out"
     echo "$file"
 }
 
