@@ -3,15 +3,21 @@ name: Desktop packages
 # Installers of the desktop app (ROADMAP T-20.5c): MSI for Windows x64, DMG for
 # macOS on Apple silicon, DEB and RPM for Linux x86_64, built by jpackage
 # through the Compose Gradle plugin on each OS. Runs on pull requests that
-# touch the apps, and from release.yml, which attaches the packages to the
-# release. The packages hold only the app; the `alpha service` it talks to
-# comes from the `alpha` archive of the release (docs/desktop-app.md).
+# touch the apps or what the MSI takes from outside them, and from release.yml,
+# which attaches the packages to the release. The MSI also installs `alpha
+# service` with the Wintun driver library (T-25.1). The other packages hold only
+# the app; there the service comes from the `alpha` archive of the release
+# (docs/desktop-app.md).
 
 on:
   pull_request:
     paths:
       - "apps/**"
       - "Cargo.toml"
+      - "crates/alpha-cli/src/service/**"
+      - "crates/alpha-cli/src/service_cmd.rs"
+      - "scripts/msi-test.ps1"
+      - "scripts/windows/**"
       - ".github/workflows/desktop-packages.yml"
   workflow_call:
     inputs:
@@ -71,6 +77,19 @@ jobs:
           echo "2c1888d5d1dba377fc7fa14444cf556963747ff9a0a289a3599cf09da03b9e2e  $zip" | sha256sum -c -
           7z x -y -o"$RUNNER_TEMP/wix" "$zip" > /dev/null
           echo "WIX_PATH=$(cygpath -w "$RUNNER_TEMP/wix")" >> "$GITHUB_ENV"
+      # The same build as in release.yml; the MSI takes it from this folder.
+      - name: Build the service (Windows)
+        if: runner.os == 'Windows'
+        working-directory: .
+        run: |
+          cargo build --release --locked --bin alpha
+          mkdir -p target/windows-service
+          cp target/release/alpha.exe target/windows-service/
+      - name: Add the Wintun library (Windows)
+        if: runner.os == 'Windows'
+        working-directory: .
+        shell: pwsh
+        run: scripts\windows\get-wintun.ps1 target\windows-service
       - name: Build the installer
         run: |
           ./gradlew :desktop:packageDistributionForCurrentOS --no-daemon --stacktrace \
@@ -89,6 +108,17 @@ jobs:
             Linux) cp "$out"/deb/*.deb "$out"/rpm/*.rpm ../dist/ ;;
           esac
           ls -l ../dist
+      # Over version 0.1.0 and a service installed by hand, then a repair, the
+      # removal and a first installation.
+      - name: Install, repair and remove the MSI (Windows)
+        if: runner.os == 'Windows'
+        working-directory: .
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          $msi = Get-Item dist\ProtocolAlpha-*-windows-x64.msi
+          $version = $msi.Name -replace '^ProtocolAlpha-(.+)-windows-x64\.msi$', '$1'
+          scripts\msi-test.ps1 -Msi $msi.FullName -Version $version
       # Installs the DEB and starts the app for 20 s without a display server
       # of its own: a missing runtime module or a crash at start fails here. The
       # service is absent, so the window shows why instead of the tunnels.

@@ -60,7 +60,14 @@ object DesktopStrings {
     const val CONNECTING = "Подключение к службе Protocol Alpha…"
     const val SERVICE_TITLE = "Служба Protocol Alpha"
     const val RETRYING = "Приложение подключится само, как только служба станет доступна."
-    const val DOCS_HINT = "Установка службы описана в docs/desktop-service.md."
+
+    /** How to get the service that is not installed: the MSI brings it, the other packages do not. */
+    fun installHint(os: String = System.getProperty("os.name").orEmpty()): String =
+        if (os.lowercase().startsWith("windows")) {
+            "Запустите установщик Protocol Alpha ещё раз и нажмите Repair: он поставит службу."
+        } else {
+            "Установка службы описана в docs/desktop-service.md."
+        }
 
     /** What [reason] means for the user. */
     fun unavailable(reason: Unavailability): String = when (reason) {
