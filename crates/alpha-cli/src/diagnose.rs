@@ -459,13 +459,17 @@ pub fn validate_ws_path(path: &str) -> Result<(), String> {
 
 /// A parsed `https://` URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct HttpsUrl {
-    host: String,
-    port: u16,
-    path: String,
+pub(crate) struct HttpsUrl {
+    /// Domain or IP address (IPv6 without brackets).
+    pub(crate) host: String,
+    /// TCP port, 443 unless given.
+    pub(crate) port: u16,
+    /// Path with the query, always starting with `/`.
+    pub(crate) path: String,
 }
 
-fn parse_https_url(url: &str) -> Result<HttpsUrl, String> {
+/// Parses an `https://` URL without a user name; the fragment is dropped.
+pub(crate) fn parse_https_url(url: &str) -> Result<HttpsUrl, String> {
     let rest = url
         .strip_prefix("https://")
         .ok_or_else(|| "only https:// URLs are supported".to_owned())?;
@@ -490,7 +494,7 @@ fn parse_https_url(url: &str) -> Result<HttpsUrl, String> {
 }
 
 /// Value of the HTTP `Host` header: IPv6 in brackets, port unless 443.
-fn host_header(host: &str, port: u16) -> String {
+pub(crate) fn host_header(host: &str, port: u16) -> String {
     let host = match host.parse::<IpAddr>() {
         Ok(IpAddr::V6(_)) => format!("[{host}]"),
         _ => host.to_owned(),
@@ -704,7 +708,12 @@ fn build_endpoint(target: DiagnoseTarget) -> Endpoint {
     endpoint
 }
 
-async fn resolve(host: &str, port: u16, deadline: Instant) -> Result<Vec<SocketAddr>, String> {
+/// Resolves `host` until `deadline`; an empty answer is an error.
+pub(crate) async fn resolve(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> Result<Vec<SocketAddr>, String> {
     match timeout_at(deadline, tokio::net::lookup_host((host, port))).await {
         Err(_) => Err("timed out".to_owned()),
         Ok(Err(e)) => Err(format!("cannot resolve: {e}")),
@@ -730,7 +739,7 @@ fn describe_addrs(addrs: &[SocketAddr]) -> String {
 /// Each attempt gets an equal share of the time left, so an address that
 /// silently drops SYNs (for example `::1` with nothing listening on Windows,
 /// which retries instead of refusing) does not use up the whole step.
-async fn tcp_connect_any(
+pub(crate) async fn tcp_connect_any(
     addrs: &[SocketAddr],
     deadline: Instant,
 ) -> Result<(TcpStream, SocketAddr), String> {

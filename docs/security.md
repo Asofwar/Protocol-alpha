@@ -70,6 +70,7 @@
 | Хеш | BLAKE2s-256 | `blake2` 0.10 |
 | Вывод ключей | HKDF на HMAC-BLAKE2s | `hkdf` 0.12 и `hmac` 0.12 |
 | TLS транспорта HTTPS | TLS 1.3, на сервере также TLS 1.2 | `rustls` 0.23 с провайдером `ring`, `tokio-rustls`, корни `webpki-roots` |
+| Подпись обновлений клиентов ([updates.md](updates.md)) | Ed25519 (RFC 8032), SHA-256 | `ring` 0.17 (`signature::ED25519`, `digest::SHA256`) |
 | Случайные числа | Системный CSPRNG | `rand_core::OsRng` |
 | Обнуление и сравнение секретов | | `zeroize`, `subtle` |
 

@@ -20,6 +20,8 @@ Commands:
   up            Bring up a TUN interface and run the Protocol Alpha tunnel
   down          Stop a running `alpha up` tunnel instance
   diagnose      Check the way to the server: tell a blocked address or route from a blocked protocol (SPEC.md §12.9). Needs no root and no TUN
+  service       The background service of the desktop app: keeps the profiles and runs the tunnel the app asks for (docs/desktop-service.md)
+  update        Look for a new version, or check a signed update file (docs/updates.md)
   help          Print this message or the help of the given subcommand(s)
 
 Options:
@@ -42,6 +44,7 @@ Options:
 | `up` | поднять туннель (интерфейс TUN, виртуальную сетевую карту) | root (`sudo`) | администратор и `wintun.dll` |
 | `down` | остановить туннель | root (`sudo`) | не поддерживается, `Ctrl+C` |
 | `diagnose` | проверка пути до сервера | без root, но с правом читать ключи клиента | обычный пользователь |
+| `update` | есть ли новая версия, проверка файла обновления | без прав | обычный пользователь |
 
 `alpha up` и `alpha down` работают на Linux (клиент и сервер), Windows (клиент) и macOS (клиент на интерфейсе `utun`, см. [Клиент на macOS](macos.md)). На других ОС они отвечают ошибкой `` `alpha up` is currently supported on Linux, Windows and macOS only `` (для `down` такой же текст со словом `down`). Остальные команды работают везде, где собирается `alpha`.
 
@@ -326,6 +329,20 @@ alpha diagnose /etc/alpha/client.toml --https alpha.example.com      # или д
 - `--allow-sid <SID>` (Windows, можно повторять): пользователь или группа, которым разрешён канал. По умолчанию при установке это пользователь, который её запустил.
 - `--allow-unsafe-binary` (только `install`): ставить, даже если файл `alpha` может подменить обычный пользователь. Служба запускает его от SYSTEM или root, поэтому без флага установка отказывается.
 - `--console` (Windows, только `run`): работать в окне до Ctrl+C, а не под диспетчером служб.
+
+## `alpha update`
+
+Узнаёт о новой версии и проверяет подписанные файлы обновления. Ничего не ставит. Формат файла и ключ описаны на странице [Обновления клиентов](updates.md).
+
+| Команда | Что делает |
+|---|---|
+| `alpha update check` | скачивает файл обновления, проверяет подпись и печатает `version X.Y.Z is out, …` со ссылкой на выпуск или `this is the newest version, X.Y.Z`. Код выхода в обоих случаях `0` |
+| `alpha update verify <FILE>` | проверяет подпись файла и печатает, что в нём: версию, можно ли ставить её без вопроса, пакеты |
+
+Флаги `verify`:
+
+- `--public-key <BASE64>`: проверять подпись этим ключом вместо встроенного (32 байта Ed25519 в base64).
+- `--packages <DIR>`: сверить размер и SHA-256 каждого пакета из файла с тем, что лежит в папке под тем же именем.
 
 ## См. также
 

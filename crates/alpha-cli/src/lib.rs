@@ -14,6 +14,7 @@ pub mod service;
 pub mod trace;
 pub mod transport;
 pub mod udp_family;
+pub mod update;
 
 #[cfg(not(target_has_atomic = "64"))]
 pub(crate) use portable_atomic::AtomicU64;
