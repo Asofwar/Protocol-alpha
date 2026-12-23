@@ -282,7 +282,8 @@ fn running(name: &str) -> io::Result<Vec<u32>> {
     Ok(found)
 }
 
-/// The logon session of the process `process`; `None` if it has ended.
+/// The logon session of the process `process`; `None` if it has ended, which
+/// may happen any time after [`running`] listed it. Then the app is closed there.
 fn session_of(process: u32) -> Option<u32> {
     let mut session = 0;
     // SAFETY: `session` is a valid out pointer.

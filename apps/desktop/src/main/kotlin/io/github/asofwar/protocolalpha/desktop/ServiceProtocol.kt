@@ -24,7 +24,7 @@ internal object ServiceProtocol {
     const val MACOS_SOCKET: String = "/var/run/alpha/control.sock"
 
     /** Name of the control pipe on Windows (`defaults::PIPE_NAME`). */
-    const val WINDOWS_PIPE: String = """\\.\pipe\ProtocolAlpha\control"""
+    const val WINDOWS_PIPE: String = """\\.\pipe\ProtectedPrefix\Administrators\ProtocolAlpha\control"""
 
     /** The store's answer for a missing profile (`StoreError::NotFound`). */
     const val NO_SUCH_PROFILE: String = "no such profile"

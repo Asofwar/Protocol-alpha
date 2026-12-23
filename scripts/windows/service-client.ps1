@@ -17,11 +17,31 @@ function Wait-Until([string] $What, [scriptblock] $Test, [int] $Seconds = 20) {
     Write-Host ('ok: {0} ({1:n1} s)' -f $What, $clock.Elapsed.TotalSeconds)
 }
 
+# Connects to the pipe of the service. The second name is the one up to version
+# 0.1.1, from which msi-test.ps1 updates.
+function Connect-Service([int] $Seconds = 10) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        foreach ($name in 'ProtectedPrefix\Administrators\ProtocolAlpha\control', 'ProtocolAlpha\control') {
+            $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', $name, 'InOut')
+            try {
+                $pipe.Connect(100)
+                return $pipe
+            } catch [TimeoutException] {
+                $pipe.Dispose()
+            } catch {
+                $pipe.Dispose()
+                throw
+            }
+        }
+        if ($clock.Elapsed.TotalSeconds -gt $Seconds) { throw 'the service does not answer on its pipe' }
+    }
+}
+
 # One request to the service.
 function Invoke-Service([string] $Method, [hashtable] $Params) {
-    $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', 'ProtocolAlpha\control', 'InOut')
+    $pipe = Connect-Service
     try {
-        $pipe.Connect(10000)
         $request = @{ id = 1; method = $Method }
         if ($Params) { $request.params = $Params }
         $line = [Text.Encoding]::UTF8.GetBytes(($request | ConvertTo-Json -Compress) + "`n")
