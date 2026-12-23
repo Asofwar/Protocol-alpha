@@ -244,3 +244,31 @@ fn the_built_in_key_is_the_one_of_the_owner() {
         .verify(b"protocol-alpha key check", &signature)
         .unwrap();
 }
+
+#[test]
+fn the_file_name_of_a_package_is_plain() {
+    let name = |url: &str| {
+        let package = Package {
+            url: url.into(),
+            size: 1,
+            sha256: [0; 32],
+        };
+        package.file_name().map(str::to_owned)
+    };
+    assert_eq!(
+        name("https://example.com/v1/ProtocolAlpha-0.2.0_x64.msi").as_deref(),
+        Some("ProtocolAlpha-0.2.0_x64.msi")
+    );
+    for bad in [
+        "https://example.com/",
+        "https://example.com/..",
+        "https://example.com/.hidden",
+        "https://example.com/a%2Fb",
+        "https://example.com/a?b=c",
+        r"https://example.com/..\a",
+        "https://example.com/C:a",
+        "https://example.com/\u{439}",
+    ] {
+        assert_eq!(name(bad), None, "{bad}");
+    }
+}

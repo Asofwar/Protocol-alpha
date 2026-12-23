@@ -1,7 +1,7 @@
 //! The service state and one client connection (`ROADMAP.md` T-20.4).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -12,10 +12,11 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::codec;
 use super::protocol::{
-    encode_b64, error_line, ok_line, parse_request, state_event_line, Request, State, Stats,
-    TransportName, MAX_LINE, PROTOCOL_VERSION,
+    encode_b64, error_line, ok_line, parse_request, state_event_line, update_event_line, Request,
+    State, Stats, TransportName, UpdateRequest, UpdateStatus, MAX_LINE, PROTOCOL_VERSION,
 };
 use super::store::ProfileStore;
+use super::updates::{Clients, Updates, Usage};
 use crate::client::{ClientError, Control, TunnelStats};
 
 /// Most clients connected at once; more wait for a free slot.
@@ -94,7 +95,10 @@ pub struct Service<R: TunnelRunner> {
     store: Arc<ProfileStore>,
     slot: Mutex<Option<Active<R::Tunnel>>>,
     state: watch::Sender<State>,
-    clients: Arc<Semaphore>,
+    updates: OnceLock<Arc<Updates>>,
+    /// A free slot for a client; [`MAX_CLIENTS`] of them.
+    slots: Arc<Semaphore>,
+    clients: Arc<Clients>,
     stop_timeout: Duration,
     retry_delay: Duration,
     /// Set by [`Service::shutdown`]; `up` refuses to start a tunnel after it.
@@ -159,7 +163,9 @@ impl<R: TunnelRunner> Service<R> {
             store: Arc::new(store),
             slot: Mutex::new(None),
             state: watch::channel(State::Down).0,
-            clients: Arc::new(Semaphore::new(MAX_CLIENTS)),
+            updates: OnceLock::new(),
+            slots: Arc::new(Semaphore::new(MAX_CLIENTS)),
+            clients: Arc::default(),
             stop_timeout: STOP_TIMEOUT,
             retry_delay: RETRY_DELAY,
             closing: AtomicBool::new(false),
@@ -180,6 +186,30 @@ impl<R: TunnelRunner> Service<R> {
             s.retry_delay = retry_delay;
         }
         service
+    }
+
+    /// The same service with `updates`, which run with
+    /// [`Service::run_updates`]. Without them it refuses the `update_*`
+    /// calls. The first call counts.
+    #[must_use]
+    pub fn with_updates(self: Arc<Self>, updates: Updates) -> Arc<Self> {
+        let _ = self.updates.set(Arc::new(updates));
+        self
+    }
+
+    /// Looks for new versions of the client and installs them
+    /// ([`Updates`]) until the future is dropped.
+    pub async fn run_updates(self: Arc<Self>) {
+        if let Some(updates) = self.updates.get() {
+            Arc::clone(updates).run(self.usage()).await;
+        }
+    }
+
+    fn usage(&self) -> Usage {
+        Usage {
+            state: self.state.subscribe(),
+            clients: Arc::clone(&self.clients),
+        }
     }
 
     /// Current tunnel state.
@@ -444,9 +474,20 @@ where
     R: TunnelRunner,
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    let Ok(_permit) = Arc::clone(&service.clients).acquire_owned().await else {
+    serve_session(service, stream, None).await;
+}
+
+/// [`serve_connection`] for a client in the logon session `session` of
+/// Windows: an app that closes for an update is opened there again.
+pub async fn serve_session<R, S>(service: Arc<Service<R>>, stream: S, session: Option<u32>)
+where
+    R: TunnelRunner,
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let Ok(_permit) = Arc::clone(&service.slots).acquire_owned().await else {
         return;
     };
+    let _client = service.clients.enter(session);
     let (reader, mut writer) = tokio::io::split(stream);
     let (outbox, mut queued) = mpsc::channel::<Zeroizing<Vec<u8>>>(OUTBOX_DEPTH);
     let writer_task = tokio::spawn(async move {
@@ -477,14 +518,9 @@ where
         let answer = match parse_request(lines.line(len)) {
             Ok((id, Request::Subscribe)) => {
                 if events.is_none() {
-                    events = Some(spawn_events(service.watch_state(), outbox.clone()));
+                    events = Some(spawn_events(&service, outbox.clone()));
                 }
-                ok_line(
-                    id,
-                    &StateResult {
-                        state: service.state(),
-                    },
-                )
+                ok_line(id, &StateResult::of(&service))
             }
             Ok((id, request)) => answer(&service, id, request).await,
             Err(bad) => error_line(bad.id, &bad.message),
@@ -501,17 +537,27 @@ where
     let _ = writer_task.await;
 }
 
-/// Forwards every state change to the client's outbox.
-fn spawn_events(
-    mut states: watch::Receiver<State>,
+/// Forwards every change of the tunnel state and of the updates to the
+/// client's outbox.
+fn spawn_events<R: TunnelRunner>(
+    service: &Service<R>,
     outbox: mpsc::Sender<Zeroizing<Vec<u8>>>,
 ) -> JoinHandle<()> {
-    // The current state goes out in the `subscribe` answer; only changes
-    // after it are events.
+    // What holds now goes out in the `subscribe` answer; only changes after
+    // it are events.
+    let mut states = service.watch_state();
     states.mark_unchanged();
+    let mut updates = service.updates.get().map(|updates| updates.watch());
+    if let Some(updates) = &mut updates {
+        updates.mark_unchanged();
+    }
     tokio::spawn(async move {
-        while states.changed().await.is_ok() {
-            let line = state_event_line(&states.borrow_and_update().clone());
+        loop {
+            let line = tokio::select! {
+                Ok(()) = states.changed() => state_event_line(&states.borrow_and_update().clone()),
+                Some(update) = next_update(updates.as_mut()) => update_event_line(&update),
+                else => break,
+            };
             if outbox.send(line).await.is_err() {
                 break;
             }
@@ -519,9 +565,31 @@ fn spawn_events(
     })
 }
 
+/// The next change of the updates; never if there are none.
+async fn next_update(updates: Option<&mut watch::Receiver<UpdateStatus>>) -> Option<UpdateStatus> {
+    let Some(updates) = updates else {
+        return std::future::pending().await;
+    };
+    updates.changed().await.ok()?;
+    Some(updates.borrow_and_update().clone())
+}
+
+/// The answer to `subscribe`. An app that knows nothing of updates ignores
+/// that field; a service without them leaves it out.
 #[derive(serde::Serialize)]
 struct StateResult {
     state: State,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    update: Option<UpdateStatus>,
+}
+
+impl StateResult {
+    fn of<R: TunnelRunner>(service: &Service<R>) -> Self {
+        Self {
+            state: service.state(),
+            update: service.updates.get().map(|updates| updates.status()),
+        }
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -563,12 +631,7 @@ async fn answer<R: TunnelRunner>(
                 },
             )
         }
-        Request::Subscribe => ok_line(
-            id,
-            &StateResult {
-                state: service.state(),
-            },
-        ),
+        Request::Subscribe => ok_line(id, &StateResult::of(service)),
         Request::Up { name, profile } => match service.up(name, profile).await {
             Ok(()) => ok_line(id, &Empty {}),
             Err(err) => error_line(Some(id), &err),
@@ -609,7 +672,51 @@ async fn answer<R: TunnelRunner>(
         // Pure and quick (no I/O; ML-KEM key generation takes well under a
         // millisecond), so it runs on this task.
         Request::Codec(request) => codec::answer(id, request),
+        Request::Update(request) => answer_update(service, id, request),
     }
+}
+
+/// Runs an `update_*` call. A check or an installation goes on after the
+/// answer; the client follows it by the events.
+fn answer_update<R: TunnelRunner>(
+    service: &Service<R>,
+    id: u64,
+    request: UpdateRequest,
+) -> Zeroizing<Vec<u8>> {
+    #[derive(serde::Serialize)]
+    struct Update {
+        update: UpdateStatus,
+    }
+    let Some(updates) = service.updates.get() else {
+        return error_line(Some(id), "this service does not look for updates");
+    };
+    match request {
+        UpdateRequest::Status => {}
+        UpdateRequest::Check => {
+            let updates = Arc::clone(updates);
+            tokio::spawn(async move { updates.check().await });
+        }
+        UpdateRequest::Install => {
+            if !updates.status().can_install {
+                return error_line(Some(id), "this service cannot install updates");
+            }
+            let updates = Arc::clone(updates);
+            let usage = service.usage();
+            tokio::spawn(async move { updates.install(&usage, true).await });
+        }
+        UpdateRequest::SetAutomatic(automatic) => {
+            if let Err(err) = updates.set_automatic(automatic) {
+                warn!(%err, "cannot save the setting of the updates");
+                return error_line(Some(id), "the setting could not be saved");
+            }
+        }
+    }
+    ok_line(
+        id,
+        &Update {
+            update: updates.status(),
+        },
+    )
 }
 
 #[derive(Debug)]

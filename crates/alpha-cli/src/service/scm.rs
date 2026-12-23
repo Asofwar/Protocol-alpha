@@ -38,6 +38,7 @@ use windows_sys::Win32::Foundation::{
 
 use super::access::{self, AllowedSid};
 use super::server::{TunnelRunner, STOP_TIMEOUT};
+use super::updates::Source;
 use super::windows as win;
 
 /// Name of the service in the SCM (`sc query ProtocolAlpha`).
@@ -58,6 +59,10 @@ const START_WAIT: Duration = Duration::from_secs(30);
 /// How long the SCM waits for the service to stop: the tunnel's own limit
 /// plus room to end the process.
 const STOP_WAIT: Duration = Duration::from_secs(STOP_TIMEOUT.as_secs() + 5);
+
+/// How long what is still at work gets once the service has stopped. Then the
+/// process ends all the same: an installer waits for that.
+const LINGER: Duration = Duration::from_secs(3);
 
 /// How long `uninstall` waits for the service to stop.
 const UNINSTALL_WAIT: Duration = Duration::from_secs(STOP_WAIT.as_secs() + 10);
@@ -80,22 +85,29 @@ define_windows_service!(ffi_service_main, service_main);
 /// Runs the service under the SCM: blocks until it stopped. Fails with
 /// `NotConnected` when the process was not started by the SCM (from a
 /// console instead).
-pub fn run_dispatcher<R: TunnelRunner>(runner: R, allowed: Vec<AllowedSid>) -> io::Result<()> {
+pub fn run_dispatcher<R: TunnelRunner>(
+    runner: R,
+    allowed: Vec<AllowedSid>,
+    source: Source,
+) -> io::Result<()> {
     let body: Body = Box::new(move |status, mut stop| {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
         let ready = status.clone();
-        runtime.block_on(win::serve(
+        let result = runtime.block_on(win::serve(
             runner,
             &allowed,
+            source,
             move || ready.report(ServiceState::Running),
             async move {
                 let _ = stop.wait_for(|stopping| *stopping).await;
                 info!("stop requested by the service manager");
                 status.report(ServiceState::StopPending);
             },
-        ))
+        ));
+        runtime.shutdown_timeout(LINGER);
+        result
     });
     *BODY.lock().unwrap_or_else(PoisonError::into_inner) = Some(body);
     service_dispatcher::start(SERVICE_NAME, ffi_service_main).map_err(|err| {
@@ -375,7 +387,8 @@ mod tests {
     fn negative_dispatcher_outside_the_service_manager_explains_itself() {
         // A test process is not started by the SCM: the dispatcher refuses
         // at once, and nothing is installed or started.
-        let err = run_dispatcher(NoTunnels, Vec::new()).expect_err("not under the SCM");
+        let err = run_dispatcher(NoTunnels, Vec::new(), Source::releases())
+            .expect_err("not under the SCM");
         assert_eq!(err.kind(), io::ErrorKind::NotConnected, "{err}");
         assert!(err.to_string().contains("--console"), "{err}");
     }
@@ -406,7 +419,7 @@ mod tests {
 
     #[test]
     fn service_waits_cover_the_tunnel_stop() {
-        assert!(STOP_WAIT > STOP_TIMEOUT);
+        assert!(STOP_WAIT > STOP_TIMEOUT + LINGER);
         assert!(UNINSTALL_WAIT > STOP_WAIT);
         assert!(!SERVICE_NAME.contains([' ', '\\', '/']));
     }

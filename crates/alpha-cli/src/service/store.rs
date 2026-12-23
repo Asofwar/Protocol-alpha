@@ -271,6 +271,21 @@ fn read_limited(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>, StoreErro
     Ok(buf)
 }
 
+/// Replaces the file `path` with `data` atomically, readable only by its
+/// owner. For one writer at a time.
+pub(super) fn replace_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    // Left by a crash.
+    let _ = fs::remove_file(&tmp);
+    let result = write_new_private(&tmp, data).and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// Creates `path` (which must not exist) readable only by its owner, writes
 /// `data` and flushes it to disk.
 fn write_new_private(path: &Path, data: &[u8]) -> io::Result<()> {

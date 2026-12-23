@@ -117,7 +117,11 @@ client() {
     local pid used
     ip netns exec cli "$bin" up "$lab/$1.toml" --interface t0 >"$lab/$1.log" 2>&1 &
     pid=$!
-    for _ in {1..40}; do if ip netns exec cli ping -c1 -W1 192.0.2.80 >/dev/null; then break; fi; done
+    # Without the interface ping fails at once, so the pause makes up the time.
+    for _ in {1..40}; do
+        if ip netns exec cli ping -c1 -W1 192.0.2.80 >/dev/null; then break; fi
+        sleep 0.1
+    done
     ip netns exec cli ping -c20 -i0.05 -s1200 -q 192.0.2.80 | grep ' 0% packet loss'
     kill -INT "$pid"
     wait "$pid" || :

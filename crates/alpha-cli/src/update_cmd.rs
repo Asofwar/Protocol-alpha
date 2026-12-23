@@ -101,15 +101,9 @@ fn read_manifest(path: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
 /// the manifest.
 fn check_packages(manifest: &Manifest, dir: &Path) -> Result<(), Box<dyn Error>> {
     for package in manifest.packages.values() {
-        let name = package.url.rsplit('/').next().unwrap_or_default();
-        let plain = !name.starts_with('.')
-            && !name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
-        if !plain {
-            return Err(format!("no plain file name in {:?}", package.url).into());
-        }
+        let name = package
+            .file_name()
+            .ok_or_else(|| format!("no plain file name in {:?}", package.url))?;
         let mut file = File::open(dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
         let mut check = PackageCheck::new(package);
         let mut buf = vec![0u8; 64 * 1024];

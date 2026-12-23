@@ -115,6 +115,12 @@ pub fn bind(path: &Path, gid: Option<u32>) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
+/// Creates `dir` for the service account alone (`0700`), or makes it so.
+pub fn private_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+}
+
 /// Opens and locks (`flock`, exclusive, waits) the lock file of the socket
 /// at `path`: `.<socket name>.lock` in the same directory. The lock goes
 /// with the returned file.
@@ -179,7 +185,9 @@ pub async fn serve_until<R, F>(
 {
     let accept = tokio::spawn(run(Arc::clone(&service), listener));
     service.restore().await;
+    let updates = tokio::spawn(Arc::clone(&service).run_updates());
     stop.await;
+    updates.abort();
     accept.abort();
     // No new clients from here on; then the tunnel goes down.
     let _ = fs::remove_file(path);

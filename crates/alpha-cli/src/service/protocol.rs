@@ -7,7 +7,8 @@
 //! - Service to client: `{"id": 7, "result": {...}}` or
 //!   `{"id": 7, "error": "text"}`. After `subscribe` the service also sends
 //!   `{"event": "state", "state": {...}}` on every change of the tunnel
-//!   state.
+//!   state, and `{"event": "update", "update": {...}}` on every change of
+//!   [`UpdateStatus`].
 //!
 //! Methods (`params` in brackets):
 //!
@@ -28,6 +29,10 @@
 //! | `pq_key_public` | `{"pq_private_key_b64"}` | `{"pq_public_key"}` |
 //! | `profile_parse` | `{"profile_b64"}` | `{"view", "private_key_b64", "psk_b64", "pq_private_key_b64"}` |
 //! | `profile_build` | `{"view", "private_key_b64", "psk_b64"?, "pq_private_key_b64"?}` | `{"profile_b64"}` |
+//! | `update_status` | | `{"update": UpdateStatus}` |
+//! | `update_check` | | `{"update": UpdateStatus}` at once, events as it goes on |
+//! | `update_install` | | the same |
+//! | `update_set_automatic` | `{"automatic"}` | `{"update": UpdateStatus}` |
 //!
 //! `profile_b64` and `data_b64` hold a tunnel profile with its keys
 //! (the format of `docs/android.md`) in standard base64. Base64 has no
@@ -44,6 +49,12 @@
 //! in every app. `view` is the profile without its keys, the JSON of
 //! [`crate::profile::ProfileView`]; `psk_b64` and `pq_private_key_b64` are
 //! `null` when the profile has no such key.
+//!
+//! The `update_*` methods are about new versions of the client itself
+//! (`ROADMAP.md` T-26.2, `docs/updates.md`). An app that sees the phase
+//! [`UpdatePhase::Installing`] must close at once: the installer cannot
+//! replace files in use. The service opens it again afterwards. A service
+//! older than these methods answers `unknown method`.
 
 use std::borrow::Cow;
 
@@ -113,6 +124,21 @@ pub enum Request {
     },
     /// A key or profile call of the desktop GUI ([`super::codec`]).
     Codec(CodecRequest),
+    /// A call about new versions of the client ([`super::updates`]).
+    Update(UpdateRequest),
+}
+
+/// Calls about new versions of the client (`update_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateRequest {
+    /// What is known about updates.
+    Status,
+    /// Look for a new version now.
+    Check,
+    /// Install the new version now.
+    Install,
+    /// Whether the service looks for and installs new versions by itself.
+    SetAutomatic(bool),
 }
 
 /// Key and profile calls (`key_*`, `pq_key_*`, `profile_*`): what the
@@ -228,6 +254,12 @@ struct BuildParams<'a> {
     pq_private_key_b64: Option<&'a str>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AutomaticParams {
+    automatic: bool,
+}
+
 /// Parses one line (without its newline). Never panics; errors never echo
 /// the input, which may hold keys.
 pub fn parse_request(line: &[u8]) -> Result<(u64, Request), BadRequest> {
@@ -313,6 +345,19 @@ pub fn parse_request(line: &[u8]) -> Result<(u64, Request), BadRequest> {
                 psk,
                 pq_private_key,
             })
+        }
+        "update_status" => {
+            no_params(envelope.params).map(|()| Request::Update(UpdateRequest::Status))?
+        }
+        "update_check" => {
+            no_params(envelope.params).map(|()| Request::Update(UpdateRequest::Check))?
+        }
+        "update_install" => {
+            no_params(envelope.params).map(|()| Request::Update(UpdateRequest::Install))?
+        }
+        "update_set_automatic" => {
+            let p: AutomaticParams = params(envelope.params).map_err(&bad)?;
+            Request::Update(UpdateRequest::SetAutomatic(p.automatic))
         }
         _ => return Err(bad("unknown method")),
     };
@@ -463,6 +508,71 @@ impl From<&TunnelStats> for Stats {
     }
 }
 
+/// What the service knows about new versions of the client
+/// (`docs/updates.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStatus {
+    /// Version of the installed client.
+    pub installed: String,
+    /// The newer version that the last check found.
+    pub available: Option<String>,
+    /// Whether the service looks for new versions and installs them by
+    /// itself; the user's setting.
+    pub automatic: bool,
+    /// Whether this service can install the new version. If not, the app
+    /// sends the user to the page of the release.
+    pub can_install: bool,
+    /// The new version is downloaded and waits for the tunnel to be off and
+    /// the app to be closed, or for `update_install`.
+    pub ready: bool,
+    /// What the service does right now.
+    pub phase: UpdatePhase,
+    /// Percent of the package so far while downloading.
+    pub progress: Option<u8>,
+    /// Last successful check, milliseconds since the Unix epoch.
+    pub checked_ms: Option<u64>,
+    /// Why the last step failed.
+    pub problem: Option<UpdateProblem>,
+}
+
+/// What the service does about a new version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdatePhase {
+    /// Nothing.
+    Idle,
+    /// It asks for the newest version.
+    Checking,
+    /// It downloads the package.
+    Downloading,
+    /// The installation starts: the app must close now.
+    Installing,
+    /// The installer has started this service and is about to end; the app
+    /// may stay open.
+    Finishing,
+}
+
+/// Why a check or an installation failed. A code, so that the app can say it
+/// in the user's language; the log of the service has the details.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateProblem {
+    /// No connection to the server, or it broke.
+    Network,
+    /// The server has no update file, or not the package.
+    Missing,
+    /// The update file or the package is not what the developers signed.
+    Refused,
+    /// The package or a note about it could not be written to the disk.
+    Disk,
+    /// The app is still open, so its files cannot be replaced.
+    AppOpen,
+    /// Another program is being installed on this computer.
+    Busy,
+    /// The installer failed; the old version is still there.
+    Install,
+}
+
 /// Serializes `{"id": id, "result": result}` plus a newline into a zeroized
 /// buffer (a result may carry a profile).
 pub fn ok_line<T: Serialize>(id: u64, result: &T) -> Zeroizing<Vec<u8>> {
@@ -494,6 +604,19 @@ pub fn state_event_line(state: &State) -> Zeroizing<Vec<u8>> {
     line(&Event {
         event: "state",
         state,
+    })
+}
+
+/// Serializes an update event plus a newline.
+pub fn update_event_line(update: &UpdateStatus) -> Zeroizing<Vec<u8>> {
+    #[derive(Serialize)]
+    struct Event<'a> {
+        event: &'static str,
+        update: &'a UpdateStatus,
+    }
+    line(&Event {
+        event: "update",
+        update,
     })
 }
 

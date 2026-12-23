@@ -99,7 +99,9 @@ libc = "0.2"
 # tokio already pull in:
 # - `WSASendMsg` with `UDP_SEND_MSG_SIZE` (USO) in the loop on OS threads;
 # - the named pipe and the profile store of `alpha service` (ROADMAP
-#   T-20.4): security descriptors, SIDs and the owner checks.
+#   T-20.4): security descriptors, SIDs and the owner checks;
+# - updates of the client (ROADMAP T-26.2): the installed version, and the app
+#   opened again in the session of its user.
 # windows-service (by Mullvad, on the same windows-sys 0.61) is the service
 # manager side of `alpha service`: dispatcher, install, uninstall.
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -110,7 +112,13 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_ApplicationInstallationAndServicing",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Environment",
     "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
 

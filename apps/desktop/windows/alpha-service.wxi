@@ -22,6 +22,15 @@ of the app and sets ALPHA_SERVICE_DIR.
       </Directory>
     </DirectoryRef>
 
+    <!--
+    Every file of this version is installed, whatever is there. Windows
+    Installer looks at the files while the old version is still in place and
+    would leave out those that it takes for the same or newer; then the removal
+    of the old version takes them away (RemoveExistingProducts in
+    ../build.gradle.kts), and they would be missing.
+    -->
+    <Property Id="REINSTALLMODE" Value="amus" />
+
     <!-- The command of the service that is there before the installation. -->
     <Property Id="ALPHA_SERVICE_COMMAND" Secure="yes">
       <RegistrySearch Id="AlphaServiceCommand" Root="HKLM"
@@ -84,6 +93,13 @@ of the app and sets ALPHA_SERVICE_DIR.
         -->
         <ServiceControl Id="AlphaServiceStart" Name="ProtocolAlpha"
                         Start="install" Wait="no" />
+        <!--
+        An update that failed at its end leaves its program here: the rollback
+        cannot delete a file that still runs and renames it to TBD*.tmp
+        (../../../scripts/msi-test.ps1 finds them). Without this line they, and
+        so the folder, would outlive the app. Nobody else puts files here.
+        -->
+        <RemoveFile Id="AlphaServiceLeftovers" Name="TBD*.tmp" On="uninstall" />
       </Component>
       <Component Id="AlphaServiceWintun" Guid="*">
         <File Id="AlphaServiceWintun" Source="$(env.ALPHA_SERVICE_DIR)\wintun.dll" KeyPath="yes" />
