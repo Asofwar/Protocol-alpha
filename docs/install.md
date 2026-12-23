@@ -15,7 +15,7 @@
 | [OpenWrt 24.10 и 25.12 с LuCI](openwrt.md) | да | да | да | `alpha-openwrt` для архитектуры роутера и общий модуль `luci-proto-alpha`, форматы IPK и APK |
 | Windows 10 и 11, x86_64 | да, через Wintun; транспорт `udp`, `https`, `auto` | нет | нет | готово, входит в релизный workflow |
 | macOS | да, через `utun`, запуск `sudo alpha up`; транспорт `udp`, `https`, `auto` | нет | нет | готово ([ROADMAP](../ROADMAP.md), T-15.2), только сборка из исходников: [macOS](macos.md) |
-| Android 8.0 и новее, ARM64 или x86-64 | да, приложение ([Android](android.md#7-приложение-app)) | нет | нет | готово; релизного APK пока нет (нужна подпись), отладочный APK собирает CI (артефакт `android-debug-apk` job `apps`) или вы сами |
+| Android 8.0 и новее, ARM64 или x86-64 | да, приложение ([Android](android.md#7-приложение-app)) | нет | нет | готово, подписанный APK входит в релизы после v0.1.0 |
 | iPhone с iOS 17 и новее | да, через Packet Tunnel, режимы `udp`, `https` и `auto` | нет | нет | [Сборка на Mac](ios.md#сборка-на-mac). Для [установки на телефон](ios.md#установка-на-телефон) подпишите приложение и расширение. В App Store приложения пока нет |
 | Настольное приложение для Windows, macOS и Linux | да, через службу `alpha service` | нет | нет | готово ([Настольное приложение](desktop-app.md)); установщики MSI, DMG, DEB и RPM входят в релизный workflow, без подписи |
 
@@ -37,6 +37,7 @@
 | `ProtocolAlpha-X.Y.Z-windows-x64.msi` | [Настольное приложение](desktop-app.md) для Windows x64 |
 | `ProtocolAlpha-X.Y.Z-macos-arm64.dmg` | Настольное приложение для macOS на Apple silicon |
 | `protocol-alpha_X.Y.Z-1_amd64.deb`, `protocol-alpha-X.Y.Z-1.x86_64.rpm` | Настольное приложение для Linux x86_64 (Debian и Ubuntu; Fedora, RHEL и openSUSE) |
+| `ProtocolAlpha-X.Y.Z-android.apk` | Приложение для Android 8.0 и новее, ARM64 и x86-64, начиная с релиза после v0.1.0 ([установка](android.md#установка-из-релиза)) |
 | `SHA256SUMS` | контрольные суммы SHA-256 всех файлов |
 
 Настольное приложение работает только вместе со службой `alpha service`, которая ставится из архива `alpha` того же релиза ([Настольное приложение](desktop-app.md#установка)).
@@ -53,7 +54,7 @@ sha256sum -c SHA256SUMS --ignore-missing
 Get-FileHash .\alpha-vX.Y.Z-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 ```
 
-Сумма ловит повреждённую загрузку и архив, подменённый по дороге или на зеркале. От подмены самого релиза на GitHub она не защищает: `SHA256SUMS` лежит там же, рядом с архивами. Цифровых подписей у релизов пока нет.
+Сумма ловит повреждённую загрузку и архив, подменённый по дороге или на зеркале. От подмены самого релиза на GitHub она не защищает: `SHA256SUMS` лежит там же, рядом с архивами. Цифровая подпись есть только у APK для Android, её [можно проверить](android.md#установка-из-релиза).
 
 Установка на Linux:
 
