@@ -14,6 +14,11 @@ on:
       - "Cargo.toml"
       - ".github/workflows/desktop-packages.yml"
   workflow_call:
+    inputs:
+      macos:
+        description: Build the macOS package on a pull request too
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -24,10 +29,11 @@ jobs:
       fail-fast: false
       # Ubuntu 22.04 for its older glibc, so the packages install on more
       # distributions. On pull requests macOS is left out unless MACOS_CHECKS
-      # is `on`, as the `macos` job of ci.yml; a release always builds it.
+      # is `on`, as the `macos` job of ci.yml; a release and its dry run
+      # always build it.
       matrix:
         include: >-
-          ${{ fromJSON((github.event_name != 'pull_request' || vars.MACOS_CHECKS == 'on')
+          ${{ fromJSON((github.event_name != 'pull_request' || vars.MACOS_CHECKS == 'on' || inputs.macos)
           && '[{"os":"ubuntu-22.04","name":"linux-x86_64"},{"os":"windows-latest","name":"windows-x64"},{"os":"macos-latest","name":"macos-arm64"}]'
           || '[{"os":"ubuntu-22.04","name":"linux-x86_64"},{"os":"windows-latest","name":"windows-x64"}]') }}
     runs-on: ${{ matrix.os }}

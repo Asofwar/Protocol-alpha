@@ -102,6 +102,8 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/desktop-packages.yml
+    with:
+      macos: true
 
   # Everything `publish` does except the release itself: checksums, plus a
   # look inside each archive for the program and the licence files.
