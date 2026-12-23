@@ -589,10 +589,18 @@ fn decode_pq_seed(b64: &str, field: &str) -> Result<PqSeed, ProfileError> {
     pq_seed_from_slice(&raw, field).map_err(|_| bad())
 }
 
-/// Replaces every double-quoted part of a parser message with `"…"`; field
-/// names stay readable, since serde puts them in backticks.
-fn redact_quoted(msg: &str) -> String {
+/// Replaces the values that a parser message repeats with `…`: every
+/// double-quoted part and an unknown variant. Field names stay readable.
+pub(crate) fn redact_quoted(msg: &str) -> String {
     let mut out = String::with_capacity(msg.len());
+    let mut msg = msg;
+    if let Some((_, rest)) = msg
+        .strip_prefix("unknown variant `")
+        .and_then(|value| value.rsplit_once("`, expected"))
+    {
+        out.push_str("unknown variant `…`, expected");
+        msg = rest;
+    }
     let mut inside = false;
     for ch in msg.chars() {
         if ch == '"' {
