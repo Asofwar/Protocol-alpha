@@ -11,6 +11,8 @@ conf=/etc/alpha-console
 units=/etc/systemd/system
 role=
 domain=
+# With a port other than 443 the panel leaves 443 to the tunnel over HTTPS.
+panel_port=8443
 endpoint=
 next=
 reserve=
@@ -41,6 +43,11 @@ ask() {
     printf '%s' "${reply:-$default}"
 }
 
+# The panel's address in the settings: the domain and a port other than 443.
+address() {
+    if [[ -n $domain && $panel_port != 443 ]]; then echo "$domain:$panel_port"; else echo "$domain"; fi
+}
+
 dialog() {
     interactive=true
     cat >/dev/tty <<'MENU'
@@ -65,6 +72,10 @@ MENU
         dns=$(ask 'Публичный DNS для профилей' "$dns")
         domain=$(ask 'Домен панели без https://. Оставьте пустым для входа через SSH' "")
         domain=${domain,,}
+        if [[ -n $domain ]]; then
+            echo 'Если панель откроется на своём порту, клиенты смогут подключаться и по HTTPS через порт 443. Это нужно в сетях, где режут UDP.' >/dev/tty
+            panel_port=$(ask 'Порт панели. Укажите 443, если HTTPS для клиентов не нужен' "$panel_port")
+        fi
         if [[ $role == entry ]]; then
             echo "Прямой выход через этот сервер для отдельных сетей IPv4 и IPv6" >/dev/tty
             case "$(ask '1 — выключить, 2 — сети RU по данным RIPE, 3 — файл со списком CIDR' 1)" in
@@ -80,14 +91,14 @@ MENU
         echo >/dev/tty
     fi
     if [[ $role == entry || $role == relay ]]; then
-        next=$(ask 'Адрес этого узла для следующего сервера, например [2001:db8::5]:8443' "")
+        next=$(ask 'Адрес этого узла для следующего сервера, например [2001:db8::5]:9443' "")
         link=$(ask 'Транспорт между серверами, https (HTTP/2 поверх TCP) или udp' https)
     fi
     if [[ $role == entry ]]; then
         reserve=$(ask 'Адрес входа с отдельным портом для резервного выхода. Если резерв не нужен, нажмите Enter' "")
     fi
     echo "Режим $role. Будет включена пересылка IP и добавлены отдельные правила nftables." >/dev/tty
-    if [[ -n $domain ]]; then echo "Панель будет доступна по HTTPS на домене $domain. Понадобятся порты 80 и 443." >/dev/tty; fi
+    if [[ -n $domain ]]; then echo "Панель откроется на https://$(address)/. Снаружи должны быть доступны TCP $(printf '%s\n' 80 443 "$panel_port" | sort -nu | paste -sd ' ')." >/dev/tty; fi
     case "$(ask 'Установить? [да/нет]' да)" in да|y|yes) ;; *) exit 0 ;; esac
 }
 
@@ -108,6 +119,7 @@ options() {
             --pool) pool=$2 ;;
             --dns) dns=$2 ;;
             --domain) domain=${2,,} ;;
+            --panel-port) panel_port=$2 ;;
             --reserve) reserve=$2 ;;
             --next) next=$2 ;;
             --link) link=$2 ;;
@@ -129,7 +141,7 @@ redeem() {
     local origin code
     if [[ $join =~ ^127\.0\.0\.1:([1-9][0-9]{0,4})$ && ${BASH_REMATCH[1]} -lt 65536 ]]; then
         origin="http://$join"
-    elif [[ ${#join} -le 253 && $join =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]]; then
+    elif [[ ${#join} -le 259 && $join =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(:[1-9][0-9]{3,4})?$ ]]; then
         origin="https://$join"
     else
         fail "Укажите домен панели или порт локального SSH-туннеля на 127.0.0.1."
@@ -151,6 +163,12 @@ redeem() {
         --data-binary @- --output "$recovery" "$origin/join" || fail "Проверьте адрес панели и срок действия кода."
     invite=$(<"$recovery")
     [[ $invite =~ ^pa1\.[A-Za-z0-9_-]+$ && ${#invite} -le 4000 ]] || fail "Сервер вернул некорректное приглашение."
+}
+
+panel_port_fits() {
+    [[ $1 =~ ^[1-9][0-9]{2,4}$ ]] && (($1 == 443 || ($1 >= 1024 && $1 < 65536 && $1 != 8787))) || return 1
+    # Browsers refuse to open these, see node.rs.
+    case $1 in 1719|1720|1723|2049|3659|4045|4190|5060|5061|6000|6566|666[5-9]|6679|6697|10080) return 1 ;; esac
 }
 
 port_free() {
@@ -187,6 +205,9 @@ from_archive() {
     if [[ $a != 0 ]]; then
         endpoint=":$a"
         domain=$(<"$copy/domain")
+        panel_port=443
+        if [[ $domain == *:* ]]; then panel_port=${domain##*:}; fi
+        domain=${domain%:*}
     fi
     if [[ $b != 0 ]]; then next=":$b"; fi
     if [[ -e $copy/reserve/port ]]; then reserve=":$(<"$copy/reserve/port")"; fi
@@ -228,7 +249,12 @@ check() {
         port_free t "${next##*:}"
     fi
     if [[ -n $domain ]]; then
-        port_free t 80; port_free t 443; port_free u 443
+        [[ $domain != *:* ]] || fail 'Укажите домен без порта, а порт панели в --panel-port.'
+        panel_port_fits "$panel_port" || fail 'Для панели подойдёт порт 443 или любой от 1024, кроме 8787 и портов, которые не открывают браузеры, например 5060, 6000 и 10080.'
+        for f in "$endpoint" "$next" "$reserve"; do
+            [[ -z $f || ${f##*:} != "$panel_port" ]] || fail "Порт $panel_port нужен панели. Для серверов и клиентов выберите другой или смените порт панели в --panel-port."
+        done
+        port_free t 80; port_free t 443; port_free t "$panel_port"; port_free u "$panel_port"
         if getent passwd alpha-tls >/dev/null; then fail "Имя alpha-tls занято."; fi
     fi
 }
@@ -245,7 +271,7 @@ cleanup() {
         systemctl daemon-reload
         if $made_group; then groupdel alpha-console; fi
         rm -f -- "$ctl"
-        rm -rf --one-file-system -- "$conf" "$lib"
+        rm -rf --one-file-system -- "$conf" "$lib" /var/lib/alpha-certificate
     fi
     if [[ -n $recovery ]]; then
         if ((status!=0)) && [[ -s $recovery ]]; then
@@ -266,8 +292,9 @@ check_redirect() {
         --connect-timeout 2 --max-time 5 --retry 8 --retry-delay 1 --retry-connrefused \
         --output /dev/null --write-out '%{http_code} %{redirect_url}' "http://$domain/") ||
         fail "Служба HTTPS не отвечает. Проверьте журнал alpha-tls."
-    [[ $redirect == "308 https://$domain/" && -n $(ss -H -lnt 'sport = :443') ]] ||
-        fail "Проверьте перенаправление на HTTPS и порт 443 в журнале alpha-tls."
+    [[ $redirect == "308 https://$domain/" && -n $(ss -H -lnt "sport = :$panel_port") ]] ||
+        fail "Проверьте перенаправление на HTTPS и порт $panel_port в журнале alpha-tls."
+    [[ -n $(ss -H -lnt 'sport = :443') ]] || fail 'Порт 443 не открылся. Проверьте журнал alpha-managed@pa-users.'
 }
 
 provision() {
@@ -276,7 +303,7 @@ provision() {
     if [[ -n $endpoint ]]; then args+=(--endpoint "$endpoint"); fi
     if [[ -n $reserve ]]; then args+=(--reserve "$reserve"); fi
     if [[ -n $next ]]; then args+=(--next "$next" --dual); fi
-    if [[ -n $domain ]]; then args+=(--domain "$domain"); fi
+    if [[ -n $domain ]]; then args+=(--domain "$(address)"); fi
     mkdir -m 700 "$conf"
     started=true
     install -d -m 755 "$lib"
@@ -306,6 +333,7 @@ provision() {
     if [[ -n $endpoint ]]; then
         groupadd --system alpha-console
         made_group=true
+        if [[ -n $domain && $panel_port != 443 ]]; then services+=(alpha-certificate); fi
         services+=(alpha-managed@pa-users alpha-agent alpha-web)
     fi
     if [[ -n $domain ]]; then
@@ -321,6 +349,8 @@ provision() {
     if [[ -n $reserve ]]; then services+=(alpha-exit); fi
     for f in "$bundle"/units/*.service; do
         unit=$units/${f##*/}
+        # `alphactl https on` adds this one when it is needed.
+        if [[ $f == */alpha-certificate.service && " ${services[*]} " != *' alpha-certificate '* ]]; then continue; fi
         install -m 644 "$f" "$unit"
         installed+=("$unit")
     done
@@ -335,7 +365,7 @@ provision() {
         done
         [[ -S /run/alpha-console/control.sock ]] || fail "Не запустилась служба alpha-agent."
         local headers=()
-        if [[ -n $domain ]]; then headers=(-H "Host: $domain" -H "X-Forwarded-Proto: https"); fi
+        if [[ -n $domain ]]; then headers=(-H "Host: $(address)" -H "X-Forwarded-Proto: https"); fi
         curl -qfsS --noproxy '*' --connect-timeout 2 --max-time 5 --retry 8 --retry-delay 1 --retry-connrefused "${headers[@]}" http://127.0.0.1:8787/ >/dev/null
     fi
     if [[ -n $domain ]]; then check_redirect; fi

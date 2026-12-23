@@ -105,6 +105,9 @@ verify() {
         done
     )
     web_compatible "$dir" "$dir/units/alpha-web.service"
+    if with_certificate && ! "$dir/alpha-admin" certificate --unit >/dev/null 2>&1; then
+        fail 'В этой версии нет HTTPS для клиентов. Сначала выключите его командой sudo alphactl https off.'
+    fi
 }
 snapshot() {
     local dir=$1 f
@@ -128,6 +131,7 @@ apply() {
         install -m "$mode" -- "$dir/$f" "$dst.alpha-next" || return 1
         mv -fT -- "$dst.alpha-next" "$dst" || return 1
     done
+    if with_certificate; then certificate_unit "$lib/alpha-admin" || return 1; fi
     systemctl daemon-reload
 }
 choose_services() {
@@ -141,10 +145,13 @@ choose_services() {
         [[ $f == units/* ]] || continue
         cmp -s "$target/$f" "$(location "$f")" || return 0
     done
+    if with_certificate; then
+        "$target/alpha-admin" certificate --unit | cmp -s - "$unit" || return 0
+    fi
     selected=()
     if ! cmp -s "$target/alpha-admin" "$lib/alpha-admin"; then
         for svc in "${services[@]}"; do
-            case "$svc" in alpha-agent|alpha-web|alpha-links|alpha-observer|alpha-exit) selected+=("$svc");; esac
+            case "$svc" in alpha-certificate|alpha-agent|alpha-web|alpha-links|alpha-observer|alpha-exit) selected+=("$svc");; esac
         done
     fi
 }

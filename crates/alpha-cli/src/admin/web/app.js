@@ -857,7 +857,7 @@ function invitation(reserve = false) {
         <option value="https">TCP · HTTP/2</option><option value="udp">UDP</option></select></label>
       <label id="relay-endpoint" hidden>Адрес нового сервера для следующего узла
         <input type="text" id="next-address" maxlength="60" autocomplete="off" spellcheck="false"
-          placeholder="[2001:db8:21::2]:8443"></label>
+          placeholder="[2001:db8:21::2]:9443"></label>
     </div>
     <p>${reserve ? "Установите резервный выход на отдельном сервере." : "Панель сможет управлять этим участком через предыдущий сервер."}</p>${tunnel}
     <p>Запустите установку и дождитесь запроса кода.</p>

@@ -4,6 +4,20 @@
 conf=/etc/alpha-console
 mapfile -t services <"$conf/services"
 selected=("${services[@]}")
+# The service that copies the certificate for the tunnel exists only while
+# the tunnel has port 443, so it is not a file of the package. The program
+# that it runs also knows what it looks like.
+unit=/etc/systemd/system/alpha-certificate.service
+with_certificate() { grep -qx alpha-certificate "$conf/services"; }
+certificate_unit() {
+    local next=$unit.alpha-next
+    "$1" certificate --unit >"$next" || return 1
+    # Not a bare `return`: in an EXIT trap, where the way back runs, it would
+    # give the status of the failure that started the trap.
+    if cmp -s "$next" "$unit"; then rm -f -- "$next"; return 0; fi
+    # Without a sync a power cut could leave an empty file under this name.
+    chmod 644 "$next" && sync -- "$next" && mv -fT -- "$next" "$unit"
+}
 stop() {
     local i
     for ((i=${#selected[@]}-1; i>=0; i--)); do
