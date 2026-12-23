@@ -40,8 +40,6 @@ use hyper::body::Incoming;
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use subtle::ConstantTimeEq as _;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
@@ -53,6 +51,7 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
+use super::certificate::FileCertificate;
 use super::records::{encode_batch, send_pending, ChannelBody, RecordDecoder};
 
 /// Time limit for the TLS handshake plus the whole plain HTTP phase of one
@@ -172,40 +171,22 @@ impl std::error::Error for HttpsError {
     }
 }
 
-/// Loads a PEM certificate chain and a PEM private key and builds the server
-/// TLS configuration: `rustls` with the ring provider, TLS 1.3 and TLS 1.2
+/// Builds the server TLS configuration around a PEM certificate chain and a
+/// PEM private key: `rustls` with the ring provider, TLS 1.3 and TLS 1.2
 /// (the default AEAD, forward-secret suites), ALPN `["http/1.1"]`
-/// (`SPEC.md` §3, §12.2). [`start_server`] replaces the ALPN list according
-/// to [`HttpsServerSettings::http2`].
+/// (`SPEC.md` §3, §12.2). A renewed certificate is picked up from the same
+/// files. [`start_server`] replaces the ALPN list according to
+/// [`HttpsServerSettings::http2`].
 pub fn server_tls_config(
     cert_pem: &Path,
     key_pem: &Path,
 ) -> Result<Arc<rustls::ServerConfig>, HttpsError> {
-    // PEM errors are dropped on purpose: some variants carry raw file lines,
-    // which for the key file could be key material.
-    let certs = CertificateDer::pem_file_iter(cert_pem)
-        .map_err(|_| HttpsError::Certificate {
-            path: cert_pem.to_path_buf(),
-        })?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| HttpsError::Certificate {
-            path: cert_pem.to_path_buf(),
-        })?;
-    if certs.is_empty() {
-        return Err(HttpsError::NoCertificates {
-            path: cert_pem.to_path_buf(),
-        });
-    }
-    let key = PrivateKeyDer::from_pem_file(key_pem).map_err(|_| HttpsError::PrivateKey {
-        path: key_pem.to_path_buf(),
-    })?;
-
+    let certificate = FileCertificate::open(cert_pem, key_pem)?;
     let mut config = rustls::ServerConfig::builder_with_provider(ring_provider())
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(HttpsError::Tls)?
         .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(HttpsError::Tls)?;
+        .with_cert_resolver(Arc::new(certificate));
     // SPEC §12.2: http/1.1 alone is always valid; `start_server` adds h2
     // when HTTP/2 is enabled.
     config.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
