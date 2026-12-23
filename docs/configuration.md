@@ -29,20 +29,16 @@ sudo alpha check-config /etc/alpha/client.toml
 | Префикс | Что случилось |
 |---|---|
 | `failed to read config: …` | файл конфига не читается (нет файла, нет прав) |
-| `invalid config: TOML parse error …` | синтаксис TOML, неизвестный ключ, неверный тип или значение не из списка; разборщик показывает строку и столбец |
+| `invalid config: line N: …` | синтаксис TOML, неизвестный ключ, неверный тип или значение не из списка; N это номер строки, само значение не печатается |
 | `config validation error: …` | файл разобран, но нарушено правило из таблиц ниже |
 | `key error: …` | файл ключа или PSK не читается или содержит не то: ключ X25519 и PSK это 32 байта в base64, ключ ML-KEM 64 байта |
 
 ## Ключи только в файлах
 
-В конфиге нет ключей `private_key` и `psk`: закрытые ключи (X25519 и ML-KEM) и PSK всегда лежат в отдельных файлах, а конфиг ссылается на них путём (`private_key_file`, `pq_private_key_file`, `psk_file`). Попытка вписать ключ прямо в конфиг даёт ошибку разбора:
+В конфиге нет ключей `private_key` и `psk`: закрытые ключи (X25519 и ML-KEM) и PSK всегда лежат в отдельных файлах, а конфиг ссылается на них путём (`private_key_file`, `pq_private_key_file`, `psk_file`). Попытка вписать ключ прямо в конфиг даёт ошибку разбора. Сам ключ в ней не печатается, чтобы не остаться в журнале:
 
 ```text
-error: invalid config: TOML parse error at line 2, column 1
-  |
-2 | private_key = "abc"
-  | ^^^^^^^^^^^
-unknown field `private_key`, expected one of `private_key_file`, `pq_private_key_file`, `listen_port`, `address`, `mtu`, `padding`
+error: invalid config: line 2: unknown field `private_key`, expected one of `private_key_file`, `pq_private_key_file`, `listen_port`, `address`, `mtu`, `padding`
 ```
 
 Причина простая: конфиг часто показывают коллегам, кладут в тикет, копируют между машинами и случайно коммитят. Файл ключа с правами `0600` таких рисков не несёт. Открытые ключи собеседника (`public_key` и `pq_public_key`) пишутся прямо в конфиг: расшифровать трафик они не позволяют. Но открытый ключ сервера всё же не публикуйте: из него выводятся ключ обфускации и секретный путь HTTPS ([SPEC.md](../SPEC.md), разделы 6.1 и 12.3), и цензор, знающий его, сможет опознать сервер.

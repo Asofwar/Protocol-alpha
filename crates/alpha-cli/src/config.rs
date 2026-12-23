@@ -9,6 +9,7 @@ use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
+use crate::profile::redact_quoted;
 use crate::transport::https_client::HttpsFraming;
 use crate::transport::select::TransportMode;
 use alpha_core::constants::{
@@ -344,7 +345,18 @@ impl PeerFileConfig {
 /// Parses and semantically validates a TOML configuration string without
 /// reading referenced key files.
 pub fn parse_and_validate_config(toml_str: &str) -> Result<Config, ConfigError> {
-    let config: Config = toml::from_str(toml_str).map_err(|e| ConfigError::Parse(e.to_string()))?;
+    let config: Config = toml::from_str(toml_str).map_err(|e| {
+        // The full TOML error quotes the offending line, which may hold a key
+        // written into the config by mistake, and errors end up in logs.
+        let line = e.span().map_or(1, |at| {
+            1 + toml_str
+                .bytes()
+                .take(at.start)
+                .filter(|&b| b == b'\n')
+                .count()
+        });
+        ConfigError::Parse(format!("line {line}: {}", redact_quoted(e.message())))
+    })?;
     validate_config(&config)?;
     Ok(config)
 }
@@ -596,6 +608,28 @@ pub fn check_config_files(config: &Config) -> Result<(), ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_errors_name_the_line_but_never_show_a_key() {
+        let key = STANDARD.encode([0x5A; 32]);
+        for (line, text) in [
+            // The profile of an app, given to `alpha up` by mistake.
+            (2, format!("[interface]\nprivate_key = \"{key}\"\n")),
+            (3, format!("[interface]\n\npsk = \"{key}\"\n")),
+            // A key pasted into the wrong field.
+            (2, format!("[interface]\nmtu = \"{key}\"\n")),
+            (2, format!("[interface]\nprivate_key_file = {key}\n")),
+            (2, format!("[interface]\npadding = \"{key}\"\n")),
+            (2, format!("[[peer]]\ntransport = \"{key}\"\n")),
+        ] {
+            let error = parse_and_validate_config(&text).unwrap_err().to_string();
+            assert!(!error.contains(&key[..8]), "{error}");
+            assert!(
+                error.starts_with(&format!("invalid config: line {line}: ")),
+                "{error}"
+            );
+        }
+    }
 
     fn https_config(extra_interface: &str, https: &str) -> Result<Config, ConfigError> {
         parse_and_validate_config(&format!(
