@@ -253,7 +253,7 @@ printf panel.example.org >"$conf/domain"
 sed -i '/^alpha-certificate$/d' "$conf/services"
 install -m 644 "$repo/deploy/units/alpha-certificate.service" "$units/"
 touch "$fixture/enabled-alpha-certificate.service"
-echo 'alpha-console:x:989:' >>/etc/group
+groupadd --system alpha-console
 run remove
 [[ ! -e $conf && ! -e $units/alpha-certificate.service && ! -e $fixture/enabled-alpha-certificate.service ]]
 echo 'Removal takes a leftover certificate service along OK'

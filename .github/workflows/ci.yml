@@ -40,6 +40,16 @@ jobs:
           bash deploy/tests/web-upgrade.sh
           bash deploy/tests/web-recovery.sh
           bash deploy/tests/doctor.sh
+          bash deploy/tests/units.sh
+          bash deploy/tests/source.sh
+          bash deploy/tests/caddy.sh
+          bash deploy/tests/upgrade.sh
+      - name: Check backup archives
+        if: steps.cargo.outputs.present == 'true'
+        run: |
+          sudo apt-get update
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends age
+          bash deploy/tests/archive.sh
       - name: Check panel access with a software authenticator
         if: steps.cargo.outputs.present == 'true'
         run: |
