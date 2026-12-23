@@ -18,11 +18,29 @@ KillSignal=SIGINT
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
-ProtectSystem=full
-ReadWritePaths=/etc/alpha-console
+ProtectSystem=strict
+ReadWritePaths=/etc/alpha-console /run
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
 UMask=0077
 LimitCORE=0
+# The tunnel device is the only one the service may open.
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# A call outside the list fails instead of killing the service.
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target

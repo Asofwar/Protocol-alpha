@@ -488,6 +488,7 @@ cargo test --workspace
 node --test deploy/tests/*.test.mjs
 shellcheck deploy/*.sh deploy/tests/*.sh
 cargo build --locked -p alpha-cli --bin alpha-admin
+bash deploy/tests/units.sh
 bash deploy/tests/source.sh
 bash deploy/tests/caddy.sh
 bash deploy/tests/archive.sh

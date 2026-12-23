@@ -14,9 +14,26 @@ ExecStop=/usr/local/lib/alpha-console/network.sh stop
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
-ProtectSystem=full
+ProtectSystem=strict
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
 UMask=0077
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LimitCORE=0
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# A call outside the list fails instead of killing the service.
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target

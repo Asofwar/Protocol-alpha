@@ -24,6 +24,22 @@ IPAddressDeny=any
 IPAddressAllow=10.253.1.2/32 10.253.9.2/32
 UMask=0077
 LimitCORE=0
+PrivateDevices=yes
+ProtectKernelTunables=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# A call outside the list fails instead of killing the service.
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target
