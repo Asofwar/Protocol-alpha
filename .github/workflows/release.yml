@@ -5,14 +5,15 @@ name: Release
 # desktop-packages.yml and the Android app, and publishes them as a GitHub
 # release (ROADMAP T-11, T-20.5c, T-24.13).
 #
-# A pull request that changes this file, and a manual run, go through the same
+# A pull request that changes this file or sign-apk.sh, and a manual run, go through the same
 # tests, builds and packages as a tag, then check the archives and stop before
 # the release: the `dry-run` job runs instead of `publish`. So a broken release
 # shows up before the first tag, not after it.
 #
 # The key that signs the Android app is in the `release` environment, which
 # only a `v*` tag may use: no pull request can read it. The dry run signs with
-# a throwaway key instead.
+# a throwaway key instead. The script that signs is in .github/, because a pull
+# request that changes anything there is merged by the owner only.
 
 on:
   push:
@@ -20,10 +21,18 @@ on:
   pull_request:
     paths:
       - ".github/workflows/release.yml"
+      - ".github/scripts/sign-apk.sh"
   workflow_dispatch:
 
 permissions:
   contents: read
+
+# A new commit on a pull request stops the dry run of the previous one, which
+# would hold two of the few macOS runners for nothing. Every other run has a
+# group of its own, so a release is never cancelled.
+concurrency:
+  group: release-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -161,7 +170,7 @@ jobs:
       - name: Sign the APK with a throwaway key
         run: |
           unsigned="$(echo dist/*-unsigned.apk)"
-          scripts/android/sign-apk.sh --test-key "$unsigned" "${unsigned%-unsigned.apk}.apk"
+          .github/scripts/sign-apk.sh --test-key "$unsigned" "${unsigned%-unsigned.apk}.apk"
           rm "$unsigned"
       - name: Checksums
         run: |
@@ -229,7 +238,7 @@ jobs:
           ANDROID_CERT_SHA256: 6ea242b7c4e741a01110ea466203488944f94ba30a0eef840d52aae163dd65ba
         run: |
           unsigned="$(echo dist/*-unsigned.apk)"
-          scripts/android/sign-apk.sh "$unsigned" "${unsigned%-unsigned.apk}.apk"
+          .github/scripts/sign-apk.sh "$unsigned" "${unsigned%-unsigned.apk}.apk"
           rm "$unsigned"
       - name: Checksums
         run: |

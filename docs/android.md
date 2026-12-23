@@ -359,7 +359,7 @@ cd apps
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Отладочный APK подписан отладочным ключом Android SDK. Релизная сборка (`:app:assembleRelease`) выходит из Gradle без подписи: APK для релиза подписывает `scripts/android/sign-apk.sh` ([Как выпустить релиз](development.md#как-выпустить-релиз)). R8 выключен: сжатие кода включит отдельный PR вместе с проверкой на устройстве. Правило, которое сохраняет мост JNI при сжатии, уже лежит в `:tunnel` (`consumer-rules.pro`).
+Отладочный APK подписан отладочным ключом Android SDK. Релизная сборка (`:app:assembleRelease`) выходит из Gradle без подписи: APK для релиза подписывает `.github/scripts/sign-apk.sh` ([Как выпустить релиз](development.md#как-выпустить-релиз)). R8 выключен: сжатие кода включит отдельный PR вместе с проверкой на устройстве. Правило, которое сохраняет мост JNI при сжатии, уже лежит в `:tunnel` (`consumer-rules.pro`).
 
 Версию приложения задаёт `[workspace.package]` корневого `Cargo.toml`, общий для `alpha`, настольного приложения и релиза: `versionName` равна ей, а `versionCode` считается как MAJOR × 1 000 000 + MINOR × 1 000 + PATCH (0.1.0 даёт 1000), поэтому растёт с каждой версией, и Android ставит новую поверх старой.
 

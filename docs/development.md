@@ -356,7 +356,7 @@ git push origin vX.Y.Z
    - собирает `cargo build --release --locked --bin alpha`;
    - упаковывает `alpha-<тег>-<цель>.tar.gz` (Linux, macOS) или `.zip` (Windows): бинарник, `README.md`, `SPEC.md`, `SECURITY.md`, `LICENSE-MIT`, `LICENSE-APACHE` и все `docs/*.md`;
    - параллельно `desktop-packages.yml` собирает установщики настольного приложения (версия берётся из того же `Cargo.toml`);
-   - собирает APK для Android без подписи, а подписывает его уже job `publish` скриптом `scripts/android/sign-apk.sh`: Gradle и его плагины ключа не видят. Скрипт сверяет сертификат с записанным в `release.yml`, и релиз с чужим ключом не выйдет;
+   - собирает APK для Android без подписи, а подписывает его уже job `publish` скриптом `.github/scripts/sign-apk.sh`: Gradle и его плагины ключа не видят. Скрипт сверяет сертификат с записанным в `release.yml`, и релиз с чужим ключом не выйдет;
    - считает `SHA256SUMS` и создаёт GitHub Release «Protocol Alpha <тег>» со всеми файлами. Версии до 1.0 он отмечает как пробные (Pre-release). В пробном прогоне вместо этого job `dry-run` проверяет, что в каждом архиве есть программа, лицензии и документация, что установщиков и APK ровно по одному, и запускает `alpha` для Linux на более новой Ubuntu.
 
 `wintun.dll` входит в MSI, но не в архив `alpha` для Windows, туда его скачивают отдельно ([Windows](windows.md)). Сборок для Mac на Intel и Linux на ARM в релизе нет. Установщики и бинарники для компьютеров не подписаны.

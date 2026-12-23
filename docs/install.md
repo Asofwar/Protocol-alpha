@@ -14,7 +14,7 @@
 | Linux на других архитектурах | да | да | да | только сборка из исходников, в CI не проверяется |
 | [OpenWrt 24.10 и 25.12 с LuCI](openwrt.md) | да | да | да | `alpha-openwrt` для архитектуры роутера и общий модуль `luci-proto-alpha`, форматы IPK и APK |
 | Windows 10 и 11, x86_64 | да, через Wintun; транспорт `udp`, `https`, `auto` | нет | нет | готово, входит в релизный workflow |
-| macOS | да, через `utun`, запуск `sudo alpha up`; транспорт `udp`, `https`, `auto` | нет | нет | готово ([ROADMAP](../ROADMAP.md), T-15.2), только сборка из исходников: [macOS](macos.md) |
+| macOS | да, через `utun`, запуск `sudo alpha up`; транспорт `udp`, `https`, `auto` | нет | нет | готово, архив для Apple silicon входит в релизный workflow; для Mac на Intel только сборка из исходников: [macOS](macos.md) |
 | Android 8.0 и новее, ARM64 или x86-64 | да, приложение ([Android](android.md#7-приложение-app)) | нет | нет | готово, подписанный APK входит в релизы после v0.1.0 |
 | iPhone с iOS 17 и новее | да, через Packet Tunnel, режимы `udp`, `https` и `auto` | нет | нет | [Сборка на Mac](ios.md#сборка-на-mac). Для [установки на телефон](ios.md#установка-на-телефон) подпишите приложение и расширение. В App Store приложения пока нет |
 | Настольное приложение для Windows, macOS и Linux | да, через службу `alpha service` | нет | нет | готово ([Настольное приложение](desktop-app.md)); установщики MSI, DMG, DEB и RPM входят в релизный workflow, без подписи |
