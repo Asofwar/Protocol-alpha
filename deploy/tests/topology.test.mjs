@@ -43,7 +43,9 @@ test("a code belongs to the pending leg and the command contains only checked wo
   assert.equal(pendingLink({network:[{index:8,available:true,next:{reached:false}}]}),null);
   assert.match(commandFor(waiting,"relay","[2001:db8::1]:8443","udp"),/--role relay .*--next '\[2001:db8::1\]:8443' --link udp$/);
   assert.match(commandFor({...waiting,domain:"admin.example.org"},"exit"),/--join admin.example.org --managed yes$/);
+  assert.match(commandFor({...waiting,domain:"admin.example.org:8443"},"exit"),/--join admin.example.org:8443 --managed yes$/);
   assert.equal(commandFor({...waiting,domain:"admin.host && ls"},"exit"),"");
+  assert.equal(commandFor({...waiting,domain:"admin.host:8443 && ls"},"exit"),"");
   for (const addr of ["","999.2.1.2:8443","1.2.3.4:80","1.2.3.4:65536","[::1]:8443; id","1.1.1.1:8443'"]) {
     assert.equal(commandFor(waiting,"relay",addr),"");
   }

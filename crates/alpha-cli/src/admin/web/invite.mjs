@@ -1,16 +1,18 @@
 // The server sees a public landing page until the recipient acts. The code
 // never travels as a query parameter or as a cookie.
 export function clientLink(domain,code) {
-  if (typeof domain!=="string" || typeof code!=="string" || domain.length>253 || !domain.includes(".") ||
-      !/[a-z]/.test(domain.split(".").at(-1)) ||
-      domain.split(".").some(s=>!s.length || s.length>63 || s.startsWith("-") || s.endsWith("-") || /[^a-z0-9-]/.test(s)) ||
+  // The panel has its own port when port 443 belongs to the tunnel.
+  const [,host,port]=/^([^:]*)(?::([1-9][0-9]{3,4}))?$/.exec(domain) ?? [];
+  if (typeof domain!=="string" || typeof code!=="string" || !host || host.length>253 || !host.includes(".") ||
+      port && (+port<1024 || +port>65535) || !/[a-z]/.test(host.split(".").at(-1)) ||
+      host.split(".").some(s=>!s.length || s.length>63 || s.startsWith("-") || s.endsWith("-") || /[^a-z0-9-]/.test(s)) ||
       code.length!==43 || /[^A-Za-z0-9_-]/.test(code)) throw new Error("Проверьте домен панели и создайте ссылку заново.");
   return "https://"+domain+"/invite#"+code;
 }
 
 export function parseLink(href) {
   try {
-    const {hostname:domain,hash} = new URL(href);
+    const {host:domain,hash} = new URL(href);
     const code = hash.slice(1);
     return href === clientLink(domain,code) ? {domain,code} : null;
   } catch { return null; }

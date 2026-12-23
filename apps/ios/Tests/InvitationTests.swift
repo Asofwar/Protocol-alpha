@@ -19,11 +19,25 @@ final class InvitationTests: XCTestCase {
         }
     }
 
+    func testPanelMayHaveItsOwnPort() async throws {
+        let invitation = try Invitation("https://alpha.example:8443/invite#" + code)
+        XCTAssertEqual(invitation.domain, "alpha.example:8443")
+        XCTAssertEqual(invitation.host, "alpha.example")
+        try await MainActor.run {
+            let request = try invitation.request()
+            XCTAssertEqual(request.url?.absoluteString, "https://alpha.example:8443/claim")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Origin"), "https://alpha.example:8443")
+        }
+    }
+
     func testRejectForgedLinksAndNoncanonicalURLs() {
         let base = "https://alpha.example/invite#"
         for prefix in [
             "http://alpha.example/invite#", "https://x@alpha.example/invite#",
-            "https://alpha.example:443/invite#", "https://127.0.0.1/invite#",
+            "https://alpha.example:443/invite#", "https://alpha.example:/invite#",
+            "https://alpha.example:08443/invite#", "https://alpha.example:+8443/invite#",
+            "https://alpha.example:65536/invite#", "https://alpha.example:8443:1/invite#",
+            "https://:8443/invite#", "https://127.0.0.1/invite#",
             "https://example/invite#", "https://example.app./invite#",
             "https://alpha..example/invite#", "https://-alpha.example/invite#",
             "https://alpha-.example/invite#", "https://ALPHA.example/invite#",

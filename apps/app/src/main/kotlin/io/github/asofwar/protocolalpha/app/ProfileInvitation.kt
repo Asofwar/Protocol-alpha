@@ -6,7 +6,10 @@ import javax.net.ssl.HttpsURLConnection
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
-/** A one-use capability. The token is neither a display name nor part of the HTTP URL. */
+/**
+ * A one-use capability. The token is neither a display name nor part of the HTTP URL.
+ * [domain] ends with a port if the panel does not use 443.
+ */
 internal class ProfileInvitation private constructor(
     val domain: String,
     private var secret: ByteArray?,
@@ -51,11 +54,18 @@ internal class ProfileInvitation private constructor(
     companion object {
         private val label = Regex("[a-z0-9-]{1,63}")
         private val code = Regex("[A-Za-z0-9_-]{43}")
+        private val port = Regex("[1-9][0-9]{3,4}")
 
-        /** Match the panel's DNS policy and never accept an arbitrary path, port or scheme. */
+        /** Match the panel's DNS policy and never accept an arbitrary path, system port or scheme. */
         fun parse(uri: String?, server: String?, token: String?): ProfileInvitation? {
-            if (uri != "protocolalpha://profile/" || server == null || server.length !in 3..253) return null
-            val parts = server.split('.')
+            if (uri != "protocolalpha://profile/" || server == null) return null
+            val host = server.substringBefore(':')
+            if (host != server) {
+                val number = server.substring(host.length + 1)
+                if (!port.matches(number) || number.toInt() !in 1024..65535) return null
+            }
+            if (host.length !in 3..253) return null
+            val parts = host.split('.')
             if (parts.size < 2 || parts.last().none { it in 'a'..'z' }) return null
             if (parts.any { !label.matches(it) || it.startsWith('-') || it.endsWith('-') }) return null
             if (token == null || !code.matches(token)) return null

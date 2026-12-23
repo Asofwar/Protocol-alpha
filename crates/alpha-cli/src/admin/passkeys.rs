@@ -163,6 +163,7 @@ impl<T> Pending<T> {
 
 pub(super) struct Passkeys {
     path: PathBuf,
+    address: String,
     web: Webauthn,
     store: Option<Store>,
     registration: Option<Pending<Registration>>,
@@ -170,11 +171,14 @@ pub(super) struct Passkeys {
 }
 
 impl Passkeys {
-    pub(super) fn open(dir: &Path, domain: &str) -> Result<Self> {
-        if domain.is_empty() || !node::valid_domain(domain) || !dir.is_dir() {
+    /// `address` is the panel's domain, with a port if the panel has its own.
+    pub(super) fn open(dir: &Path, address: &str) -> Result<Self> {
+        if address.is_empty() || !node::valid_address(address) || !dir.is_dir() {
             return Err(REJECTED.into());
         }
-        let origin = Url::parse(&format!("https://{domain}"))?;
+        // Browsers bind a key to the domain, whatever the port.
+        let (domain, _) = node::split_address(address);
+        let origin = Url::parse(&format!("https://{address}"))?;
         let web = WebauthnBuilder::new(domain, &origin)?
             .rp_name("Protocol Alpha")
             .timeout(TIMEOUT)
@@ -183,6 +187,7 @@ impl Passkeys {
         let store = Some(Store::read(&path, domain)?);
         Ok(Self {
             path,
+            address: address.into(),
             web,
             store,
             registration: None,
@@ -284,7 +289,7 @@ impl Passkeys {
             return Err(REJECTED.into());
         }
         let db = self.store.as_mut().ok_or(REJECTED)?;
-        let client = wire::registration(credential, &db.domain).ok_or(REJECTED)?;
+        let client = wire::registration(credential, &self.address).ok_or(REJECTED)?;
         let key = self
             .web
             .finish_passkey_registration(&client, &pending.state)
@@ -331,7 +336,8 @@ impl Passkeys {
             .ok_or(REJECTED)?;
         let (_, pending) = self.logins.remove(index).ok_or(REJECTED)?;
         let db = self.current()?;
-        let client = wire::assertion(credential, &db.domain, db.user.as_bytes()).ok_or(REJECTED)?;
+        let client =
+            wire::assertion(credential, &self.address, db.user.as_bytes()).ok_or(REJECTED)?;
         let result = self
             .web
             .finish_passkey_authentication(&client, &pending.state)

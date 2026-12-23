@@ -125,7 +125,7 @@ pub struct Config {
 }
 
 /// `[https]` section: the server side of the HTTPS transport (`SPEC.md` §12).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpsFileConfig {
     /// TCP address to listen on (defaults to `0.0.0.0:443`).

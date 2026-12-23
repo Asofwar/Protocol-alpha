@@ -70,7 +70,7 @@ class AlphaApplication : Application() {
             try {
                 val result = withContext(Dispatchers.IO) { ticket.receive() }
                 if (result is ProfileFile.Result.Text) {
-                    controller.importProfile(result.text, ticket.domain)
+                    controller.importProfile(result.text, ticket.domain.substringBefore(':'))
                 } else {
                     Toast.makeText(this@AlphaApplication, Strings.INVITE_FAILED, Toast.LENGTH_LONG).show()
                 }

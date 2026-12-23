@@ -2,7 +2,7 @@
 export function supported() {
   const api=globalThis.navigator?.credentials;
   return globalThis.isSecureContext===true && globalThis.location?.protocol==="https:" &&
-    !location.port && typeof globalThis.PublicKeyCredential==="function" &&
+    typeof globalThis.PublicKeyCredential==="function" &&
     typeof api?.create==="function" && typeof api?.get==="function";
 }
 

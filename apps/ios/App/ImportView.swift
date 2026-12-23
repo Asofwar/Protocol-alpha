@@ -203,7 +203,7 @@ struct ImportView: View {
         defer { input = "" }
         guard case .input = state.phase else { return }
         state.offer(input)
-        if case .confirm(let ticket, _) = state.phase { name = suggestedName(ticket.domain) }
+        if case .confirm(let ticket, _) = state.phase { name = suggestedName(ticket.host) }
     }
 
     private func suggestedName(_ title: String) -> String {

@@ -4,18 +4,20 @@ import Foundation
 /// through a third-party URL handler, query string, analytics, or logs.
 final class Invitation: Identifiable {
     let id = UUID()
+    /// Ends with a port if the panel does not use 443.
     let domain: String
+    var host: String { domain.components(separatedBy: ":")[0] }
     private var token: Data
 
     init(_ input: String) throws {
         let prefix = "https://"
         guard input.utf8.count <= 320, input.hasPrefix(prefix) else { throw AlphaError.invitation }
         let parts = input.dropFirst(prefix.count).components(separatedBy: "/invite#")
-        guard parts.count == 2, let host = parts.first, let code = parts.last,
-              Self.validDomain(host), code.utf8.count == 43,
+        guard parts.count == 2, let address = parts.first, let code = parts.last,
+              Self.validAddress(address), code.utf8.count == 43,
               code.utf8.allSatisfy({ Self.lowerOrDigit($0) || (65...90).contains($0) || $0 == 45 || $0 == 95 })
         else { throw AlphaError.invitation }
-        domain = host
+        domain = address
         token = Data(code.utf8)
     }
 
@@ -23,6 +25,15 @@ final class Invitation: Identifiable {
 
     private static func lowerOrDigit(_ byte: UInt8) -> Bool {
         (97...122).contains(byte) || (48...57).contains(byte)
+    }
+
+    /// A domain, or a domain with a port from 1024 in its only canonical form.
+    private static func validAddress(_ address: String) -> Bool {
+        let parts = address.components(separatedBy: ":")
+        if parts.count == 2 {
+            guard let port = UInt16(parts[1]), port >= 1024, String(port) == parts[1] else { return false }
+        }
+        return parts.count <= 2 && validDomain(parts[0])
     }
 
     private static func validDomain(_ host: String) -> Bool {

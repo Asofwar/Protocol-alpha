@@ -37,6 +37,9 @@ test("only the HTTPS panel with both WebAuthn operations offers passkeys", t => 
   globalThis.isSecureContext=true;
   globalThis.location=new URL("http://localhost:8787");
   assert.equal(supported(),false);
+  // The panel has its own port when the tunnel takes 443.
+  globalThis.location=new URL("https://"+rp+":8443");
+  assert.equal(supported(),true);
   globalThis.location=new URL("https://"+rp);
   delete navigator.credentials.get;
   assert.equal(supported(),false);

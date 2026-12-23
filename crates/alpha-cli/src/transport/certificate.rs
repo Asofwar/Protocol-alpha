@@ -113,8 +113,9 @@ fn load(cert: &Path, key: &Path) -> Result<CertifiedKey, HttpsError> {
     if chain.is_empty() {
         return Err(HttpsError::NoCertificates { path: cert.into() });
     }
-    let key = PrivateKeyDer::from_pem_file(key)
-        .map_err(|_| HttpsError::PrivateKey { path: key.into() })?;
+    let failed = || HttpsError::PrivateKey { path: key.into() };
+    let text = Zeroizing::new(fs::read(key).map_err(|_| failed())?);
+    let key = PrivateKeyDer::from_pem_slice(&text).map_err(|_| failed())?;
     CertifiedKey::from_der(chain, key, &ring_provider()).map_err(HttpsError::Tls)
 }
 

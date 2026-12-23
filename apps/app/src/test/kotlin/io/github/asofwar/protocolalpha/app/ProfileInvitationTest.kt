@@ -25,7 +25,8 @@ class ProfileInvitationTest {
             assertNull(ProfileInvitation.parse(address, origin, code))
         }
         for (host in listOf(null, "a", "a.", "-a.test", "a.b-", "a..com", "a.123", "user@alpha.example",
-            "host.example:443", "127.0.0.1", "::1", "a.b\n", "a.test/path", "a.test?x", "a".repeat(64) + ".test")) {
+            "host.example:443", "host.example:", "host.example:08443", "host.example:65536", "host.example:99999999999",
+            "host.example:8443:1", "host.example:8443/", ":8443", "127.0.0.1:8443", "127.0.0.1", "::1", "a.b\n", "a.test/path", "a.test?x", "a".repeat(64) + ".test")) {
             assertNull(ProfileInvitation.parse("protocolalpha://profile/", host, code))
         }
         for (value in listOf(null, "", code.drop(1), code + "=", " " + code, code.drop(1) + ";")) {
@@ -50,6 +51,18 @@ class ProfileInvitationTest {
         assertEquals(code, wire.sent.toString("UTF-8"))
         assertTrue(wire.closed)
         assertFails { link.receive { error("already consumed") } }
+    }
+
+    @Test
+    fun thePanelMayHaveAPortOfItsOwn() {
+        val link = assertNotNull(ProfileInvitation.parse("protocolalpha://profile/", "$origin:8443", code))
+        assertEquals("$origin:8443", link.domain)
+        val wire = Wire(200, "application/toml", "profile")
+        link.receive { url ->
+            assertEquals("https://alpha.example.org:8443/claim", url.toString())
+            wire
+        }
+        assertEquals("https://alpha.example.org:8443", wire.getRequestProperty("Origin"))
     }
 
     @Test
