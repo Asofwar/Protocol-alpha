@@ -132,6 +132,47 @@ fn https_connections_that_lead_nowhere_do_not_push_the_rest_out() {
     assert_eq!(all(&journal), expected);
 }
 
+/// The last entry says how HTTPS is now, however often it went up and down
+/// before.
+#[test]
+fn an_https_connection_and_its_failure_do_not_hide_behind_each_other() {
+    let up = Event::HttpsConnected {
+        server: "192.0.2.1:443".into(),
+        framing: "h2".into(),
+    };
+    let lost = Event::HttpsLost {
+        server: "192.0.2.1:443".into(),
+    };
+    let refused = Event::HttpsFailed {
+        reason: HttpsFailure::Tcp,
+        status: None,
+        detail: Some("refused".into()),
+    };
+    let journal = Journal::new();
+    let note = |tunnel: &str, event: &Event| journal.note_at(Some(tunnel), event.clone(), 1_000);
+    for event in [&up, &lost, &up, &lost, &refused, &refused, &up] {
+        note("a", event);
+    }
+    let mut expected = vec![
+        (up.clone(), 2),
+        (lost, 2),
+        (refused.clone(), 2),
+        (up.clone(), 1),
+    ];
+    assert_eq!(all(&journal), expected);
+    note("a", &refused);
+    note("a", &refused);
+    expected.push((refused.clone(), 2));
+    assert_eq!(all(&journal), expected);
+
+    // Another tunnel has a connection of its own.
+    note("b", &up);
+    note("a", &refused);
+    expected.last_mut().unwrap().1 += 1;
+    expected.push((up, 1));
+    assert_eq!(all(&journal), expected);
+}
+
 #[test]
 fn a_repeat_after_a_long_quiet_time_is_a_new_entry() {
     let journal = Journal::new();

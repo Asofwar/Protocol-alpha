@@ -242,6 +242,16 @@ impl Event {
         )
     }
 
+    /// True if `event`, told after this one, is news even if it was told
+    /// before: the last entry has to say if HTTPS works.
+    fn undoes(&self, event: &Self) -> bool {
+        matches!(
+            (self, event),
+            (Self::HttpsConnected { .. }, Self::HttpsFailed { .. })
+                | (Self::HttpsFailed { .. }, Self::HttpsConnected { .. })
+        )
+    }
+
     /// Cuts long texts and takes line breaks and other control characters
     /// out of them: some come from the system or the server.
     fn clean(&mut self) {
@@ -422,7 +432,9 @@ impl Journal {
             .iter_mut()
             .rev()
             .take_while(|kept| kept.entry.event.repeats())
-            .find(|kept| kept.entry.event == event && kept.entry.tunnel.as_deref() == tunnel)
+            .filter(|kept| kept.entry.tunnel.as_deref() == tunnel)
+            .take_while(|kept| !kept.entry.event.undoes(&event))
+            .find(|kept| kept.entry.event == event)
             .filter(|kept| now.saturating_sub(kept.entry.last_ms) <= REPEAT_WITHIN_MS);
         if let Some(kept) = again {
             kept.rev = rev;

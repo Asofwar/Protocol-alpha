@@ -858,7 +858,12 @@ impl Story {
         }
     }
 
+    /// A step with a working connection to `addr`.
     fn step(&mut self, started: Option<u64>, attempts: u32, addr: PeerAddr) -> Vec<Event> {
+        self.tracker.https = match addr {
+            PeerAddr::Udp(_) => None,
+            PeerAddr::Https(remote) => Some(remote),
+        };
         self.see(status(started, attempts), addr)
     }
 
@@ -870,20 +875,10 @@ impl Story {
         self.news()
     }
 
-    /// A step over HTTPS with the live connection `remote`, which just took
-    /// the place of a dead one if `replaced`.
-    fn over(
-        &mut self,
-        (remote, replaced): (Option<&str>, bool),
-        started: Option<u64>,
-        attempts: u32,
-        addr: &str,
-    ) -> Vec<Event> {
-        self.tracker.https = HttpsLink {
-            remote: remote.map(|r| r.parse().unwrap()),
-            replaced,
-        };
-        self.step(started, attempts, PeerAddr::Https(addr.parse().unwrap()))
+    /// A step over HTTPS while the connection is down.
+    fn cut(&mut self, started: Option<u64>, attempts: u32) -> Vec<Event> {
+        self.tracker.https = None;
+        self.see(status(started, attempts), addrs().1)
     }
 
     fn news(&self) -> Vec<Event> {
@@ -1005,70 +1000,130 @@ fn journal_tells_of_another_network() {
 /// there is no handshake to tell of its return.
 #[test]
 fn journal_tells_of_another_network_on_https() {
-    let up = connected(Transport::Https, HTTPS);
+    let (_, https) = addrs();
+    let up = [connected(Transport::Https, HTTPS)];
     let mut story = Story::new();
-    let live = (Some(HTTPS), false);
-    assert_eq!(
-        story.over(live, Some(1), 0, HTTPS),
-        std::slice::from_ref(&up)
-    );
+    assert_eq!(story.step(Some(1), 0, https), up);
     story.tracker.network_changed(&story.control);
     assert_eq!(story.news(), [Event::NetworkChanged]);
     // The old connection is being replaced.
-    assert_eq!(story.over((None, false), Some(1), 0, HTTPS), []);
-    assert_eq!(story.over((None, false), Some(1), 0, HTTPS), []);
-    assert_eq!(
-        story.over((Some(HTTPS), true), Some(1), 0, HTTPS),
-        std::slice::from_ref(&up)
-    );
+    assert_eq!(story.cut(Some(1), 0), []);
+    assert_eq!(story.cut(Some(1), 0), []);
+    assert_eq!(story.step(Some(1), 0, https), up);
     // Told once: neither the next step nor the next rekey is news.
-    assert_eq!(story.over(live, Some(1), 0, HTTPS), []);
-    assert_eq!(story.over(live, Some(121), 0, HTTPS), []);
+    assert_eq!(story.step(Some(1), 0, https), []);
+    assert_eq!(story.step(Some(121), 0, https), []);
 
     // After a long sleep the session is over; the next one is news.
-    assert_eq!(story.over((None, false), None, 0, HTTPS), []);
-    assert_eq!(story.over((Some(HTTPS), true), None, 1, HTTPS), []);
-    assert_eq!(story.over(live, Some(900), 0, HTTPS), [up]);
+    assert_eq!(story.cut(None, 0), []);
+    assert_eq!(story.step(None, 1, https), []);
+    assert_eq!(story.step(Some(900), 0, https), up);
+}
+
+/// The HTTPS client tells of the cut and of the new connection, this entry
+/// says that the tunnel works again. It also ends the row of repeated
+/// events: the next cut is told anew.
+#[test]
+fn journal_tells_when_the_tunnel_works_after_a_cut() {
+    let (_, https) = addrs();
+    let up = [connected(Transport::Https, HTTPS)];
+    let mut story = Story::new();
+    story.step(Some(1), 0, https);
+    // The session goes on.
+    assert_eq!(story.cut(Some(1), 0), []);
+    assert_eq!(story.step(Some(1), 0, https), up);
+    assert_eq!(story.step(Some(1), 0, https), []);
+    // The server started anew and answers the first handshake.
+    assert_eq!(story.cut(Some(1), 1), []);
+    assert_eq!(story.step(Some(1), 1, https), [], "not answered yet");
+    assert_eq!(story.step(Some(30), 0, https), up);
+    // Connections that come and go while the tunnel is idle are no news.
+    for _ in 0..3 {
+        assert_eq!(story.cut(None, 0), []);
+        assert_eq!(story.step(None, 0, https), []);
+    }
 }
 
 #[test]
 fn journal_tells_of_another_address_of_the_https_server() {
     const OTHER: &str = "198.51.100.2:443";
+    let (_, https) = addrs();
+    let other = PeerAddr::Https(OTHER.parse().unwrap());
+    let up = [connected(Transport::Https, OTHER)];
     let mut story = Story::new();
-    story.over((Some(HTTPS), false), Some(1), 0, HTTPS);
-    assert_eq!(
-        story.over((Some(OTHER), false), Some(1), 0, OTHER),
-        [connected(Transport::Https, OTHER)]
-    );
-    assert_eq!(story.over((Some(OTHER), false), Some(121), 0, OTHER), []);
+    story.step(Some(1), 0, https);
+    assert_eq!(story.step(Some(1), 0, other), up);
+    assert_eq!(story.step(Some(121), 0, other), []);
+}
+
+/// The server takes connections but does not know this client any more: the
+/// old session is no reason to call that connected.
+#[test]
+fn negative_a_new_connection_to_a_silent_server_is_not_connected() {
+    let (_, https) = addrs();
+    let other = PeerAddr::Https("198.51.100.2:443".parse().unwrap());
+    let lost = [Event::Lost {
+        transport: Transport::Https,
+    }];
+    for next in [https, other] {
+        let mut story = Story::new();
+        story.step(Some(1), 0, https);
+        story.step(Some(1), 1, https);
+        assert_eq!(
+            story.step(Some(1), 2, https),
+            [no_answer(Transport::Https, HTTPS)]
+        );
+        story.tracker.network_changed(&story.control);
+        assert_eq!(story.news(), [Event::NetworkChanged]);
+        assert_eq!(story.cut(Some(1), 2), []);
+        assert_eq!(story.step(Some(1), 3, next), []);
+        // The handshake was given up, the session has some time left.
+        assert_eq!(story.step(Some(1), 0, next), []);
+        assert_eq!(story.step(None, 0, next), lost);
+    }
 }
 
 /// Without a connection the handshake is not even sent: the journal has the
 /// reason from the HTTPS client.
 #[test]
 fn negative_a_handshake_without_an_https_connection_is_not_unanswered() {
+    let (_, https) = addrs();
+    let silent = [no_answer(Transport::Https, HTTPS)];
     let mut story = Story::new();
-    let live = (Some(HTTPS), false);
-    story.over(live, Some(1), 0, HTTPS);
-    assert_eq!(story.over((None, false), Some(1), 1, HTTPS), []);
-    assert_eq!(story.over((None, false), Some(1), 2, HTTPS), []);
+    story.step(Some(1), 0, https);
+    assert_eq!(story.cut(Some(1), 1), []);
+    assert_eq!(story.cut(Some(1), 2), []);
     // It is trouble all the same.
     assert_eq!(
-        story.over((None, false), None, 3, HTTPS),
+        story.cut(None, 3),
         [Event::Lost {
             transport: Transport::Https
         }]
     );
     assert_eq!(
-        story.over(live, Some(9), 0, HTTPS),
+        story.step(Some(9), 0, https),
         [connected(Transport::Https, HTTPS)]
     );
     // With a connection the server is the one that is silent.
-    story.over(live, Some(9), 1, HTTPS);
-    assert_eq!(
-        story.over(live, Some(9), 2, HTTPS),
-        [no_answer(Transport::Https, HTTPS)]
-    );
+    story.step(Some(9), 1, https);
+    assert_eq!(story.step(Some(9), 2, https), silent);
+    assert_eq!(story.step(Some(9), 3, https), [], "told once per handshake");
+
+    // The connection comes back in the middle of a handshake: the server
+    // has not seen what was sent before, and maybe not the Init of that
+    // second either.
+    let mut story = Story::new();
+    story.step(Some(1), 0, https);
+    assert_eq!(story.cut(Some(1), 1), []);
+    assert_eq!(story.cut(Some(1), 2), []);
+    assert_eq!(story.step(Some(1), 3, https), []);
+    assert_eq!(story.step(Some(1), 4, https), []);
+    assert_eq!(story.step(Some(1), 5, https), silent);
+    assert_eq!(story.step(Some(1), 6, https), []);
+    // The next handshake is told of again.
+    assert_eq!(story.step(None, 0, https).len(), 1);
+    assert_eq!(story.step(None, 1, https), []);
+    assert_eq!(story.step(None, 2, https), silent);
 }
 
 #[test]

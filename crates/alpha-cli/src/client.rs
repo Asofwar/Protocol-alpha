@@ -989,22 +989,12 @@ struct ClientHttps {
     peer: PeerId,
     sup: Supervisor,
     was_on_https: Option<bool>,
-    /// The connection as the last step left it.
-    link: HttpsLink,
+    /// Server address of the connection that was up in the last step.
+    link: Option<SocketAddr>,
     /// What [`Self::switch`] does after the last step: turn the client on
     /// or off, in this order, and then replace the connection.
     toggles: Vec<bool>,
     reconnect: bool,
-}
-
-/// The HTTPS connection as [`StatusTracker`] needs to know it.
-#[derive(Debug, Clone, Copy, Default)]
-struct HttpsLink {
-    /// Server address of the live connection.
-    remote: Option<SocketAddr>,
-    /// It just took the place of the one that a sleep or a move to another
-    /// network had cut.
-    replaced: bool,
 }
 
 impl ClientHttps {
@@ -1040,7 +1030,7 @@ impl ClientHttps {
             peer: peer.peer,
             sup: Supervisor::new(peer.mode, peer.udp_endpoint),
             was_on_https: None,
-            link: HttpsLink::default(),
+            link: None,
             toggles: Vec::new(),
             reconnect: false,
         };
@@ -1057,10 +1047,7 @@ impl ClientHttps {
         else {
             return Vec::new();
         };
-        self.link = HttpsLink {
-            remote: https_remote.filter(|_| !driven.reconnect_https),
-            replaced: driven.https_replaced,
-        };
+        self.link = https_remote.filter(|_| !driven.reconnect_https);
         self.toggles.extend(driven.https_toggles);
         self.reconnect |= driven.reconnect_https;
         // A successful UDP probe moves the peer inside the endpoint.
@@ -1122,8 +1109,20 @@ struct StatusTracker {
     /// The journal is to say when the server answers again, even if nothing
     /// else changed.
     trouble: bool,
-    /// The HTTPS connection, set before [`Self::observe`].
-    https: HttpsLink,
+    /// Server address of the live HTTPS connection, set before
+    /// [`Self::observe`], and the one of the step before.
+    https: Option<SocketAddr>,
+    https_before: Option<SocketAddr>,
+    /// The HTTPS connection in `noted` was cut since.
+    cut: bool,
+    /// Inits of the pending handshake that may have had no HTTPS connection
+    /// to go out on.
+    unsent: u32,
+    /// The journal says that the pending handshake has no answer.
+    told: bool,
+    /// The server left a handshake unanswered since the session started:
+    /// the session is no sign that it still knows this client.
+    unanswered: bool,
 }
 
 impl StatusTracker {
@@ -1135,7 +1134,12 @@ impl StatusTracker {
             reported: None,
             noted: None,
             trouble: false,
-            https: HttpsLink::default(),
+            https: None,
+            https_before: None,
+            cut: false,
+            unsent: 0,
+            told: false,
+            unanswered: false,
         }
     }
 
@@ -1149,34 +1153,31 @@ impl StatusTracker {
     /// its session end and makes a new one with the next packet: that is no
     /// event.
     fn note(&mut self, status: &HandshakeStatus, addr: Option<PeerAddr>, control: &Control) {
+        let https_before = std::mem::replace(&mut self.https_before, self.https);
         let Some(addr) = addr else { return };
         let transport = Transport::of(addr);
+        if matches!(self.noted, Some(PeerAddr::Https(remote)) if self.https != Some(remote)) {
+            self.cut = true;
+        }
         // A probe of UDP beside a working HTTPS connection may fail.
         let probe = status.pending_via.is_some_and(|via| via != addr);
-        if status.pending_attempts >= STALLED_ATTEMPTS && self.attempts < STALLED_ATTEMPTS && !probe
-        {
-            // Without a connection nothing reached the server: the HTTPS
-            // client says what is wrong.
-            let sent = match addr {
-                PeerAddr::Udp(_) => true,
-                PeerAddr::Https(remote) => self.https.remote == Some(remote),
-            };
-            if sent {
-                control.note(Event::NoAnswer {
-                    transport,
-                    server: address(addr),
-                });
-            }
-            self.trouble = true;
-        }
+        self.note_no_answer(status, addr, probe, https_before, control);
+
         let started = status.session_started_at;
+        let new_session = started.is_some() && started != self.session_started_at;
+        if new_session {
+            self.unanswered = false;
+        }
         // A session goes on over a new connection of the same transport
         // without a new handshake.
-        let goes_on = self.noted.is_some_and(|before| {
-            Transport::of(before) == transport
-                && (before != addr || (self.trouble && self.https.replaced))
-        });
-        if started.is_some() && (started != self.session_started_at || goes_on) {
+        let goes_on = started.is_some()
+            && !self.unanswered
+            && (status.pending_attempts == 0 || probe)
+            && is_up(addr, self.https)
+            && self.noted.is_some_and(|before| {
+                Transport::of(before) == transport && (before != addr || self.cut)
+            });
+        if new_session || goes_on {
             let before = self.noted.replace(addr);
             match before.map(Transport::of) {
                 Some(from) if from != transport => control.note(Event::Moved {
@@ -1184,22 +1185,58 @@ impl StatusTracker {
                     to: transport,
                     server: address(addr),
                 }),
-                _ if self.trouble || before != Some(addr) => control.note(Event::Connected {
-                    transport,
-                    server: address(addr),
-                }),
+                _ if self.trouble || self.cut || before != Some(addr) => {
+                    control.note(Event::Connected {
+                        transport,
+                        server: address(addr),
+                    });
+                }
                 _ => {}
             }
             self.trouble = false;
+            self.cut = false;
         } else if started.is_none() && self.session_started_at.is_some() && self.trouble {
             let lost = self.noted.take().unwrap_or(addr);
             control.note(Event::Lost {
                 transport: Transport::of(lost),
             });
         }
-        if self.https.replaced && started.is_none() {
-            // The session ended meanwhile: tell when the next one is up.
+    }
+
+    /// Tells once per handshake that the server does not answer it. An Init
+    /// without an HTTPS connection to go out on does not count: the HTTPS
+    /// client says what is wrong then.
+    fn note_no_answer(
+        &mut self,
+        status: &HandshakeStatus,
+        addr: PeerAddr,
+        probe: bool,
+        https_before: Option<SocketAddr>,
+        control: &Control,
+    ) {
+        let attempts = status.pending_attempts;
+        if attempts < self.attempts {
+            self.unsent = 0;
+            self.told = false;
+        }
+        // The connection may have come up after the last Init: it has to be
+        // there for two steps.
+        if !(is_up(addr, self.https) && is_up(addr, https_before)) {
+            self.unsent = attempts;
+        }
+        if probe {
+            return;
+        }
+        if attempts >= STALLED_ATTEMPTS && self.attempts < STALLED_ATTEMPTS {
             self.trouble = true;
+            self.unanswered = true;
+        }
+        if attempts.saturating_sub(self.unsent) >= STALLED_ATTEMPTS && !self.told {
+            self.told = true;
+            control.note(Event::NoAnswer {
+                transport: Transport::of(addr),
+                server: address(addr),
+            });
         }
     }
 
@@ -1259,6 +1296,15 @@ impl StatusTracker {
         }
         self.session_started_at = status.session_started_at;
         self.attempts = status.pending_attempts;
+    }
+}
+
+/// True if messages to `addr` go out while `https` is the server address of
+/// the live HTTPS connection.
+fn is_up(addr: PeerAddr, https: Option<SocketAddr>) -> bool {
+    match addr {
+        PeerAddr::Udp(_) => true,
+        PeerAddr::Https(remote) => https == Some(remote),
     }
 }
 
