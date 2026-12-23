@@ -429,7 +429,7 @@ ping -c 3 10.77.0.2                    # отвечает ли клиент че
 4. Включена пересылка IPv6: `net.ipv6.conf.all.forwarding = 1` (см. «Пересылка пакетов», там же про `accept_ra`).
 5. В цепочку `postrouting` файла `alpha.nft` добавлен NAT для IPv6: `oifname "eth0" ip6 saddr fd77::/64 masquerade`. Для `iptables` это `sudo ip6tables -t nat -A POSTROUTING -s fd77::/64 -o eth0 -j MASQUERADE` и такие же правила `FORWARD`, как для IPv4, через `ip6tables`.
 
-У клиента тогда адрес `fd77::2/128` и `::/0` в `allowed_ips`. Свой IPv6-маршрут по умолчанию нужен клиенту, только если сервер указан IPv6-адресом. Без него `alpha up` тогда завершится ошибкой: на Linux и Windows `full tunnel ::/0 requested, but no IPv6 default gateway found`, на macOS `full IPv6 tunnel requested, but no IPv6 default route found`.
+У клиента тогда адрес `fd77::2/128` и `::/0` в `allowed_ips`. Свой IPv6-маршрут по умолчанию нужен клиенту, только если сервер указан IPv6-адресом. Без него `alpha up` тогда завершится ошибкой: на Linux `cannot resolve outside route to <адрес>`, на Windows `full tunnel ::/0 requested, but no IPv6 default gateway found`, на macOS `full IPv6 tunnel requested, but no IPv6 default route found`.
 
 ## Изменение конфигурации
 
