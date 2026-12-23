@@ -73,7 +73,7 @@ fn open_udp(addr: SocketAddr) -> io::Result<Socket> {
 /// a kernel without IPv6, or `ipv6.disable=1`). Only then does
 /// [`bind_udp`] fall back to IPv4; any other error, such as too many open
 /// files, is returned.
-fn is_no_ipv6(err: &io::Error) -> bool {
+pub(crate) fn is_no_ipv6(err: &io::Error) -> bool {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     const EAFNOSUPPORT: Option<i32> = Some(97);
     #[cfg(any(target_os = "macos", target_os = "ios"))]

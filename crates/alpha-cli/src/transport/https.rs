@@ -53,6 +53,7 @@ use tokio_tungstenite::WebSocketStream;
 
 use super::certificate::FileCertificate;
 use super::records::{encode_batch, send_pending, ChannelBody, RecordDecoder};
+use crate::udp_family;
 
 /// Time limit for the TLS handshake plus the whole plain HTTP phase of one
 /// connection (until it is upgraded to WebSocket or closed). Keeps idle or
@@ -453,7 +454,7 @@ pub(crate) async fn start_server_with_timeouts(
     inbound: SyncSender<(SocketAddr, Vec<u8>)>,
     timeouts: Timeouts,
 ) -> std::io::Result<Arc<HttpsHub>> {
-    let listener = TcpListener::bind(settings.listen).await?;
+    let listener = listen(settings.listen)?;
     // Linux passes the listener's congestion control to accepted sockets.
     // Set it once, leaving other listeners and the host default alone.
     #[cfg(target_os = "linux")]
@@ -478,6 +479,31 @@ pub(crate) async fn start_server_with_timeouts(
     Ok(hub)
 }
 
+/// A listening socket for `addr`. Like the UDP socket of a server, `[::]`
+/// takes IPv4 clients too, and means `0.0.0.0` on a host without IPv6.
+fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let open = |addr| Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP));
+    let (socket, addr) = match open(addr) {
+        Err(err) if udp_family::is_dual_stack(addr) && udp_family::is_no_ipv6(&err) => {
+            let v4 = SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, addr.port()));
+            (open(v4)?, v4)
+        }
+        socket => (socket?, addr),
+    };
+    if udp_family::is_dual_stack(addr) {
+        socket.set_only_v6(false)?;
+    }
+    // A restarted server must not wait for the old connections to time out.
+    // On Windows the option means that another program may take the port.
+    #[cfg(not(windows))]
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+    TcpListener::from_std(socket.into())
+}
+
 /// State shared by all connections of one server.
 struct Shared {
     acceptor: TlsAcceptor,
@@ -493,7 +519,8 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
     let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         let (tcp, remote) = match listener.accept().await {
-            Ok(pair) => pair,
+            // Limits per address must not see all of IPv4 as one network.
+            Ok((tcp, remote)) => (tcp, udp_family::canonical(remote)),
             Err(e) => {
                 tracing::debug!(error = %e, "https accept failed");
                 tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
@@ -1185,6 +1212,15 @@ mod tests {
     }
 
     async fn start_with(site_dir: Option<PathBuf>, timeouts: Timeouts, http2: bool) -> Server {
+        start_on("127.0.0.1:0", site_dir, timeouts, http2).await
+    }
+
+    async fn start_on(
+        listen: &str,
+        site_dir: Option<PathBuf>,
+        timeouts: Timeouts,
+        http2: bool,
+    ) -> Server {
         let certs = TempDir::new("cert");
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let cert_path = certs.0.join("cert.pem");
@@ -1207,7 +1243,7 @@ mod tests {
         let ws_path = ws_path(&TEST_SERVER_PUB);
         let (tx, rx) = sync_channel(64);
         let settings = HttpsServerSettings {
-            listen: "127.0.0.1:0".parse().unwrap(),
+            listen: listen.parse().unwrap(),
             tls,
             ws_path: ws_path.clone(),
             site_dir,
@@ -1242,6 +1278,42 @@ mod tests {
         let connector = TlsConnector::from(Arc::clone(tls));
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
         (connector.connect(name, tcp).await.unwrap(), local)
+    }
+
+    /// Limits per address must see an IPv4 client of `[::]` as itself. All
+    /// of IPv4 is one `/64` in the mapped form.
+    #[tokio::test]
+    async fn dual_stack_listener_reports_ipv4_clients_by_their_own_address() {
+        let mut server = start_on("[::]:0", None, Timeouts::default(), true).await;
+        let port = server.hub.local_addr().port();
+        for ip in ["127.0.0.1", "::1"] {
+            let to = SocketAddr::new(ip.parse().unwrap(), port);
+            let tcp = match TcpStream::connect(to).await {
+                Ok(tcp) => tcp,
+                // A host without IPv6 still serves IPv4.
+                Err(_) if to.is_ipv6() => continue,
+                Err(err) => panic!("{err}"),
+            };
+            let local = tcp.local_addr().unwrap();
+            let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let tls = TlsConnector::from(Arc::clone(&server.client_tls_h2))
+                .connect(name, tcp)
+                .await
+                .unwrap();
+            let mut client = h2_over_tls(tls, local).await;
+            let (_body, tx) = client.open_tunnel(&server).await;
+            let mut record = BytesMut::new();
+            encode_record(&[1; 40], &mut record);
+            tx.send(record.freeze()).await.unwrap();
+            let (inbound, received) = tokio::task::spawn_blocking(move || {
+                let received = server.inbound.recv_timeout(Duration::from_secs(5));
+                (server, received)
+            })
+            .await
+            .unwrap();
+            server = inbound;
+            assert_eq!(received.unwrap().0, local);
+        }
     }
 
     /// A raw HTTP/2 client on one TLS connection (hyper's connection API).
