@@ -121,6 +121,16 @@ function New-UpgradeMsi([string] $Next) {
 
 function Get-ServiceEntry { Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" }
 
+# Windows drops a removed service only once nobody has it open, and the query
+# above opens it as well: hence the wait.
+function Wait-ServiceGone([string] $What) { Wait-Until $What { -not (Get-ServiceEntry) } }
+
+function Remove-ServiceByHand {
+    & "$ServiceDir\alpha.exe" service uninstall | Out-Host
+    Assert ($LASTEXITCODE -eq 0) 'an administrator removes the service'
+    Wait-ServiceGone 'it is gone'
+}
+
 function Test-Answer { try { [bool](Get-State) } catch { $false } }
 
 # Nobody without administrator rights can change $Path, a file or folder of the
@@ -168,7 +178,7 @@ function Assert-Installed([string] $Listed = $Version, [string[]] $Users = $Me) 
 
 function Assert-Uninstalled {
     Assert (@(Get-Product).Count -eq 0) 'Windows does not list the app'
-    Assert (-not (Get-ServiceEntry)) 'the service is gone'
+    Wait-ServiceGone 'the service is gone'
     Assert (-not (Test-Path $AppDir)) "$AppDir is gone"
 }
 
@@ -235,7 +245,7 @@ allowed_ips = ["10.79.0.0/24"]
 
     Write-Host '--- a repair, as the button of the installer does it, after a user was added'
     $repair = 'REINSTALL=ALL', 'REINSTALLMODE=ecmus'
-    & "$ServiceDir\alpha.exe" service uninstall | Out-Host
+    Remove-ServiceByHand
     & "$ServiceDir\alpha.exe" service install --allow-sid $Me --allow-sid $Added | Out-Host
     Assert ($LASTEXITCODE -eq 0) 'an administrator adds a user'
     Invoke-Msi 'the installation is repaired' (@('/i', "`"$Msi`"") + $repair)
@@ -245,19 +255,22 @@ allowed_ips = ["10.79.0.0/24"]
     $major, $minor, $patch = $Version -split '\.'
     $next = "$major.$minor.$(1 + $patch)"
     $nextMsi = New-UpgradeMsi $next
-    $open = [ServiceProcess.ServiceController]::new($ServiceName)
+    $controller = [ServiceProcess.ServiceController]::new($ServiceName)
+    # Every read of this property opens the service anew, and only the garbage
+    # collector would close what is not disposed here.
+    $open = $controller.ServiceHandle
     try {
-        Assert (-not $open.ServiceHandle.IsInvalid) 'the service is open'
+        Assert (-not $open.IsInvalid) 'the service is open'
         Invoke-Msi "version $next is installed" '/i', "`"$nextMsi`""
         Assert-Installed -Listed $next -Users $Me, $Added
     } finally {
         $open.Dispose()
+        $controller.Dispose()
     }
     Assert ((Get-StoredProfile) -ceq $tunnel) 'the profile is still there'
 
     Write-Host '--- a repair after the service was removed'
-    & "$ServiceDir\alpha.exe" service uninstall | Out-Host
-    Assert (-not (Get-ServiceEntry)) 'the service is removed by hand'
+    Remove-ServiceByHand
     Invoke-Msi 'the installation is repaired' (@('/i', "`"$nextMsi`"") + $repair)
     Assert-Installed -Listed $next
 
@@ -271,7 +284,7 @@ allowed_ips = ["10.79.0.0/24"]
     Remove-Item -Recurse -Force $StoreDir, $HandDir
     Invoke-Msi "version $Version is installed" '/i', "`"$Msi`""
     Assert-Installed
-    & "$ServiceDir\alpha.exe" service uninstall | Out-Host
+    Remove-ServiceByHand
     Invoke-Msi 'it is uninstalled without its service' '/x', "`"$Msi`""
     Assert-Uninstalled
     $passed = $true
