@@ -82,6 +82,7 @@ fun TunnelListScreen(controller: AppController) {
         title = Strings.TAB_TUNNELS,
         actions = { if (tunnels.isNotEmpty()) AddButton(actions) },
     ) {
+        UpdateBanner(controller)
         if (tunnels.isEmpty()) {
             EmptyState(actions, controller.platform.traits.canScanQr)
         } else {

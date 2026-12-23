@@ -375,6 +375,7 @@ impl Updates {
             status: watch::Sender::new(UpdateStatus {
                 installed: String::new(),
                 available: None,
+                servers_first: false,
                 automatic: saved.automatic,
                 can_install: false,
                 ready: false,
@@ -765,6 +766,7 @@ impl Updates {
     /// other versions.
     fn note(&self, newer: Option<Manifest>) {
         let version = newer.as_ref().map(|m| m.version);
+        let servers_first = newer.as_ref().is_some_and(|m| !m.automatic);
         let package = match (&self.installer, &newer) {
             (Some(installer), Some(m)) => m.packages.get(installer.target()),
             _ => None,
@@ -778,6 +780,7 @@ impl Updates {
         drop(found);
         self.show(|status| {
             status.available = version.map(|v| v.to_string());
+            status.servers_first = servers_first;
             status.can_install = can_install;
             status.ready &= same;
         });
@@ -790,6 +793,7 @@ impl Updates {
         let can_install = self.can_install();
         self.show(|status| {
             status.available = None;
+            status.servers_first = false;
             status.can_install = can_install;
             status.ready = false;
         });

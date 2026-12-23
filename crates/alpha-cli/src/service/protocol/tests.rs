@@ -234,6 +234,7 @@ fn updates_and_their_events() {
     let status = UpdateStatus {
         installed: "0.1.0".into(),
         available: Some("0.2.0".into()),
+        servers_first: false,
         automatic: true,
         can_install: true,
         ready: false,
@@ -247,7 +248,7 @@ fn updates_and_their_events() {
         String::from_utf8_lossy(&line),
         concat!(
             r#"{"event":"update","update":{"installed":"0.1.0","available":"0.2.0","#,
-            r#""automatic":true,"can_install":true,"ready":false,"phase":"downloading","#,
+            r#""servers_first":false,"automatic":true,"can_install":true,"ready":false,"phase":"downloading","#,
             r#""progress":42,"checked_ms":1700000000000,"problem":null}}"#,
             "\n"
         )

@@ -163,6 +163,38 @@ object Strings {
     const val ABOUT_TEXT = "Протокол туннелирования на Rust. Использует гибридное постквантовое рукопожатие X25519 + ML-KEM-768 и шифрование ChaCha20-Poly1305. Поддерживает маскировку трафика и запасной транспорт HTTPS."
     const val VERSION = "Версия"
 
+    // Updates
+    const val UPDATES = "Обновления"
+    const val UPDATE_AUTO = "Обновлять автоматически"
+    const val UPDATE_AUTO_HINT = "Новая версия установится сама, когда VPN выключен, а приложение закрыто."
+    const val UPDATE_NOTIFY = "Сообщать о новых версиях"
+    const val UPDATE_NOTIFY_HINT = "Скачать и установить новую версию нужно вручную."
+    const val UPDATE_OFF_HINT = "Новые версии приложение само не ищет. Нажимайте «Проверить»."
+    const val UPDATE_CHECK = "Проверить"
+    const val UPDATE_INSTALL = "Обновить"
+    const val UPDATE_PAGE = "Скачать"
+    const val UPDATE_HINT = "Приложение закроется на время установки и откроется снова."
+    const val UPDATE_HINT_TUNNEL = "На время установки приложение закроется, а VPN отключится. Потом они включатся снова."
+    const val UPDATE_HINT_PAGE = "Скачайте её со страницы выпуска. Обновить нужно и приложение, и службу alpha."
+    const val UPDATE_HINT_SERVERS = "Сначала должен обновиться сервер, иначе VPN не подключится. Спросите того, кто им управляет."
+    const val UPDATE_CHECKING = "Проверяем…"
+    const val UPDATE_INSTALLING = "Устанавливаем. Приложение сейчас закроется и откроется снова."
+    const val UPDATE_FINISHING = "Установка заканчивается…"
+    const val UPDATE_LATEST = "Последняя проверка не нашла новых версий."
+    const val UPDATE_NOT_CHECKED = "Проверки ещё не было."
+    fun updateAvailable(version: String): String = "Вышла версия $version"
+    fun updateDownloading(percent: Int): String = "Скачиваем: $percent%"
+    fun updateProblem(problem: UpdateProblem): String = when (problem) {
+        UpdateProblem.NETWORK -> "Нет связи с сервером обновлений. Проверьте интернет и попробуйте ещё раз."
+        UpdateProblem.MISSING -> "На сервере нет сведений о новых версиях."
+        UpdateProblem.REFUSED -> "Подпись новой версии не подошла, поэтому она не установлена."
+        UpdateProblem.DISK -> "Не удалось сохранить новую версию. Проверьте, есть ли место на диске."
+        UpdateProblem.APP_OPEN -> "Приложение не закрылось вовремя, поэтому осталась прежняя версия. Если оно открыто у другого пользователя этого компьютера, закройте его и там."
+        UpdateProblem.BUSY -> "Сейчас устанавливается другая программа. Попробуйте, когда она закончит."
+        UpdateProblem.INSTALL -> "Новая версия не установилась, работает прежняя."
+        UpdateProblem.OTHER -> "Обновить не получилось."
+    }
+
     // Split tunneling
     const val SPLIT_TITLE = "Приложения"
     const val SPLIT_SEARCH = "Поиск"

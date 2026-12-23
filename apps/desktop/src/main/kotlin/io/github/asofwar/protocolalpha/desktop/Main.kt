@@ -36,6 +36,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+
+/** How long the window says that it is about to close for an update. */
+private const val CLOSING_NOTICE_MILLIS = 2_000L
 
 /**
  * The desktop app (ROADMAP.md T-20.5): one window with the shared screens of
@@ -50,13 +54,21 @@ fun main() {
     application {
         val status by client.status.collectAsState()
         val controller by app.controller.collectAsState()
+        val quit = {
+            client.close()
+            uiScope.cancel()
+            ioScope.cancel()
+            exitApplication()
+        }
+        LaunchedEffect(Unit) {
+            // The service gives the app 20 seconds to close and opens it again
+            // when the new version is there (docs/updates.md).
+            app.awaitInstallation()
+            delay(CLOSING_NOTICE_MILLIS)
+            quit()
+        }
         Window(
-            onCloseRequest = {
-                client.close()
-                uiScope.cancel()
-                ioScope.cancel()
-                exitApplication()
-            },
+            onCloseRequest = quit,
             title = Strings.APP_NAME,
             icon = AppIcon,
             state = rememberWindowState(size = DpSize(900.dp, 680.dp)),

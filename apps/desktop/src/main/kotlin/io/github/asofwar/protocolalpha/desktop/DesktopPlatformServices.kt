@@ -5,6 +5,7 @@ import io.github.asofwar.protocolalpha.ui.AppSettings
 import io.github.asofwar.protocolalpha.ui.PickedFile
 import io.github.asofwar.protocolalpha.ui.PlatformServices
 import io.github.asofwar.protocolalpha.ui.PlatformTraits
+import io.github.asofwar.protocolalpha.ui.Updater
 import io.github.asofwar.protocolalpha.ui.WifiAccess
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -31,6 +32,7 @@ import java.util.Properties
  */
 class DesktopPlatformServices(
     private val client: ServiceClient,
+    override val updater: Updater,
     /** The app's window, the parent of its dialogs. */
     private val window: () -> Frame?,
 ) : PlatformServices {

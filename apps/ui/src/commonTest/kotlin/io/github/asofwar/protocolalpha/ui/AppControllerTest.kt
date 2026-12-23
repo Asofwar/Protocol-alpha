@@ -21,10 +21,10 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class AppControllerTest {
-    private class Rig(scope: TestScope, traits: PlatformTraits = FakePlatform.ANDROID) {
+    private class Rig(scope: TestScope, traits: PlatformTraits = FakePlatform.ANDROID, updater: FakeUpdater? = null) {
         val codec = FakeCodec()
         val backend = FakeBackend()
-        val platform = FakePlatform(traits)
+        val platform = FakePlatform(traits, updater = updater)
         val store = InMemoryTunnelStore()
         val settings = JsonSettingsStore(null)
         val controller = AppController(scope, store, backend, codec, settings, platform)
@@ -408,6 +408,71 @@ class AppControllerTest {
         advanceUntilIdle()
         val rules = rig.controller.tunnels.value.toRules()
         assertEquals(listOf("Office*"), rules.single().wifiEntries)
+    }
+
+    @Test
+    fun updateActionsReachTheUpdater() = runTest {
+        val updater = FakeUpdater()
+        val rig = Rig(this, updater = updater)
+        rig.controller.checkForUpdate()
+        rig.controller.installUpdate()
+        rig.controller.openUpdatePage()
+        rig.controller.setAutomaticUpdates(false)
+        advanceUntilIdle()
+        assertEquals(listOf("check", "install", "page", "automatic false"), updater.calls)
+        assertEquals(false, rig.controller.update.value?.automatic)
+        assertTrue(rig.messages.isEmpty())
+        updater.gone = true
+        rig.controller.installUpdate()
+        advanceUntilIdle()
+        assertEquals(listOf(Strings.MSG_FAILED), rig.messages)
+    }
+
+    @Test
+    fun withoutAnUpdaterNothingIsSaidAboutUpdates() = runTest {
+        val rig = Rig(this)
+        rig.controller.installUpdate()
+        advanceUntilIdle()
+        assertNull(rig.controller.update.value)
+        assertTrue(rig.messages.isEmpty())
+    }
+
+    @Test
+    fun theUpdateSaysTheMostUrgentThing() {
+        val known = UpdateInfo(installed = "0.1.0", available = "0.2.0", checkedMs = 1)
+        assertEquals(Strings.UPDATE_NOT_CHECKED, UpdateInfo("0.1.0").describe())
+        assertEquals(Strings.UPDATE_LATEST, UpdateInfo("0.1.0", checkedMs = 1).describe())
+        assertEquals(Strings.updateAvailable("0.2.0"), known.describe())
+        assertEquals(Strings.updateProblem(UpdateProblem.NETWORK), known.copy(problem = UpdateProblem.NETWORK).describe())
+        // The problem of an earlier try is old news while the next one runs.
+        val again = known.copy(problem = UpdateProblem.NETWORK, phase = UpdatePhase.DOWNLOADING, progress = 45)
+        assertEquals(Strings.updateDownloading(45), again.describe())
+        assertFalse(again.isIdle)
+        for (phase in UpdatePhase.entries - UpdatePhase.IDLE) assertNotNull(known.copy(phase = phase).activity())
+        val problems = UpdateProblem.entries.map { Strings.updateProblem(it) }
+        assertEquals(problems.size, problems.toSet().size)
+    }
+
+    @Test
+    fun theUpdateWarnsAboutWhatComesNext() {
+        val known = UpdateInfo(installed = "0.1.0", available = "0.2.0")
+        assertEquals(Strings.UPDATE_HINT, known.hint(tunnelActive = false))
+        assertEquals(Strings.UPDATE_HINT_TUNNEL, known.hint(tunnelActive = true))
+        assertEquals(Strings.UPDATE_HINT_PAGE, known.copy(canInstall = false).hint(tunnelActive = true))
+        // The tunnel would not come up again: no such promise, whoever installs it.
+        for (canInstall in listOf(true, false)) for (tunnelActive in listOf(true, false)) {
+            val hint = known.copy(serversFirst = true, canInstall = canInstall).hint(tunnelActive)
+            assertEquals(Strings.UPDATE_HINT_SERVERS, hint)
+        }
+    }
+
+    @Test
+    fun theSwitchSaysWhatItDoesAsItStands() {
+        val on = UpdateInfo(installed = "0.1.0")
+        assertEquals(Strings.UPDATE_AUTO_HINT, on.automaticHint())
+        assertEquals(Strings.UPDATE_NOTIFY_HINT, on.copy(canInstall = false).automaticHint())
+        assertEquals(Strings.UPDATE_OFF_HINT, on.copy(automatic = false).automaticHint())
+        assertEquals(Strings.UPDATE_OFF_HINT, on.copy(automatic = false, canInstall = false).automaticHint())
     }
 }
 

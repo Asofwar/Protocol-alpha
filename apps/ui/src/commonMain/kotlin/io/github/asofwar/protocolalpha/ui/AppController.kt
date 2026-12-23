@@ -568,6 +568,28 @@ class AppController(
         }
     }
 
+    // Updates
+
+    /** What is known about new versions of the app; null when the screens should not mention them. */
+    val update: StateFlow<UpdateInfo?> = platform.updater?.info ?: MutableStateFlow(null)
+
+    /** Looks for a new version. */
+    fun checkForUpdate() = withUpdater { it.check() }
+
+    /** Installs the new version; the app closes for it. */
+    fun installUpdate() = withUpdater { it.install() }
+
+    /** Opens the page of the new version. */
+    fun openUpdatePage() = withUpdater { it.openPage() }
+
+    /** Turns updates that nobody asked for on or off. */
+    fun setAutomaticUpdates(on: Boolean) = withUpdater { it.setAutomatic(on) }
+
+    private fun withUpdater(block: suspend (Updater) -> Unit) {
+        val updater = platform.updater ?: return
+        scope.launch { runOrSay { block(updater) } }
+    }
+
     // Helpers
 
     private fun say(message: String) {

@@ -113,6 +113,10 @@ class FakeService(
     @Volatile
     var state: JsonObject = buildJsonObject { put("state", "down") }
 
+    /** What `subscribe` reports about new versions; null as from a service without updates. */
+    @Volatile
+    var update: JsonObject? = null
+
     private val sessions = CopyOnWriteArrayList<MemoryLink>()
 
     override fun connect(): Link {
@@ -127,11 +131,21 @@ class FakeService(
     /** Sends a state event on every open session. */
     fun pushState(newState: JsonObject) {
         state = newState
+        pushEvent("state", newState)
+    }
+
+    /** Sends an update event on every open session. */
+    fun pushUpdate(newUpdate: JsonObject) {
+        update = newUpdate
+        pushEvent("update", newUpdate)
+    }
+
+    private fun pushEvent(name: String, body: JsonObject) {
         val line = buildJsonObject {
-            put("event", "state")
-            put("state", newState)
+            put("event", name)
+            put(name, body)
         }.toString() + "\n"
-        for (s in sessions) quietly { s.write(line.encodeToByteArray(), 0, line.length) }
+        pushRaw(line.encodeToByteArray())
     }
 
     /** Sends raw bytes on every open session. */
@@ -165,7 +179,12 @@ class FakeService(
                             put("version", "0.1.0")
                         },
                     )
-                    "subscribe" -> Reply.Ok(buildJsonObject { put("state", state) })
+                    "subscribe" -> Reply.Ok(
+                        buildJsonObject {
+                            put("state", state)
+                            update?.let { put("update", it) }
+                        },
+                    )
                     else -> handler(seenNow)
                 }
                 val line = when (reply) {

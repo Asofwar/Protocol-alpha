@@ -45,10 +45,10 @@ import kotlin.test.assertTrue
 class ScreenshotTest {
     private val outDir = File(System.getProperty("screenshots.dir") ?: "build/screenshots")
 
-    private class Rig(traits: PlatformTraits = FakePlatform.ANDROID) {
+    private class Rig(traits: PlatformTraits = FakePlatform.ANDROID, updater: FakeUpdater? = null) {
         val codec = FakeCodec()
         val backend = FakeBackend()
-        val platform = FakePlatform(traits)
+        val platform = FakePlatform(traits, updater = updater)
         val store = InMemoryTunnelStore()
         val settings = JsonSettingsStore(null)
         val controller = AppController(CoroutineScope(Dispatchers.Unconfined), store, backend, codec, settings, platform)
@@ -549,5 +549,99 @@ class ScreenshotTest {
         onNodeWithTag("export").performClick()
         onNodeWithTag("export-qr").assertDoesNotExist()
         onNodeWithTag("export-file").assertExists()
+    }
+
+    @Test
+    fun updateBanner() {
+        val updater = FakeUpdater(UpdateInfo("0.1.1", available = "0.2.0"))
+        val rig = Rig(FakePlatform.DESKTOP, updater)
+        rig.withThreeTunnels()
+        runBlocking { rig.settings.update { it.copy(theme = ThemeMode.LIGHT) } }
+        shoot("11-update-banner", rig, widthDp = 900, heightDp = 620)
+    }
+
+    @Test
+    fun updateBannerOnANarrowScreenWithLargerText() {
+        val problem = UpdateProblem.APP_OPEN
+        val rig = Rig(updater = FakeUpdater(UpdateInfo("0.1.1", available = "0.2.0", problem = problem)))
+        rig.add("Дом", "203.0.113.10:51820")
+        runBlocking { rig.settings.update { it.copy(theme = ThemeMode.DARK) } }
+        shoot("12-update-banner-narrow", rig, widthDp = 320, heightDp = 640, fontScale = 1.3f)
+    }
+
+    @Test
+    fun updateSettings() {
+        val rig = Rig(FakePlatform.DESKTOP, FakeUpdater(UpdateInfo("0.1.1", checkedMs = 1)))
+        runBlocking { rig.settings.update { it.copy(theme = ThemeMode.LIGHT) } }
+        rig.controller.selectTab(Screen.Settings)
+        shoot("13-update-settings", rig, widthDp = 900, heightDp = 620)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun aNewVersionIsInstalledFromTheList() = runComposeUiTest {
+        val updater = FakeUpdater()
+        val rig = Rig(FakePlatform.DESKTOP, updater)
+        rig.add("Дом", "203.0.113.10:51820")
+        setContent { AlphaApp(rig.controller) }
+        onNodeWithTag("update-banner").assertDoesNotExist()
+        updater.info.value = UpdateInfo("0.1.1", available = "0.2.0")
+        waitForIdle()
+        onNodeWithText(Strings.updateAvailable("0.2.0")).assertIsDisplayed()
+        onNodeWithText(Strings.UPDATE_HINT).assertIsDisplayed()
+        // The tunnels stay in reach below it.
+        onNodeWithTag("switch-Дом").assertIsDisplayed().performClick()
+        waitForIdle()
+        onNodeWithText(Strings.UPDATE_HINT_TUNNEL).assertIsDisplayed()
+        onNodeWithTag("update-banner-get").performClick()
+        waitForIdle()
+        assertEquals(listOf("install"), updater.calls)
+        updater.info.value = UpdateInfo("0.1.1", available = "0.2.0", phase = UpdatePhase.DOWNLOADING, progress = 45)
+        waitForIdle()
+        onNodeWithText(Strings.updateDownloading(45)).assertIsDisplayed()
+        onNodeWithTag("update-banner-get").assertIsNotEnabled()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun whereTheAppCannotInstallItOpensThePage() = runComposeUiTest {
+        val updater = FakeUpdater(UpdateInfo("0.1.1", available = "0.2.0", canInstall = false))
+        val rig = Rig(FakePlatform.DESKTOP, updater)
+        setContent { AlphaApp(rig.controller) }
+        // Above the empty list too.
+        onNodeWithText(Strings.UPDATE_HINT_PAGE).assertIsDisplayed()
+        onNodeWithTag("update-banner-get").performClick()
+        onNodeWithTag("tab-settings").performClick()
+        onNodeWithText(Strings.UPDATE_NOTIFY).assertExists()
+        onNodeWithTag("update-get").performScrollTo().performClick()
+        waitForIdle()
+        assertEquals(listOf("page", "page"), updater.calls)
+        // Without the messages only the settings speak about it.
+        onNodeWithTag("update-automatic").performScrollTo().performClick()
+        waitForIdle()
+        onNodeWithText(Strings.UPDATE_OFF_HINT).assertExists()
+        onNodeWithTag("update-get").assertExists()
+        onNodeWithTag("tab-tunnels").performClick()
+        waitForIdle()
+        onNodeWithTag("update-banner").assertDoesNotExist()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun updatesAreCheckedAndTurnedOffInTheSettings() = runComposeUiTest {
+        val updater = FakeUpdater()
+        val rig = Rig(FakePlatform.DESKTOP, updater)
+        rig.controller.selectTab(Screen.Settings)
+        setContent { AlphaApp(rig.controller) }
+        onNodeWithText(Strings.UPDATE_NOT_CHECKED).assertExists()
+        onNodeWithTag("update-check").performScrollTo().performClick()
+        onNodeWithTag("update-automatic").assertIsOn().performClick()
+        waitForIdle()
+        onNodeWithTag("update-automatic").assertIsOff()
+        assertEquals(listOf("check", "automatic false"), updater.calls)
+        // A service from before the updates, or a platform without them.
+        updater.info.value = null
+        waitForIdle()
+        onNodeWithText(Strings.UPDATES).assertDoesNotExist()
     }
 }
