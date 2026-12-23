@@ -41,7 +41,7 @@ fn register(keys: &mut Passkeys) -> SoftPasskey {
 }
 
 fn login(keys: &mut Passkeys, device: &mut SoftPasskey) -> (String, Vec<u8>) {
-    let request = keys.start_login().unwrap();
+    let request = keys.start_login(None).unwrap();
     assert_eq!(request["publicKey"]["userVerification"], "required");
     assert_eq!(request["publicKey"]["rpId"], RP);
     let ticket = request["ticket"].as_str().unwrap().to_owned();
@@ -58,7 +58,7 @@ fn login(keys: &mut Passkeys, device: &mut SoftPasskey) -> (String, Vec<u8>) {
 fn register_verify_again_after_restart_and_revoke() {
     let dir = Temp::new();
     let mut keys = Passkeys::open(&dir.0, RP).unwrap();
-    assert!(keys.start_login().is_err());
+    assert!(keys.start_login(None).is_err());
     let mut device = register(&mut keys);
     let view = serde_json::to_value(keys.list().unwrap()).unwrap();
     assert_eq!(view[0]["name"], "Телефон");
@@ -166,13 +166,34 @@ fn bounded_challenges_expire_without_sleep() {
     let mut keys = Passkeys::open(&dir.0, RP).unwrap();
     let mut device = register(&mut keys);
     let (ticket, bytes) = login(&mut keys, &mut device);
-    for _ in 1..MAX_LOGINS {
-        keys.start_login().unwrap();
-    }
-    assert!(keys.start_login().is_err());
-    keys.logins.front_mut().unwrap().until = Instant::now();
+    keys.logins.front_mut().unwrap().1.until = Instant::now();
     assert!(keys.finish_login(&ticket, &bytes).is_err());
-    assert!(keys.start_login().is_ok());
+    assert!(keys.start_login(None).is_ok());
+    assert_eq!(keys.logins.len(), 1);
+}
+
+#[test]
+fn anonymous_logins_never_block_another_visitor() {
+    let dir = Temp::new();
+    let mut keys = Passkeys::open(&dir.0, RP).unwrap();
+    let mut device = register(&mut keys);
+    // The operator is still confirming on the phone.
+    let (ticket, answer) = login(&mut keys, &mut device);
+    let noisy = Some("192.0.2.7".parse().unwrap());
+    for _ in 0..200 {
+        keys.start_login(noisy).unwrap();
+    }
+    assert_eq!(keys.logins.len(), 1 + VISITOR_LOGINS);
+    keys.finish_login(&ticket, &answer).unwrap();
+
+    // Many sources share one bounded list. A new visitor always gets in.
+    for n in 0..=MAX_LOGINS as u32 {
+        let ip = std::net::Ipv4Addr::from(0x0a00_0000 + n);
+        keys.start_login(Some(ip.into())).unwrap();
+    }
+    assert_eq!(keys.logins.len(), MAX_LOGINS);
+    let (ticket, answer) = login(&mut keys, &mut device);
+    keys.finish_login(&ticket, &answer).unwrap();
 }
 
 #[test]
@@ -223,7 +244,7 @@ fn replacing_the_key_file_denies_login_and_changes() {
     std::fs::remove_file(&keys.path).unwrap();
     std::fs::create_dir(&keys.path).unwrap();
     assert!(keys.finish_login(&ticket, &bytes).is_err());
-    assert!(keys.start_login().is_err());
+    assert!(keys.start_login(None).is_err());
     assert!(keys.start_registration(&random_token(), "Key").is_err());
     assert!(keys.list().is_err());
 }
@@ -247,7 +268,7 @@ fn browser_responses_without_user_verification_are_rejected() {
     assert!(keys.list().unwrap().is_empty());
 
     let mut device = register(&mut keys);
-    let mut request = keys.start_login().unwrap();
+    let mut request = keys.start_login(None).unwrap();
     let ticket = request["ticket"].as_str().unwrap().to_owned();
     request["publicKey"]["userVerification"] = "discouraged".into();
     let answer = device
@@ -266,7 +287,7 @@ fn an_unrelated_key_cannot_answer_after_revocation() {
     let id = keys.list().unwrap()[0].id.clone();
     let mut second = register(&mut keys);
     keys.remove(&id).unwrap();
-    let request = keys.start_login().unwrap();
+    let request = keys.start_login(None).unwrap();
     let origin = Url::parse("https://panel.example.test").unwrap();
     assert!(first
         .do_authentication(origin, serde_json::from_value(request).unwrap())
@@ -296,11 +317,11 @@ fn offline_reset_requires_reopening_the_service() {
     std::fs::remove_file(&keys.path).unwrap();
     assert!(keys.list().is_err());
     assert!(keys.finish_login(&ticket, &proof).is_err());
-    assert!(keys.start_login().is_err());
+    assert!(keys.start_login(None).is_err());
     assert!(keys.start_registration(&random_token(), "Phone").is_err());
     assert!(!keys.path.exists());
     drop(keys);
     let mut reset = Passkeys::open(&dir.0, RP).unwrap();
-    assert!(reset.start_login().is_err());
+    assert!(reset.start_login(None).is_err());
     register(&mut reset);
 }
