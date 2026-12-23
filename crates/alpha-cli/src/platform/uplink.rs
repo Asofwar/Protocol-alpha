@@ -23,6 +23,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use alpha_cli::client::Control;
 use alpha_cli::clock::TunnelClock;
 use alpha_cli::transport::https_client::LateAddrs;
 use ipnet::IpNet;
@@ -38,6 +39,10 @@ const RETRY_OFFLINE: Duration = Duration::from_secs(5);
 /// The same while some server is reachable outside the tunnel: another one
 /// may stay unreachable for good (IPv6 on an IPv4-only network).
 const RETRY_PARTIAL: Duration = Duration::from_secs(60);
+
+/// Readings in a row without a way to any server after which the computer
+/// counts as offline; a change of the network often takes one or two.
+const OFFLINE_READINGS: u32 = 3;
 
 /// Longest wait between two lookups of the HTTPS server name.
 const RETRY_LOOKUP: Duration = Duration::from_secs(60);
@@ -73,6 +78,25 @@ pub(crate) struct Tunnel<'a> {
     pub(crate) late: Option<LateAddrs>,
 }
 
+/// What the watch tells the tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Uplink {
+    /// No network of the computer leads to a server.
+    Offline,
+    /// The tunnel can work on another network now, or again.
+    Moved,
+}
+
+impl Uplink {
+    /// Passes the news on to the tunnel of `control`.
+    pub(crate) fn tell(self, control: &Control) {
+        match self {
+            Self::Offline => control.offline(),
+            Self::Moved => control.network_changed(),
+        }
+    }
+}
+
 /// The thread that watches the network; stops when dropped. It must be
 /// dropped before the routes are removed.
 pub(crate) struct UplinkWatch {
@@ -83,14 +107,13 @@ pub(crate) struct UplinkWatch {
 impl UplinkWatch {
     /// Watches the way to the servers of `tunnel`. `installed` are the
     /// routes that were added for it. `stalled` tells that the server does
-    /// not answer, `moved` is called once the tunnel can work on another
-    /// network.
+    /// not answer, `report` is called with every change of the network.
     pub(crate) fn start<R: Router>(
         router: R,
         tunnel: Tunnel<'_>,
         installed: &[R::Route],
         stalled: impl Fn() -> bool + Send + 'static,
-        moved: impl Fn() + Send + 'static,
+        report: impl Fn(Uplink) + Send + 'static,
     ) -> std::io::Result<Self> {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let servers = managed(&router, tunnel.servers, installed);
@@ -103,7 +126,7 @@ impl UplinkWatch {
                 covered: tunnel.allowed.iter().flatten().copied().collect(),
             };
             let late = tunnel.late.map(Lookup::new);
-            let body = move || run(router, servers, reach, late, &stalled, &moved, &stop);
+            let body = move || run(router, servers, reach, late, &stalled, &report, &stop);
             Some(
                 thread::Builder::new()
                     .name("alpha-uplink".into())
@@ -255,7 +278,7 @@ fn run<R: Router>(
     reach: Reach,
     mut late: Option<Lookup>,
     stalled: &dyn Fn() -> bool,
-    moved: &dyn Fn(),
+    report: &dyn Fn(Uplink),
     stop: &(Mutex<bool>, Condvar),
 ) {
     let read = |servers: &[Server<R>]| -> Vec<Option<IpAddr>> {
@@ -286,10 +309,14 @@ fn run<R: Router>(
         }
         if state.moved(changed) {
             info!("the network changed, the server is reachable outside the tunnel");
-            moved();
+            report(Uplink::Moved);
             if let Some(lookup) = &mut late {
                 lookup.hurry(now);
             }
+        }
+        if state.went_offline() {
+            info!("no network leads to the server");
+            report(Uplink::Offline);
         }
     }
 }
@@ -356,6 +383,8 @@ struct Sources {
     last: Vec<Option<IpAddr>>,
     /// The addresses outside the tunnel that the tunnel was last told of.
     outside: Vec<Option<IpAddr>>,
+    /// Readings in a row without a way to any server.
+    gone: u32,
     due: Duration,
     delay: Duration,
 }
@@ -366,6 +395,7 @@ impl Sources {
             tunnel,
             last: first,
             outside: Vec::new(),
+            gone: 0,
             due: Duration::ZERO,
             delay: PERIOD,
         };
@@ -427,6 +457,18 @@ impl Sources {
         self.outside = outside;
         news || (changed && reachable)
     }
+
+    /// True once when no server can be reached outside the tunnel any more.
+    /// Called after every reading.
+    fn went_offline(&mut self) -> bool {
+        let outside = self.outside_now();
+        if outside.is_empty() || outside.iter().any(Option::is_some) {
+            self.gone = 0;
+            return false;
+        }
+        self.gone = self.gone.saturating_add(1);
+        self.gone == OFFLINE_READINGS
+    }
 }
 
 #[cfg(test)]
@@ -460,6 +502,33 @@ mod tests {
             assert_eq!(state.step(secs(now), at(HOME), false), Look::Rest);
             assert!(!state.moved(false));
         }
+    }
+
+    #[test]
+    fn offline_is_reported_once_and_not_for_a_short_gap() {
+        let mut state = sources(at(HOME));
+        let mut read = |seen: Vec<Option<IpAddr>>| {
+            state.reread(seen);
+            state.went_offline()
+        };
+        // Two readings without a network are a change of the Wi-Fi.
+        assert!(!read(vec![None]));
+        assert!(!read(at(TUNNEL)));
+        assert!(!read(at(CAFE)));
+        let reported: Vec<bool> = (0..6).map(|_| read(vec![None])).collect();
+        assert_eq!(reported, [false, false, true, false, false, false]);
+        // Back, and gone again.
+        assert!(!read(at(HOME)));
+        assert_eq!((0..4).filter(|_| read(vec![None])).count(), 1);
+    }
+
+    #[test]
+    fn negative_one_reachable_server_is_not_offline() {
+        let mut state = Sources::new(vec![ip(TUNNEL)], vec![Some(ip(HOME)), None]);
+        assert!((0..10).all(|_| !state.went_offline()));
+        // Nor is a tunnel that has no server to watch.
+        let mut state = Sources::new(vec![ip(TUNNEL)], Vec::new());
+        assert!((0..10).all(|_| !state.went_offline()));
     }
 
     #[test]
@@ -728,7 +797,7 @@ mod tests {
                 servers,
                 late: None,
             };
-            UplinkWatch::start(router(), tunnel, &[], || false, || {}).unwrap()
+            UplinkWatch::start(router(), tunnel, &[], || false, |_| {}).unwrap()
         };
         assert!(start(&[]).thread.is_none());
         let watch = start(&[ip("127.0.0.1")]);

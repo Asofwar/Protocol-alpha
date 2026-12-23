@@ -61,7 +61,7 @@ impl TunnelRunner for FakeRunner {
         self.recovered.store(true, Ordering::SeqCst);
     }
 
-    fn prepare(&self) -> Arc<FakeTunnel> {
+    fn prepare(&self, _journal: TunnelJournal) -> Arc<FakeTunnel> {
         Arc::new(FakeTunnel::default())
     }
 
@@ -551,6 +551,77 @@ async fn status_answers_while_a_tunnel_is_being_stopped() {
     rig.release.store(true, Ordering::SeqCst);
 }
 
+/// Codes of the journal entries, oldest first.
+async fn journal(client: &mut Client) -> Vec<String> {
+    let page = client.call("journal", json!({"after": 0})).await;
+    let entries = page["result"]["entries"].as_array().expect("entries");
+    let mut entries = entries.clone();
+    entries.sort_by_key(|e| e["seq"].as_u64());
+    let code = |e: &Value| e["event"]["code"].as_str().expect("code").to_owned();
+    entries.iter().map(code).collect()
+}
+
+#[tokio::test]
+async fn the_journal_tells_how_a_tunnel_went() {
+    let rig = Rig::new();
+    let mut client = rig.connect();
+    client.up("home", "profile-a").await;
+    wait_for_state(&rig.service, |s| is_up(s, "home")).await;
+    rig.cut.store(true, Ordering::SeqCst);
+    wait_for_state(&rig.service, |s| matches!(s, State::Connecting { .. })).await;
+    wait_for_state(&rig.service, |s| is_up(s, "home")).await;
+    client.call("down", Value::Null).await;
+    assert_eq!(
+        journal(&mut client).await,
+        ["service_started", "start", "failed", "retry", "stopped"]
+    );
+    let page = client.call("journal", json!({"after": 2})).await;
+    let failed = &page["result"]["entries"][0];
+    assert_eq!(failed["tunnel"], "home");
+    assert_eq!(failed["level"], "error");
+    assert_eq!(failed["event"]["error"], "the adapter is gone");
+
+    // The next service goes on with the same journal.
+    client.up("home", "profile-a").await;
+    let rig = rig.reboot().await;
+    rig.service.restore().await;
+    let mut client = rig.connect();
+    let codes = journal(&mut client).await;
+    assert_eq!(
+        codes[5..],
+        [
+            "start",
+            "stopped",
+            "service_stopped",
+            "service_started",
+            "start"
+        ]
+    );
+    assert_eq!(
+        client.call("journal_clear", Value::Null).await["result"],
+        json!({})
+    );
+    assert!(journal(&mut client).await.is_empty());
+    client.call("down", Value::Null).await;
+    assert_eq!(journal(&mut client).await, ["stopped"]);
+}
+
+#[tokio::test]
+async fn negative_the_journal_is_no_profile_and_holds_none() {
+    let rig = Rig::new();
+    let mut client = rig.connect();
+    client.up("home", "fail").await;
+    wait_for_state(&rig.service, |s| matches!(s, State::Error { .. })).await;
+    client.up("home", "secret-profile").await;
+    client.call("down", Value::Null).await;
+    let list = client.call("store_list", Value::Null).await;
+    assert_eq!(list["result"]["ids"], json!([]));
+    let file = std::fs::read_to_string(rig.dir.0.join("profiles/journal")).expect("journal");
+    assert!(file.contains("server unreachable"));
+    assert!(!file.contains("secret-profile"));
+    assert!(!file.contains(&STANDARD.encode("secret-profile")));
+}
+
 #[tokio::test]
 async fn store_over_the_channel() {
     let rig = Rig::new();
@@ -656,8 +727,8 @@ struct OwnRuntimeRunner;
 impl TunnelRunner for OwnRuntimeRunner {
     type Tunnel = Control;
 
-    fn prepare(&self) -> Arc<Control> {
-        Control::new()
+    fn prepare(&self, journal: TunnelJournal) -> Arc<Control> {
+        Control::with_journal(journal)
     }
 
     fn run(&self, _profile: Zeroizing<Vec<u8>>, tunnel: &Arc<Control>) -> Result<(), ClientError> {

@@ -9,6 +9,7 @@ use tokio::time::timeout;
 
 use crate::clock::tests::Sleeper;
 use crate::config::parse_and_validate_config;
+use crate::journal::Journal;
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -407,7 +408,7 @@ async fn auto_starts_over_udp_without_an_address_of_the_https_server() {
 
     let (server_tun, mut server_ends) = channel_tun();
     let (client_tun, client_ends) = channel_tun();
-    let (server_ctl, client_ctl) = (Control::new(), Control::new());
+    let (server_ctl, (client_ctl, journal)) = (Control::new(), with_journal());
     let server = spawn(
         server_setup(port, false),
         server_tun,
@@ -421,6 +422,8 @@ async fn auto_starts_over_udp_without_an_address_of_the_https_server() {
     );
     client_ends.send.send(packet.clone()).await.unwrap();
     assert_eq!(next_packet(&mut server_ends).await, packet);
+    let no_address = Event::HttpsNoAddress { host: host.clone() };
+    assert!(noted(&journal).contains(&no_address));
     client_ctl.stop();
     server_ctl.stop();
     assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
@@ -808,6 +811,398 @@ fn tracker_reports_handshakes_transports_and_loss() {
     assert_eq!(control.stats().last_handshake, Some(t(141)));
 }
 
+/// A control block with a journal to read.
+pub(super) fn with_journal() -> (Arc<Control>, Arc<Journal>) {
+    let journal = Arc::new(Journal::new());
+    let control = Control::with_journal(TunnelJournal::new(Arc::clone(&journal), "test"));
+    (control, journal)
+}
+
+/// Every event of the journal, oldest first.
+pub(super) fn noted(journal: &Journal) -> Vec<Event> {
+    let mut entries = journal.read(0).entries;
+    entries.sort_by_key(|e| e.seq);
+    entries.into_iter().map(|e| e.event).collect()
+}
+
+const UDP: &str = "198.51.100.1:51820";
+const HTTPS: &str = "198.51.100.1:443";
+
+fn no_answer(transport: Transport, server: &str) -> Event {
+    let server = server.into();
+    Event::NoAnswer { transport, server }
+}
+
+fn connected(transport: Transport, server: &str) -> Event {
+    let server = server.into();
+    Event::Connected { transport, server }
+}
+
+/// Feeds a tracker one state per step and returns what the journal got in
+/// each of them.
+struct Story {
+    tracker: StatusTracker,
+    control: Arc<Control>,
+    journal: Arc<Journal>,
+    at: u64,
+}
+
+impl Story {
+    fn new() -> Self {
+        let (control, journal) = with_journal();
+        Self {
+            tracker: StatusTracker::new(Some(PeerId(0))),
+            control,
+            journal,
+            at: 0,
+        }
+    }
+
+    /// A step with a working connection to `addr`.
+    fn step(&mut self, started: Option<u64>, attempts: u32, addr: PeerAddr) -> Vec<Event> {
+        self.tracker.https = match addr {
+            PeerAddr::Udp(_) => None,
+            PeerAddr::Https(remote) => Some(remote),
+        };
+        self.see(status(started, attempts), addr)
+    }
+
+    fn see(&mut self, status: Option<HandshakeStatus>, addr: PeerAddr) -> Vec<Event> {
+        self.at += 1;
+        let now = Duration::from_secs(self.at);
+        self.tracker
+            .observe(status, Some(addr), now, UNIX_EPOCH + now, &self.control);
+        self.news()
+    }
+
+    /// A step over HTTPS while the connection is down.
+    fn cut(&mut self, started: Option<u64>, attempts: u32) -> Vec<Event> {
+        self.tracker.https = None;
+        self.see(status(started, attempts), addrs().1)
+    }
+
+    fn news(&self) -> Vec<Event> {
+        let events = noted(&self.journal);
+        self.journal.clear();
+        events
+    }
+}
+
+fn addrs() -> (PeerAddr, PeerAddr) {
+    (
+        PeerAddr::Udp(UDP.parse().unwrap()),
+        PeerAddr::Https(HTTPS.parse().unwrap()),
+    )
+}
+
+#[test]
+fn journal_tells_of_a_blocked_udp_and_the_way_back() {
+    let (udp, https) = addrs();
+    let mut story = Story::new();
+    assert_eq!(story.step(None, 1, udp), []);
+    assert_eq!(story.step(None, 2, udp), [no_answer(Transport::Udp, UDP)]);
+    assert_eq!(story.step(None, 3, udp), [], "told once per handshake");
+    assert_eq!(story.step(None, 1, https), []);
+    assert_eq!(
+        story.step(Some(5), 0, https),
+        [connected(Transport::Https, HTTPS)]
+    );
+    // Rekeys are no news.
+    assert_eq!(story.step(Some(125), 0, https), []);
+    // The probe of UDP gets no answer, HTTPS goes on working.
+    let mut probe = status(Some(125), 1).unwrap();
+    probe.pending_via = Some(udp);
+    assert_eq!(story.see(Some(probe), https), []);
+    probe.pending_attempts = 2;
+    assert_eq!(story.see(Some(probe), https), []);
+    assert_eq!(story.step(Some(245), 0, https), []);
+    // The next one does.
+    assert_eq!(
+        story.step(Some(300), 0, udp),
+        [Event::Moved {
+            from: Transport::Https,
+            to: Transport::Udp,
+            server: UDP.into(),
+        }]
+    );
+}
+
+#[test]
+fn journal_tells_of_a_lost_connection_and_its_return() {
+    let (udp, _) = addrs();
+    let mut story = Story::new();
+    assert_eq!(
+        story.step(Some(1), 0, udp),
+        [connected(Transport::Udp, UDP)]
+    );
+    // The server is silent, first with the old session still there.
+    assert_eq!(story.step(Some(1), 1, udp), []);
+    assert_eq!(
+        story.step(Some(1), 2, udp),
+        [no_answer(Transport::Udp, UDP)]
+    );
+    assert_eq!(
+        story.step(None, 9, udp),
+        [Event::Lost {
+            transport: Transport::Udp
+        }]
+    );
+    assert_eq!(story.step(None, 0, udp), []);
+    assert_eq!(
+        story.step(Some(7), 0, udp),
+        [connected(Transport::Udp, UDP)]
+    );
+    // It answers after a while within one session.
+    assert_eq!(
+        story.step(Some(7), 2, udp),
+        [no_answer(Transport::Udp, UDP)]
+    );
+    assert_eq!(story.step(Some(7), 0, udp), [], "given up, not answered");
+    assert_eq!(
+        story.step(Some(10), 0, udp),
+        [connected(Transport::Udp, UDP)]
+    );
+}
+
+#[test]
+fn negative_an_idle_tunnel_is_no_news() {
+    let (udp, _) = addrs();
+    let mut story = Story::new();
+    story.step(Some(1), 0, udp);
+    for round in 1..5 {
+        assert_eq!(story.step(None, 0, udp), []);
+        assert_eq!(story.step(None, 1, udp), []);
+        assert_eq!(story.step(Some(round * 1_000), 0, udp), []);
+    }
+}
+
+#[test]
+fn journal_tells_of_another_network() {
+    let (udp, _) = addrs();
+    let mut story = Story::new();
+    story.step(Some(1), 0, udp);
+    story.control.offline();
+    assert_eq!(story.news(), [Event::Offline]);
+    // Nothing can be sent then: no news.
+    story.control.send_failed(&io::ErrorKind::AddrInUse.into());
+    assert_eq!(story.step(Some(1), 0, udp), []);
+    story.control.network_changed();
+    story.tracker.network_changed(&story.control);
+    assert_eq!(story.news(), [Event::NetworkChanged]);
+    assert_eq!(story.step(Some(1), 1, udp), []);
+    assert_eq!(
+        story.step(Some(9), 0, udp),
+        [connected(Transport::Udp, UDP)]
+    );
+}
+
+/// On HTTPS the session goes on over the connection of the new network:
+/// there is no handshake to tell of its return.
+#[test]
+fn journal_tells_of_another_network_on_https() {
+    let (_, https) = addrs();
+    let up = [connected(Transport::Https, HTTPS)];
+    let mut story = Story::new();
+    assert_eq!(story.step(Some(1), 0, https), up);
+    story.tracker.network_changed(&story.control);
+    assert_eq!(story.news(), [Event::NetworkChanged]);
+    // The old connection is being replaced.
+    assert_eq!(story.cut(Some(1), 0), []);
+    assert_eq!(story.cut(Some(1), 0), []);
+    assert_eq!(story.step(Some(1), 0, https), up);
+    // Told once: neither the next step nor the next rekey is news.
+    assert_eq!(story.step(Some(1), 0, https), []);
+    assert_eq!(story.step(Some(121), 0, https), []);
+
+    // After a long sleep the session is over; the next one is news.
+    assert_eq!(story.cut(None, 0), []);
+    assert_eq!(story.step(None, 1, https), []);
+    assert_eq!(story.step(Some(900), 0, https), up);
+}
+
+/// The HTTPS client tells of the cut and of the new connection, this entry
+/// says that the tunnel works again. It also ends the row of repeated
+/// events: the next cut is told anew.
+#[test]
+fn journal_tells_when_the_tunnel_works_after_a_cut() {
+    let (_, https) = addrs();
+    let up = [connected(Transport::Https, HTTPS)];
+    let mut story = Story::new();
+    story.step(Some(1), 0, https);
+    // The session goes on.
+    assert_eq!(story.cut(Some(1), 0), []);
+    assert_eq!(story.step(Some(1), 0, https), up);
+    assert_eq!(story.step(Some(1), 0, https), []);
+    // The server started anew and answers the first handshake.
+    assert_eq!(story.cut(Some(1), 1), []);
+    assert_eq!(story.step(Some(1), 1, https), [], "not answered yet");
+    assert_eq!(story.step(Some(30), 0, https), up);
+    // Connections that come and go while the tunnel is idle are no news.
+    for _ in 0..3 {
+        assert_eq!(story.cut(None, 0), []);
+        assert_eq!(story.step(None, 0, https), []);
+    }
+}
+
+#[test]
+fn journal_tells_of_another_address_of_the_https_server() {
+    const OTHER: &str = "198.51.100.2:443";
+    let (_, https) = addrs();
+    let other = PeerAddr::Https(OTHER.parse().unwrap());
+    let up = [connected(Transport::Https, OTHER)];
+    let mut story = Story::new();
+    story.step(Some(1), 0, https);
+    assert_eq!(story.step(Some(1), 0, other), up);
+    assert_eq!(story.step(Some(121), 0, other), []);
+}
+
+/// The server takes connections but does not know this client any more: the
+/// old session is no reason to call that connected.
+#[test]
+fn negative_a_new_connection_to_a_silent_server_is_not_connected() {
+    let (_, https) = addrs();
+    let other = PeerAddr::Https("198.51.100.2:443".parse().unwrap());
+    let lost = [Event::Lost {
+        transport: Transport::Https,
+    }];
+    for next in [https, other] {
+        let mut story = Story::new();
+        story.step(Some(1), 0, https);
+        story.step(Some(1), 1, https);
+        assert_eq!(
+            story.step(Some(1), 2, https),
+            [no_answer(Transport::Https, HTTPS)]
+        );
+        story.tracker.network_changed(&story.control);
+        assert_eq!(story.news(), [Event::NetworkChanged]);
+        assert_eq!(story.cut(Some(1), 2), []);
+        assert_eq!(story.step(Some(1), 3, next), []);
+        // The handshake was given up, the session has some time left.
+        assert_eq!(story.step(Some(1), 0, next), []);
+        assert_eq!(story.step(None, 0, next), lost);
+    }
+}
+
+/// Without a connection the handshake is not even sent: the journal has the
+/// reason from the HTTPS client.
+#[test]
+fn negative_a_handshake_without_an_https_connection_is_not_unanswered() {
+    let (_, https) = addrs();
+    let silent = [no_answer(Transport::Https, HTTPS)];
+    let mut story = Story::new();
+    story.step(Some(1), 0, https);
+    assert_eq!(story.cut(Some(1), 1), []);
+    assert_eq!(story.cut(Some(1), 2), []);
+    // It is trouble all the same.
+    assert_eq!(
+        story.cut(None, 3),
+        [Event::Lost {
+            transport: Transport::Https
+        }]
+    );
+    assert_eq!(
+        story.step(Some(9), 0, https),
+        [connected(Transport::Https, HTTPS)]
+    );
+    // With a connection the server is the one that is silent.
+    story.step(Some(9), 1, https);
+    assert_eq!(story.step(Some(9), 2, https), silent);
+    assert_eq!(story.step(Some(9), 3, https), [], "told once per handshake");
+
+    // The connection comes back in the middle of a handshake: the server
+    // has not seen what was sent before, and maybe not the Init of that
+    // second either.
+    let mut story = Story::new();
+    story.step(Some(1), 0, https);
+    assert_eq!(story.cut(Some(1), 1), []);
+    assert_eq!(story.cut(Some(1), 2), []);
+    assert_eq!(story.step(Some(1), 3, https), []);
+    assert_eq!(story.step(Some(1), 4, https), []);
+    assert_eq!(story.step(Some(1), 5, https), silent);
+    assert_eq!(story.step(Some(1), 6, https), []);
+    // The next handshake is told of again.
+    assert_eq!(story.step(None, 0, https).len(), 1);
+    assert_eq!(story.step(None, 1, https), []);
+    assert_eq!(story.step(None, 2, https), silent);
+}
+
+#[test]
+fn negative_send_errors_of_the_old_network_are_not_noted() {
+    let (udp, _) = addrs();
+    let mut story = Story::new();
+    story.control.offline();
+    story.control.send_failed(&io::ErrorKind::AddrInUse.into());
+    story.control.network_changed();
+    assert_eq!(story.step(None, 0, udp), [Event::Offline]);
+    // The next one is about this network.
+    story.control.send_failed(&io::ErrorKind::AddrInUse.into());
+    assert_eq!(story.step(None, 0, udp).len(), 1);
+}
+
+#[test]
+fn send_errors_are_noted_once_a_second() {
+    let (udp, _) = addrs();
+    let mut story = Story::new();
+    for _ in 0..1_000 {
+        story.control.send_failed(&io::ErrorKind::AddrInUse.into());
+    }
+    let error = io::Error::from(io::ErrorKind::AddrInUse).to_string();
+    let failed = Event::SendFailed { error };
+    assert_eq!(story.news(), []);
+    assert_eq!(story.step(None, 0, udp), std::slice::from_ref(&failed));
+    assert_eq!(story.step(None, 0, udp), []);
+    story.control.send_failed(&io::ErrorKind::AddrInUse.into());
+    assert_eq!(story.step(None, 0, udp), [failed]);
+}
+
+#[tokio::test]
+async fn journal_of_a_loopback_tunnel() {
+    let port = free_udp_port();
+    let (server_tun, mut server_ends) = channel_tun();
+    let (client_tun, client_ends) = channel_tun();
+    let server_ctl = Control::new();
+    let (client_ctl, journal) = with_journal();
+    let mut events = client_ctl.subscribe();
+    let server = spawn(
+        server_setup(port, true),
+        server_tun,
+        Arc::clone(&server_ctl),
+    );
+    let client = spawn(
+        client_setup(port, true),
+        client_tun,
+        Arc::clone(&client_ctl),
+    );
+    let secret = "packet contents";
+    let packet = ipv4_packet(
+        Ipv4Addr::new(10, 77, 0, 2),
+        Ipv4Addr::new(10, 77, 0, 1),
+        secret.as_bytes(),
+    );
+    client_ends.send.send(packet).await.unwrap();
+    next_packet(&mut server_ends).await;
+    while !matches!(next_event(&mut events).await, TunnelEvent::Up { .. }) {}
+    client_ctl.stop();
+    server_ctl.stop();
+    timeout(WAIT, client).await.unwrap().unwrap().unwrap();
+    timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+    let address = format!("127.0.0.1:{port}");
+    assert_eq!(
+        noted(&journal),
+        [
+            Event::Connecting {
+                udp: Some(address.clone()),
+                https: None,
+            },
+            connected(Transport::Udp, &address),
+        ]
+    );
+    let text = serde_json::to_string(&journal.read(0)).unwrap();
+    assert!(!text.contains(secret));
+    assert!(!text.contains(&STANDARD.encode(CLIENT_KEY)));
+    assert!(!text.contains(&public_b64(SERVER_KEY)));
+}
+
 #[test]
 fn tracker_ignores_servers_and_unknown_peers() {
     let control = Control::new();
@@ -1102,7 +1497,7 @@ async fn client_runs_over_the_https_transport() {
         .contains(&IpAddr::from(Ipv4Addr::LOCALHOST)));
 
     let (tun, ends) = channel_tun();
-    let control = Control::new();
+    let (control, journal) = with_journal();
     let mut events = control.subscribe();
     let client = spawn(setup, tun, Arc::clone(&control));
     assert_eq!(next_event(&mut events).await, TunnelEvent::Connecting);
@@ -1132,6 +1527,24 @@ async fn client_runs_over_the_https_transport() {
         .endpoint
         .as_deref()
         .is_some_and(|e| e.starts_with("https://")));
+    let address = format!("127.0.0.1:{}", server.port);
+    assert_eq!(
+        noted(&journal),
+        [
+            Event::Connecting {
+                udp: None,
+                https: Some(format!("localhost:{}", server.port)),
+            },
+            Event::HttpsConnected {
+                server: address.clone(),
+                framing: "websocket".into(),
+            },
+            connected(Transport::Https, &address),
+        ]
+    );
+    let secret_path = ws_path(&StaticKeyPair::from_secret_bytes(SERVER_KEY).public_bytes());
+    let text = serde_json::to_string(&journal.read(0)).unwrap();
+    assert!(!text.contains(secret_path.trim_start_matches('/')));
 
     control.stop();
     timeout(WAIT, client).await.unwrap().unwrap().unwrap();

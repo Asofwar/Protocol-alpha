@@ -12,7 +12,8 @@
 # tunnel comes back by itself; after a move to another network the traffic
 # comes back by itself within 10 s; after `down` the interface and its
 # routes are gone and the service keeps running; then SIGTERM stops it, and
-# the next service starts without a tunnel.
+# the next service starts without a tunnel. The connection journal tells
+# all of that and holds no keys.
 #
 # Uses the default paths of the service (/run/alpha, /var/lib/alpha), so
 # it refuses to run where a service is installed. Requires root, iproute2,
@@ -150,7 +151,15 @@ if method == "up":
     else:
         sys.exit("the tunnel did not start")
 else:
-    print(json.dumps(call(1, method)))
+    if method != "journal":
+        print(json.dumps(call(1, method)))
+        sys.exit()
+    # A long journal comes in pages.
+    page, entries = {"next": 0, "more": True}, {}
+    while page["more"]:
+        page = call(1, "journal", {"after": page["next"]})
+        entries.update((e["seq"], e) for e in page["entries"])
+    print(json.dumps({**page, "entries": list(entries.values())}))
 EOF
 
 # Returns when the service answers: a killed one leaves its socket behind.
@@ -292,7 +301,8 @@ ip -n "$NS_SRV" addr add 192.0.2.1/24 dev veth-svc-s noprefixroute
 ip -n "$NS_SRV" route add 192.0.2.0/24 dev veth-svc-s src 198.51.100.1
 ip -n "$NS_CLI" link set veth-svc-c down
 ip -n "$NS_CLI" addr flush dev veth-svc-c
-sleep 2
+# Long enough for the journal to call it offline.
+sleep 5
 ip -n "$NS_CLI" addr add 192.0.2.2/24 dev veth-svc-c
 ip -n "$NS_CLI" link set veth-svc-c up
 ip -n "$NS_CLI" route add default via 192.0.2.1
@@ -312,6 +322,8 @@ if ! grep -q "^198.51.100.1 via 192.0.2.1 dev veth-svc-c" <<<"$v4_moved"; then
     exit 1
 fi
 v4_before="$(grep -v -e ' dev alpha-gui' -e '^198.51.100.1 ' <<<"$v4_moved")"
+# The state and the journal follow once a second.
+sleep 1.5
 
 echo "Stopping the tunnel through the service..."
 python3 -I "$WORKDIR/ctl.py" "$SOCKET" down
@@ -354,4 +366,31 @@ if ip -n "$NS_CLI" link show alpha-gui >/dev/null 2>&1; then
     exit 1
 fi
 echo "after down the next service starts without a tunnel"
+
+python3 -I "$WORKDIR/ctl.py" "$SOCKET" journal > "$WORKDIR/journal.json"
+python3 -I - "$WORKDIR/journal.json" "$WORKDIR/profile.toml" <<'EOF'
+import json, re, sys
+text = open(sys.argv[1]).read()
+entries = sorted(json.loads(text)["entries"], key=lambda e: e["seq"])
+for e in entries:
+    print(e["time_ms"], e["level"], f'x{e["count"]}', json.dumps(e["event"]))
+# A machine under load may lose an answer or two.
+codes = [e["event"]["code"] for e in entries]
+codes = [c for c in codes if c not in ("no_answer", "send_failed")]
+run = ["start", "connecting", "connected"]
+story = ["service_started", *run, "service_started", *run, "offline", "network_changed",
+         "connected", "stopped", "service_stopped", "service_started"]
+# The journal outlives the service: an earlier run may be there too.
+assert codes[-len(story):] == story, codes
+starts = [e["event"]["restored"] for e in entries if e["event"]["code"] == "start"]
+assert starts[-2:] == [False, True], starts
+up = [e for e in entries if e["event"]["code"] == "connected"][-1]
+assert up["tunnel"] == "e2e", up
+assert up["event"] == {"code": "connected", "transport": "udp",
+                       "server": "198.51.100.1:51820"}, up
+# The keys of the profile are long base64 strings.
+keys = re.findall(r'"([A-Za-z0-9+/]{40,}={0,2})"', open(sys.argv[2]).read())
+assert len(keys) >= 5 and not any(key in text for key in keys), "a key in the journal"
+print("the journal tells the story, without keys")
+EOF
 echo "service-test.sh OK"

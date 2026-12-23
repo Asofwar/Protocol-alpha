@@ -24,7 +24,7 @@ use crate::keys::{
 };
 use crate::platform::dataplane::{self, HttpsSide, Queue};
 use crate::platform::pidfile::{self, PidFile};
-use crate::platform::uplink::{Router, Tunnel, UplinkWatch};
+use crate::platform::uplink::{Router, Tunnel, Uplink, UplinkWatch};
 use crate::platform::{https_client_settings, pid_file_path, HTTPS_INBOUND_DEPTH};
 use crate::routing::RoutingTable;
 use alpha_cli::transport::https::{
@@ -269,7 +269,7 @@ pub fn run(
         },
         {
             let control = Arc::clone(&control);
-            move || control.network_changed()
+            move |uplink: Uplink| uplink.tell(&control)
         },
     )?;
     info!(ifname, mtu, "tunnel interface of the service is up");
@@ -575,7 +575,11 @@ pub(super) fn run_up(
             },
             &lock_routes(&installed).routes,
             move || stalled.is_stalled(),
-            move || moved.network_changed(),
+            move |uplink| {
+                if uplink == Uplink::Moved {
+                    moved.network_changed();
+                }
+            },
         )?)
     } else {
         None

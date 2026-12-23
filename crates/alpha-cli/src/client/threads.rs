@@ -198,6 +198,9 @@ async fn run_inner<T: BlockingTun>(
     tun: Arc<T>,
     control: &Arc<Control>,
 ) -> Result<(), ClientError> {
+    if setup.server.is_some() {
+        setup.note_servers(control);
+    }
     let TunnelSetup {
         endpoint,
         routing,
@@ -218,7 +221,7 @@ async fn run_inner<T: BlockingTun>(
     let (mut https, https_inbound) = match https {
         Some(peer) => {
             let mode = peer.mode;
-            let (https, inbound) = ClientHttps::start_blocking(peer);
+            let (https, inbound) = ClientHttps::start_blocking(peer, control);
             info!(?mode, "HTTPS transport client ready");
             (Some(https), Some(inbound))
         }
@@ -271,6 +274,7 @@ async fn run_inner<T: BlockingTun>(
                     https.sup.network_changed();
                     second.reset_immediately();
                 }
+                tracker.network_changed(control);
                 if let (Some(peer), Some(unix_now)) = (server, current_tai64n()) {
                     let now = shared.now();
                     let actions = handshake_after_move(&mut shared.endpoint(), peer, now, unix_now);
@@ -280,17 +284,26 @@ async fn run_inner<T: BlockingTun>(
             _ = second.tick() => {
                 let now = shared.now();
                 let mut actions = Vec::new();
+                let mut seen = None;
                 {
                     let mut endpoint = shared.endpoint();
                     if let Some(https) = https.as_mut() {
                         if let Some(unix_now) = current_tai64n() {
                             actions = https.step(&mut endpoint, now, unix_now);
                         }
+                        tracker.https = https.link;
                     }
                     if let Some(peer) = server {
-                        let status = endpoint.handshake_status(now, peer);
-                        tracker.observe(status, endpoint.peer_addr(peer), now, std::time::SystemTime::now(), control);
+                        seen = Some((endpoint.handshake_status(now, peer), endpoint.peer_addr(peer)));
                     }
+                }
+                // The journal may write to the disk: not under the lock that
+                // the packets need.
+                if let Some((status, addr)) = seen {
+                    tracker.observe(status, addr, now, std::time::SystemTime::now(), control);
+                }
+                if let Some(https) = https.as_mut() {
+                    https.switch(control);
                 }
                 shared.dispatch(actions);
             }
@@ -374,6 +387,7 @@ impl<T: BlockingTun> Shared<T> {
                 let to = udp_family::for_socket(dst, self.udp_v6);
                 if let Err(err) = self.udp.send_to(bytes, to) {
                     debug!(%addr, %err, "failed to send UDP datagram");
+                    self.control.send_failed(&err);
                 }
             }
             PeerAddr::Https(dst) => {
@@ -412,6 +426,7 @@ impl<T: BlockingTun> Shared<T> {
                     // inside the tunnel sends them again.
                     Err(err) => {
                         debug!(%dst, %err, "failed to send UDP datagrams");
+                        self.control.send_failed(&err);
                         continue;
                     }
                 }

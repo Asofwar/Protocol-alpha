@@ -27,17 +27,19 @@ use hyper::{header, Method, Request, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::CertificateError;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::time::Instant;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::WebSocketStream;
 
 use super::https::{ring_provider, HttpsError};
 use super::records::{encode_batch, send_pending, ChannelBody, RecordDecoder};
+use crate::journal::{Event, HttpsFailure, TunnelJournal};
 
 /// Time limit for one TCP connect attempt to one resolved address.
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -364,14 +366,34 @@ pub fn start_client(
     settings: HttpsClientSettings,
     inbound: SyncSender<(SocketAddr, Vec<u8>)>,
 ) -> Arc<HttpsClient> {
-    start_client_with_timing(settings, inbound, Timing::default())
+    start_client_with_journal(settings, inbound, None)
 }
 
-/// [`start_client`] with explicit timers (tests use short ones).
+/// [`start_client`] that writes down in `journal` when the connection is
+/// made or lost and why an attempt failed.
+pub fn start_client_with_journal(
+    settings: HttpsClientSettings,
+    inbound: SyncSender<(SocketAddr, Vec<u8>)>,
+    journal: Option<TunnelJournal>,
+) -> Arc<HttpsClient> {
+    spawn_client(settings, inbound, Timing::default(), journal)
+}
+
+/// [`start_client`] with explicit timers.
+#[cfg(test)]
 pub(crate) fn start_client_with_timing(
+    settings: HttpsClientSettings,
+    inbound: SyncSender<(SocketAddr, Vec<u8>)>,
+    timing: Timing,
+) -> Arc<HttpsClient> {
+    spawn_client(settings, inbound, timing, None)
+}
+
+fn spawn_client(
     mut settings: HttpsClientSettings,
     inbound: SyncSender<(SocketAddr, Vec<u8>)>,
     timing: Timing,
+    journal: Option<TunnelJournal>,
 ) -> Arc<HttpsClient> {
     let mut tls = (*settings.tls).clone();
     tls.alpn_protocols = client_alpn(settings.framing);
@@ -386,6 +408,7 @@ pub(crate) fn start_client_with_timing(
         Arc::clone(&live),
         enabled_rx,
         Arc::clone(&reconnect),
+        journal,
     ));
     Arc::new(HttpsClient {
         live,
@@ -448,7 +471,13 @@ async fn manager(
     live: Arc<Mutex<Live>>,
     mut enabled: watch::Receiver<bool>,
     reconnect: Arc<Notify>,
+    journal: Option<TunnelJournal>,
 ) {
+    let note = |event: Event| {
+        if let Some(journal) = &journal {
+            journal.note(event);
+        }
+    };
     if let Some(mut late) = settings.late_addrs.take() {
         let Some(addrs) = wait_for_late_addrs(&mut late, &mut enabled).await else {
             return;
@@ -492,6 +521,10 @@ async fn manager(
                     .unwrap_or(0);
                 let framing = conn.framing();
                 tracing::debug!(%remote, framing = %framing_name(framing), "https transport connected");
+                note(Event::HttpsConnected {
+                    server: remote.to_string(),
+                    framing: framing_name(framing).into(),
+                });
                 let started = Instant::now();
                 let (tx, rx) = mpsc::channel(WS_SEND_QUEUE);
                 {
@@ -523,11 +556,19 @@ async fn manager(
                         continue;
                     }
                     SessionEnd::Shutdown => return,
-                    SessionEnd::Lost => {}
+                    SessionEnd::Lost => note(Event::HttpsLost {
+                        server: remote.to_string(),
+                    }),
                 }
             }
-            Ok(Err(e)) => tracing::debug!(error = %e, "https transport connect failed"),
-            Err(_) => tracing::debug!("https transport connect timed out"),
+            Ok(Err(e)) => {
+                tracing::debug!(error = %e, "https transport connect failed");
+                note(e.event());
+            }
+            Err(_) => {
+                tracing::debug!("https transport connect timed out");
+                note(ConnectError::Timeout.event());
+            }
         }
 
         // Backoff before the next attempt; disabling cuts it short.
@@ -554,12 +595,12 @@ enum ConnectError {
     Resolve,
     /// This address did not complete setup within its share of the deadline.
     Timeout,
-    /// No resolved address accepted a TCP connection in time.
-    Tcp,
+    /// No resolved address accepted a TCP connection.
+    Tcp(std::io::Error),
     /// TLS handshake failed (for example, the certificate is not trusted).
     Tls(std::io::Error),
     /// WebSocket handshake failed (for example, the server answered `404`).
-    WebSocket(tokio_tungstenite::tungstenite::Error),
+    WebSocket(WsError),
     /// Framing `H2` is required, but the server did not pick ALPN `h2`.
     NoH2,
     /// The tunnel request URI could not be built from the host and path.
@@ -577,7 +618,7 @@ impl std::fmt::Display for ConnectError {
             ConnectError::BadHost => write!(f, "invalid server host name"),
             ConnectError::Resolve => write!(f, "cannot resolve server host"),
             ConnectError::Timeout => write!(f, "tunnel setup timed out"),
-            ConnectError::Tcp => write!(f, "tcp connect failed"),
+            ConnectError::Tcp(e) => write!(f, "tcp connect failed: {e}"),
             ConnectError::Tls(e) => write!(f, "tls handshake failed: {e}"),
             // Only the status line or the error kind; tungstenite does not
             // echo the request URL.
@@ -590,6 +631,62 @@ impl std::fmt::Display for ConnectError {
                 write!(f, "http/2 tunnel request answered {status}")
             }
         }
+    }
+}
+
+impl ConnectError {
+    /// The failure as the connection journal keeps it. Like the messages
+    /// above, it never holds the secret path.
+    fn event(&self) -> Event {
+        let (reason, status, detail) = match self {
+            ConnectError::BadHost => (HttpsFailure::Host, None, None),
+            ConnectError::Resolve => (HttpsFailure::Dns, None, None),
+            ConnectError::Timeout => (HttpsFailure::Timeout, None, None),
+            ConnectError::Tcp(e) => (HttpsFailure::Tcp, None, Some(e.to_string())),
+            ConnectError::Tls(e) => {
+                let inner = e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>());
+                match inner {
+                    Some(rustls::Error::InvalidCertificate(why)) => (
+                        HttpsFailure::Certificate,
+                        None,
+                        Some(certificate_error(why)),
+                    ),
+                    _ => (HttpsFailure::Tls, None, Some(e.to_string())),
+                }
+            }
+            ConnectError::WebSocket(WsError::Http(response)) => {
+                (HttpsFailure::Status, Some(response.status().as_u16()), None)
+            }
+            // These errors are about the URL, which holds the secret path.
+            ConnectError::WebSocket(WsError::Url(_) | WsError::HttpFormat(_)) => {
+                (HttpsFailure::Protocol, None, None)
+            }
+            ConnectError::WebSocket(e) => (HttpsFailure::Protocol, None, Some(e.to_string())),
+            ConnectError::NoH2 => (HttpsFailure::NoHttp2, None, None),
+            ConnectError::BadRequest => (HttpsFailure::Protocol, None, Some(self.to_string())),
+            ConnectError::H2(e) => (HttpsFailure::Protocol, None, Some(e.to_string())),
+            ConnectError::H2Status(status) => (HttpsFailure::Status, Some(status.as_u16()), None),
+        };
+        Event::HttpsFailed {
+            reason,
+            status,
+            detail,
+        }
+    }
+}
+
+/// Why the certificate is not accepted. Unlike the text of rustls it leaves
+/// out the time of the attempt, which would make every failure look new.
+fn certificate_error(error: &CertificateError) -> String {
+    match error {
+        CertificateError::ExpiredContext { not_after, .. } => {
+            format!("certificate expired at {} (UNIX)", not_after.as_secs())
+        }
+        CertificateError::NotValidYetContext { not_before, .. } => format!(
+            "certificate not valid before {} (UNIX)",
+            not_before.as_secs()
+        ),
+        other => rustls::Error::InvalidCertificate(other.clone()).to_string(),
     }
 }
 
@@ -709,7 +806,7 @@ async fn connect(
     if addrs.is_empty() {
         return Err(ConnectError::Resolve);
     }
-    let mut last = ConnectError::Tcp;
+    let mut last = ConnectError::Resolve;
     let start = first % addrs.len();
     for (i, &addr) in addrs[start..].iter().chain(&addrs[..start]).enumerate() {
         // Reserve time for other candidates, even if TCP succeeds but
@@ -735,8 +832,8 @@ async fn connect_address(
     let tcp = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(addr))
         .await
         .map_err(|_| ConnectError::Timeout)?
-        .map_err(|_| ConnectError::Tcp)?;
-    let local = tcp.local_addr().map_err(|_| ConnectError::Tcp)?;
+        .map_err(ConnectError::Tcp)?;
+    let local = tcp.local_addr().map_err(ConnectError::Tcp)?;
     // A lost path can leave TCP established with a nearly empty write
     // buffer. Bound unacknowledged data on this socket, including keepalives.
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1034,6 +1131,7 @@ async fn close_ws(mut ws: Ws) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::journal::Journal;
     use crate::transport::https::{
         server_tls_config, start_server_with_timeouts, ws_path, HttpsHub, HttpsServerSettings,
         Timeouts,
@@ -1086,8 +1184,16 @@ mod tests {
     }
 
     async fn start_server_with(timeouts: Timeouts, http2: bool) -> Server {
-        let certs = TempDir::new("cert");
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        start_server_as(ck, timeouts, http2).await
+    }
+
+    async fn start_server_as(
+        ck: rcgen::CertifiedKey<rcgen::KeyPair>,
+        timeouts: Timeouts,
+        http2: bool,
+    ) -> Server {
+        let certs = TempDir::new("cert");
         let cert_path = certs.0.join("cert.pem");
         let key_path = certs.0.join("key.pem");
         std::fs::write(&cert_path, ck.cert.pem()).unwrap();
@@ -1601,6 +1707,163 @@ mod tests {
         assert!(!c.client.is_connected());
         assert_eq!(server.hub.connection_count(), 0);
         assert!(c.inbound.try_recv().is_err());
+    }
+
+    /// Runs a client with a journal against `port` until the journal has
+    /// counted `count` events and returns its entries.
+    async fn journal_of(
+        port: u16,
+        path: &str,
+        tls: Arc<rustls::ClientConfig>,
+        framing: HttpsFraming,
+        count: u64,
+    ) -> Vec<Event> {
+        let (tx, _rx) = sync_channel(64);
+        let settings = HttpsClientSettings {
+            host: "localhost".to_string(),
+            port,
+            addrs: vec![SocketAddr::from(([127, 0, 0, 1], port))],
+            late_addrs: None,
+            ws_path: path.to_string(),
+            tls,
+            framing,
+        };
+        let journal = Arc::new(Journal::new());
+        let tunnel = TunnelJournal::new(Arc::clone(&journal), "test");
+        let client = spawn_client(settings, tx, fast_timing(), Some(tunnel));
+        client.set_enabled(true);
+        let counted = || journal.read(0).entries.iter().map(|e| e.count).sum::<u64>();
+        wait_for("journal", || counted() >= count).await;
+        let entries = journal.read(0).entries;
+        let text = serde_json::to_string(&entries).unwrap();
+        assert!(!text.contains(path.trim_start_matches('/')), "{text}");
+        entries.into_iter().map(|e| e.event).collect()
+    }
+
+    #[tokio::test]
+    async fn the_journal_tells_why_there_is_no_connection() {
+        let failure = |events: Vec<Event>| match events.first() {
+            Some(Event::HttpsFailed {
+                reason,
+                status,
+                detail,
+            }) => (*reason, *status, detail.is_some()),
+            other => panic!("{other:?}"),
+        };
+        // Both framings: the server answers a wrong path with its site.
+        for (http2, framing) in [(false, HttpsFraming::WebSocket), (true, HttpsFraming::H2)] {
+            let server = start_server_with(Timeouts::default(), http2).await;
+            let port = server.hub.local_addr().port();
+            let tls = trusting(&server.cert_der);
+            let events = journal_of(port, "/secret-path", tls, framing, 1).await;
+            assert_eq!(failure(events), (HttpsFailure::Status, Some(404), false));
+        }
+
+        let server = start_server_with(Timeouts::default(), false).await;
+        let port = server.hub.local_addr().port();
+        let path = server.ws_path.clone();
+        let events = journal_of(port, &path, client_tls_config(), HttpsFraming::WebSocket, 1).await;
+        assert_eq!(failure(events), (HttpsFailure::Certificate, None, true));
+        let tls = trusting(&server.cert_der);
+        let events = journal_of(port, &path, tls.clone(), HttpsFraming::H2, 1).await;
+        assert_eq!(failure(events), (HttpsFailure::NoHttp2, None, false));
+
+        // Nobody listens.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let framing = HttpsFraming::WebSocket;
+        let events = journal_of(port, &path, tls.clone(), framing, 1).await;
+        assert_eq!(failure(events), (HttpsFailure::Tcp, None, true));
+
+        // Something cuts the connection at the first byte of TLS.
+        let cutter = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = cutter.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = cutter.accept().await {
+                let _ = tcp.readable().await;
+                drop(tcp);
+            }
+        });
+        let events = journal_of(port, &path, tls, framing, 1).await;
+        assert_eq!(failure(events), (HttpsFailure::Tls, None, true));
+    }
+
+    /// The error text of rustls holds the time of the attempt: with it no
+    /// two failures would be the same.
+    #[tokio::test]
+    async fn failures_of_an_outdated_certificate_are_counted_in_one_entry() {
+        for (from, to, text) in [
+            (2000, 2001, "certificate expired at 978307200 (UNIX)"),
+            (
+                3000,
+                3001,
+                "certificate not valid before 32503680000 (UNIX)",
+            ),
+        ] {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+            params.not_before = rcgen::date_time_ymd(from, 1, 1);
+            params.not_after = rcgen::date_time_ymd(to, 1, 1);
+            let cert = params.self_signed(&key).unwrap();
+            let ck = rcgen::CertifiedKey {
+                cert,
+                signing_key: key,
+            };
+            let server = start_server_as(ck, Timeouts::default(), false).await;
+            let started = std::time::Instant::now();
+            let events = journal_of(
+                server.hub.local_addr().port(),
+                &server.ws_path,
+                trusting(&server.cert_der),
+                HttpsFraming::WebSocket,
+                // More than a second of attempts.
+                9,
+            )
+            .await;
+            assert!(started.elapsed() > Duration::from_secs(1));
+            let expected = Event::HttpsFailed {
+                reason: HttpsFailure::Certificate,
+                status: None,
+                detail: Some(text.into()),
+            };
+            assert_eq!(events, [expected]);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_journal_tells_of_a_connection_that_is_cut() {
+        let server = start_server(Timeouts::default()).await;
+        let port = server.hub.local_addr().port();
+        // A relay that cuts every connection after a while.
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = relay.accept().await {
+                let mut server = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                let copy = tokio::io::copy_bidirectional(&mut client, &mut server);
+                let _ = tokio::time::timeout(Duration::from_millis(400), copy).await;
+            }
+        });
+        let events = journal_of(
+            relay_addr.port(),
+            &server.ws_path,
+            trusting(&server.cert_der),
+            HttpsFraming::WebSocket,
+            2,
+        )
+        .await;
+        let server = relay_addr.to_string();
+        assert_eq!(
+            events,
+            [
+                Event::HttpsConnected {
+                    server: server.clone(),
+                    framing: "websocket".into(),
+                },
+                Event::HttpsLost { server },
+            ]
+        );
     }
 
     #[tokio::test]

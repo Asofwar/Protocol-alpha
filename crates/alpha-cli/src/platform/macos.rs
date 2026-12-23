@@ -27,7 +27,7 @@ use tun_rs::DeviceBuilder;
 use super::macos_net::{self, DefaultRoute, Family, RouteArgs, RoutePlan};
 use super::pid_file_path;
 use super::pidfile::{self, PidFile};
-use super::uplink::{Router, Tunnel, UplinkWatch};
+use super::uplink::{Router, Tunnel, Uplink, UplinkWatch};
 use crate::config::Config;
 
 /// `ifconfig`, by absolute path so that `PATH` cannot replace it.
@@ -325,7 +325,7 @@ async fn run_async(
         },
         {
             let control = Arc::clone(control);
-            move || control.network_changed()
+            move |uplink: Uplink| uplink.tell(&control)
         },
     )?;
 
