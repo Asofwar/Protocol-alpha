@@ -16,6 +16,8 @@ on:
       - "Cargo.toml"
       - "crates/alpha-cli/src/service/**"
       - "crates/alpha-cli/src/service_cmd.rs"
+      - "crates/alpha-cli/src/update.rs"
+      - "crates/alpha-cli/src/update/**"
       - "scripts/msi-test.ps1"
       - "scripts/windows/**"
       - ".github/workflows/desktop-packages.yml"

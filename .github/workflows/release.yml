@@ -9,11 +9,15 @@ name: Release
 # A pull request that changes this file or a script that it signs with, and a
 # manual run, go through the same tests, builds and packages as a tag, then
 # check the archives and stop before the release: the `dry-run` job runs
-# instead of `publish`. So a broken release shows up before the first tag, not
-# after it.
+# instead of the jobs from `sign` on. So a broken release shows up before the
+# first tag, not after it.
 #
 # The keys that sign the Android app and the update file are in the `release`
-# environment, which only a `v*` tag may use: no pull request can read them.
+# environment, which only a `v*` tag may use: no pull request can read them. Only
+# the job `sign` has them, and it runs nothing that was built here. It signs
+# commits of main only. That stops a tag in the wrong place, not somebody who
+# changes this file before the tag: against that, the settings of the
+# repository must keep `v*` tags to the owner (docs/updates.md).
 # The dry run signs with throwaway keys instead. The scripts that sign are in
 # .github/, because a pull request that changes anything there is merged by the
 # owner only.
@@ -129,7 +133,7 @@ jobs:
     with:
       macos: true
 
-  # The Android app, unsigned. The signing key is left to `publish`, so that
+  # The Android app, unsigned. The signing key is left to `sign`, so that
   # neither Gradle nor its plugins ever run next to it.
   android:
     runs-on: ubuntu-latest
@@ -165,16 +169,16 @@ jobs:
           path: dist/*.apk
           if-no-files-found: error
 
-  # Everything `publish` does except the release itself: the signature of the
-  # APK and checksums, plus a look inside each archive for the program and the
-  # licence files.
+  # Everything the jobs of a release do except the release itself: the
+  # signatures of the APK and of the update file and checksums, plus a look
+  # inside each archive for the program and the licence files.
   dry-run:
     if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     needs: [build, desktop, android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
@@ -229,28 +233,44 @@ jobs:
           alpha="$(echo run/*/alpha)"
           name="$(basename dist/alpha-*-x86_64-unknown-linux-gnu.tar.gz)"
           tag="${name#alpha-}"; tag="${tag%-x86_64-unknown-linux-gnu.tar.gz}"
-          .github/scripts/sign-update.sh --test-key "$alpha" dist "$tag" "$UPDATE_AUTOMATIC" clients-v1
+          .github/scripts/sign-update.sh --test-key dist "$tag" "$UPDATE_AUTOMATIC" clients-v1
           cat clients-v1
+          "$alpha" update verify clients-v1 --packages dist --public-key "$(cat clients-v1.pub)"
           # The clients trust the owner's key only.
           if "$alpha" update verify clients-v1; then
             echo "a throwaway key was accepted" >&2
             exit 1
           fi
 
-  publish:
+  # The only job with the keys. It runs nothing that was built here: such a
+  # program contains the code of others, and a program can read the secrets of
+  # the job it runs in, also those that a script has removed from its variables.
+  sign:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build, desktop, android]
     runs-on: ubuntu-latest
     environment: release
-    permissions:
-      contents: write
+    # What the later jobs compare their downloads with.
+    outputs:
+      sums: ${{ steps.made.outputs.sums }}
+      clients: ${{ steps.made.outputs.clients }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+          # The history of main, for the next step.
+          fetch-depth: 0
+      - name: Refuse a commit that is not in main
+        run: |
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "$GITHUB_REF_NAME is on a commit that is not in main" >&2
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
+          # Not what this job made itself, if it runs again.
+          pattern: "{alpha-*,desktop-*,android-unsigned}"
           merge-multiple: true
       - name: Sign the APK
         env:
@@ -269,19 +289,67 @@ jobs:
           cd dist
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
-      # Before the release is out: with a wrong key nothing gets published.
       - name: Sign the update file
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: .github/scripts/sign-update.sh dist "$GITHUB_REF_NAME" "$UPDATE_AUTOMATIC" clients-v1
+      - name: Note what was made
+        id: made
         run: |
-          mkdir run
-          tar -C run -xzf dist/alpha-*-x86_64-unknown-linux-gnu.tar.gz
-          .github/scripts/sign-update.sh "$(echo run/*/alpha)" dist "$GITHUB_REF_NAME" "$UPDATE_AUTOMATIC" clients-v1
+          sums="$(sha256sum < dist/SHA256SUMS)"
+          clients="$(sha256sum < clients-v1)"
+          echo "sums=${sums%% *}" >> "$GITHUB_OUTPUT"
+          echo "clients=${clients%% *}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: signed
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: clients-v1
           path: clients-v1
           if-no-files-found: error
+          overwrite: true
+
+  # The program of this release checks the update file by the rules and with the
+  # keys of the clients. It comes before the release: with a wrong key nothing
+  # gets published. This job has neither the keys nor a token that can write.
+  check-update:
+    needs: sign
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: clients-v1
+      - name: Check the update file
+        run: |
+          mkdir run
+          tar -C run -xzf dist/alpha-*-x86_64-unknown-linux-gnu.tar.gz
+          "$(echo run/*/alpha)" update verify clients-v1 --packages dist
+
+  publish:
+    needs: [sign, check-update]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed
+          path: dist
+      - name: Check that these are the files of the job `sign`
+        env:
+          SUMS: ${{ needs.sign.outputs.sums }}
+        run: |
+          cd dist
+          sha256sum -c - <<<"$SUMS  SHA256SUMS"
+          sha256sum -c SHA256SUMS
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -301,7 +369,7 @@ jobs:
   # From here on the installed clients update. A job of its own, so that it can
   # run again when only this step failed; it has no access to the keys.
   announce:
-    needs: publish
+    needs: [sign, publish]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -312,9 +380,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: clients-v1
+      - name: Check that this is the file of the job `sign`
+        env:
+          CLIENTS: ${{ needs.sign.outputs.clients }}
+        run: sha256sum -c - <<<"$CLIENTS  clients-v1"
       - name: Publish the update file
         env:
           GH_TOKEN: ${{ github.token }}
