@@ -1,3 +1,4 @@
+use std::future::ready;
 use std::sync::atomic::AtomicUsize;
 
 use rand_core::{OsRng, RngCore};
@@ -15,6 +16,7 @@ const FAST: Timing = Timing {
     idle_for: Duration::from_millis(60),
     close_within: Duration::from_millis(300),
     install_within: Duration::from_secs(5),
+    restore_within: Duration::from_millis(300),
     finish_within: Duration::from_secs(5),
     tick: Duration::from_millis(10),
 };
@@ -218,7 +220,7 @@ impl Rig {
     /// The same at work.
     fn start(&self) -> (Arc<Updates>, AbortOnDrop) {
         let updates = Arc::new(self.updates());
-        let run = tokio::spawn(Arc::clone(&updates).run(self.usage()));
+        let run = tokio::spawn(Arc::clone(&updates).run(self.usage(), ready(())));
         (updates, AbortOnDrop(run))
     }
 
@@ -610,12 +612,65 @@ async fn the_next_service_finds_out_how_it_went() {
     }
 }
 
+/// The installer may still fail and stop this service. It starts the old one
+/// again only if this one has ended by then; one that is just making a tunnel
+/// takes too long.
+#[tokio::test]
+async fn the_tunnel_comes_back_once_the_installer_has_ended() {
+    // Also after an installation by hand, which nobody noted.
+    for noted in [true, false] {
+        let rig = Rig::new();
+        if noted {
+            rig.note_attempt();
+        }
+        rig.installer.busy.store(true, Ordering::SeqCst);
+        let updates = Arc::new(rig.updates());
+        let restored = Arc::new(Mutex::new(None));
+        let restore = {
+            let (updates, restored) = (Arc::clone(&updates), Arc::clone(&restored));
+            async move {
+                *restored.lock().expect("lock") = Some(updates.status().phase);
+            }
+        };
+        let run = Arc::clone(&updates).run(rig.usage(), restore);
+        let _run = AbortOnDrop(tokio::spawn(run));
+        sleep(FAST.restore_within / 3).await;
+        assert_eq!(*restored.lock().expect("lock"), None, "noted: {noted}");
+        rig.installer.busy.store(false, Ordering::SeqCst);
+        wait_for("the tunnel", || restored.lock().expect("lock").is_some()).await;
+        if noted {
+            // Before the app hears that it is over, and before it is opened.
+            let phase = *restored.lock().expect("lock");
+            assert_eq!(phase, Some(UpdatePhase::Finishing));
+            wait_for("the app", || rig.installer.opened() == [1, 2]).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn negative_the_tunnel_does_not_wait_for_an_installer_that_never_ends() {
+    let rig = Rig::new();
+    rig.note_attempt();
+    rig.installer.busy.store(true, Ordering::SeqCst);
+    let updates = Arc::new(rig.updates());
+    let (back, restored) = oneshot::channel();
+    let start = Instant::now();
+    let run = Arc::clone(&updates).run(rig.usage(), async {
+        let _ = back.send(());
+    });
+    let _run = AbortOnDrop(tokio::spawn(run));
+    restored.await.expect("the tunnel");
+    assert!(start.elapsed() >= FAST.restore_within);
+    assert_eq!(updates.status().phase, UpdatePhase::Finishing);
+    assert_eq!(rig.installer.opened(), [] as [u32; 0]);
+}
+
 #[tokio::test]
 async fn negative_what_failed_is_known_before_the_first_check() {
     let rig = Rig::new();
     rig.note_attempt();
     let updates = rig.updates();
-    updates.finish_attempt().await;
+    updates.finish_attempt(ready(())).await;
     let status = updates.status();
     assert_eq!(status.checked_ms, None);
     assert_eq!(status.available.as_deref(), Some("0.2.0"));
@@ -643,7 +698,7 @@ async fn negative_an_installation_that_left_nothing_is_no_success() {
     fs::write(rig.package("0.2.0"), "0.2.0").expect("package");
     rig.installer.set_installed(None);
     let updates = rig.updates();
-    updates.finish_attempt().await;
+    updates.finish_attempt(ready(())).await;
     assert_eq!(updates.status().problem, Some(UpdateProblem::Install));
     assert_eq!(rig.saved().failed, Some(Version::current().to_string()));
     assert!(rig.package("0.2.0").exists());
@@ -657,7 +712,7 @@ async fn a_restart_of_the_computer_is_forgiven_once() {
     *rig.installer.uptime.lock().expect("lock") = Duration::from_secs(60);
     rig.note_attempt();
     let updates = rig.updates();
-    updates.finish_attempt().await;
+    updates.finish_attempt(ready(())).await;
     assert_eq!(updates.status().problem, Some(UpdateProblem::Install));
     let saved = rig.saved();
     assert_eq!((saved.attempt, saved.failed), (None, None));
@@ -671,7 +726,7 @@ async fn a_restart_of_the_computer_is_forgiven_once() {
     // The version may be what brings the computer down.
     rig.note_attempt();
     let updates = rig.updates();
-    updates.finish_attempt().await;
+    updates.finish_attempt(ready(())).await;
     assert_eq!(rig.saved().failed.as_deref(), Some("0.2.0"));
 
     // Without that it is installed by itself.
@@ -801,7 +856,9 @@ async fn the_pause_begins_after_a_failed_download() {
     updates.timing.check_every = Duration::from_secs(60);
     let updates = Arc::new(updates);
     let mut seen = updates.watch();
-    let _run = AbortOnDrop(tokio::spawn(Arc::clone(&updates).run(rig.usage())));
+    let _run = AbortOnDrop(tokio::spawn(
+        Arc::clone(&updates).run(rig.usage(), ready(())),
+    ));
     let mut turns = Vec::new();
     for phase in [UpdatePhase::Downloading, UpdatePhase::Idle].repeat(2) {
         let turn = tokio::time::timeout(
@@ -866,7 +923,9 @@ async fn without_an_installer_it_only_tells() {
     let mut updates = Updates::new(source, None, rig.dir.join("updates"));
     updates.timing = FAST;
     let updates = Arc::new(updates);
-    let _run = AbortOnDrop(tokio::spawn(Arc::clone(&updates).run(rig.usage())));
+    let _run = AbortOnDrop(tokio::spawn(
+        Arc::clone(&updates).run(rig.usage(), ready(())),
+    ));
     wait_for("the check", || updates.status().available.is_some()).await;
     updates.install(&rig.usage(), true).await;
     let status = updates.status();
