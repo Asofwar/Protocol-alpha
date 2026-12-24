@@ -81,6 +81,9 @@ pub trait Installer: Send + Sync + 'static {
     /// True while the app runs: its files cannot be replaced.
     fn app_is_open(&self) -> bool;
 
+    /// True while the app runs in the logon session `session`.
+    fn app_is_open_in(&self, session: u32) -> bool;
+
     /// True while the system installs something.
     fn is_busy(&self) -> bool;
 
@@ -436,7 +439,7 @@ impl Updates {
     /// looks for new versions and installs them, for as long as the setting
     /// allows it. Runs until it is dropped.
     pub(super) async fn run(self: Arc<Self>, usage: Usage) {
-        self.finish_attempt(&usage).await;
+        self.finish_attempt().await;
         let start = Instant::now();
         let mut next_check = start + self.timing.first_check;
         let mut next_download = start;
@@ -549,7 +552,7 @@ impl Updates {
             .map_err(|_| UpdateProblem::Disk)
         });
         if let Err(problem) = ready {
-            open_apps(installer.as_ref(), &sessions, usage);
+            open_apps(installer.as_ref(), &sessions);
             return Err(problem);
         }
         info!(%version, asked, "starting the installer; it restarts this service");
@@ -563,7 +566,7 @@ impl Updates {
                 Some(UpdateProblem::Install)
             }
         };
-        self.conclude(problem, usage)
+        self.conclude(problem)
     }
 
     /// Runs the installer on a thread of its own: a runtime that is shut
@@ -631,7 +634,7 @@ impl Updates {
 
     /// Waits until the installer that started this service, if one did, has
     /// ended, and notes what became of it.
-    async fn finish_attempt(&self, usage: &Usage) {
+    async fn finish_attempt(&self) {
         let _working = self.working.lock().await;
         if self.saved().attempt.is_none() {
             self.show_installed();
@@ -644,14 +647,14 @@ impl Updates {
                 sleep(POLL).await;
             }
         }
-        let result = self.conclude(None, usage);
+        let result = self.conclude(None);
         self.end(result);
     }
 
     /// The installer has ended: compares the installed version with the one
     /// that was to be installed and opens the apps that it closed.
     /// `problem` is what the installer said, if this service heard it.
-    fn conclude(&self, problem: Option<UpdateProblem>, usage: &Usage) -> Result<(), UpdateProblem> {
+    fn conclude(&self, problem: Option<UpdateProblem>) -> Result<(), UpdateProblem> {
         let Some(attempt) = self.saved().attempt else {
             return Ok(());
         };
@@ -704,7 +707,7 @@ impl Updates {
         }
         // After a restart of the system other people may be logged on.
         if let Some(installer) = self.installer.as_ref().filter(|_| !restarted) {
-            open_apps(installer.as_ref(), &attempt.sessions, usage);
+            open_apps(installer.as_ref(), &attempt.sessions);
         }
         result
     }
@@ -989,9 +992,13 @@ fn uptime_ms(installer: &dyn Installer) -> u64 {
     u64::try_from(installer.uptime().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Opens the app again in those of `sessions` where it is not open now.
-fn open_apps(installer: &dyn Installer, sessions: &BTreeSet<u32>, usage: &Usage) {
-    for &session in sessions.difference(&usage.clients.sessions()) {
+/// Opens the app again in those of `sessions` where it does not run now. A
+/// client of the service says nothing about that: it may be another program.
+fn open_apps(installer: &dyn Installer, sessions: &BTreeSet<u32>) {
+    for &session in sessions {
+        if installer.app_is_open_in(session) {
+            continue;
+        }
         if let Err(err) = installer.open_app(session) {
             warn!(session, %err, "cannot open the app again");
         }

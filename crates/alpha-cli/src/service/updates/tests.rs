@@ -28,7 +28,8 @@ struct FakeInstaller {
     /// Others than administrators can change the folder of the app.
     exposed: AtomicBool,
     uptime: Mutex<Duration>,
-    app_open: AtomicBool,
+    /// The logon sessions where the app runs.
+    app_open: Mutex<BTreeSet<u32>>,
     busy: AtomicBool,
     fails: Mutex<Option<InstallError>>,
     /// Blocks the installer, as the real one waits for the service to stop.
@@ -45,7 +46,7 @@ impl FakeInstaller {
             installed: Mutex::new(Some(version(installed))),
             exposed: AtomicBool::new(false),
             uptime: Mutex::new(Duration::from_secs(3600)),
-            app_open: AtomicBool::new(false),
+            app_open: Mutex::default(),
             busy: AtomicBool::new(false),
             fails: Mutex::new(None),
             blocked: AtomicBool::new(false),
@@ -61,6 +62,10 @@ impl FakeInstaller {
 
     fn opened(&self) -> Vec<u32> {
         self.opened.lock().expect("lock").clone()
+    }
+
+    fn set_app_open<const N: usize>(&self, sessions: [u32; N]) {
+        *self.app_open.lock().expect("lock") = sessions.into();
     }
 
     fn fail(&self, error: Option<InstallError>) {
@@ -90,7 +95,11 @@ impl Installer for Shared {
     }
 
     fn app_is_open(&self) -> bool {
-        self.0.app_open.load(Ordering::SeqCst)
+        !self.0.app_open.lock().expect("lock").is_empty()
+    }
+
+    fn app_is_open_in(&self, session: u32) -> bool {
+        self.0.app_open.lock().expect("lock").contains(&session)
     }
 
     fn is_busy(&self) -> bool {
@@ -348,7 +357,7 @@ async fn the_button_closes_the_app_installs_and_opens_it_again() {
     let updates = Arc::new(rig.updates());
     // The app has two connections; somebody else has theirs open too.
     let apps = [Some(1), Some(1), Some(3), None].map(|session| rig.clients.enter(session));
-    rig.installer.app_open.store(true, Ordering::SeqCst);
+    rig.installer.set_app_open([1, 3]);
     rig.set_up(true);
 
     let mut seen = updates.watch();
@@ -361,7 +370,7 @@ async fn the_button_closes_the_app_installs_and_opens_it_again() {
         .expect("it tells the app to close");
     assert_eq!(rig.installer.runs(), 0, "not while the app is open");
     drop(apps);
-    rig.installer.app_open.store(false, Ordering::SeqCst);
+    rig.installer.set_app_open([]);
     install.await.expect("install");
 
     assert_eq!(rig.installer.packages.lock().expect("lock")[..], ["0.2.0"]);
@@ -382,7 +391,7 @@ async fn negative_an_app_that_stays_open_is_not_replaced() {
     let updates = Arc::new(rig.updates());
     let _stays = rig.clients.enter(Some(1));
     let closes = rig.clients.enter(Some(2));
-    rig.installer.app_open.store(true, Ordering::SeqCst);
+    rig.installer.set_app_open([1, 2]);
 
     let mut seen = updates.watch();
     let install = {
@@ -393,6 +402,7 @@ async fn negative_an_app_that_stays_open_is_not_replaced() {
         .await
         .expect("status");
     drop(closes);
+    rig.installer.set_app_open([1]);
     install.await.expect("install");
     assert_eq!(updates.status().problem, Some(UpdateProblem::AppOpen));
     assert_eq!(rig.installer.runs(), 0);
@@ -407,7 +417,7 @@ async fn by_itself_only_while_nobody_uses_it() {
     rig.release("0.2.0");
     rig.set_up(true);
     let client = rig.clients.enter(Some(1));
-    rig.installer.app_open.store(true, Ordering::SeqCst);
+    rig.installer.set_app_open([1]);
     let (updates, _run) = rig.start();
     wait_for("the download", || updates.status().ready).await;
 
@@ -419,7 +429,7 @@ async fn by_itself_only_while_nobody_uses_it() {
     drop(client);
     sleep(LONG).await;
     assert_eq!(rig.installer.runs(), 0, "the app is open");
-    rig.installer.app_open.store(false, Ordering::SeqCst);
+    rig.installer.set_app_open([]);
     wait_for("the installation", || updates.status().installed == "0.2.0").await;
     assert_eq!(rig.installer.runs(), 1);
     assert_eq!(rig.installer.opened(), [] as [u32; 0], "nobody had it open");
@@ -571,6 +581,8 @@ async fn the_next_service_finds_out_how_it_went() {
         rig.note_attempt();
         // The installer starts the service before it is done.
         rig.installer.busy.store(true, Ordering::SeqCst);
+        // Another program of that user than the app.
+        let _script = rig.clients.enter(Some(1));
         let (updates, _run) = rig.start();
         wait_for("the end of the installer", || {
             updates.status().phase == UpdatePhase::Finishing
@@ -603,7 +615,7 @@ async fn negative_what_failed_is_known_before_the_first_check() {
     let rig = Rig::new();
     rig.note_attempt();
     let updates = rig.updates();
-    updates.finish_attempt(&rig.usage()).await;
+    updates.finish_attempt().await;
     let status = updates.status();
     assert_eq!(status.checked_ms, None);
     assert_eq!(status.available.as_deref(), Some("0.2.0"));
@@ -631,7 +643,7 @@ async fn negative_an_installation_that_left_nothing_is_no_success() {
     fs::write(rig.package("0.2.0"), "0.2.0").expect("package");
     rig.installer.set_installed(None);
     let updates = rig.updates();
-    updates.finish_attempt(&rig.usage()).await;
+    updates.finish_attempt().await;
     assert_eq!(updates.status().problem, Some(UpdateProblem::Install));
     assert_eq!(rig.saved().failed, Some(Version::current().to_string()));
     assert!(rig.package("0.2.0").exists());
@@ -645,7 +657,7 @@ async fn a_restart_of_the_computer_is_forgiven_once() {
     *rig.installer.uptime.lock().expect("lock") = Duration::from_secs(60);
     rig.note_attempt();
     let updates = rig.updates();
-    updates.finish_attempt(&rig.usage()).await;
+    updates.finish_attempt().await;
     assert_eq!(updates.status().problem, Some(UpdateProblem::Install));
     let saved = rig.saved();
     assert_eq!((saved.attempt, saved.failed), (None, None));
@@ -659,7 +671,7 @@ async fn a_restart_of_the_computer_is_forgiven_once() {
     // The version may be what brings the computer down.
     rig.note_attempt();
     let updates = rig.updates();
-    updates.finish_attempt(&rig.usage()).await;
+    updates.finish_attempt().await;
     assert_eq!(rig.saved().failed.as_deref(), Some("0.2.0"));
 
     // Without that it is installed by itself.
@@ -693,6 +705,7 @@ async fn an_app_opened_during_the_installation_is_opened_again() {
     drop(late);
     // This one is here already when the installation is over.
     let _open = rig.clients.enter(Some(5));
+    rig.installer.set_app_open([5]);
     wait_for("the note", || {
         rig.saved()
             .attempt

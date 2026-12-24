@@ -803,6 +803,10 @@ impl Installer for NoInstaller {
         false
     }
 
+    fn app_is_open_in(&self, _: u32) -> bool {
+        false
+    }
+
     fn is_busy(&self) -> bool {
         true
     }
