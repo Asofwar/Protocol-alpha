@@ -59,6 +59,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.asofwar.protocolalpha.ui.screens.AutoTunnelScreen
+import io.github.asofwar.protocolalpha.ui.screens.JournalScreen
 import io.github.asofwar.protocolalpha.ui.screens.SettingsScreen
 import io.github.asofwar.protocolalpha.ui.screens.SplitTunnelScreen
 import io.github.asofwar.protocolalpha.ui.screens.TunnelDetailScreen
@@ -108,6 +109,7 @@ fun AlphaApp(controller: AppController) {
                                     is Screen.TunnelDetail -> TunnelDetailScreen(controller, screen.id)
                                     is Screen.TunnelEditor -> TunnelEditorScreen(controller, screen.id)
                                     is Screen.SplitTunnel -> SplitTunnelScreen(controller, screen.id)
+                                    Screen.Journal -> controller.journal?.let { JournalScreen(controller, it) }
                                 }
                             }
                         }

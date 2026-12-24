@@ -1,5 +1,9 @@
 package io.github.asofwar.protocolalpha.desktop
 
+import io.github.asofwar.protocolalpha.tunnel.api.JournalEntry
+import io.github.asofwar.protocolalpha.tunnel.api.JournalException
+import io.github.asofwar.protocolalpha.tunnel.api.JournalLevel
+import io.github.asofwar.protocolalpha.tunnel.api.JournalPage
 import io.github.asofwar.protocolalpha.tunnel.api.Padding
 import io.github.asofwar.protocolalpha.tunnel.api.PeerProfile
 import io.github.asofwar.protocolalpha.tunnel.api.ProfileError
@@ -285,6 +289,48 @@ class CodecAndBackendTest {
         val gone = withTimeout(5_000) { backend.state.first { it is TunnelState.Error && it.name == null } }
         assertEquals(TunnelState.Error(null, DesktopStrings.unavailable(Unavailability.NOT_RUNNING)), gone)
         assertEquals(TunnelStats.EMPTY, backend.stats())
+    }
+
+    @Test
+    fun theJournalComesFromTheService() = runBlocking {
+        val page = Json.parseToJsonElement(
+            """{"journal":5,"next":3,"first":1,"more":false,"entries":[{"seq":2,"time_ms":10,"last_ms":20,"count":2,
+              "level":"warn","tunnel":"home","event":{"code":"no_answer","transport":"udp","server":"203.0.113.10:51820"}}]}""",
+        ).jsonObject
+        val service = fake { seen ->
+            when (seen.method) {
+                "journal" -> Reply.Ok(page)
+                "journal_clear" -> Reply.Ok(JsonObject(emptyMap()))
+                else -> null
+            }
+        }
+        val data = connected(service)
+        val backend = ServiceTunnelBackend(connected(service, subscribe = true), data, ServiceProfileCodec(data), scope)
+        val entry = JournalEntry(
+            2, 10, 20, 2, JournalLevel.WARN, "home", "no_answer", mapOf("transport" to "udp", "server" to "203.0.113.10:51820"),
+        )
+        assertEquals(JournalPage(5, 3, 1, false, listOf(entry)), backend.readJournal(7))
+        assertEquals("7", service.seen.last { it.method == "journal" }.params!!["after"].toString(), "a number, as the service expects")
+        backend.clearJournal()
+        assertNull(service.seen.last { it.method == "journal_clear" }.params)
+    }
+
+    @Test
+    fun negativeAServiceWithoutAJournal() = runBlocking {
+        var reply: Reply? = null
+        val service = fake { seen -> if (seen.method.startsWith("journal")) reply else null }
+        val data = connected(service)
+        val backend = ServiceTunnelBackend(connected(service, subscribe = true), data, ServiceProfileCodec(data), scope)
+        // A service of an earlier version.
+        assertEquals(DesktopStrings.OLD_SERVICE, assertFailsWith<JournalException> { backend.readJournal(0) }.message)
+        assertEquals(DesktopStrings.OLD_SERVICE, assertFailsWith<JournalException> { backend.clearJournal() }.message)
+        reply = Reply.Ok(JsonObject(emptyMap()))
+        assertEquals(DesktopStrings.FAILED, assertFailsWith<JournalException> { backend.readJournal(0) }.message)
+        service.refuse = Unavailability.NOT_RUNNING
+        service.dropAll()
+        withTimeout(5_000) { data.status.first { it is ServiceStatus.Unavailable } }
+        val gone = assertFailsWith<JournalException> { backend.readJournal(0) }
+        assertEquals(DesktopStrings.unavailable(Unavailability.NOT_RUNNING), gone.message)
     }
 
     @Test

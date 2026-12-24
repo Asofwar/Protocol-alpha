@@ -28,6 +28,9 @@ internal object ServiceProtocol {
 
     /** The store's answer for a missing profile (`StoreError::NotFound`). */
     const val NO_SUCH_PROFILE: String = "no such profile"
+
+    /** The answer of an older service to a method it does not have. */
+    const val UNKNOWN_METHOD: String = "unknown method"
 }
 
 /** Why the app cannot talk to the service. */

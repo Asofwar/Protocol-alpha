@@ -2,6 +2,10 @@ package io.github.asofwar.protocolalpha.ui
 
 import io.github.asofwar.protocolalpha.tunnel.api.ExitChecker
 import io.github.asofwar.protocolalpha.tunnel.api.ExitInfo
+import io.github.asofwar.protocolalpha.tunnel.api.JournalEntry
+import io.github.asofwar.protocolalpha.tunnel.api.JournalException
+import io.github.asofwar.protocolalpha.tunnel.api.JournalPage
+import io.github.asofwar.protocolalpha.tunnel.api.JournalSource
 import io.github.asofwar.protocolalpha.tunnel.api.KEY_LEN
 import io.github.asofwar.protocolalpha.tunnel.api.PQ_SEED_LEN
 import io.github.asofwar.protocolalpha.tunnel.api.KeyPair
@@ -160,7 +164,23 @@ class FakeCodec(private val random: Random = Random(7)) : ProfileCodec {
 }
 
 /** Backend that "connects" at once and remembers what it was asked. */
-class FakeBackend : TunnelBackend, ExitChecker {
+class FakeBackend : TunnelBackend, ExitChecker, JournalSource {
+    /** What the journal holds, the oldest first. */
+    var journal: List<JournalEntry> = emptyList()
+
+    /** When set, the journal cannot be read or cleared. */
+    var journalError: String? = null
+
+    override suspend fun readJournal(after: Long): JournalPage {
+        journalError?.let { throw JournalException(it) }
+        return JournalPage(1, 1, journal.firstOrNull()?.seq ?: Long.MAX_VALUE, false, journal)
+    }
+
+    override suspend fun clearJournal() {
+        journalError?.let { throw JournalException(it) }
+        journal = emptyList()
+    }
+
     val exitCalls = mutableListOf<Pair<String, Boolean>>()
     override suspend fun checkExit(name: String, ipv6: Boolean): ExitInfo? {
         exitCalls += name to ipv6
@@ -228,6 +248,12 @@ class FakePlatform(
     var vpnAllowed = true
     var clipboard: String? = null
     var copied: String? = null
+
+    /** Another program holds the clipboard. */
+    var clipboardBusy = false
+
+    /** Files cannot be written. */
+    var diskFull = false
     var pickedFile: PickedFile? = null
     var qrText: String? = null
     var savedFile: Pair<String, String>? = null
@@ -250,10 +276,13 @@ class FakePlatform(
     override suspend fun pickProfileFile(): PickedFile? = pickedFile
     override suspend fun scanQrCode(): String? = qrText
     override fun readClipboardText(): String? = clipboard
-    override fun copyToClipboard(text: String, sensitive: Boolean) {
+    override fun copyToClipboard(text: String, sensitive: Boolean): Boolean {
+        if (clipboardBusy) return false
         copied = text
+        return true
     }
     override suspend fun saveProfileFile(suggestedName: String, text: String): Boolean {
+        if (diskFull) throw IllegalStateException("no space left on device")
         savedFile = suggestedName to text
         return true
     }

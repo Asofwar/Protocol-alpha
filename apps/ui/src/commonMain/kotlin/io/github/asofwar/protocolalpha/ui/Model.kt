@@ -142,6 +142,9 @@ sealed interface Screen {
     /** Choice of apps that use or bypass the tunnel (Android). */
     data class SplitTunnel(val id: String) : Screen
 
+    /** What the tunnels tried and why a connection failed. */
+    data object Journal : Screen
+
     /** True for the screens reached from the bottom bar. */
     val isTab: Boolean get() = this == Tunnels || this == AutoTunnel || this == Settings
 }

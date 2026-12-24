@@ -1,5 +1,8 @@
 package io.github.asofwar.protocolalpha.desktop
 
+import io.github.asofwar.protocolalpha.tunnel.api.JournalException
+import io.github.asofwar.protocolalpha.tunnel.api.JournalPage
+import io.github.asofwar.protocolalpha.tunnel.api.JournalSource
 import io.github.asofwar.protocolalpha.tunnel.api.ProfileError
 import io.github.asofwar.protocolalpha.tunnel.api.Transport
 import io.github.asofwar.protocolalpha.tunnel.api.TunnelBackend
@@ -35,7 +38,7 @@ class ServiceTunnelBackend(
     private val codec: ServiceProfileCodec,
     scope: CoroutineScope,
     private val statsPollMillis: Long = 1_000,
-) : TunnelBackend {
+) : TunnelBackend, JournalSource {
     private val stateFlow = MutableStateFlow<TunnelState>(TunnelState.Down)
 
     @Volatile
@@ -103,6 +106,24 @@ class ServiceTunnelBackend(
 
     /** The counters of the last poll; the screens ask every second on the UI thread. */
     override fun stats(): TunnelStats = lastStats
+
+    override suspend fun readJournal(after: Long): JournalPage {
+        val text = callJournal("journal", mapOf("after" to JsonPrimitive(after)))
+        return JournalPage.parse(text) ?: throw JournalException(DesktopStrings.FAILED)
+    }
+
+    override suspend fun clearJournal() {
+        callJournal("journal_clear")
+    }
+
+    private suspend fun callJournal(method: String, params: Map<String, JsonPrimitive> = emptyMap()): String = try {
+        data.call(method, params).use { it.result.toString() }
+    } catch (e: ServiceCallException) {
+        val old = e.message == ServiceProtocol.UNKNOWN_METHOD
+        throw JournalException(if (old) DesktopStrings.OLD_SERVICE else messageOf(e))
+    } catch (e: IOException) {
+        throw JournalException(messageOf(e))
+    }
 
     private suspend fun pollStats() {
         while (true) {
