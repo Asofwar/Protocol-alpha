@@ -387,9 +387,9 @@ internal class AndroidPlatformServices(
         return text?.toString()
     }
 
-    override fun copyToClipboard(text: String, sensitive: Boolean) {
+    override fun copyToClipboard(text: String, sensitive: Boolean): Boolean {
         val clipboard: ClipboardManager? = context.getSystemService(ClipboardManager::class.java)
-        if (clipboard == null) return
+        if (clipboard == null) return false
         val clip = ClipData.newPlainText(context.getString(R.string.app_name), text)
         if (sensitive) {
             // Hides the text from the clipboard preview and from keyboards' suggestions.
@@ -402,6 +402,7 @@ internal class AndroidPlatformServices(
             clip.description.setExtras(extras)
         }
         clipboard.setPrimaryClip(clip)
+        return true
     }
 
     override suspend fun saveProfileFile(suggestedName: String, text: String): Boolean {

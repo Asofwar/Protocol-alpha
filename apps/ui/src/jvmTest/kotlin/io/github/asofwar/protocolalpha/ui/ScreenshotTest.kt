@@ -27,6 +27,8 @@ import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import io.github.asofwar.protocolalpha.ui.screens.InvitationDialog
+import io.github.asofwar.protocolalpha.tunnel.api.JournalEntry
+import io.github.asofwar.protocolalpha.tunnel.api.JournalLevel
 import io.github.asofwar.protocolalpha.tunnel.api.Transport
 import io.github.asofwar.protocolalpha.tunnel.api.TunnelState
 import kotlinx.coroutines.CoroutineScope
@@ -228,6 +230,91 @@ class ScreenshotTest {
         val rig = Rig()
         rig.controller.selectTab(Screen.Settings)
         shoot("07-settings", rig)
+    }
+
+    /** A blocked UDP port: the tunnel falls back to HTTPS, which works at the second attempt. */
+    private fun journal(): List<JournalEntry> {
+        val udp = "203.0.113.10:51820"
+        val start = 1_798_034_400_000L
+        fun event(seq: Long, seconds: Int, level: JournalLevel, code: String, vararg values: Pair<String, String>, count: Long = 1) =
+            JournalEntry(
+                seq, start + seconds * 1000L, start + (seconds + (count - 1) * 5) * 1000L, count, level,
+                if (code.startsWith("service_")) null else "Дом", code, mapOf(*values),
+            )
+        return listOf(
+            event(1, -90_000, JournalLevel.INFO, "stopped"),
+            event(2, 0, JournalLevel.INFO, "service_started", "version" to "0.1.1"),
+            event(3, 1, JournalLevel.INFO, "start", "restored" to "true"),
+            event(4, 1, JournalLevel.INFO, "connecting", "udp" to udp, "https" to "vpn.example.com:443"),
+            event(5, 8, JournalLevel.WARN, "no_answer", "transport" to "udp", "server" to udp, count = 3),
+            event(6, 8, JournalLevel.INFO, "https_on"),
+            event(7, 9, JournalLevel.WARN, "https_failed", "reason" to "tcp", "detail" to "Connection refused (os error 111)"),
+            event(8, 12, JournalLevel.INFO, "https_connected", "server" to "203.0.113.10:443", "framing" to "h2"),
+            event(9, 13, JournalLevel.INFO, "connected", "transport" to "https", "server" to "203.0.113.10:443"),
+            event(10, 900, JournalLevel.ERROR, "failed", "error" to "the TUN device is gone"),
+        )
+    }
+
+    @Test
+    fun journalOnPhone() {
+        val rig = Rig()
+        rig.backend.journal = journal()
+        rig.controller.open(Screen.Journal)
+        shoot("journal", rig, heightDp = 1100)
+    }
+
+    @Test
+    fun journalOnDesktop() {
+        val rig = Rig(FakePlatform.DESKTOP)
+        rig.backend.journal = journal()
+        runBlocking { rig.settings.update { it.copy(theme = ThemeMode.DARK) } }
+        rig.controller.open(Screen.Journal)
+        shoot("journal-desktop", rig, widthDp = 900, heightDp = 700)
+    }
+
+    @Test
+    fun emptyJournalWithLargerText() {
+        val rig = Rig()
+        rig.controller.open(Screen.Journal)
+        shoot("journal-empty", rig, widthDp = 320, heightDp = 480, fontScale = 1.3f)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun journalOpensFromATunnelAndCanBeCopiedSavedAndCleared() = runComposeUiTest {
+        val rig = Rig(FakePlatform.DESKTOP)
+        val entry = rig.add("Дом", "203.0.113.10:51820")
+        rig.backend.journal = journal()
+        rig.controller.open(Screen.TunnelDetail(entry.id))
+        setContent { AlphaApp(rig.controller) }
+        onNodeWithTag("open-journal").performScrollTo().performClick()
+        onNodeWithText("Туннель остановился с ошибкой").assertIsDisplayed()
+        onNodeWithTag("journal-copy").performClick()
+        val copied = requireNotNull(rig.platform.copied)
+        assertTrue("Подключено по HTTPS" in copied && "{https_failed}" in copied, copied)
+        onNodeWithTag("journal-save").performClick()
+        waitForIdle()
+        assertEquals("protocol-alpha-journal.txt" to copied, rig.platform.savedFile)
+        onNodeWithTag("journal-clear").performClick()
+        waitForIdle()
+        assertTrue(rig.backend.journal.isEmpty())
+        onNodeWithText(Strings.JOURNAL_EMPTY).assertIsDisplayed()
+        onNodeWithTag("journal-copy").assertIsNotEnabled()
+        onNodeWithTag("back").performClick()
+        onNodeWithTag("open-journal").assertExists()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun negativeAnUnreadableJournalSaysWhy() = runComposeUiTest {
+        val rig = Rig(FakePlatform.DESKTOP)
+        rig.backend.journalError = "Служба старой версии"
+        rig.controller.selectTab(Screen.Settings)
+        setContent { AlphaApp(rig.controller) }
+        onNodeWithTag("open-journal").performScrollTo().performClick()
+        onNodeWithTag("journal-problem").assertIsDisplayed()
+        onNodeWithText("Служба старой версии").assertIsDisplayed()
+        onNodeWithText(Strings.JOURNAL_EMPTY).assertDoesNotExist()
     }
 
     @Test

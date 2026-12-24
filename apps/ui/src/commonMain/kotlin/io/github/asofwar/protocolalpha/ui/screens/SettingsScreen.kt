@@ -76,6 +76,7 @@ fun SettingsScreen(controller: AppController) {
                 }
                 HintText(Strings.SYSTEM_VPN_HINT, Modifier.padding(horizontal = 12.dp))
             }
+            if (controller.journal != null) ListGroup(Modifier.padding(top = 20.dp)) { JournalLink(controller) }
             UpdateSection(controller)
             SectionHeader(Strings.ABOUT)
             ListGroup {

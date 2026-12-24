@@ -1,5 +1,7 @@
 package io.github.asofwar.protocolalpha.ui
 
+import io.github.asofwar.protocolalpha.tunnel.api.JournalEntry
+import io.github.asofwar.protocolalpha.tunnel.api.JournalSource
 import io.github.asofwar.protocolalpha.tunnel.api.Padding
 import io.github.asofwar.protocolalpha.tunnel.api.PeerProfile
 import io.github.asofwar.protocolalpha.tunnel.api.ProfileCodec
@@ -234,6 +236,9 @@ class AppController(
 
     /** App settings. */
     val settings: StateFlow<AppSettings> get() = settingsStore.settings
+
+    /** The connection journal, or null when the backend keeps none. */
+    val journal: JournalSource? get() = backend as? JournalSource
 
     /** Navigation stack; the last screen is shown. */
     val backStack: StateFlow<List<Screen>> = stack.asStateFlow()
@@ -472,7 +477,7 @@ class AppController(
             } finally {
                 profile.wipe()
             } ?: return@launch
-            if (platform.saveProfileFile("${profile.name}.toml", text)) say(Strings.MSG_EXPORTED)
+            if (runOrSay { platform.saveProfileFile("${profile.name}.toml", text) } == true) say(Strings.MSG_EXPORTED)
         }
     }
 
@@ -513,6 +518,22 @@ class AppController(
             return true
         } finally {
             updated.wipe()
+        }
+    }
+
+    // Connection journal
+
+    /** Copies [entries] as text. */
+    fun copyJournal(entries: List<JournalEntry>) {
+        val copied = platform.copyToClipboard(journalText(entries, platform.appVersion), sensitive = false)
+        say(if (copied) Strings.COPIED else Strings.MSG_FAILED)
+    }
+
+    /** Saves [entries] as text to a file the user picks. */
+    fun saveJournal(entries: List<JournalEntry>) {
+        scope.launch {
+            val text = journalText(entries, platform.appVersion)
+            if (runOrSay { platform.saveJournalFile(JOURNAL_FILE, text) } == true) say(Strings.MSG_JOURNAL_SAVED)
         }
     }
 
@@ -633,5 +654,6 @@ class AppController(
     private companion object {
         const val DEFAULT_NAME = "Туннель"
         const val MAX_NAME = 64
+        const val JOURNAL_FILE = "protocol-alpha-journal.txt"
     }
 }

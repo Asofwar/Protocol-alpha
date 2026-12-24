@@ -199,6 +199,21 @@ object Strings {
         UpdateProblem.OTHER -> "Обновить не получилось."
     }
 
+    // Connection journal
+    const val JOURNAL = "Журнал подключений"
+    const val JOURNAL_HINT = "Ключей и посещённых сайтов здесь нет, но есть адрес сервера. Отправляйте журнал только тому, кто помогает с подключением."
+    const val JOURNAL_EMPTY = "Записей пока нет. Включите туннель, и здесь появится ход подключения."
+    const val JOURNAL_SAVE = "Сохранить в файл"
+    const val JOURNAL_CLEAR = "Очистить"
+    const val JOURNAL_TIMES = "Всего раз"
+    const val JOURNAL_LAST = "последний"
+    const val JOURNAL_SILENT_UDP = "Сервер выключен, сеть не пропускает UDP или на сервере нет ключа этого устройства. Время на устройстве должно быть точным."
+    const val JOURNAL_SILENT_HTTPS = "Связь оборвалась или на сервере нет ключа этого устройства. Время на устройстве должно быть точным."
+    const val JOURNAL_OFFLINE = "Устройство не подключено к интернету, или эта сеть не ведёт к серверу (например, у сервера только адрес IPv6)."
+    const val JOURNAL_NO_ADDRESS = "Нет интернета, не работает DNS или в профиле ошибка."
+    const val JOURNAL_DNS = "Запросы имён сайтов могут идти мимо туннеля."
+    const val MSG_JOURNAL_SAVED = "Журнал сохранён"
+
     // Split tunneling
     const val SPLIT_TITLE = "Приложения"
     const val SPLIT_SEARCH = "Поиск"
