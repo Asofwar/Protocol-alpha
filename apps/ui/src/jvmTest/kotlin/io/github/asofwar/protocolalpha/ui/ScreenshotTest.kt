@@ -33,6 +33,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.jetbrains.skia.EncodedImageFormat
+import org.jetbrains.skiko.MainUIDispatcher
+import java.awt.EventQueue
 import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -81,25 +83,35 @@ class ScreenshotTest {
         }
     }
 
+    /**
+     * Renders the app on the Swing event thread, as a desktop window and `runComposeUiTest` do.
+     *
+     * Compose posts its delayed layout callbacks to that thread. A scene driven from the test's
+     * own thread shares its node list with them without a lock, and closing it then fails now and
+     * then with `IllegalArgumentException: LayoutNode … not found in RectList`.
+     */
     private fun shoot(name: String, rig: Rig, widthDp: Int = 412, heightDp: Int = 892, fontScale: Float = 1f) {
-        val scale = 2f
-        val scene = ImageComposeScene(
-            width = (widthDp * scale).toInt(),
-            height = (heightDp * scale).toInt(),
-            density = Density(scale, fontScale),
-        ) {
-            AlphaApp(rig.controller)
-        }
-        try {
-            var image = scene.render(0)
-            // Let effects (profile loading, stats) run and the UI settle.
-            for (frame in 1..6) image = scene.render(frame * 250_000_000L)
-            val png = requireNotNull(image.encodeToData(EncodedImageFormat.PNG)).bytes
-            outDir.mkdirs()
-            File(outDir, "$name.png").writeBytes(png)
-            assertTrue(png.size > 1000, "screenshot $name is empty")
-        } finally {
-            scene.close()
+        runBlocking(MainUIDispatcher) {
+            val scale = 2f
+            val scene = ImageComposeScene(
+                width = (widthDp * scale).toInt(),
+                height = (heightDp * scale).toInt(),
+                density = Density(scale, fontScale),
+            ) {
+                check(EventQueue.isDispatchThread()) { "the scene must run on the Swing event thread" }
+                AlphaApp(rig.controller)
+            }
+            try {
+                var image = scene.render(0)
+                // Let effects (profile loading, stats) run and the UI settle.
+                for (frame in 1..6) image = scene.render(frame * 250_000_000L)
+                val png = requireNotNull(image.encodeToData(EncodedImageFormat.PNG)).bytes
+                outDir.mkdirs()
+                File(outDir, "$name.png").writeBytes(png)
+                assertTrue(png.size > 1000, "screenshot $name is empty")
+            } finally {
+                scene.close()
+            }
         }
     }
 
