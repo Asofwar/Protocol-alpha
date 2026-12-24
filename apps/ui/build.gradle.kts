@@ -2,6 +2,7 @@
 // Multiplatform, targets Android and JVM (desktop). Talks to the tunnel only
 // through :tunnel-api, so the same code runs on top of VpnService (Android) and
 // the alpha service (Windows, macOS, Linux).
+import org.gradle.api.tasks.testing.logging.TestExceptionFormat
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -63,4 +64,6 @@ tasks.named<Test>("jvmTest") {
     val dir = layout.buildDirectory.dir("screenshots")
     outputs.dir(dir)
     doFirst { systemProperty("screenshots.dir", dir.get().asFile.absolutePath) }
+    // CI keeps only the log, so a failure must say there what went wrong and where.
+    testLogging { exceptionFormat = TestExceptionFormat.FULL }
 }
