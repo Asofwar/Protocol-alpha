@@ -6,8 +6,8 @@
 # usage: publish-update.sh <clients-v1>
 #
 # Runs after the release itself is out, and may run again. Needs gh with
-# GH_TOKEN and GITHUB_REPOSITORY, curl and jq. The file was checked by
-# sign-update.sh; this script only refuses to go back to an older version.
+# GH_TOKEN and GITHUB_REPOSITORY, curl and jq. The file was checked by the
+# job `check-update`; this script only refuses to go back to an older version.
 
 set -euo pipefail
 
@@ -26,7 +26,9 @@ repo="${GITHUB_REPOSITORY:?}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-version_of() { tail -n +2 "$1" | jq -er .version; }
+version_of() { # fails if the clients would refuse the version
+    tail -n +2 "$1" | jq -er '.version | strings | select(test("^[0-9]+[.][0-9]+[.][0-9]+$"))'
+}
 version="$(version_of "$file")"
 
 # Clients that find a version but not its package only report an error.
@@ -40,10 +42,14 @@ done < "$work/urls"
 # a release that is not there.
 releases="$(gh api --paginate "repos/$repo/releases" --jq '.[].tag_name')"
 if grep -qx updates <<<"$releases"; then
-    assets="$(gh release view updates --repo "$repo" --json assets --jq '.assets[].name')"
+    # An upload that broke off leaves an asset in another state. It cannot be
+    # downloaded, only replaced.
+    assets="$(gh release view updates --repo "$repo" --json assets \
+        --jq '.assets[] | select(.state == "uploaded") | .name')"
     if grep -qx clients-v1 <<<"$assets"; then
         gh release download updates --repo "$repo" --pattern clients-v1 --dir "$work"
-        old="$(version_of "$work/clients-v1")"
+        # No client accepts a broken file, so any version may replace it.
+        old="$(version_of "$work/clients-v1" 2> /dev/null)" || old=0.0.0
         if [[ "$(printf '%s\n' "$old" "$version" | sort -V | tail -n 1)" != "$version" ]]; then
             echo "clients already get $old, which is newer than $version" >&2
             exit 1

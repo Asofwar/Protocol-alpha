@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Writes the signed update file of a release and checks it (ROADMAP T-26.5,
-# docs/updates.md).
+# Writes and signs the update file of a release (ROADMAP T-26.5,
+# docs/updates.md). It runs nothing that was built from this repository, because
+# the key is in its environment: `alpha update verify` checks the file in a job
+# without the key.
 #
-# usage: sign-update.sh [--test-key] <alpha> <packages> <tag> <automatic> <out>
+# usage: sign-update.sh [--test-key] <packages> <tag> <automatic> <out>
 #
-#   <alpha>      the program of this release; its `update verify` has the last word
 #   <packages>   folder with the MSI and the signed APK, named as in the release
 #   <tag>        vX.Y.Z
 #   <automatic>  true: clients may install the version by themselves; false: they
@@ -12,11 +13,11 @@
 #   <out>        where to put the update file
 #
 # The private key (Ed25519, PEM) comes from UPDATE_SIGNING_KEY, so it shows up
-# neither in the arguments of a process nor in a log. The file must verify with
-# the keys built into <alpha>: a release signed by another key must not go out.
+# neither in the arguments of a process nor in a log.
 #
 # --test-key signs with a new key that is thrown away, for the dry run of
-# release.yml, which has no access to the real one.
+# release.yml, which has no access to the real one. The public key goes to
+# <out>.pub, as `alpha update verify --public-key` wants it.
 #
 # Needs OpenSSL 3 and jq.
 
@@ -27,11 +28,11 @@ if [[ "${1:-}" == --test-key ]]; then
     test_key=1
     shift
 fi
-if [[ $# -ne 5 ]]; then
-    echo "usage: $0 [--test-key] <alpha> <packages> <tag> <automatic> <out>" >&2
+if [[ $# -ne 4 ]]; then
+    echo "usage: $0 [--test-key] <packages> <tag> <automatic> <out>" >&2
     exit 2
 fi
-alpha="$1" packages="$2" tag="$3" automatic="$4" out="$5"
+packages="$1" tag="$2" automatic="$3" out="$4"
 version="${tag#v}"
 
 if [[ "$automatic" != true && "$automatic" != false ]]; then
@@ -45,6 +46,8 @@ trap 'rm -rf "$work"' EXIT
 
 if [[ -n "$test_key" ]]; then
     openssl genpkey -algorithm ed25519 -out "$work/key.pem"
+    # The last 32 bytes of the DER form are the key itself (RFC 8410).
+    openssl pkey -in "$work/key.pem" -pubout -outform DER | tail -c 32 | base64 -w0 > "$out.pub"
 else
     if [[ -z "${UPDATE_SIGNING_KEY:-}" ]]; then
         echo "UPDATE_SIGNING_KEY is not set" >&2
@@ -52,8 +55,6 @@ else
     fi
     printf '%s\n' "$UPDATE_SIGNING_KEY" > "$work/key.pem"
 fi
-# None of the programs below needs it.
-unset UPDATE_SIGNING_KEY
 
 package() { # file name: its entry in `files`
     local file="$packages/$1" sum
@@ -74,14 +75,6 @@ jq -n --arg version "$version" --argjson automatic "$automatic" \
 { printf 'protocol-alpha client update v1\n'; cat "$work/clients.json"; } > "$work/signed"
 openssl pkeyutl -sign -rawin -inkey "$work/key.pem" -in "$work/signed" -out "$work/signature"
 { base64 -w0 < "$work/signature"; echo; cat "$work/clients.json"; } > "$work/clients-v1"
-
-trust=()
-if [[ -n "$test_key" ]]; then
-    # The last 32 bytes of the DER form are the key itself.
-    trust=(--public-key "$(openssl pkey -in "$work/key.pem" -pubout -outform DER | tail -c 32 | base64 -w0)")
-fi
-rm "$work/key.pem"
-"$alpha" update verify "$work/clients-v1" "${trust[@]}" --packages "$packages"
 
 mv "$work/clients-v1" "$out"
 chmod 644 "$out"
