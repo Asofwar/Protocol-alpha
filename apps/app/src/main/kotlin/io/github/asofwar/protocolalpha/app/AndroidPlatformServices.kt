@@ -65,6 +65,9 @@ interface ActivityHost {
     /** Lets the user choose where to save a file named [name]. */
     fun launchCreateDocument(name: String): Boolean
 
+    /** Like [launchCreateDocument], for a plain text file. */
+    fun launchCreateText(name: String): Boolean
+
     /** Asks for POST_NOTIFICATIONS (Android 13+). */
     fun launchNotificationPermission(): Boolean
 
@@ -227,7 +230,7 @@ internal class AndroidPlatformServices(
         openedDocument.deliver(uri)
     }
 
-    /** Result of [ActivityHost.launchCreateDocument]. */
+    /** Result of [ActivityHost.launchCreateDocument] and [ActivityHost.launchCreateText]. */
     fun onDocumentCreated(uri: Uri?) {
         createdDocument.deliver(uri)
     }
@@ -405,9 +408,15 @@ internal class AndroidPlatformServices(
         return true
     }
 
-    override suspend fun saveProfileFile(suggestedName: String, text: String): Boolean {
+    override suspend fun saveProfileFile(suggestedName: String, text: String): Boolean =
+        saveFile(text) { it.launchCreateDocument(suggestedName) }
+
+    override suspend fun saveJournalFile(suggestedName: String, text: String): Boolean =
+        saveFile(text) { it.launchCreateText(suggestedName) }
+
+    private suspend fun saveFile(text: String, pickPlace: (ActivityHost) -> Boolean): Boolean {
         val uri = withContext(Dispatchers.Main.immediate) {
-            createdDocument.await { host?.launchCreateDocument(suggestedName) ?: false }
+            createdDocument.await { host?.let(pickPlace) ?: false }
         } ?: return false
         val written = withContext(Dispatchers.IO) { writeDocument(uri, text) }
         if (!written) toast(R.string.export_failed)
@@ -428,12 +437,12 @@ internal class AndroidPlatformServices(
             deleteDocument(uri)
             return false
         } finally {
-            // The file holds the private key.
+            // A profile holds the private key.
             bytes.fill(0)
         }
     }
 
-    // A half-written profile is of no use; the provider may refuse, then it stays.
+    // A half-written file is of no use; the provider may refuse, then it stays.
     private fun deleteDocument(uri: Uri) {
         try {
             DocumentsContract.deleteDocument(context.contentResolver, uri)

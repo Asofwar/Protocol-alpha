@@ -104,8 +104,9 @@ pub enum Event {
     ServiceStopped,
     /// A tunnel was started.
     Start {
-        /// True after a restart of the service or the computer, false when
-        /// the user asked for it.
+        /// True when the system started it by itself: the service after a
+        /// restart, or Android with an always-on VPN. False when the app
+        /// did, for the user or by the rules of its auto-connect.
         restored: bool,
     },
     /// The network interface is up and the tunnel looks for the server.

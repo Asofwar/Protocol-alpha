@@ -59,11 +59,16 @@ internal object NativeBridge {
     /**
      * Starts a tunnel on the TUN descriptor [fd], which the Rust side owns from
      * this call on (pass `ParcelFileDescriptor.detachFd()`). Returns a handle
-     * above zero.
+     * above zero. [name] is the profile's name for the connection journal.
+     *
+     * Throws `IllegalArgumentException` for a profile or key that is wrong and
+     * [java.io.IOException] for a tunnel that could not be brought up, such as
+     * when the name of the HTTPS server does not resolve.
      */
     @JvmStatic
     external fun startTunnel(
         fd: Int,
+        name: String,
         profileJson: String,
         privateKey: ByteArray,
         psk: ByteArray?,
@@ -99,4 +104,23 @@ internal object NativeBridge {
      */
     @JvmStatic
     external fun downloadUpdate(path: String): String
+
+    /**
+     * Opens the connection journal kept in the file [path]; only the first call
+     * of the process counts. It and the functions below may touch the disk.
+     */
+    @JvmStatic
+    external fun openJournal(path: String)
+
+    /** Adds [event], a JSON object with a `code`, to the journal; nothing before [openJournal]. */
+    @JvmStatic
+    external fun noteJournal(tunnel: String?, event: String)
+
+    /** The entries that changed after [after] as JSON; `null` before [openJournal]. */
+    @JvmStatic
+    external fun readJournal(after: Long): String?
+
+    /** Forgets every entry of the journal. */
+    @JvmStatic
+    external fun clearJournal()
 }

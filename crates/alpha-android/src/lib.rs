@@ -18,6 +18,7 @@ pub mod egress;
 mod ios;
 #[cfg(not(target_os = "ios"))]
 pub mod jni_api;
+pub mod journal;
 // Profiles are shared with the desktop service (`ROADMAP.md` T-20).
 pub use alpha_cli::profile;
 pub mod tunnel;

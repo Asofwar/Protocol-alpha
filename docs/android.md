@@ -109,13 +109,19 @@ object NativeBridge {
     @JvmStatic external fun parseProfile(toml: String): Array<Any?>
     @JvmStatic external fun toToml(json: String, privateKey: ByteArray, psk: ByteArray?, pqPrivateKey: ByteArray?): String
 
-    @JvmStatic external fun startTunnel(fd: Int, profileJson: String, privateKey: ByteArray, psk: ByteArray?, pqPrivateKey: ByteArray?): Long
+    @JvmStatic external fun startTunnel(fd: Int, name: String, profileJson: String, privateKey: ByteArray, psk: ByteArray?, pqPrivateKey: ByteArray?): Long
     @JvmStatic external fun stopTunnel(handle: Long)
+    @JvmStatic external fun checkExit(handle: Long, family: Int): String?
     @JvmStatic external fun tunnelStats(handle: Long): String?
     @JvmStatic external fun nextEvent(handle: Long, timeoutMs: Long): String?
 
     @JvmStatic external fun checkUpdate(): String
     @JvmStatic external fun downloadUpdate(path: String): String
+
+    @JvmStatic external fun openJournal(path: String)
+    @JvmStatic external fun noteJournal(tunnel: String?, event: String)
+    @JvmStatic external fun readJournal(after: Long): String?
+    @JvmStatic external fun clearJournal()
 }
 ```
 
@@ -130,7 +136,7 @@ object NativeBridge {
 
 ### Туннель
 
-- `startTunnel(fd, profileJson, privateKey, psk, pqPrivateKey)`: проверяет профиль и запускает туннель, возвращает его номер (`handle`, 1 и больше; номера не используются повторно). С `pqPrivateKey` и `pq_public_key` сервера в профиле рукопожатие v0.2, без `pq_public_key` сервера v0.1 (раздел 1).
+- `startTunnel(fd, name, profileJson, privateKey, psk, pqPrivateKey)`: проверяет профиль и запускает туннель, возвращает его номер (`handle`, 1 и больше; номера не используются повторно). С `pqPrivateKey` и `pq_public_key` сервера в профиле рукопожатие v0.2, без `pq_public_key` сервера v0.1 (раздел 1).
   - `fd` это дескриптор из `ParcelFileDescriptor.detachFd()`. С момента вызова им владеет Rust, **что бы ни случилось**: если функция бросила исключение, дескриптор уже закрыт; если туннель запущен, дескриптор закрывается, когда туннель заканчивается (после `stopTunnel` или сам, с ошибкой). Kotlin больше не трогает и не закрывает этот номер.
   - Всё, что может не получиться, проверяется до запуска потока туннеля: профиль, ключи, дескриптор, разрешение имени `https_endpoint` (при запуске, как у `alpha up`). В режиме `auto` имя без ответа не мешает запуску по UDP: оно разрешается заново, когда понадобится HTTPS.
   - Ошибки: неверный профиль, ключ или отрицательный `fd` дают `IllegalArgumentException`; туннель, который не удалось поднять (дескриптор не годится, имя сервера не разрешилось), даёт `java.io.IOException`; не на Android (Windows, где нет дескрипторов) `UnsupportedOperationException`; сбой JNI или паника `RuntimeException`.
@@ -198,6 +204,17 @@ while (true) {
 - `transport`: `"udp"`, `"https"` или `null` без сеанса.
 - `endpoint`: текущий адрес сервера (`udp://ip:port` или `https://ip:port`) или `null`.
 
+### Журнал подключений
+
+Журнал рассказывает, как туннель соединялся с сервером: что пробовал, что ответил сервер, почему не вышло или оборвалось. Он один на процесс, коды событий и формат страницы те же, что у [службы на компьютере](desktop-service.md#журнал-подключений). Пока журнал не открыт, ничего не записывается и туннели работают как обычно.
+
+- `openJournal(path)`: открывает журнал в файле внутри закрытого хранилища приложения. Действует только первый вызов в процессе.
+- `noteJournal(tunnel, event)`: добавляет событие, о котором знает только приложение: `{"code":"start","restored":false}` (`true`, если туннель запустила сама система), `{"code":"failed","error":"..."}`, `{"code":"stopped"}`. Событие с неизвестным кодом пропускается.
+- `readJournal(after)`: страница записей, изменившихся после `after`, в JSON или `null`, если журнал не открыт.
+- `clearJournal()`: стирает записи.
+
+Имя туннеля `startTunnel` получает вторым параметром `name`, оно нужно только журналу. Все четыре функции могут обращаться к диску, вызывайте их не из главного потока. Ключей, секретного пути HTTPS и содержимого пакетов в журнале нет, адрес сервера есть.
+
 ## 3. Ключи
 
 - Секретные ключи (ключ X25519, PSK, зерно ML-KEM) пересекают JNI только как `byte[]`. Rust сразу копирует их в буферы `Zeroizing`, которые стираются при освобождении, и дальше хранит в типах `alpha-core` с `ZeroizeOnDrop` (`PqSeed`, `PqStaticKeyPair` для ML-KEM). После запуска туннеля копия ключей в Rust есть только внутри его состояния; она стирается, когда туннель заканчивается.
@@ -245,7 +262,10 @@ bridge=$(mktemp --suffix=.jar)
 trap 'rm -f -- "$bridge"' EXIT
 unzip -p apps/tunnel/build/outputs/aar/tunnel-debug.aar classes.jar >"$bridge"
 java -Xcheck:jni -Djava.library.path=target/debug --class-path "$bridge" scripts/android/CheckExit.java
+java -Xcheck:jni -Djava.library.path=target/debug --class-path "$bridge" scripts/android/CheckJournal.java
 ```
+
+`CheckJournal` проверяет функции журнала подключений: запись, чтение, русские буквы в имени туннеля и очистку.
 
 ## 6. Модуль `:tunnel` для приложения
 
@@ -275,6 +295,7 @@ java -Xcheck:jni -Djava.library.path=target/debug --class-path "$bridge" scripts
 - При первом запуске туннеля на Android 13 и новее приложение запрашивает разрешение на уведомления. В уведомлении видно состояние туннеля, там же его можно отключить. Отказ не мешает работе туннеля.
 - Обновление самого приложения: сообщение о новой версии, кнопка «Обновить», установка без участия пользователя там, где Android её разрешает ([updates.md](updates.md#android)).
 - Автовключение по сетям в фоне, запуск при загрузке и плитка в быстрых настройках (ниже).
+- Журнал подключений: почему нет соединения и что туннель пробовал. Открывается с экрана туннеля и из настроек, экран тот же, что [на компьютере](desktop-app.md#журнал-подключений). Записи есть и о запусках в фоне: автовключением, плиткой, самой системой.
 
 ### Дома без туннеля
 
@@ -333,7 +354,8 @@ java -Xcheck:jni -Djava.library.path=target/debug --class-path "$bridge" scripts
 
 - Профили лежат в `noBackupFilesDir/tunnels`: список `tunnels.json` без ключей и по файлу `<id>.profile` на туннель. Файл профиля это TOML из §1, зашифрованный AES-256-GCM ключом из Android Keystore: байт версии `1`, nonce 12 байт, шифртекст с тегом 16 байт; байт версии входит в проверку тега как дополнительные данные. Ключ Keystore не извлекается из устройства, nonce для каждой записи выбирает Keystore. Ключ не требует разблокировки экрана, чтобы в режиме постоянного подключения туннель запускался и на заблокированном телефоне после перезапуска.
 - Настройки лежат в `noBackupFilesDir/settings/settings.json`, без ключей.
-- Запись файлов атомарная (`AtomicFile`). Резервное копирование выключено (`allowBackup="false"`), а правила `data_extraction_rules.xml` исключают все данные и из облачной копии, и из переноса на новое устройство (Android 12+).
+- Журнал подключений лежит в `noBackupFilesDir/connection-journal`, последние 500 записей. Ключей в нём нет, адреса серверов есть.
+- Профили и настройки записываются атомарно (`AtomicFile`). Резервное копирование выключено (`allowBackup="false"`), а правила `data_extraction_rules.xml` исключают все данные и из облачной копии, и из переноса на новое устройство (Android 12+).
 - Открытый текст профиля в памяти стирается после использования там, где он лежит в массиве байтов (чтение файла, запись экспорта, расшифровка). Строки Java стереть нельзя (см. §3). Это касается и QR-кода: ZXing отдаёт текст отсканированного профиля строкой, и она остаётся в памяти до сборки мусора. Копия кадра камеры и матрица показанного кода стираются.
 
 ### Разрешения

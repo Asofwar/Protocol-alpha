@@ -219,7 +219,7 @@ impl BlockingTun for PanicTun {
 #[test]
 fn negative_panic_in_the_tunnel_thread_ends_with_internal_error() {
     // Nothing listens on this port: the loop never gets that far.
-    let handle = launch(client_setup(9), || Ok(PanicTun)).unwrap();
+    let handle = launch(client_setup(9), None, || Ok(PanicTun)).unwrap();
     let mut last = None;
     while let Some(event) = next_event(handle, WAIT) {
         last = Some(parse(&event));
@@ -238,7 +238,7 @@ fn negative_panic_in_the_tunnel_thread_ends_with_internal_error() {
 
 #[test]
 fn negative_a_failing_device_leaves_nothing_behind() {
-    let err = launch(client_setup(9), || {
+    let err = launch(client_setup(9), None, || {
         Err::<PanicTun, _>(io::Error::other("no device"))
     })
     .unwrap_err();
@@ -379,7 +379,7 @@ mod fd {
         .unwrap()
         .with_bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
         let (fd, system) = tun_pair();
-        let handle = launch(setup, move || FdTun::new(fd)).unwrap();
+        let handle = launch(setup, None, move || FdTun::new(fd)).unwrap();
         wait_until_bound(port);
         (handle, system)
     }
@@ -688,6 +688,7 @@ mod fd {
                 &DEVICE_KEY,
                 psk.then_some(&TEST_PSK[..]),
                 None,
+                None,
             )
             .unwrap();
             assert!(client > 0 && server > 0 && client != server);
@@ -731,6 +732,81 @@ mod fd {
         }
     }
 
+    /// The journal of the process (`crate::journal`): what the app and the
+    /// client loop note, one after the other.
+    #[test]
+    fn the_journal_of_the_app_tells_of_a_tunnel() {
+        use base64::Engine as _;
+
+        use crate::journal;
+
+        assert_eq!(journal::read(0), None);
+        assert!(journal::of_tunnel("home").is_none());
+        // Without a journal nothing is noted, and nothing fails.
+        journal::note(Some("home"), r#"{"code":"stopped"}"#);
+        journal::clear();
+
+        let dir = std::env::temp_dir().join(format!("alpha-android-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        journal::open(dir.join("journal"));
+        journal::open(dir.join("another"));
+        journal::note(Some("home"), r#"{"code":"start","restored":true}"#);
+        // Not events: left out.
+        for event in [
+            "",
+            "{}",
+            "[]",
+            r#"{"code":"no such code"}"#,
+            r#"{"code":"failed"}"#,
+        ] {
+            journal::note(Some("home"), event);
+        }
+
+        let port = free_udp_port();
+        let (server, server_system) = start_server(port, true);
+        let (fd, client_system) = tun_pair();
+        let view = client_view(port, SERVER_KEY).to_json().unwrap();
+        let client = start_tunnel_from_parts(
+            fd,
+            &view,
+            &DEVICE_KEY,
+            Some(&TEST_PSK),
+            None,
+            journal::of_tunnel("home"),
+        )
+        .unwrap();
+        exchange_packets(&client_system, &server_system);
+        while next(client)["type"] != "up" {}
+        stop_tunnel(client);
+        stop_tunnel(server);
+        journal::note(Some("home"), r#"{"code":"stopped"}"#);
+
+        let text = journal::read(0).unwrap();
+        let page = parse(&text);
+        let entries = page["entries"].as_array().unwrap();
+        let address = format!("127.0.0.1:{port}");
+        let events: Vec<_> = entries.iter().map(|e| e["event"].clone()).collect();
+        assert_eq!(
+            events,
+            [
+                json!({ "code": "start", "restored": true }),
+                json!({ "code": "connecting", "udp": address }),
+                json!({ "code": "connected", "transport": "udp", "server": address }),
+                json!({ "code": "stopped" }),
+            ]
+        );
+        assert!(entries.iter().all(|e| e["tunnel"] == "home"));
+        for key in [DEVICE_KEY, TEST_PSK] {
+            assert!(!text.contains(&base64::engine::general_purpose::STANDARD.encode(key)));
+        }
+        assert!(dir.join("journal").exists() && !dir.join("another").exists());
+
+        journal::clear();
+        let page = parse(&journal::read(page["next"].as_u64().unwrap()).unwrap());
+        assert_eq!(page["entries"], json!([]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn post_quantum_profile_brings_the_tunnel_up() {
         let port = free_udp_port();
@@ -744,6 +820,7 @@ mod fd {
             &DEVICE_KEY,
             Some(&TEST_PSK),
             Some(&DEVICE_PQ_SEED),
+            None,
         )
         .unwrap();
         assert_eq!(next(client), json!({ "type": "connecting" }));
@@ -803,6 +880,7 @@ mod fd {
             fd,
             &client_view(free_udp_port(), SERVER_KEY).to_json().unwrap(),
             &DEVICE_KEY,
+            None,
             None,
             None,
         )
@@ -890,7 +968,7 @@ mod fd {
         ];
         for (json, key, psk, pq, expected) in cases {
             let (fd, system) = tun_pair();
-            let err = start_tunnel_from_parts(fd, json, key, psk, pq).unwrap_err();
+            let err = start_tunnel_from_parts(fd, json, key, psk, pq, None).unwrap_err();
             assert!(matches!(err, StartError::Profile(_)), "{err:?}");
             let msg = err.to_string();
             assert!(msg.contains(expected), "{msg}");

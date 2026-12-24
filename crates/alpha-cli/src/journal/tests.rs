@@ -172,6 +172,17 @@ fn an_https_connection_and_its_failure_do_not_hide_behind_each_other() {
     expected.push((up.clone(), 1));
     assert_eq!(all(&journal), expected);
 
+    // The entries in a row end exactly at the limit.
+    let row = Journal::new();
+    for i in 0..=MAX_ROW {
+        assert_eq!(all(&row).len(), i);
+        let event = if i % 2 == 0 { &up } else { &refused };
+        row.note_at(Some("a"), event.clone(), 1_000);
+    }
+    let entries = all(&row);
+    assert_eq!(entries.len(), MAX_ROW);
+    assert_eq!(entries[MAX_ROW - 2], (up.clone(), 2));
+
     // A whole night of that: only so many entries, the rest is counted.
     for _ in 0..MAX_ENTRIES {
         note("a", &up);

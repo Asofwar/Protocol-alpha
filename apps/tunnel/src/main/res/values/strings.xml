@@ -12,4 +12,5 @@
     <string name="alpha_error_service">Could not start the Protocol Alpha service</string>
     <string name="alpha_error_native">The tunnel library is missing from the app</string>
     <string name="alpha_error_internal">Internal error of the tunnel</string>
+    <string name="alpha_error_journal">The connection journal cannot be read</string>
 </resources>

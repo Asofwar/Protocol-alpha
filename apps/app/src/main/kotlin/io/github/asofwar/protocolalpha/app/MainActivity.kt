@@ -59,6 +59,11 @@ class MainActivity : ComponentActivity(), ActivityHost {
             app.platform.onDocumentCreated(uri)
         }
 
+    private val createText: ActivityResultLauncher<String> =
+        registerForActivityResult(ActivityResultContracts.CreateDocument(TEXT_MIME_TYPE)) { uri ->
+            app.platform.onDocumentCreated(uri)
+        }
+
     private val notificationPermission: ActivityResultLauncher<String> =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             app.platform.onNotificationPermissionResult(granted)
@@ -180,6 +185,8 @@ class MainActivity : ComponentActivity(), ActivityHost {
 
     override fun launchCreateDocument(name: String): Boolean = launch { createDocument.launch(name) }
 
+    override fun launchCreateText(name: String): Boolean = launch { createText.launch(name) }
+
     override fun launchNotificationPermission(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
         return launch { notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS) }
@@ -276,6 +283,7 @@ class MainActivity : ComponentActivity(), ActivityHost {
     private companion object {
         /** Profiles are TOML; providers keep the `.toml` name with this type. */
         const val PROFILE_MIME_TYPE = "application/toml"
+        const val TEXT_MIME_TYPE = "text/plain"
 
         /** Profile files come with any type (`.toml` is unknown to many providers). */
         const val ANY_MIME_TYPE = "*/*"
