@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "alpha-android"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "alpha-cli",
  "alpha-core",
@@ -111,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "alpha-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "alpha-core",
  "base64 0.22.1",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "alpha-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "blake2 0.10.6",
  "chacha20 0.9.1",
