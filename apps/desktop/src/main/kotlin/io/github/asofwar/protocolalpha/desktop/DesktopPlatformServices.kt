@@ -17,7 +17,6 @@ import java.awt.Frame
 import java.awt.Toolkit
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.StringSelection
-import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
@@ -53,7 +52,7 @@ class DesktopPlatformServices(
     override suspend fun prepareVpn(): Boolean = client.status.value is ServiceStatus.Connected
 
     override suspend fun pickProfileFile(): PickedFile? {
-        val path = withContext(Dispatchers.Main) { chooseFile(FileDialog.LOAD, null) } ?: return null
+        val path = withContext(Dispatchers.Main) { chooseFile("Импорт профиля", FileDialog.LOAD, null) } ?: return null
         return withContext(Dispatchers.IO) { ProfileFiles.read(path) }
     }
 
@@ -68,25 +67,26 @@ class DesktopPlatformServices(
         }
 
     /** Desktop clipboards have no "sensitive" mark; [sensitive] is ignored. */
-    override fun copyToClipboard(text: String, sensitive: Boolean) {
+    override fun copyToClipboard(text: String, sensitive: Boolean): Boolean =
         try {
             val selection = StringSelection(text)
             Toolkit.getDefaultToolkit().systemClipboard.setContents(selection, selection)
+            true
         } catch (e: IllegalStateException) {
-            // The clipboard is busy; nothing to do.
+            // Another program holds the clipboard.
+            false
         }
-    }
 
-    override suspend fun saveProfileFile(suggestedName: String, text: String): Boolean {
-        val path = withContext(Dispatchers.Main) { chooseFile(FileDialog.SAVE, suggestedName) } ?: return false
-        return withContext(Dispatchers.IO) {
-            try {
-                ProfileFiles.write(path, text)
-                true
-            } catch (e: IOException) {
-                false
-            }
-        }
+    override suspend fun saveProfileFile(suggestedName: String, text: String): Boolean =
+        saveFile("Экспорт профиля", suggestedName, text)
+
+    override suspend fun saveJournalFile(suggestedName: String, text: String): Boolean =
+        saveFile("Сохранение журнала", suggestedName, text)
+
+    private suspend fun saveFile(title: String, suggestedName: String, text: String): Boolean {
+        val path = withContext(Dispatchers.Main) { chooseFile(title, FileDialog.SAVE, suggestedName) } ?: return false
+        withContext(Dispatchers.IO) { ProfileFiles.write(path, text) }
+        return true
     }
 
     override fun openSystemVpnSettings() = Unit
@@ -100,8 +100,8 @@ class DesktopPlatformServices(
     override fun onSettingsChanged(settings: AppSettings) = Unit
 
     /** Shows an AWT file dialog; on the UI thread. */
-    private fun chooseFile(mode: Int, suggestedName: String?): Path? {
-        val dialog = FileDialog(window(), if (mode == FileDialog.LOAD) "Импорт профиля" else "Экспорт профиля", mode)
+    private fun chooseFile(title: String, mode: Int, suggestedName: String?): Path? {
+        val dialog = FileDialog(window(), title, mode)
         if (suggestedName != null) dialog.file = suggestedName
         dialog.isVisible = true
         val dir = dialog.directory ?: return null

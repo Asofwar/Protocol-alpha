@@ -90,12 +90,19 @@ interface PlatformServices {
 
     /**
      * Puts [text] on the clipboard. [sensitive] asks the OS not to show it in
-     * previews (Android 13+).
+     * previews (Android 13+). False if the clipboard is not available.
      */
-    fun copyToClipboard(text: String, sensitive: Boolean)
+    fun copyToClipboard(text: String, sensitive: Boolean): Boolean
 
-    /** Lets the user save [text] to a file; false when cancelled. */
+    /**
+     * Lets the user save [text] to a file; false when cancelled. A file that
+     * cannot be written throws, or the platform tells the user itself and
+     * returns false.
+     */
     suspend fun saveProfileFile(suggestedName: String, text: String): Boolean
+
+    /** Lets the user save [text], the connection journal, to a file, like [saveProfileFile]. */
+    suspend fun saveJournalFile(suggestedName: String, text: String): Boolean = saveProfileFile(suggestedName, text)
 
     /** Opens the OS VPN settings (always-on VPN and the kill switch on Android). */
     fun openSystemVpnSettings()

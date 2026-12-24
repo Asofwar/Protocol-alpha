@@ -105,6 +105,7 @@ fun TunnelDetailScreen(controller: AppController, id: String) {
                     style = MaterialTheme.typography.headlineMedium,
                 )
                 ProfileStatus(controller, entry.name, id, state)
+                if (controller.journal != null) ListGroup(Modifier.padding(top = 12.dp)) { JournalLink(controller) }
                 val profile = view
                 val checker = controller.backend as? ExitChecker
                 if (profile != null && checker != null && state is TunnelState.Up && state.tunnelName == entry.name) {

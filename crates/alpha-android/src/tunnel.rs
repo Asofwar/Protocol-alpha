@@ -31,6 +31,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use alpha_cli::client::{
     self, BlockingTun, ClientError, Control, Transport, TunnelEvent, TunnelSetup, TunnelStats,
 };
+use alpha_cli::journal::TunnelJournal;
 use serde_json::json;
 use tokio::runtime::Runtime;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
@@ -258,15 +259,17 @@ impl BlockingTun for FdTun {
 /// background thread.
 #[cfg(unix)]
 pub fn start_tunnel(fd: std::os::fd::OwnedFd, profile: &Profile) -> Result<i64, StartError> {
-    start_resolved(fd, profile).map(|(handle, _)| handle)
+    start_resolved(fd, profile, None).map(|(handle, _)| handle)
 }
 
 /// Report a server IP for the packet tunnel's network settings without a
 /// second DNS lookup. The authenticated endpoint is reported in the stats.
+/// The tunnel writes down in `journal` how the connection goes.
 #[cfg(unix)]
 pub(crate) fn start_resolved(
     fd: std::os::fd::OwnedFd,
     profile: &Profile,
+    journal: Option<TunnelJournal>,
 ) -> Result<(i64, std::net::IpAddr), StartError> {
     use alpha_cli::transport::select::TransportMode;
     let config = profile.to_config()?;
@@ -286,7 +289,7 @@ pub(crate) fn start_resolved(
         .or_else(|| setup.server_addrs().first().copied())
         .ok_or_else(|| StartError::Setup("missing server address".into()))?;
     let probe = probe::Probe::new(profile.view()).map(Arc::new);
-    let handle = launch(setup, || {
+    let handle = launch(setup, journal, || {
         let mut tun = FdTun::new(fd)?;
         tun.probe = probe.clone();
         Ok(tun)
@@ -307,10 +310,11 @@ pub fn start_tunnel_from_parts(
     private_key: &[u8],
     psk: Option<&[u8]>,
     pq_private_key: Option<&[u8]>,
+    journal: Option<TunnelJournal>,
 ) -> Result<i64, StartError> {
     let view = ProfileView::from_json(profile_json)?;
     let profile = Profile::new(view, private_key, psk, pq_private_key)?;
-    start_tunnel(fd, &profile)
+    start_resolved(fd, &profile, journal).map(|(handle, _)| handle)
 }
 
 /// A running (or ended, not yet stopped) tunnel in the registry.
@@ -341,7 +345,11 @@ fn tunnels() -> MutexGuard<'static, BTreeMap<i64, Tunnel>> {
 /// `open_tun` runs inside the tunnel's tokio runtime; everything it owns is
 /// dropped if the start fails. Every step that can fail runs before the
 /// thread starts.
-pub fn launch<T, F>(setup: TunnelSetup, open_tun: F) -> Result<i64, StartError>
+pub fn launch<T, F>(
+    setup: TunnelSetup,
+    journal: Option<TunnelJournal>,
+    open_tun: F,
+) -> Result<i64, StartError>
 where
     T: BlockingTun,
     F: FnOnce() -> io::Result<T>,
@@ -359,7 +367,7 @@ where
         let _entered = runtime.enter();
         open_tun().map_err(|e| setup_error("TUN descriptor", e))?
     };
-    let control = Control::new();
+    let control = journal.map_or_else(Control::new, Control::with_journal);
     let events = Arc::new(EventQueue::new());
     // Subscribed before the loop starts, so its first event is not missed.
     let rx = control.subscribe();

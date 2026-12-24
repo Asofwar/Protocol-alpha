@@ -11,4 +11,5 @@
     <string name="alpha_error_service">Не удалось запустить службу Protocol Alpha</string>
     <string name="alpha_error_native">В приложении нет библиотеки туннеля</string>
     <string name="alpha_error_internal">Внутренняя ошибка туннеля</string>
+    <string name="alpha_error_journal">Не удалось прочитать журнал подключений</string>
 </resources>

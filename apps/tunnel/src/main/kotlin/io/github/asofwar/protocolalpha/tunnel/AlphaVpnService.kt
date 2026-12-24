@@ -54,7 +54,7 @@ private const val DEFAULT_MTU = 1380
  * notification while a tunnel is starting or up.
  */
 public class AlphaVpnService : VpnService() {
-    private class Running(val handle: Long, val events: Job)
+    private class Running(val handle: Long, val name: String, val events: Job)
 
     // The running tunnel; read and written on the control dispatcher only.
     private var running: Running? = null
@@ -88,6 +88,8 @@ public class AlphaVpnService : VpnService() {
             NotificationManager.IMPORTANCE_LOW,
         )
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        // Before every start: the control dispatcher keeps the order.
+        onControl { ConnectionJournal.open(applicationContext) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -109,9 +111,9 @@ public class AlphaVpnService : VpnService() {
                 onControl {
                     synchronized(startLock) { pendingStarts-- }
                     when {
-                        profile != null -> start(profile)
+                        profile != null -> start(profile, bySystem = false)
                         // A later start or a stop took the profile first.
-                        running == null -> finish(TunnelRuntime.state.value)
+                        running == null -> finish(TunnelRuntime.state.value, tell = false)
                     }
                 }
             }
@@ -145,8 +147,9 @@ public class AlphaVpnService : VpnService() {
         if (TunnelRuntime.service === this) TunnelRuntime.service = null
         // Destroyed with a tunnel up (the system stopped the service): stop the core as well.
         onControl {
-            if (running != null) {
+            running?.let { old ->
                 stopRunning()
+                ConnectionJournal.stopped(old.name)
                 TunnelRuntime.state.value = TunnelState.Down
             }
         }
@@ -184,22 +187,28 @@ public class AlphaVpnService : VpnService() {
             finish(TunnelState.Error(null, getString(R.string.alpha_error_no_profile)))
             return
         }
-        start(profile)
+        start(profile, bySystem = true)
     }
 
     /**
      * Starts [profile], replacing a running tunnel, and wipes [profile]. On
      * the control dispatcher.
      */
-    private fun start(profile: TunnelProfile) {
+    private fun start(profile: TunnelProfile, bySystem: Boolean) {
         try {
             generation++
             val name = profile.name
             if (destroyed) {
-                TunnelRuntime.state.value = TunnelState.Error(name, getString(R.string.alpha_error_service))
+                val message = getString(R.string.alpha_error_service)
+                ConnectionJournal.failed(name, message)
+                TunnelRuntime.state.value = TunnelState.Error(name, message)
                 return
             }
             setState(TunnelState.Connecting(name))
+            // The old tunnel still runs until its interface is replaced, but
+            // for the reader of the journal it ends where the new one starts.
+            running?.let { ConnectionJournal.stopped(it.name) }
+            ConnectionJournal.started(name, bySystem)
             try {
                 // Loads libalpha_android.so before there is a descriptor to lose.
                 NativeBridge.ensureLoaded()
@@ -229,7 +238,9 @@ public class AlphaVpnService : VpnService() {
             val fd = tun.detachFd()
             val handle = try {
                 // Rust owns the descriptor from here, on success and on error.
-                NativeBridge.startTunnel(fd, json, profile.privateKey, profile.peer.psk, profile.pqPrivateKey)
+                NativeBridge.startTunnel(
+                    fd, name, json, profile.privateKey, profile.peer.psk, profile.pqPrivateKey,
+                )
             } catch (e: UnsatisfiedLinkError) {
                 // The native function was never entered (a library without
                 // it), so the descriptor is still ours to close: an open one
@@ -238,6 +249,12 @@ public class AlphaVpnService : VpnService() {
                 finish(TunnelState.Error(name, getString(R.string.alpha_error_native)))
                 return
             } catch (e: IllegalArgumentException) {
+                finish(TunnelState.Error(name, e.message ?: getString(R.string.alpha_error_internal)))
+                return
+            } catch (e: IOException) {
+                // The core could not bring the tunnel up, for example the
+                // name of the HTTPS server did not resolve. It has closed the
+                // descriptor.
                 finish(TunnelState.Error(name, e.message ?: getString(R.string.alpha_error_internal)))
                 return
             } catch (e: RuntimeException) {
@@ -250,7 +267,7 @@ public class AlphaVpnService : VpnService() {
             }
             TunnelRuntime.handle = handle
             val events = TunnelRuntime.events.launch { readEvents(handle, name) }
-            running = Running(handle, events)
+            running = Running(handle, name, events)
         } finally {
             // Rust keeps its own copy of the keys; this wipes the ML-KEM seed too.
             profile.wipe()
@@ -357,12 +374,19 @@ public class AlphaVpnService : VpnService() {
 
     /**
      * Ends with [state]: stops the tunnel and, unless another start is
-     * queued, leaves the foreground and stops the service. On the control
-     * dispatcher.
+     * queued, leaves the foreground and stops the service. The journal hears
+     * of it unless [tell] is `false`: the state is not new then. On the
+     * control dispatcher.
      */
-    private fun finish(state: TunnelState) {
+    private fun finish(state: TunnelState, tell: Boolean = true) {
         generation++
+        val old = running
         stopRunning()
+        when {
+            !tell -> Unit
+            state is TunnelState.Error -> ConnectionJournal.failed(state.name, state.message)
+            old != null -> ConnectionJournal.stopped(old.name)
+        }
         TunnelRuntime.state.value = state
         synchronized(startLock) {
             if (destroyed || pendingStarts > 0) return

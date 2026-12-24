@@ -803,6 +803,10 @@ impl Installer for NoInstaller {
         false
     }
 
+    fn app_is_open_in(&self, _: u32) -> bool {
+        false
+    }
+
     fn is_busy(&self) -> bool {
         true
     }
@@ -877,6 +881,27 @@ async fn an_app_follows_a_check_and_an_installation() {
     assert_eq!(busy["ready"], true, "downloaded all the same");
     let status = client.call("update_status", Value::Null).await;
     assert_eq!(status["result"]["update"], busy);
+}
+
+/// The installation that started the service fails: the service has to end at
+/// once, and the old one brings the tunnel back.
+#[tokio::test]
+async fn an_installer_can_stop_the_service_before_the_tunnel_is_back() {
+    let rig = Rig::new();
+    rig.connect().up("home", "profile-a").await;
+    wait_for_state(&rig.service, |s| is_up(s, "home")).await;
+
+    let rig = with_updates(rig.reboot().await, Some(Box::new(NoInstaller)));
+    let log = Arc::clone(&rig.log);
+    let resume = tokio::spawn(Arc::clone(&rig.service).resume());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    resume.abort();
+    let rig = rig.reboot().await;
+    assert_eq!(*log.lock().expect("lock"), [""; 0], "no tunnel was made");
+
+    Arc::clone(&rig.service).resume().await;
+    wait_for_state(&rig.service, |s| is_up(s, "home")).await;
+    rig.service.shutdown().await;
 }
 
 #[tokio::test]

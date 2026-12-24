@@ -31,7 +31,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
-use windows_sys::Win32::System::RemoteDesktop::WTSQueryUserToken;
+use windows_sys::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSQueryUserToken};
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
     CreateProcessAsUserW, OpenMutexW, ReleaseMutex, WaitForSingleObject,
@@ -139,9 +139,21 @@ impl Installer for Msi {
     fn app_is_open(&self) -> bool {
         // By its name: trying to open its file could wait for whoever holds
         // that file. If Windows does not tell, better no installation.
-        is_running(APP_EXE).unwrap_or_else(|err| {
-            warn!(%err, "cannot tell whether the app is open");
-            true
+        running(APP_EXE).map_or_else(
+            |err| {
+                warn!(%err, "cannot tell whether the app is open");
+                true
+            },
+            |processes| !processes.is_empty(),
+        )
+    }
+
+    fn app_is_open_in(&self, session: u32) -> bool {
+        // If Windows does not tell, better a second window than none.
+        running(APP_EXE).is_ok_and(|processes| {
+            processes
+                .iter()
+                .any(|&process| session_of(process) == Some(session))
         })
     }
 
@@ -243,8 +255,8 @@ fn product_info(product: &[u16], what: &str) -> Option<String> {
     String::from_utf16(value.get(..len as usize)?).ok()
 }
 
-/// True if a program with the file name `name` runs, in any session.
-fn is_running(name: &str) -> io::Result<bool> {
+/// The processes of the program with the file name `name`, in any session.
+fn running(name: &str) -> io::Result<Vec<u32>> {
     // SAFETY: the function takes no pointers.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
@@ -252,6 +264,7 @@ fn is_running(name: &str) -> io::Result<bool> {
     }
     // SAFETY: a handle just opened for us; `OwnedHandle` closes it once.
     let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let mut found = Vec::new();
     let mut process = PROCESSENTRY32W {
         dwSize: u32::try_from(std::mem::size_of::<PROCESSENTRY32W>()).unwrap_or(u32::MAX),
         ..PROCESSENTRY32W::default()
@@ -261,12 +274,21 @@ fn is_running(name: &str) -> io::Result<bool> {
     while more {
         let exe = process.szExeFile.split(|&unit| unit == 0).next();
         if String::from_utf16_lossy(exe.unwrap_or_default()).eq_ignore_ascii_case(name) {
-            return Ok(true);
+            found.push(process.th32ProcessID);
         }
         // SAFETY: as above.
         more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut process) } != 0;
     }
-    Ok(false)
+    Ok(found)
+}
+
+/// The logon session of the process `process`; `None` if it has ended, which
+/// may happen any time after [`running`] listed it. Then the app is closed there.
+fn session_of(process: u32) -> Option<u32> {
+    let mut session = 0;
+    // SAFETY: `session` is a valid out pointer.
+    let known = unsafe { ProcessIdToSessionId(process, &mut session) } != 0;
+    known.then_some(session)
 }
 
 /// True while Windows Installer carries out an installation, of any program.
@@ -438,9 +460,17 @@ mod tests {
     fn a_running_program_is_open() {
         let exe = std::env::current_exe().expect("exe");
         let name = exe.file_name().and_then(OsStr::to_str).expect("name");
-        assert!(is_running(name).expect("processes"), "this very program");
-        assert!(is_running(&name.to_uppercase()).expect("processes"));
-        assert!(!is_running("no-such-app.exe").expect("processes"));
+        let this = std::process::id();
+        assert!(running(name).expect("processes").contains(&this));
+        let shouted = running(&name.to_uppercase()).expect("processes");
+        assert!(shouted.contains(&this));
+        assert_eq!(
+            running("no-such-app.exe").expect("processes"),
+            [] as [u32; 0]
+        );
+        assert!(session_of(this).is_some());
+        // Process ids are multiples of four, so nobody has this one.
+        assert_eq!(session_of(u32::MAX), None);
     }
 
     #[test]

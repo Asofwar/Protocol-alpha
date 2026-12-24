@@ -195,7 +195,7 @@ fn serve(mut stream: UnixStream, tun: UnixDatagram) -> io::Result<()> {
         b'S' => {}
         _ => return reply(&stream, INPUT),
     }
-    let started = tunnel::start_resolved(tun.into(), &profile);
+    let started = tunnel::start_resolved(tun.into(), &profile, None);
     drop(profile);
     let Ok((handle, remote)) = started else {
         return reply(&stream, STARTUP);
