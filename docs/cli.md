@@ -29,7 +29,7 @@ Options:
   -V, --version  Print version
 ```
 
-Справка по одной команде: `alpha <команда> --help` или `alpha help <команда>`. Версия: `alpha --version` (например `alpha 0.1.1`).
+Справка по одной команде: `alpha <команда> --help` или `alpha help <команда>`. Версия: `alpha --version` (например `alpha 0.1.2`).
 
 В пакете [для OpenWrt](openwrt.md) доступна дополнительная команда `alpha openwrt check alpha0`. Она проверяет настройки UCI и файлы ключей без запуска туннеля. Подкоманды `openwrt run` и `openwrt rpc` вызывают netifd и rpcd. Для запуска и остановки интерфейса используйте `ifup alpha0` и `ifdown alpha0`.
 
