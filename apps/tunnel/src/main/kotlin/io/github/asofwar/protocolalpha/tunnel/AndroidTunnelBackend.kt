@@ -5,14 +5,18 @@ import android.content.Intent
 import android.net.VpnService
 import io.github.asofwar.protocolalpha.tunnel.api.ExitChecker
 import io.github.asofwar.protocolalpha.tunnel.api.ExitInfo
+import io.github.asofwar.protocolalpha.tunnel.api.JournalException
+import io.github.asofwar.protocolalpha.tunnel.api.JournalPage
+import io.github.asofwar.protocolalpha.tunnel.api.JournalSource
 import io.github.asofwar.protocolalpha.tunnel.api.TunnelBackend
 import io.github.asofwar.protocolalpha.tunnel.api.TunnelProfile
 import io.github.asofwar.protocolalpha.tunnel.api.TunnelState
 import io.github.asofwar.protocolalpha.tunnel.api.TunnelStats
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * [TunnelBackend] on Android: runs the tunnel in [AlphaVpnService] with the
@@ -22,7 +26,7 @@ import kotlinx.coroutines.flow.asStateFlow
  * The user must have allowed the VPN first: launch [consentIntent] when it
  * is not `null`.
  */
-public class AndroidTunnelBackend(context: Context) : TunnelBackend, ExitChecker {
+public class AndroidTunnelBackend(context: Context) : TunnelBackend, ExitChecker, JournalSource {
     private val context: Context = context.applicationContext
 
     override val state: StateFlow<TunnelState> = TunnelRuntime.state.asStateFlow()
@@ -39,7 +43,7 @@ public class AndroidTunnelBackend(context: Context) : TunnelBackend, ExitChecker
     override suspend fun start(profile: TunnelProfile) {
         val name = profile.name
         if (VpnService.prepare(context) != null) {
-            TunnelRuntime.state.value = TunnelState.Error(name, context.getString(R.string.alpha_error_no_consent))
+            fail(name, context.getString(R.string.alpha_error_no_consent))
             return
         }
         // The service takes its own copy from the holder and wipes it; the
@@ -84,8 +88,31 @@ public class AndroidTunnelBackend(context: Context) : TunnelBackend, ExitChecker
         return json?.let(StatsJson::parse) ?: TunnelStats.EMPTY
     }
 
+    override suspend fun readJournal(after: Long): JournalPage = withContext(Dispatchers.IO) {
+        ConnectionJournal.open(context)
+        ConnectionJournal.read(after, context.getString(R.string.alpha_error_journal))
+    }
+
+    override suspend fun clearJournal() {
+        withContext(Dispatchers.IO) {
+            if (!ConnectionJournal.open(context)) {
+                throw JournalException(context.getString(R.string.alpha_error_journal))
+            }
+            ConnectionJournal.clear()
+        }
+    }
+
     private fun failStart(name: String) {
         TunnelRuntime.profiles.clear()
-        TunnelRuntime.state.value = TunnelState.Error(name, context.getString(R.string.alpha_error_service))
+        fail(name, context.getString(R.string.alpha_error_service))
+    }
+
+    /** The service was not even started: nobody else tells the state and the journal. */
+    private fun fail(name: String, message: String) {
+        TunnelRuntime.state.value = TunnelState.Error(name, message)
+        TunnelRuntime.control.launch {
+            ConnectionJournal.open(context)
+            ConnectionJournal.failed(name, message)
+        }
     }
 }

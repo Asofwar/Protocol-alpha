@@ -284,7 +284,7 @@ flowchart LR
 |---|---|
 | `profile` | Реэкспорт `alpha_cli::profile` (модуль переехал в библиотеку в T-21.1). Через JNI ходит JSON без ключей. |
 | `tunnel` | Запущенные туннели: каждый в своём потоке со своим рантаймом `tokio`, Java видит только номер (`i64`). Владеет дескриптором TUN от `VpnService` и закрывает его на любом пути. События копятся в очереди до 64 штук. |
-| `jni_api` | Функции `NativeBridge`: `generatePrivateKey`, `publicKeyOf`, `generatePqPrivateKey`, `pqPublicKeyOf`, `parseProfile`, `toToml`, `startTunnel`, `stopTunnel`, `tunnelStats`, `nextEvent`. Ошибки становятся исключениями Java, паника не уходит в JVM. |
+| `jni_api` | Функции `NativeBridge`: `generatePrivateKey`, `publicKeyOf`, `generatePqPrivateKey`, `pqPublicKeyOf`, `parseProfile`, `toToml`, `startTunnel`, `stopTunnel`, `checkExit`, `tunnelStats`, `nextEvent`, `openJournal`, `noteJournal`, `readJournal`, `clearJournal`, `checkUpdate`, `downloadUpdate`. Ошибки становятся исключениями Java, паника не уходит в JVM. |
 
 Контракт JNI, формат профиля и сборка `.so` описаны в [docs/android.md](android.md). На хосте crate тестируется обычным `cargo test -p alpha-android`: вместо дескриптора TUN тесты используют пару `UnixDatagram`.
 

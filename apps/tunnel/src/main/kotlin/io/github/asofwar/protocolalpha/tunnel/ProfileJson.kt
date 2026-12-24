@@ -13,7 +13,8 @@ import org.json.JSONObject
  * The JSON holds everything except the secret keys and the name. The secret
  * keys (X25519 private key, ML-KEM seed, PSK) cross JNI as byte arrays that
  * both sides wipe (CLAUDE.md §6.4); the name is the app's label for the
- * tunnel and never reaches the core.
+ * tunnel, and the core gets it apart from the profile, only for the
+ * connection journal.
  */
 internal object ProfileJson {
     private val PROFILE_FIELDS =

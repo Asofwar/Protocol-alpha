@@ -31,6 +31,7 @@ use jni::sys::{jint, jlong};
 use jni::{jni_str, Env, EnvUnowned};
 use zeroize::Zeroizing;
 
+use crate::journal;
 use crate::profile::{
     generate_pq_private_key, generate_private_key, pq_public_key_of, public_key_of, Profile,
     ProfileError, ProfileView,
@@ -307,8 +308,9 @@ pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_
         .resolve::<ThrowToJava>()
 }
 
-/// `NativeBridge.startTunnel(fd: Int, profileJson: String, privateKey: ByteArray, psk: ByteArray?, pqPrivateKey: ByteArray?): Long`:
+/// `NativeBridge.startTunnel(fd: Int, name: String, profileJson: String, privateKey: ByteArray, psk: ByteArray?, pqPrivateKey: ByteArray?): Long`:
 /// starts a tunnel on the TUN descriptor and returns its handle (1 and up).
+/// `name` is the profile's name for the connection journal.
 /// With `pqPrivateKey` and the server's `pq_public_key` in the profile the
 /// handshake is the post-quantum v0.2 (`SPEC.md` §4.7.4).
 ///
@@ -322,6 +324,7 @@ pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_
     mut unowned: EnvUnowned<'local>,
     _class: JClass<'local>,
     fd: jint,
+    name: JString<'local>,
     profile_json: JString<'local>,
     private_key: JByteArray<'local>,
     psk: JByteArray<'local>,
@@ -329,19 +332,26 @@ pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_
 ) -> jlong {
     unowned
         .with_env(|env| -> Result<_, BridgeError> {
-            start_tunnel(env, fd, &profile_json, &private_key, &psk, &pq_private_key)
+            let keys = (&private_key, &psk, &pq_private_key);
+            start_tunnel(env, fd, &name, &profile_json, keys)
         })
         .resolve::<ThrowToJava>()
 }
+
+/// The private key, the PSK and the ML-KEM seed of a profile.
+type Keys<'a, 'local> = (
+    &'a JByteArray<'local>,
+    &'a JByteArray<'local>,
+    &'a JByteArray<'local>,
+);
 
 #[cfg(unix)]
 fn start_tunnel(
     env: &Env<'_>,
     fd: jint,
+    name: &JString<'_>,
     profile_json: &JString<'_>,
-    private_key: &JByteArray<'_>,
-    psk: &JByteArray<'_>,
-    pq_private_key: &JByteArray<'_>,
+    (private_key, psk, pq_private_key): Keys<'_, '_>,
 ) -> Result<jlong, BridgeError> {
     use std::os::fd::{FromRawFd, OwnedFd};
 
@@ -353,6 +363,7 @@ fn start_tunnel(
     // descriptor that the caller detached from its `ParcelFileDescriptor`
     // and no longer uses or closes, so this `OwnedFd` is its only owner.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let name = name.try_to_string(env)?;
     let json = profile_json.try_to_string(env)?;
     let private_key = read_secret(env, private_key)?;
     let psk = read_optional_secret(env, psk)?;
@@ -363,6 +374,7 @@ fn start_tunnel(
         &private_key,
         psk.as_deref().map(|k| &k[..]),
         pq_private_key.as_deref().map(|k| &k[..]),
+        journal::of_tunnel(&name),
     )?)
 }
 
@@ -370,10 +382,9 @@ fn start_tunnel(
 fn start_tunnel(
     _env: &Env<'_>,
     _fd: jint,
+    _name: &JString<'_>,
     _profile_json: &JString<'_>,
-    _private_key: &JByteArray<'_>,
-    _psk: &JByteArray<'_>,
-    _pq_private_key: &JByteArray<'_>,
+    _keys: Keys<'_, '_>,
 ) -> Result<jlong, BridgeError> {
     // Only Unix targets hand over a descriptor; nothing is owned here.
     Err(StartError::Unsupported.into())
@@ -518,4 +529,86 @@ pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_
             Ok(JString::from_str(env, update::download(Path::new(&path)))?)
         })
         .resolve::<ThrowToJava>()
+}
+
+/// `NativeBridge.openJournal(path: String)`: opens the connection journal
+/// kept in the file `path` in the app's private storage (`docs/android.md`).
+/// Only the first call of the process counts. Reads the file: call it from a
+/// background thread.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_openJournal<
+    'local,
+>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+) {
+    unowned
+        .with_env(|env| -> Result<_, BridgeError> {
+            journal::open(path.try_to_string(env)?);
+            Ok(())
+        })
+        .resolve::<ThrowToJava>();
+}
+
+/// `NativeBridge.noteJournal(tunnel: String?, event: String)`: adds an event
+/// of the app, a JSON object with a `code`; one the journal does not know is
+/// left out.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_noteJournal<
+    'local,
+>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    tunnel: JString<'local>,
+    event: JString<'local>,
+) {
+    unowned
+        .with_env(|env| -> Result<_, BridgeError> {
+            let tunnel = if tunnel.is_null() {
+                None
+            } else {
+                Some(tunnel.try_to_string(env)?)
+            };
+            journal::note(tunnel.as_deref(), &event.try_to_string(env)?);
+            Ok(())
+        })
+        .resolve::<ThrowToJava>();
+}
+
+/// `NativeBridge.readJournal(after: Long): String?`: the entries that
+/// changed after `after` (0, or `next` of the page before) as JSON; `null`
+/// before `openJournal`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_readJournal<
+    'local,
+>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    after: jlong,
+) -> JString<'local> {
+    unowned
+        .with_env(|env| -> Result<_, BridgeError> {
+            match journal::read(u64::try_from(after).unwrap_or(0)) {
+                Some(json) => Ok(JString::from_str(env, json)?),
+                None => Ok(JString::default()),
+            }
+        })
+        .resolve::<ThrowToJava>()
+}
+
+/// `NativeBridge.clearJournal()`: forgets every entry.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_asofwar_protocolalpha_tunnel_NativeBridge_clearJournal<
+    'local,
+>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) {
+    unowned
+        .with_env(|_env| -> Result<_, BridgeError> {
+            journal::clear();
+            Ok(())
+        })
+        .resolve::<ThrowToJava>();
 }
