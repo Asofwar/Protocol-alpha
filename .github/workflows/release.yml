@@ -14,7 +14,10 @@ name: Release
 #
 # The keys that sign the Android app and the update file are in the `release`
 # environment, which only a `v*` tag may use: no pull request can read them. Only
-# the job `sign` has them, and it runs nothing that was built here.
+# the job `sign` has them, and it runs nothing that was built here. It signs
+# commits of main only. That stops a tag in the wrong place, not somebody who
+# changes this file before the tag: against that, the settings of the
+# repository must keep `v*` tags to the owner (docs/updates.md).
 # The dry run signs with throwaway keys instead. The scripts that sign are in
 # .github/, because a pull request that changes anything there is merged by the
 # owner only.
@@ -175,7 +178,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
@@ -247,11 +250,23 @@ jobs:
     needs: [build, desktop, android]
     runs-on: ubuntu-latest
     environment: release
+    # What the later jobs compare their downloads with.
+    outputs:
+      sums: ${{ steps.made.outputs.sums }}
+      clients: ${{ steps.made.outputs.clients }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+          # The history of main, for the next step.
+          fetch-depth: 0
+      - name: Refuse a commit that is not in main
+        run: |
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "$GITHUB_REF_NAME is on a commit that is not in main" >&2
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           # Not what this job made itself, if it runs again.
@@ -278,6 +293,13 @@ jobs:
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: .github/scripts/sign-update.sh dist "$GITHUB_REF_NAME" "$UPDATE_AUTOMATIC" clients-v1
+      - name: Note what was made
+        id: made
+        run: |
+          sums="$(sha256sum < dist/SHA256SUMS)"
+          clients="$(sha256sum < clients-v1)"
+          echo "sums=${sums%% *}" >> "$GITHUB_OUTPUT"
+          echo "clients=${clients%% *}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: signed
@@ -298,11 +320,11 @@ jobs:
     needs: sign
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: signed
           path: dist
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: clients-v1
       - name: Check the update file
@@ -312,15 +334,22 @@ jobs:
           "$(echo run/*/alpha)" update verify clients-v1 --packages dist
 
   publish:
-    needs: check-update
+    needs: [sign, check-update]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: signed
           path: dist
+      - name: Check that these are the files of the job `sign`
+        env:
+          SUMS: ${{ needs.sign.outputs.sums }}
+        run: |
+          cd dist
+          sha256sum -c - <<<"$SUMS  SHA256SUMS"
+          sha256sum -c SHA256SUMS
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -340,7 +369,7 @@ jobs:
   # From here on the installed clients update. A job of its own, so that it can
   # run again when only this step failed; it has no access to the keys.
   announce:
-    needs: publish
+    needs: [sign, publish]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -351,9 +380,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: clients-v1
+      - name: Check that this is the file of the job `sign`
+        env:
+          CLIENTS: ${{ needs.sign.outputs.clients }}
+        run: sha256sum -c - <<<"$CLIENTS  clients-v1"
       - name: Publish the update file
         env:
           GH_TOKEN: ${{ github.token }}
