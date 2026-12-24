@@ -1,7 +1,8 @@
 //! The control channel and the profile store on Windows
 //! (`ROADMAP.md` T-20.4, `docs/desktop-service.md`).
 //!
-//! The channel is the named pipe [`defaults::PIPE_NAME`]. Its DACL
+//! The channel is the named pipe [`defaults::PIPE_NAME`], below the prefix
+//! where Windows lets only administrators create pipes. Its DACL
 //! ([`access::pipe_sddl`]) gives SYSTEM and administrators full access and
 //! the users named with `--allow-sid` read and write, but not the right to
 //! create pipe instances, so no user can answer clients in the service's

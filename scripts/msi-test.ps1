@@ -277,9 +277,8 @@ function Get-FailedUpdate {
 # and closes as soon as the service says so. With -Stay it does not close, and
 # this returns why nothing was installed.
 function Invoke-UpdateButton([switch] $Stay) {
-    $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', 'ProtocolAlpha\control', 'InOut')
+    $pipe = Connect-Service
     try {
-        $pipe.Connect(10000)
         $lines = '{"id":1,"method":"subscribe"}' + "`n" + '{"id":2,"method":"update_install"}' + "`n"
         $bytes = [Text.Encoding]::UTF8.GetBytes($lines)
         $pipe.Write($bytes, 0, $bytes.Length)

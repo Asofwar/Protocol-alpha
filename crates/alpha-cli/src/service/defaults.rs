@@ -46,8 +46,12 @@ pub fn unix_defaults(os: &str) -> Option<UnixDefaults> {
     }
 }
 
-/// Name of the control pipe on Windows.
-pub const PIPE_NAME: &str = r"\\.\pipe\ProtocolAlpha\control";
+/// Name of the control pipe on Windows. Below `ProtectedPrefix\Administrators`
+/// Windows lets only administrators and SYSTEM create pipes: elsewhere any
+/// program could take the name while the service restarts, for example during
+/// an update, and keep the service from starting. Clients need no rights
+/// there, only those that the DACL of the pipe gives them.
+pub const PIPE_NAME: &str = r"\\.\pipe\ProtectedPrefix\Administrators\ProtocolAlpha\control";
 
 /// Directories of the profile store below `%ProgramData%` on Windows. Both
 /// get a DACL for SYSTEM and administrators only.
@@ -83,8 +87,11 @@ mod tests {
 
     #[test]
     fn windows_names() {
-        assert_eq!(PIPE_NAME, "\\\\.\\pipe\\ProtocolAlpha\\control");
-        assert!(PIPE_NAME.starts_with(r"\\.\pipe\"), "a local pipe");
+        // A local pipe with a name that only administrators can take.
+        assert_eq!(
+            PIPE_NAME,
+            "\\\\.\\pipe\\ProtectedPrefix\\Administrators\\ProtocolAlpha\\control"
+        );
         assert_eq!(WINDOWS_STORE_DIRS, ["ProtocolAlpha", "profiles"]);
         assert_eq!(WINDOWS_UPDATES_DIRS, ["ProtocolAlpha", "updates"]);
         for dir in WINDOWS_STORE_DIRS.iter().chain(&WINDOWS_UPDATES_DIRS) {
