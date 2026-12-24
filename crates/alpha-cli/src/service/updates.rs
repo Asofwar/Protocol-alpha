@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::future::Future;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -204,6 +205,9 @@ struct Timing {
     close_within: Duration,
     /// How long the installer may take before the service goes on without it.
     install_within: Duration,
+    /// How long the tunnel of before waits for the installer that started
+    /// this service. Until it is back, traffic goes out unprotected.
+    restore_within: Duration,
     /// How long the installer that started this service has to end.
     finish_within: Duration,
     /// How often all of this is looked at.
@@ -218,6 +222,7 @@ impl Timing {
         idle_for: Duration::from_secs(5 * 60),
         close_within: Duration::from_secs(20),
         install_within: Duration::from_secs(15 * 60),
+        restore_within: Duration::from_secs(60),
         finish_within: Duration::from_secs(10 * 60),
         tick: Duration::from_secs(20),
     };
@@ -435,11 +440,16 @@ impl Updates {
         result
     }
 
-    /// Finds out how the installation went that started this service, then
-    /// looks for new versions and installs them, for as long as the setting
-    /// allows it. Runs until it is dropped.
-    pub(super) async fn run(self: Arc<Self>, usage: Usage) {
-        self.finish_attempt().await;
+    /// Brings back the tunnel of before with `restore` and finds out how the
+    /// installation went that started this service. Then looks for new
+    /// versions and installs them, for as long as the setting allows it. Runs
+    /// until it is dropped.
+    pub(super) async fn run(
+        self: Arc<Self>,
+        usage: Usage,
+        restore: impl Future<Output = ()> + Send,
+    ) {
+        self.finish_attempt(restore).await;
         let start = Instant::now();
         let mut next_check = start + self.timing.first_check;
         let mut next_download = start;
@@ -633,22 +643,32 @@ impl Updates {
     }
 
     /// Waits until the installer that started this service, if one did, has
-    /// ended, and notes what became of it.
-    async fn finish_attempt(&self) {
-        let _working = self.working.lock().await;
+    /// ended. Then runs `restore` and notes what became of the installation.
+    async fn finish_attempt(&self, restore: impl Future<Output = ()>) {
         if self.saved().attempt.is_none() {
+            // Somebody may have started the installer by hand.
+            self.installer_ends(self.timing.restore_within).await;
+            restore.await;
             self.show_installed();
             return;
         }
+        let _working = self.working.lock().await;
         self.show(|status| status.phase = UpdatePhase::Finishing);
+        self.installer_ends(self.timing.restore_within).await;
+        restore.await;
+        self.installer_ends(self.timing.finish_within).await;
+        let result = self.conclude(None);
+        self.end(result);
+    }
+
+    /// Waits until the system installs nothing, but not longer than `limit`.
+    async fn installer_ends(&self, limit: Duration) {
         if let Some(installer) = &self.installer {
-            let deadline = Instant::now() + self.timing.finish_within;
+            let deadline = Instant::now() + limit;
             while installer.is_busy() && Instant::now() < deadline {
                 sleep(POLL).await;
             }
         }
-        let result = self.conclude(None);
-        self.end(result);
     }
 
     /// The installer has ended: compares the installed version with the one

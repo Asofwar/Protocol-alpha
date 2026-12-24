@@ -473,10 +473,9 @@ pub async fn serve_until<R, F>(
     F: Future<Output = ()>,
 {
     let accept = tokio::spawn(run(Arc::clone(&service), listener, server));
-    service.restore().await;
-    let updates = tokio::spawn(Arc::clone(&service).run_updates());
+    let resume = tokio::spawn(Arc::clone(&service).resume());
     stop.await;
-    updates.abort();
+    resume.abort();
     accept.abort();
     // The listener is gone before the clients are.
     let _ = accept.await;

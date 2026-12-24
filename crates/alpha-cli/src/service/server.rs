@@ -204,7 +204,7 @@ impl<R: TunnelRunner> Service<R> {
     }
 
     /// The same service with `updates`, which run with
-    /// [`Service::run_updates`]. Without them it refuses the `update_*`
+    /// [`Service::resume`]. Without them it refuses the `update_*`
     /// calls. The first call counts.
     #[must_use]
     pub fn with_updates(self: Arc<Self>, updates: Updates) -> Arc<Self> {
@@ -212,11 +212,18 @@ impl<R: TunnelRunner> Service<R> {
         self
     }
 
-    /// Looks for new versions of the client and installs them
-    /// ([`Updates`]) until the future is dropped.
-    pub async fn run_updates(self: Arc<Self>) {
-        if let Some(updates) = self.updates.get() {
-            Arc::clone(updates).run(self.usage()).await;
+    /// Brings back the tunnel of before ([`Service::restore`]), then looks for
+    /// new versions of the client and installs them ([`Updates`]) until the
+    /// future is dropped.
+    ///
+    /// Windows Installer starts the service before it is done. If it fails
+    /// after that, it stops the service, puts the old one back and starts it
+    /// only if this one has ended by then. A tunnel that is just being made
+    /// would take too long for that, so it waits for the installer.
+    pub async fn resume(self: Arc<Self>) {
+        match self.updates.get() {
+            Some(updates) => Arc::clone(updates).run(self.usage(), self.restore()).await,
+            None => self.restore().await,
         }
     }
 
