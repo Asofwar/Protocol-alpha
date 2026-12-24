@@ -3,17 +3,20 @@ name: Release
 # Builds `alpha` for Linux x86_64, Windows x86_64 and macOS on Apple silicon
 # when a `v*` tag is pushed, with the installers of the desktop app from
 # desktop-packages.yml and the Android app, and publishes them as a GitHub
-# release (ROADMAP T-11, T-20.5c, T-24.13).
+# release (ROADMAP T-11, T-20.5c, T-24.13). Then it tells the installed clients
+# about the new version (T-26.5, docs/updates.md).
 #
-# A pull request that changes this file or sign-apk.sh, and a manual run, go through the same
-# tests, builds and packages as a tag, then check the archives and stop before
-# the release: the `dry-run` job runs instead of `publish`. So a broken release
-# shows up before the first tag, not after it.
+# A pull request that changes this file or a script that it signs with, and a
+# manual run, go through the same tests, builds and packages as a tag, then
+# check the archives and stop before the release: the `dry-run` job runs
+# instead of `publish`. So a broken release shows up before the first tag, not
+# after it.
 #
-# The key that signs the Android app is in the `release` environment, which
-# only a `v*` tag may use: no pull request can read it. The dry run signs with
-# a throwaway key instead. The script that signs is in .github/, because a pull
-# request that changes anything there is merged by the owner only.
+# The keys that sign the Android app and the update file are in the `release`
+# environment, which only a `v*` tag may use: no pull request can read them.
+# The dry run signs with throwaway keys instead. The scripts that sign are in
+# .github/, because a pull request that changes anything there is merged by the
+# owner only.
 
 on:
   push:
@@ -22,6 +25,8 @@ on:
     paths:
       - ".github/workflows/release.yml"
       - ".github/scripts/sign-apk.sh"
+      - ".github/scripts/sign-update.sh"
+      - ".github/scripts/publish-update.sh"
   workflow_dispatch:
 
 permissions:
@@ -33,6 +38,12 @@ permissions:
 concurrency:
   group: release-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
+
+env:
+  # Whether clients may install this version by themselves. Set it to "false"
+  # for a release that breaks compatibility on the wire: then the servers go
+  # first and clients only tell about the version (docs/updates.md).
+  UPDATE_AUTOMATIC: "true"
 
 jobs:
   build:
@@ -212,6 +223,19 @@ jobs:
           "$alpha" genkey | "$alpha" pubkey > /dev/null
           "$alpha" genpqkey | "$alpha" pqpubkey > /dev/null
           echo "alpha runs"
+      - name: Sign the update file with a throwaway key
+        run: |
+          set -euo pipefail
+          alpha="$(echo run/*/alpha)"
+          name="$(basename dist/alpha-*-x86_64-unknown-linux-gnu.tar.gz)"
+          tag="${name#alpha-}"; tag="${tag%-x86_64-unknown-linux-gnu.tar.gz}"
+          .github/scripts/sign-update.sh --test-key "$alpha" dist "$tag" "$UPDATE_AUTOMATIC" clients-v1
+          cat clients-v1
+          # The clients trust the owner's key only.
+          if "$alpha" update verify clients-v1; then
+            echo "a throwaway key was accepted" >&2
+            exit 1
+          fi
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -245,6 +269,19 @@ jobs:
           cd dist
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
+      # Before the release is out: with a wrong key nothing gets published.
+      - name: Sign the update file
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          mkdir run
+          tar -C run -xzf dist/alpha-*-x86_64-unknown-linux-gnu.tar.gz
+          .github/scripts/sign-update.sh "$(echo run/*/alpha)" dist "$GITHUB_REF_NAME" "$UPDATE_AUTOMATIC" clients-v1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: clients-v1
+          path: clients-v1
+          if-no-files-found: error
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -260,3 +297,25 @@ jobs:
             --title "Protocol Alpha $GITHUB_REF_NAME" \
             --notes "${about}Архив alpha: Linux x86_64, Windows x86_64 (к нему нужен wintun.dll, см. docs/windows.md) и macOS на Apple silicon. Настольное приложение: MSI для Windows ставит и службу с wintun.dll, больше ничего не нужно. Для DMG, DEB и RPM службу alpha service ставят отдельно, см. docs/desktop-app.md. Сервер с панелью ставится отдельно, см. docs/console.md. Приложение для Android: APK, подписан ключом владельца, см. docs/android.md. Установщики для компьютеров не подписаны. Контрольные суммы в SHA256SUMS. Лицензия: MIT или Apache-2.0 на выбор." \
             --verify-tag
+
+  # From here on the installed clients update. A job of its own, so that it can
+  # run again when only this step failed; it has no access to the keys.
+  announce:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # Two releases at once must not overwrite each other's file.
+    concurrency:
+      group: release-announce
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: clients-v1
+      - name: Publish the update file
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/publish-update.sh clients-v1
