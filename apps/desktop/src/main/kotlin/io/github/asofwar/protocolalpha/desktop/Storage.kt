@@ -2,6 +2,10 @@ package io.github.asofwar.protocolalpha.desktop
 
 import io.github.asofwar.protocolalpha.ui.BlobStorage
 import io.github.asofwar.protocolalpha.ui.SecretCipher
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.serialization.json.JsonPrimitive
 import java.io.IOException
 import java.nio.file.AtomicMoveNotSupportedException
@@ -24,6 +28,11 @@ import java.nio.file.attribute.PosixFilePermissions
  * so a missing service is never mistaken for an empty store.
  */
 class ServiceBlobStorage(private val connection: ServiceConnection) : BlobStorage {
+    private val changeCount = MutableStateFlow(0)
+
+    /** Another number after every write. */
+    val changes: StateFlow<Int> = changeCount.asStateFlow()
+
     override fun read(name: String): ByteArray? {
         val answer = try {
             connection.callBlocking("store_get", mapOf("id" to JsonPrimitive(StoreIds.encode(name))))
@@ -41,6 +50,7 @@ class ServiceBlobStorage(private val connection: ServiceConnection) : BlobStorag
             params = mapOf("id" to JsonPrimitive(StoreIds.encode(name))),
             secrets = mapOf("data_b64" to bytes),
         ).close()
+        changeCount.update { it + 1 }
     }
 
     override fun delete(name: String) {

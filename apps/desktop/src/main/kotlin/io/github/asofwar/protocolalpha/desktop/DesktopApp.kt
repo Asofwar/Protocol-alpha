@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -28,7 +29,7 @@ class DesktopApp(
     /** The controller's work: the UI thread, as the screens that share its state. */
     private val uiScope: CoroutineScope,
     /** Background work: the listeners to the service and the backend's polls. */
-    ioScope: CoroutineScope,
+    private val ioScope: CoroutineScope,
     configDir: Path = ConfigDir.forThisOs(),
 ) {
     /** The main window, parent of the file dialogs; set by the window itself. */
@@ -37,7 +38,8 @@ class DesktopApp(
 
     private val codec = ServiceProfileCodec(client.data)
     private val updater = ServiceUpdater(client.control, client.data, ioScope)
-    private val platform = DesktopPlatformServices(client, updater) { window }
+    private val autoTunnel = ServiceAutoTunnel(client.control, codec, ioScope)
+    private val platform = DesktopPlatformServices(client, updater, autoTunnel, ioScope) { window }
     /** The profile shown as a QR code, if any, and the way to close it. */
     val qrCode: StateFlow<QrCode?> = platform.qrCode
 
@@ -61,10 +63,9 @@ class DesktopApp(
     suspend fun ensureController() {
         building.withLock {
             if (controllerState.value != null) return
+            val storage = ServiceBlobStorage(client.data)
             val store = try {
-                withContext(Dispatchers.IO) {
-                    FileTunnelStore(ServiceBlobStorage(client.data), PassThroughSecretCipher, codec)
-                }
+                withContext(Dispatchers.IO) { FileTunnelStore(storage, PassThroughSecretCipher, codec) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -73,6 +74,7 @@ class DesktopApp(
                 return
             }
             controllerState.value = AppController(uiScope, store, backend, codec, settings, platform)
+            ioScope.launch { autoTunnel.follow(settings, store, storage.changes) }
         }
     }
 }

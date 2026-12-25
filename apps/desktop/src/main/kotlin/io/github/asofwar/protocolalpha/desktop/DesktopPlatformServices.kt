@@ -8,11 +8,15 @@ import io.github.asofwar.protocolalpha.ui.PlatformTraits
 import io.github.asofwar.protocolalpha.ui.Updater
 import io.github.asofwar.protocolalpha.ui.WifiAccess
 import io.github.asofwar.protocolalpha.tunnel.api.QrCodes
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.withContext
 import java.awt.FileDialog
 import java.awt.Frame
@@ -27,13 +31,14 @@ import java.util.Properties
 
 /**
  * [PlatformServices] of a computer: AWT file dialogs and clipboard, and the
- * service of `alpha` instead of an OS VPN permission. Auto-tunneling by Wi-Fi,
- * split tunneling and scanning QR codes are not there yet, so the screens hide
- * them.
+ * service of `alpha` instead of an OS VPN permission. Split tunneling and
+ * scanning QR codes are not there yet, so the screens hide them.
  */
 class DesktopPlatformServices(
     private val client: ServiceClient,
     override val updater: Updater,
+    private val autoTunnel: ServiceAutoTunnel,
+    scope: CoroutineScope,
     /** The app's window, the parent of its dialogs. */
     private val window: () -> Frame?,
 ) : PlatformServices {
@@ -41,17 +46,18 @@ class DesktopPlatformServices(
 
     override val appVersion: String = APP_VERSION
 
-    private val wifiAccessState = MutableStateFlow(WifiAccess.UNSUPPORTED)
-    private val wifiName = MutableStateFlow<String?>(null)
-
     private val qrCodeState = MutableStateFlow<QrCode?>(null)
 
     /** The profile that [QrWindow] shows, if any. */
     val qrCode: StateFlow<QrCode?> = qrCodeState.asStateFlow()
 
-    override val wifiAccess: StateFlow<WifiAccess> = wifiAccessState.asStateFlow()
+    override val wifiAccess: StateFlow<WifiAccess> =
+        autoTunnel.supported.map { if (it) WifiAccess.GRANTED else WifiAccess.UNSUPPORTED }
+            .stateIn(scope, SharingStarted.Eagerly, WifiAccess.UNSUPPORTED)
 
-    override val currentWifiName: StateFlow<String?> = wifiName.asStateFlow()
+    override val currentWifiName: StateFlow<String?> get() = autoTunnel.wifiName
+
+    override val autoTunnelNotice: StateFlow<String?> get() = autoTunnel.notice
 
     override fun nowMillis(): Long = System.currentTimeMillis()
 
@@ -116,8 +122,10 @@ class DesktopPlatformServices(
 
     override fun requestWifiAccess() = Unit
 
+    /** The service sees every start and stop itself. */
     override fun onManualToggle(tunnelId: String?) = Unit
 
+    /** [ServiceAutoTunnel.follow] watches the settings. */
     override fun onSettingsChanged(settings: AppSettings) = Unit
 
     /** Shows an AWT file dialog; on the UI thread. */

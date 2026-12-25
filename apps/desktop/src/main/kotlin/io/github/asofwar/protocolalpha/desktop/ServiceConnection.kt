@@ -71,7 +71,7 @@ class Backoff(private val first: Long = 250, private val max: Long = 5_000) {
  *
  * With [subscribe] the connection asks for state events after every connect
  * and puts the current state into [events] too, so a listener never misses a
- * change across a reconnect. The same goes for [updates].
+ * change across a reconnect. The same goes for [updates] and [auto].
  */
 class ServiceConnection(
     private val connector: Connector,
@@ -84,6 +84,7 @@ class ServiceConnection(
     // The last state is replayed, so a listener that starts late still sees it.
     private val eventFlow = MutableSharedFlow<JsonObject>(replay = 1, extraBufferCapacity = 64)
     private val updateState = MutableStateFlow<JsonObject?>(null)
+    private val autoState = MutableStateFlow<JsonObject?>(null)
     private val nextId = AtomicLong(1)
 
     @Volatile
@@ -101,20 +102,24 @@ class ServiceConnection(
     /** What the service last said about new versions of the client; null when it does not look for them. */
     val updates: StateFlow<JsonObject?> = updateState.asStateFlow()
 
+    /** `AutoStatus` of the service, the rules by network; null when it cannot follow the network. */
+    val auto: StateFlow<JsonObject?> = autoState.asStateFlow()
+
     private val job: Job = scope.launch(Dispatchers.IO) { supervise(this) }
 
     /**
      * Calls [method] and returns its answer, which the caller closes (it may
      * hold secrets). Throws [ServiceCallException] when the service answered
      * with an error and [ServiceUnavailableException] when it cannot be reached.
-     * The caller wipes the arrays in [secrets].
+     * The caller wipes the arrays in [secrets] and [arrays] (see [objectBytes]).
      */
     suspend fun call(
         method: String,
         params: Map<String, JsonElement> = emptyMap(),
         secrets: Map<String, ByteArray?> = emptyMap(),
+        arrays: Map<String, List<ByteArray>> = emptyMap(),
     ): Answer {
-        val future = withContext(Dispatchers.IO) { send(method, params, secrets) }
+        val future = withContext(Dispatchers.IO) { send(method, params, secrets, arrays) }
         val answer = withTimeoutOrNull(callTimeoutMillis) {
             try {
                 future.await()
@@ -181,6 +186,7 @@ class ServiceConnection(
         method: String,
         params: Map<String, JsonElement>,
         secrets: Map<String, ByteArray?>,
+        arrays: Map<String, List<ByteArray>> = emptyMap(),
     ): CompletableFuture<Answer> {
         val current = session ?: throw unavailable()
         val id = nextId.getAndIncrement()
@@ -191,7 +197,7 @@ class ServiceConnection(
             current.pending.remove(id)
             if (future.isCancelled) answer?.close()
         }
-        val line = requestLine(id, method, params, secrets)
+        val line = requestLine(id, method, params, secrets, arrays)
         try {
             current.write(line)
         } catch (e: IOException) {
@@ -279,6 +285,7 @@ class ServiceConnection(
                 (result["state"] as? JsonObject)?.let { eventFlow.emit(it) }
                 // Otherwise the reader has set it, in order with the events.
                 if (result["update"] !is JsonObject) updateState.value = null
+                if (result["auto"] !is JsonObject) autoState.value = null
             }
         }
         return version
@@ -324,17 +331,18 @@ class ServiceConnection(
                 answer.close()
                 val state = answer.json["state"] as? JsonObject
                 if (event == "state" && state != null) eventFlow.tryEmit(state)
-                if (event == "update") noteUpdate(answer.json)
+                if (event == "update" || event == "auto") noteStatus(answer.json)
                 return
             }
-            answer.result?.let(::noteUpdate)
+            answer.result?.let(::noteStatus)
             val id = answer.id
             val future = if (id != null) pending.remove(id) else null
             if (future == null || !future.complete(answer)) answer.close()
         }
 
-        private fun noteUpdate(json: JsonObject) {
+        private fun noteStatus(json: JsonObject) {
             (json["update"] as? JsonObject)?.let { updateState.value = it }
+            (json["auto"] as? JsonObject)?.let { autoState.value = it }
         }
 
         /** Closes the link and fails every pending call with [cause]. */

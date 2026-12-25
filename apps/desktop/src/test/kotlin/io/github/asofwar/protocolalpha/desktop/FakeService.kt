@@ -117,6 +117,10 @@ class FakeService(
     @Volatile
     var update: JsonObject? = null
 
+    /** What `subscribe` reports about the rules by network; null as from a service without them. */
+    @Volatile
+    var auto: JsonObject? = null
+
     private val sessions = CopyOnWriteArrayList<MemoryLink>()
 
     override fun connect(): Link {
@@ -138,6 +142,12 @@ class FakeService(
     fun pushUpdate(newUpdate: JsonObject) {
         update = newUpdate
         pushEvent("update", newUpdate)
+    }
+
+    /** Sends an event of the rules by network on every open session. */
+    fun pushAuto(newAuto: JsonObject) {
+        auto = newAuto
+        pushEvent("auto", newAuto)
     }
 
     private fun pushEvent(name: String, body: JsonObject) {
@@ -183,6 +193,7 @@ class FakeService(
                         buildJsonObject {
                             put("state", state)
                             update?.let { put("update", it) }
+                            auto?.let { put("auto", it) }
                         },
                     )
                     else -> handler(seenNow)

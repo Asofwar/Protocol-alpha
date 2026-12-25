@@ -197,6 +197,16 @@ class ScreenshotTest {
     }
 
     @Test
+    fun autoTunnelOfTheDesktop() {
+        val rig = Rig(traits = FakePlatform.DESKTOP)
+        rig.withThreeTunnels()
+        rig.platform.currentWifiName.value = "Office-5G"
+        rig.platform.autoTunnelNotice.value = "Вы переключили туннель вручную. Правила снова сработают в другой сети."
+        rig.controller.selectTab(Screen.AutoTunnel)
+        shoot("auto-tunnel-desktop", rig, widthDp = 900, heightDp = 1300)
+    }
+
+    @Test
     fun homeWifiOnNarrowScreen() {
         val rig = Rig()
         rig.add("В дороге", "192.0.2.10:51820")

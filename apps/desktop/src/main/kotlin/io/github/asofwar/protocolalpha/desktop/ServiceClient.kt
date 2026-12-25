@@ -60,8 +60,20 @@ object DesktopStrings {
     const val CONNECTING = "Подключение к службе Protocol Alpha…"
     const val SERVICE_TITLE = "Служба Protocol Alpha"
     const val OLD_SERVICE = "Служба Protocol Alpha старой версии и не ведёт журнал. Обновите её вместе с приложением."
+    const val AUTO_UNSUPPORTED =
+        "Автовключение на этом компьютере не работает: служба пока умеет следить за сетью только на Linux. " +
+            "Если у вас Linux, обновите службу вместе с приложением."
+    const val AUTO_FOREIGN =
+        "Автовключение на этом компьютере уже работает по правилам из других настроек, например другого " +
+            "пользователя. Чтобы заменить их своими, включите его здесь. Чтобы отключить, включите и выключите."
+    const val AUTO_HELD = "Вы переключили туннель вручную. Правила снова сработают в другой сети."
+    const val AUTO_TOO_LARGE = "слишком много профилей и сетей"
     const val QR_HINT = "Отсканируйте код в приложении на телефоне. В нём приватный ключ: не показывайте его посторонним."
     const val RETRYING = "Приложение подключится само, как только служба станет доступна."
+
+    /** The rules did not reach the service, because of [reason] if it is known. */
+    fun autoFailed(reason: String?): String =
+        "Служба не приняла настройки автовключения" + (reason?.let { ": $it" } ?: "") + ". Действуют прежние."
 
     /** How to get the service that is not installed: the MSI brings it, the other packages do not. */
     fun installHint(os: String = System.getProperty("os.name").orEmpty()): String =
