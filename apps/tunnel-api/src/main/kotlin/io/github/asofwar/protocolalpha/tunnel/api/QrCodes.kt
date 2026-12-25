@@ -1,4 +1,4 @@
-package io.github.asofwar.protocolalpha.app
+package io.github.asofwar.protocolalpha.tunnel.api
 
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
@@ -25,27 +25,27 @@ import java.nio.ByteBuffer
  * read. Decoding tries hard (every row of the frame), so such dense codes
  * are found.
  */
-internal object QrCodes {
+public object QrCodes {
     /**
      * Most bytes of text one QR code holds: version 40, level L, byte mode
      * (ISO/IEC 18004, table 7). A text with characters beyond ASCII also
      * carries a UTF-8 marker (ECI), one byte less.
      */
-    const val MAX_BYTES: Int = 2953
+    public const val MAX_BYTES: Int = 2953
 
     /** Quiet zone around the code, in modules, as the standard asks. */
     private const val MARGIN = 4
 
     /** Colours of [pixels]: opaque black and white. */
-    const val BLACK: Int = -0x1000000
-    const val WHITE: Int = -0x1
+    public const val BLACK: Int = -0x1000000
+    public const val WHITE: Int = -0x1
 
     /**
      * The QR code of [text], one pixel per module with the quiet zone; null
      * when the text is empty or does not fit in a QR code. The caller clears
      * the matrix once drawn: it holds the profile's keys.
      */
-    fun encode(text: String): BitMatrix? {
+    public fun encode(text: String): BitMatrix? {
         if (text.isEmpty() || utf8Length(text) > MAX_BYTES) return null
         val hints = HashMap<EncodeHintType, Any>()
         hints[EncodeHintType.ERROR_CORRECTION] = ErrorCorrectionLevel.L
@@ -64,7 +64,7 @@ internal object QrCodes {
     }
 
     /** ARGB pixels of [matrix], row by row: [BLACK] modules on [WHITE]. */
-    fun pixels(matrix: BitMatrix): IntArray {
+    public fun pixels(matrix: BitMatrix): IntArray {
         val width = matrix.width
         val pixels = IntArray(width * matrix.height)
         for (y in 0 until matrix.height) {
@@ -80,7 +80,7 @@ internal object QrCodes {
      * is none. Camera frames are untrusted input: any failure of the decoder
      * counts as "no code".
      */
-    fun decode(luma: ByteArray, width: Int, height: Int): String? {
+    public fun decode(luma: ByteArray, width: Int, height: Int): String? {
         if (width <= 0 || height <= 0 || luma.size.toLong() < width.toLong() * height) return null
         val hints = HashMap<DecodeHintType, Any>()
         hints[DecodeHintType.POSSIBLE_FORMATS] = listOf(BarcodeFormat.QR_CODE)
@@ -105,7 +105,7 @@ internal object QrCodes {
      * array, dropping the row padding of [rowStride]. Null when the sizes do
      * not fit the buffer. The caller wipes the result: it may show a profile.
      */
-    fun luma(buffer: ByteBuffer, width: Int, height: Int, rowStride: Int, pixelStride: Int): ByteArray? {
+    public fun luma(buffer: ByteBuffer, width: Int, height: Int, rowStride: Int, pixelStride: Int): ByteArray? {
         if (width <= 0 || height <= 0 || pixelStride <= 0) return null
         val rowSpan = (width - 1).toLong() * pixelStride + 1
         if (rowStride < rowSpan) return null
@@ -130,7 +130,7 @@ internal object QrCodes {
     }
 
     /** Bytes of [text] in UTF-8, counted without making a copy of it. */
-    fun utf8Length(text: String): Int {
+    public fun utf8Length(text: String): Int {
         var bytes = 0
         var i = 0
         while (i < text.length) {

@@ -54,6 +54,7 @@ fun main() {
     application {
         val status by client.status.collectAsState()
         val controller by app.controller.collectAsState()
+        val qrCode by app.qrCode.collectAsState()
         val quit = {
             client.close()
             uiScope.cancel()
@@ -82,6 +83,7 @@ fun main() {
                 ServicePage(status)
             }
         }
+        qrCode?.let { QrWindow(it, app::closeQrCode) }
     }
 }
 
