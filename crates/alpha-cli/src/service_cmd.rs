@@ -201,6 +201,11 @@ fn run_service(args: RunArgs) -> Result<(), Box<dyn Error>> {
             "alpha service is running"
         );
         let mut service = Service::new(PlatformRunner, store);
+        #[cfg(target_os = "linux")]
+        {
+            let reader = Box::new(alpha_cli::service::network::current);
+            service = service.with_networks(reader);
+        }
         match unix::private_dir(Path::new(d.updates_dir)) {
             // The packages of Linux and macOS hold only the app, so there is
             // nothing here that the service could install.

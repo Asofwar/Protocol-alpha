@@ -12,13 +12,20 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::codec;
 use super::protocol::{
-    encode_b64, error_line, ok_line, parse_request, state_event_line, update_event_line, Request,
-    State, Stats, TransportName, UpdateRequest, UpdateStatus, MAX_LINE, PROTOCOL_VERSION,
+    auto_event_line, encode_b64, error_line, ok_line, parse_request, state_event_line,
+    update_event_line, AutoStatus, Request, State, Stats, TransportName, UpdateRequest,
+    UpdateStatus, MAX_LINE, PROTOCOL_VERSION,
 };
 use super::store::ProfileStore;
 use super::updates::{Clients, Updates, Usage};
 use crate::client::{ClientError, Control, TunnelStats};
 use crate::journal::{Event, Journal, TunnelJournal};
+
+mod auto;
+
+use auto::{Auto, NO_AUTO};
+
+pub use auto::NetworkReader;
 
 /// Most clients connected at once; more wait for a free slot.
 pub const MAX_CLIENTS: usize = 16;
@@ -103,6 +110,8 @@ pub struct Service<R: TunnelRunner> {
     slot: Mutex<Option<Active<R::Tunnel>>>,
     state: watch::Sender<State>,
     updates: OnceLock<Arc<Updates>>,
+    /// The rules that switch the tunnel by network.
+    auto: OnceLock<Auto>,
     /// A free slot for a client; [`MAX_CLIENTS`] of them.
     slots: Arc<Semaphore>,
     clients: Arc<Clients>,
@@ -179,6 +188,7 @@ impl<R: TunnelRunner> Service<R> {
             slot: Mutex::new(None),
             state: watch::channel(State::Down).0,
             updates: OnceLock::new(),
+            auto: OnceLock::new(),
             slots: Arc::new(Semaphore::new(MAX_CLIENTS)),
             clients: Arc::default(),
             stop_timeout: STOP_TIMEOUT,
@@ -220,11 +230,27 @@ impl<R: TunnelRunner> Service<R> {
     /// after that, it stops the service, puts the old one back and starts it
     /// only if this one has ended by then. A tunnel that is just being made
     /// would take too long for that, so it waits for the installer.
+    ///
+    /// From then on the rules may switch the tunnel by network
+    /// ([`Service::with_networks`]).
     pub async fn resume(self: Arc<Self>) {
-        match self.updates.get() {
-            Some(updates) => Arc::clone(updates).run(self.usage(), self.restore()).await,
-            None => self.restore().await,
-        }
+        let (restored, ready) = tokio::sync::oneshot::channel::<()>();
+        let restore = async {
+            self.restore().await;
+            let _ = restored.send(());
+        };
+        let follow = async {
+            // The tunnel of before comes first.
+            let _ = ready.await;
+            Arc::clone(&self).follow_network().await;
+        };
+        let update = async {
+            match self.updates.get() {
+                Some(updates) => Arc::clone(updates).run(self.usage(), restore).await,
+                None => restore.await,
+            }
+        };
+        tokio::join!(update, follow);
     }
 
     fn usage(&self) -> Usage {
@@ -246,8 +272,22 @@ impl<R: TunnelRunner> Service<R> {
         self.state.subscribe()
     }
 
-    /// Starts the tunnel `name` from `profile`, stopping a running one first.
+    /// Starts the tunnel `name` from `profile` for the user, stopping a
+    /// running one first. The rules by network wait for another one.
     pub async fn up(&self, name: String, profile: Zeroizing<Vec<u8>>) -> Result<(), String> {
+        let rules = self.hold_rules().await;
+        let result = self.start_tunnel(name.clone(), profile, false).await;
+        self.note_manual(rules, result.is_ok().then_some(name));
+        result
+    }
+
+    /// `persistent`: see `restored` of [`Supervisor::run`].
+    async fn start_tunnel(
+        &self,
+        name: String,
+        profile: Zeroizing<Vec<u8>>,
+        persistent: bool,
+    ) -> Result<(), String> {
         let mut slot = self.slot.lock().await;
         // Read under the slot lock that `shutdown` holds while it sets the
         // flag: a connection accepted before the shutdown cannot start a
@@ -259,7 +299,7 @@ impl<R: TunnelRunner> Service<R> {
         if let Err(err) = self.store.remember(&name, &profile) {
             warn!(%name, %err, "the tunnel will not come back after a restart");
         }
-        *slot = Some(self.start(name, profile, false));
+        *slot = Some(self.start(name, profile, persistent));
         Ok(())
     }
 
@@ -313,9 +353,21 @@ impl<R: TunnelRunner> Service<R> {
         }
     }
 
-    /// Stops the running tunnel, if any, and waits until it cleaned up.
+    /// Stops the running tunnel, if any, for the user and waits until it
+    /// cleaned up. The rules by network wait for another one.
     pub async fn down(&self) -> Result<(), String> {
+        let rules = self.hold_rules().await;
+        let result = self.stop_tunnel(false).await;
+        self.note_manual(rules, None);
+        result
+    }
+
+    async fn stop_tunnel(&self, by_rules: bool) -> Result<(), String> {
         let mut slot = self.slot.lock().await;
+        // Only the user may still change what the next service brings back.
+        if by_rules && self.closing.load(Ordering::Acquire) {
+            return Err("the service is stopping".into());
+        }
         self.forget();
         stop_active(&mut slot, self.stop_timeout).await?;
         // A tunnel that failed on its own leaves its error in the state; an
@@ -589,11 +641,16 @@ fn spawn_events<R: TunnelRunner>(
     if let Some(updates) = &mut updates {
         updates.mark_unchanged();
     }
+    let mut autos = service.auto.get().map(Auto::watch);
+    if let Some(autos) = &mut autos {
+        autos.mark_unchanged();
+    }
     tokio::spawn(async move {
         loop {
             let line = tokio::select! {
                 Ok(()) = states.changed() => state_event_line(&states.borrow_and_update().clone()),
-                Some(update) = next_update(updates.as_mut()) => update_event_line(&update),
+                Some(update) = next_change(updates.as_mut()) => update_event_line(&update),
+                Some(auto) = next_change(autos.as_mut()) => auto_event_line(&auto),
                 else => break,
             };
             if outbox.send(line).await.is_err() {
@@ -603,22 +660,24 @@ fn spawn_events<R: TunnelRunner>(
     })
 }
 
-/// The next change of the updates; never if there are none.
-async fn next_update(updates: Option<&mut watch::Receiver<UpdateStatus>>) -> Option<UpdateStatus> {
-    let Some(updates) = updates else {
+/// The next change of what `watched` holds; never if there is nothing.
+async fn next_change<T: Clone>(watched: Option<&mut watch::Receiver<T>>) -> Option<T> {
+    let Some(watched) = watched else {
         return std::future::pending().await;
     };
-    updates.changed().await.ok()?;
-    Some(updates.borrow_and_update().clone())
+    watched.changed().await.ok()?;
+    Some(watched.borrow_and_update().clone())
 }
 
-/// The answer to `subscribe`. An app that knows nothing of updates ignores
-/// that field; a service without them leaves it out.
+/// The answer to `subscribe`. An app that does not know one of the optional
+/// fields ignores it; a service without the feature leaves it out.
 #[derive(serde::Serialize)]
 struct StateResult {
     state: State,
     #[serde(skip_serializing_if = "Option::is_none")]
     update: Option<UpdateStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto: Option<AutoStatus>,
 }
 
 impl StateResult {
@@ -626,6 +685,7 @@ impl StateResult {
         Self {
             state: service.state(),
             update: service.updates.get().map(|updates| updates.status()),
+            auto: service.auto.get().map(Auto::status),
         }
     }
 }
@@ -715,7 +775,20 @@ async fn answer<R: TunnelRunner>(
         // Pure and quick (no I/O; ML-KEM key generation takes well under a
         // millisecond), so it runs on this task.
         Request::Codec(request) => codec::answer(id, request),
+        Request::AutoStatus => answer_auto(id, service.auto.get().map(Auto::status).ok_or(NO_AUTO)),
+        Request::AutoSet(config, raw) => answer_auto(id, service.set_auto(*config, raw).await),
         Request::Update(request) => answer_update(service, id, request),
+    }
+}
+
+fn answer_auto(id: u64, result: Result<AutoStatus, &'static str>) -> Zeroizing<Vec<u8>> {
+    #[derive(serde::Serialize)]
+    struct Auto {
+        auto: AutoStatus,
+    }
+    match result {
+        Ok(auto) => ok_line(id, &Auto { auto }),
+        Err(err) => error_line(Some(id), err),
     }
 }
 
