@@ -1,5 +1,6 @@
 package io.github.asofwar.protocolalpha.ui
 
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /** What the platform can do; screens hide what is missing. */
@@ -119,6 +120,9 @@ interface PlatformServices {
     /** Name of the current Wi-Fi network, when known. */
     val currentWifiName: StateFlow<String?>
 
+    /** What the user should know about auto-tunneling on this device, or null. */
+    val autoTunnelNotice: StateFlow<String?> get() = NO_NOTICE
+
     /**
      * The user started ([tunnelId] set) or stopped (null) a tunnel by hand, so
      * auto-tunneling should hold off until the next network (see `:autotunnel`).
@@ -128,3 +132,5 @@ interface PlatformServices {
     /** Auto-tunneling or start-on-boot settings changed; the platform reapplies them. */
     fun onSettingsChanged(settings: AppSettings)
 }
+
+private val NO_NOTICE: StateFlow<String?> = MutableStateFlow(null)

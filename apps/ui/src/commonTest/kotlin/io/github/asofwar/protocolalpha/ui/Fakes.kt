@@ -270,6 +270,7 @@ class FakePlatform(
     override val appVersion = "0.1.0-test"
     override val wifiAccess = MutableStateFlow(WifiAccess.GRANTED)
     override val currentWifiName = MutableStateFlow<String?>(null)
+    override val autoTunnelNotice = MutableStateFlow<String?>(null)
 
     override fun nowMillis(): Long = now
     override suspend fun prepareVpn(): Boolean = vpnAllowed

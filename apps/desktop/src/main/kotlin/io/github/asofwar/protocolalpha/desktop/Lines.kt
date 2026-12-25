@@ -70,62 +70,90 @@ internal class LineReader(private val link: Link, max: Int = ServiceProtocol.MAX
 }
 
 /**
- * Builds one request line, `{"id":…,"method":…,"params":{…}}` and a newline.
- * [params] hold no secrets; each non-null entry of [secrets] goes into the line
- * as base64 without passing through a String. The caller wipes the result
- * after writing it; the base64 copies made here are wiped before returning.
+ * Builds one request line, `{"id":…,"method":…,"params":{…}}` and a newline;
+ * the params as in [objectBytes]. The caller wipes the result after writing it.
  */
 internal fun requestLine(
     id: Long,
     method: String,
     params: Map<String, JsonElement> = emptyMap(),
     secrets: Map<String, ByteArray?> = emptyMap(),
+    arrays: Map<String, List<ByteArray>> = emptyMap(),
 ): ByteArray {
-    val present = secrets.filterValues { it != null }
-    val head = StringBuilder()
-    head.append("{\"id\":").append(id).append(",\"method\":").append(JsonPrimitive(method))
-    if (params.isEmpty() && present.isEmpty()) {
-        head.append("}\n")
-        return head.toString().encodeToByteArray()
+    val head = "{\"id\":$id,\"method\":${JsonPrimitive(method)}"
+    if (params.isEmpty() && arrays.isEmpty() && secrets.values.all { it == null }) {
+        return "$head}\n".encodeToByteArray()
     }
-    head.append(",\"params\":{")
-    var first = true
-    for ((key, value) in params) {
-        require(!key.endsWith(SECRET_SUFFIX)) { "secret field among plain params" }
-        if (!first) head.append(',')
-        first = false
-        head.append(JsonPrimitive(key)).append(':').append(value)
+    val body = objectBytes(params, secrets, arrays)
+    try {
+        return join(listOf("$head,\"params\":".encodeToByteArray(), body, "}\n".encodeToByteArray()))
+    } finally {
+        body.fill(0)
     }
+}
+
+/**
+ * A JSON object as bytes. [params] hold no secrets; each non-null entry of
+ * [secrets] goes in as base64 without passing through a String; [arrays] are
+ * lists of objects made here before. The caller wipes the result and the
+ * items; the base64 copies made here are wiped before returning.
+ */
+internal fun objectBytes(
+    params: Map<String, JsonElement>,
+    secrets: Map<String, ByteArray?> = emptyMap(),
+    arrays: Map<String, List<ByteArray>> = emptyMap(),
+): ByteArray {
     val parts = ArrayList<ByteArray>()
     val encoded = ArrayList<ByteArray>()
+    var separator = "{"
+    fun key(name: String) {
+        parts += "$separator${JsonPrimitive(name)}:".encodeToByteArray()
+        separator = ","
+    }
     try {
-        parts += head.toString().encodeToByteArray()
-        for ((key, value) in present) {
-            require(key.endsWith(SECRET_SUFFIX)) { "secret field without the base64 suffix" }
-            val prefix = (if (first) "" else ",") + JsonPrimitive(key).toString() + ":\""
-            first = false
-            parts += prefix.encodeToByteArray()
-            val b64 = Base64.getEncoder().encode(value!!)
+        for ((name, value) in params) {
+            require(!name.endsWith(SECRET_SUFFIX)) { "secret field among plain params" }
+            key(name)
+            parts += value.toString().encodeToByteArray()
+        }
+        for ((name, value) in secrets) {
+            if (value == null) continue
+            require(name.endsWith(SECRET_SUFFIX)) { "secret field without the base64 suffix" }
+            key(name)
+            val b64 = Base64.getEncoder().encode(value)
             encoded += b64
+            parts += QUOTE
             parts += b64
             parts += QUOTE
         }
-        parts += END
-        // Measured first, so the line is allocated once at its final size.
-        val out = ByteArray(parts.sumOf { it.size })
-        var at = 0
-        for (part in parts) {
-            System.arraycopy(part, 0, out, at, part.size)
-            at += part.size
+        for ((name, items) in arrays) {
+            key(name)
+            parts += "[".encodeToByteArray()
+            items.forEachIndexed { i, item ->
+                if (i > 0) parts += ",".encodeToByteArray()
+                parts += item
+            }
+            parts += "]".encodeToByteArray()
         }
-        return out
+        parts += (if (separator == "{") "{}" else "}").encodeToByteArray()
+        return join(parts)
     } finally {
         for (b64 in encoded) b64.fill(0)
     }
 }
 
+/** Measured first, so the result is allocated once at its final size. */
+private fun join(parts: List<ByteArray>): ByteArray {
+    val out = ByteArray(parts.sumOf { it.size })
+    var at = 0
+    for (part in parts) {
+        System.arraycopy(part, 0, out, at, part.size)
+        at += part.size
+    }
+    return out
+}
+
 private val QUOTE = "\"".encodeToByteArray()
-private val END = "}}\n".encodeToByteArray()
 
 /**
  * One line from the service: an answer (`id` with `result` or `error`) or an

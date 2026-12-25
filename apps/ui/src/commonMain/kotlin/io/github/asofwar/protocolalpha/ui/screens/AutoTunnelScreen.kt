@@ -41,6 +41,7 @@ fun AutoTunnelScreen(controller: AppController) {
     val tunnels by controller.tunnels.collectAsState()
     val wifiAccess by controller.platform.wifiAccess.collectAsState()
     val currentWifi by controller.platform.currentWifiName.collectAsState()
+    val notice by controller.platform.autoTunnelNotice.collectAsState()
     val traits = controller.platform.traits
     val prefs = settings.autoTunnel
     val update: ((AutoTunnelPrefs) -> AutoTunnelPrefs) -> Unit = controller::updateAutoTunnel
@@ -55,6 +56,11 @@ fun AutoTunnelScreen(controller: AppController) {
                     onChange = { on -> update { it.copy(enabled = on) } },
                     tag = "auto-enabled",
                 )
+            }
+            notice?.let { text ->
+                ListGroup(Modifier.padding(top = 12.dp)) {
+                    Text(text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(16.dp).testTag("auto-notice"))
+                }
             }
             if (wifiAccess == WifiAccess.NEEDS_PERMISSION) {
                 ListGroup(Modifier.padding(top = 12.dp)) {
