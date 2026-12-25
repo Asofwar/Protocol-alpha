@@ -235,8 +235,10 @@ mod tests {
 
     #[test]
     fn negative_invalid_contents_of_a_held_file() {
-        let path = TestPath::new("invalid");
-        for text in ["", "0\n", "1\n", "abc\n", "-5\n"] {
+        for (i, text) in ["", "0\n", "1\n", "abc\n", "-5\n"].into_iter().enumerate() {
+            // A new file each time: a process that another test starts may
+            // hold a copy of the last lock for a moment after we drop it.
+            let path = TestPath::new(&format!("invalid-{i}"));
             fs::write(&path.0, text).unwrap();
             let holder = File::open(&path.0).unwrap();
             holder.try_lock().unwrap();
