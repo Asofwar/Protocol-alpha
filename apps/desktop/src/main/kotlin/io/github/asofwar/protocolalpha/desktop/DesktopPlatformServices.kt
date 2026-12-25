@@ -7,10 +7,12 @@ import io.github.asofwar.protocolalpha.ui.PlatformServices
 import io.github.asofwar.protocolalpha.ui.PlatformTraits
 import io.github.asofwar.protocolalpha.ui.Updater
 import io.github.asofwar.protocolalpha.ui.WifiAccess
+import io.github.asofwar.protocolalpha.tunnel.api.QrCodes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.withContext
 import java.awt.FileDialog
 import java.awt.Frame
@@ -26,8 +28,8 @@ import java.util.Properties
 /**
  * [PlatformServices] of a computer: AWT file dialogs and clipboard, and the
  * service of `alpha` instead of an OS VPN permission. Auto-tunneling by Wi-Fi,
- * split tunneling, QR codes and a start at login are not there yet, so the
- * screens hide them.
+ * split tunneling and scanning QR codes are not there yet, so the screens hide
+ * them.
  */
 class DesktopPlatformServices(
     private val client: ServiceClient,
@@ -41,6 +43,11 @@ class DesktopPlatformServices(
 
     private val wifiAccessState = MutableStateFlow(WifiAccess.UNSUPPORTED)
     private val wifiName = MutableStateFlow<String?>(null)
+
+    private val qrCodeState = MutableStateFlow<QrCode?>(null)
+
+    /** The profile that [QrWindow] shows, if any. */
+    val qrCode: StateFlow<QrCode?> = qrCodeState.asStateFlow()
 
     override val wifiAccess: StateFlow<WifiAccess> = wifiAccessState.asStateFlow()
 
@@ -57,6 +64,20 @@ class DesktopPlatformServices(
     }
 
     override suspend fun scanQrCode(): String? = null
+
+    override suspend fun showQrCode(title: String, text: String): Boolean {
+        val matrix = withContext(Dispatchers.Default) { QrCodes.encode(text) } ?: return false
+        replaceQrCode(QrCode(title, matrix))
+        return true
+    }
+
+    /** Takes the code off the screen. */
+    fun closeQrCode() = replaceQrCode(null)
+
+    /** The old code is wiped: it holds the keys of its profile. */
+    private fun replaceQrCode(code: QrCode?) {
+        qrCodeState.getAndUpdate { code }?.matrix?.clear()
+    }
 
     override fun readClipboardText(): String? =
         try {
@@ -129,6 +150,7 @@ class DesktopPlatformServices(
             reportsCaptivePortal = false,
             supportsStartOnBoot = false,
             hasSystemVpnSettings = false,
+            canShowQr = true,
         )
     }
 }

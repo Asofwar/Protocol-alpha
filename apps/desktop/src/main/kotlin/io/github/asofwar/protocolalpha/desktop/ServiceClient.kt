@@ -60,6 +60,7 @@ object DesktopStrings {
     const val CONNECTING = "Подключение к службе Protocol Alpha…"
     const val SERVICE_TITLE = "Служба Protocol Alpha"
     const val OLD_SERVICE = "Служба Protocol Alpha старой версии и не ведёт журнал. Обновите её вместе с приложением."
+    const val QR_HINT = "Отсканируйте код в приложении на телефоне. В нём приватный ключ: не показывайте его посторонним."
     const val RETRYING = "Приложение подключится само, как только служба станет доступна."
 
     /** How to get the service that is not installed: the MSI brings it, the other packages do not. */

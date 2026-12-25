@@ -1,4 +1,4 @@
-package io.github.asofwar.protocolalpha.app
+package io.github.asofwar.protocolalpha.tunnel.api
 
 import com.google.zxing.common.BitMatrix
 import java.nio.ByteBuffer

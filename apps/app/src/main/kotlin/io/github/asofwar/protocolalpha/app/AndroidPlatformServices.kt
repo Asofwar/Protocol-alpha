@@ -25,6 +25,7 @@ import io.github.asofwar.protocolalpha.R
 import io.github.asofwar.protocolalpha.autotunnel.Network
 import io.github.asofwar.protocolalpha.tunnel.AndroidTunnelBackend
 import io.github.asofwar.protocolalpha.tunnel.NativeAppUpdates
+import io.github.asofwar.protocolalpha.tunnel.api.QrCodes
 import io.github.asofwar.protocolalpha.ui.AppInfo
 import io.github.asofwar.protocolalpha.ui.AppSettings
 import io.github.asofwar.protocolalpha.ui.PickedFile

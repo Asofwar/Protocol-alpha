@@ -38,6 +38,11 @@ class DesktopApp(
     private val codec = ServiceProfileCodec(client.data)
     private val updater = ServiceUpdater(client.control, client.data, ioScope)
     private val platform = DesktopPlatformServices(client, updater) { window }
+    /** The profile shown as a QR code, if any, and the way to close it. */
+    val qrCode: StateFlow<QrCode?> = platform.qrCode
+
+    fun closeQrCode() = platform.closeQrCode()
+
     private val backend = ServiceTunnelBackend(client.control, client.data, codec, ioScope)
     private val settings = runCatching { JsonSettingsStore(LocalBlobStorage(configDir)) }
         // An unreadable settings directory must not stop the app; settings then
