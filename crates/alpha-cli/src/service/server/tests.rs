@@ -6,6 +6,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream};
 
+use super::super::rules::Network;
 use super::super::updates::{InstallError, Installer, Source};
 use super::*;
 use crate::client::Transport;
@@ -162,6 +163,8 @@ impl Rig {
 impl Drop for Rig {
     fn drop(&mut self) {
         self.release.store(true, Ordering::SeqCst);
+        // Ends a tunnel that is still up: the runtime waits for its thread.
+        self.cut.store(true, Ordering::SeqCst);
     }
 }
 
@@ -952,4 +955,211 @@ async fn a_connected_client_counts_until_it_leaves() {
     drop(client);
     session.await.expect("session");
     assert_eq!(usage.clients.sessions(), [].into());
+}
+
+/// A service whose network the test picks, and its rules as `auto_set`
+/// takes them: "Home" is trusted, "Office" has the tunnel `work`.
+struct AutoRig {
+    rig: Rig,
+    network: Arc<StdMutex<Option<Network>>>,
+    resumed: JoinHandle<()>,
+}
+
+impl AutoRig {
+    fn new() -> Self {
+        Self::of(Rig::new(), wifi("Cafe"))
+    }
+
+    fn of(mut rig: Rig, network: Option<Network>) -> Self {
+        let network = Arc::new(StdMutex::new(network));
+        let seen = Arc::clone(&network);
+        let reader = Box::new(move || Ok(seen.lock().expect("lock").clone()));
+        rig.service =
+            Arc::clone(&rig.service).with_networks_every(reader, Some(Duration::from_millis(5)));
+        let resumed = tokio::spawn(Arc::clone(&rig.service).resume());
+        Self {
+            rig,
+            network,
+            resumed,
+        }
+    }
+
+    async fn reboot(self, network: Option<Network>) -> Self {
+        self.resumed.abort();
+        Self::of(self.rig.reboot().await, network)
+    }
+
+    fn join(&self, network: Option<Network>) {
+        *self.network.lock().expect("lock") = network;
+    }
+
+    async fn wait(&self, want: impl Fn(&State) -> bool) {
+        wait_for_state(&self.rig.service, want).await;
+    }
+
+    /// Long enough for the rules to have acted if they wanted to.
+    async fn settle(&self) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn wifi(ssid: &str) -> Option<Network> {
+    Some(Network::Wifi {
+        ssid: Some(ssid.into()),
+        bssid: None,
+    })
+}
+
+fn auto_rules(enabled: bool) -> Value {
+    let tunnel = |id: &str, name: &str, wifi: &[&str], profile: &str| json!({"id": id, "name": name, "wifi": wifi, "profile_b64": STANDARD.encode(profile)});
+    json!({
+        "enabled": enabled, "on_wifi": true, "on_ethernet": false,
+        "trusted_wifi": ["Home"], "exact_wifi": [], "use_wildcards": false,
+        "stop_on_no_network": false, "wifi_stop_delay_secs": 0,
+        "default_tunnel": null, "wifi_tunnel": null, "ethernet_tunnel": null,
+        "tunnels": [
+            tunnel("a", "vpn", &[], "profile-vpn"),
+            tunnel("b", "work", &["Office"], "profile-work"),
+        ],
+    })
+}
+
+#[tokio::test]
+async fn the_rules_switch_the_tunnel_by_network() {
+    let auto = AutoRig::new();
+    let mut client = auto.rig.connect();
+    let answer = client.call("auto_set", auto_rules(true)).await;
+    assert_eq!(answer["result"]["auto"]["enabled"], true, "{answer}");
+    auto.wait(|s| is_up(s, "vpn")).await;
+    auto.join(wifi("Office"));
+    auto.wait(|s| is_up(s, "work")).await;
+    auto.join(wifi("Home"));
+    auto.wait(|s| *s == State::Down).await;
+    let status = client.call("auto_status", Value::Null).await;
+    assert_eq!(
+        status["result"]["auto"],
+        json!({"enabled": true, "held": false, "network": "wifi", "ssid": "Home"})
+    );
+    // Stopped by the rules: it does not come back after a restart.
+    assert!(auto.rig.service.store.remembered().expect("read").is_none());
+    let want = [
+        "run profile-vpn",
+        "stop profile-vpn",
+        "run profile-work",
+        "stop profile-work",
+    ];
+    assert_eq!(auto.rig.log(), want);
+}
+
+#[tokio::test]
+async fn the_rules_leave_a_manual_change_alone_until_another_network() {
+    let auto = AutoRig::new();
+    let mut client = auto.rig.connect();
+    client.call("auto_set", auto_rules(true)).await;
+    auto.wait(|s| is_up(s, "vpn")).await;
+    client.call("down", Value::Null).await;
+    auto.settle().await;
+    assert_eq!(auto.rig.service.state(), State::Down);
+    let status = client.call("auto_status", Value::Null).await;
+    assert_eq!(status["result"]["auto"]["held"], true);
+    auto.join(wifi("Bar"));
+    auto.wait(|s| is_up(s, "vpn")).await;
+    // By hand on a trusted network, too.
+    auto.join(wifi("Home"));
+    auto.wait(|s| *s == State::Down).await;
+    client.up("mine", "profile-mine").await;
+    auto.settle().await;
+    assert!(is_up(&auto.rig.service.state(), "mine"));
+}
+
+#[tokio::test]
+async fn the_rules_survive_a_restart() {
+    let auto = AutoRig::new();
+    let mut client = auto.rig.connect();
+    client.call("auto_set", auto_rules(true)).await;
+    auto.wait(|s| is_up(s, "vpn")).await;
+    drop(client);
+    // The tunnel of before, on a network that needs none.
+    let auto = auto.reboot(wifi("Home")).await;
+    auto.wait(|s| *s != State::Down).await;
+    auto.wait(|s| *s == State::Down).await;
+    // Without a tunnel before, on one that needs it.
+    let auto = auto.reboot(wifi("Office")).await;
+    auto.wait(|s| is_up(s, "work")).await;
+    // Turned off, they do nothing.
+    let mut client = auto.rig.connect();
+    client.call("auto_set", auto_rules(false)).await;
+    auto.join(wifi("Home"));
+    auto.settle().await;
+    assert!(is_up(&auto.rig.service.state(), "work"));
+}
+
+/// The network may appear before it works.
+#[tokio::test]
+async fn a_tunnel_started_by_the_rules_keeps_trying() {
+    let auto = AutoRig::new();
+    let mut client = auto.rig.connect();
+    let mut rules = auto_rules(true);
+    rules["tunnels"][0]["profile_b64"] = STANDARD.encode("offline").into();
+    client.call("auto_set", rules).await;
+    auto.settle().await;
+    let state = auto.rig.service.state();
+    assert!(matches!(state, State::Connecting { .. }), "{state:?}");
+    auto.rig.online.store(true, Ordering::SeqCst);
+    auto.wait(|s| is_up(s, "vpn")).await;
+}
+
+#[tokio::test]
+async fn a_subscriber_learns_the_network() {
+    let auto = AutoRig::new();
+    let mut client = auto.rig.connect();
+    auto.settle().await;
+    let first = client.call("subscribe", Value::Null).await;
+    assert_eq!(first["result"]["auto"]["ssid"], "Cafe", "{first}");
+    auto.join(Some(Network::Ethernet));
+    let event = client.recv().await.expect("event");
+    assert_eq!(
+        event,
+        json!({"event": "auto", "auto": {
+            "enabled": false, "held": false, "network": "ethernet", "ssid": null,
+        }})
+    );
+}
+
+/// One reading may catch the computer between two networks.
+#[tokio::test]
+async fn a_network_seen_once_does_not_count() {
+    let auto = AutoRig::new();
+    let service = Arc::clone(&auto.rig.service);
+    let mut client = auto.rig.connect();
+    client.call("auto_set", auto_rules(true)).await;
+    auto.wait(|s| is_up(s, "vpn")).await;
+    auto.resumed.abort();
+    service.see(wifi("Home")).await;
+    service.see(wifi("Cafe")).await;
+    service.see(wifi("Home")).await;
+    assert!(is_up(&service.state(), "vpn"));
+    service.see(wifi("Home")).await;
+    assert_eq!(service.state(), State::Down);
+}
+
+#[tokio::test]
+async fn negative_rules_are_refused() {
+    // Not a service that sees the network.
+    let rig = Rig::new();
+    let mut client = rig.connect();
+    for (method, params) in [("auto_status", Value::Null), ("auto_set", auto_rules(true))] {
+        let answer = client.call(method, params).await;
+        assert_eq!(answer["error"], NO_AUTO);
+    }
+    let first = client.call("subscribe", Value::Null).await;
+    assert!(first["result"].get("auto").is_none(), "{first}");
+
+    // Damaged on the disk: the service starts without them.
+    let rig = Rig::new();
+    let file = rig.dir.0.join("profiles").join("auto");
+    std::fs::write(&file, b"{\"enabled\": tru").expect("write");
+    let auto = AutoRig::of(rig, wifi("Cafe"));
+    auto.settle().await;
+    assert_eq!(auto.rig.service.state(), State::Down);
 }

@@ -13,7 +13,8 @@
 # comes back by itself within 10 s; after `down` the interface and its
 # routes are gone and the service keeps running; then SIGTERM stops it, and
 # the next service starts without a tunnel. The connection journal tells
-# all of that and holds no keys.
+# all of that and holds no keys. At last the rules by network start and stop
+# the tunnel on the wired network.
 #
 # Uses the default paths of the service (/run/alpha, /var/lib/alpha), so
 # it refuses to run where a service is installed. Requires root, iproute2,
@@ -150,6 +151,14 @@ if method == "up":
             sys.exit("tunnel error: " + line["state"]["message"])
     else:
         sys.exit("the tunnel did not start")
+elif method == "auto_set":
+    profile = base64.b64encode(open(sys.argv[3], "rb").read()).decode()
+    print(json.dumps(call(1, "auto_set", {
+        "enabled": True, "on_wifi": True, "on_ethernet": sys.argv[4] == "wired",
+        "trusted_wifi": [], "exact_wifi": [], "use_wildcards": False,
+        "stop_on_no_network": False, "wifi_stop_delay_secs": 10,
+        "tunnels": [{"id": "1", "name": "e2e", "wifi": [], "profile_b64": profile}],
+    })))
 else:
     if method != "journal":
         print(json.dumps(call(1, method)))
@@ -284,7 +293,9 @@ if ip -n "$NS_CLI" link show alpha-gui >/dev/null 2>&1; then
 fi
 start_service
 started_at=$SECONDS
-until ip netns exec "$NS_CLI" ping -c 1 -W 1 10.77.0.1 >/dev/null; do
+# The server answers to 10.77.0.1 outside the tunnel too: ask for the state.
+until ip netns exec "$NS_CLI" ping -c 1 -W 1 10.77.0.1 >/dev/null &&
+    python3 -I "$WORKDIR/ctl.py" "$SOCKET" status | grep '"state": "up"' >/dev/null; do
     if ((SECONDS - started_at > 10)); then
         echo "error: no tunnel 10 s after the service came back" >&2
         python3 -I "$WORKDIR/ctl.py" "$SOCKET" status >&2
@@ -393,4 +404,42 @@ keys = re.findall(r'"([A-Za-z0-9+/]{40,}={0,2})"', open(sys.argv[2]).read())
 assert len(keys) >= 5 and not any(key in text for key in keys), "a key in the journal"
 print("the journal tells the story, without keys")
 EOF
+
+# The rules by network (`ROADMAP.md` T-28.2). There is no Wi-Fi here, so they
+# act on the wired network.
+wait_for_auto() {
+    local want="$1" started=$SECONDS status
+    until status="$(python3 -I "$WORKDIR/ctl.py" "$SOCKET" status)" &&
+        [[ "$status" == *"\"state\": \"$want\""* ]]; do
+        if ((SECONDS - started > 15)); then
+            echo "error: the rules did not bring the tunnel to $want: $status" >&2
+            python3 -I "$WORKDIR/ctl.py" "$SOCKET" auto_status >&2
+            exit 1
+        fi
+        ip netns exec "$NS_CLI" ping -c 1 -W 1 10.77.0.1 >/dev/null || true
+    done
+    echo "the rules: tunnel $want after $((SECONDS - started)) s"
+}
+python3 -I "$WORKDIR/ctl.py" "$SOCKET" auto_set "$WORKDIR/profile.toml" wired
+wait_for_auto up
+python3 -I "$WORKDIR/ctl.py" "$SOCKET" auto_status | grep -q '"network": "ethernet"'
+python3 -I "$WORKDIR/ctl.py" "$SOCKET" auto_set "$WORKDIR/profile.toml" wifi-only
+wait_for_auto down
+# After a restart the rules are still there, and the user comes first.
+python3 -I "$WORKDIR/ctl.py" "$SOCKET" auto_set "$WORKDIR/profile.toml" wired
+wait_for_auto up
+python3 -I "$WORKDIR/ctl.py" "$SOCKET" down
+sleep 5
+python3 -I "$WORKDIR/ctl.py" "$SOCKET" status | grep -q '"state": "down"'
+kill -TERM "$SVC_PID"
+wait "$SVC_PID"
+start_service
+wait_for_auto up
+if [[ "$(stat -c '%a %u' /var/lib/alpha/profiles/auto)" != "600 0" ]]; then
+    echo "error: others can read the rules and their keys" >&2
+    exit 1
+fi
+# Nothing is left for another run.
+python3 -I "$WORKDIR/ctl.py" "$SOCKET" down
+rm /var/lib/alpha/profiles/auto
 echo "service-test.sh OK"

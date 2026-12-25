@@ -16,6 +16,9 @@
 //! It also looks for new versions of the client and, where it came with the
 //! Windows installer, installs them ([`updates`], `ROADMAP.md` T-26.2).
 //!
+//! On Linux it can switch the tunnel by the network the computer is on
+//! (`network`, [`rules`], `ROADMAP.md` T-28.2).
+//!
 //! The protocol is one JSON object per line ([`protocol`]). Key material
 //! travels base64-encoded, so the JSON parser can borrow it from the line
 //! without copies, and every buffer that held it is zeroized
@@ -30,7 +33,10 @@ pub mod defaults;
 pub mod launchd;
 #[cfg(windows)]
 pub mod msi;
+#[cfg(target_os = "linux")]
+pub mod network;
 pub mod protocol;
+pub mod rules;
 pub mod runner;
 mod server;
 pub mod store;
@@ -48,5 +54,6 @@ pub mod updates;
 pub mod windows;
 
 pub use server::{
-    serve_connection, serve_session, Service, Tunnel, TunnelRunner, MAX_CLIENTS, STOP_TIMEOUT,
+    serve_connection, serve_session, NetworkReader, Service, Tunnel, TunnelRunner, MAX_CLIENTS,
+    STOP_TIMEOUT,
 };

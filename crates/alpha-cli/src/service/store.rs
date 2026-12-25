@@ -245,7 +245,7 @@ fn valid_id(id: &str) -> bool {
 }
 
 /// Reads a file of at most `max` bytes into a zeroized buffer.
-fn read_limited(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+pub(super) fn read_limited(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>, StoreError> {
     let mut file = fs::File::open(path)?;
     let len = file.metadata()?.len();
     let len = usize::try_from(len).map_err(|_| StoreError::TooLarge)?;

@@ -31,6 +31,8 @@
 //! | `pq_key_public` | `{"pq_private_key_b64"}` | `{"pq_public_key"}` |
 //! | `profile_parse` | `{"profile_b64"}` | `{"view", "private_key_b64", "psk_b64", "pq_private_key_b64"}` |
 //! | `profile_build` | `{"view", "private_key_b64", "psk_b64"?, "pq_private_key_b64"?}` | `{"profile_b64"}` |
+//! | `auto_status` | | `{"auto": AutoStatus}` |
+//! | `auto_set` | [`AutoConfig`] | `{"auto": AutoStatus}` |
 //! | `update_status` | | `{"update": UpdateStatus}` |
 //! | `update_check` | | `{"update": UpdateStatus}` at once, events as it goes on |
 //! | `update_install` | | the same |
@@ -52,6 +54,13 @@
 //! [`crate::profile::ProfileView`]; `psk_b64` and `pq_private_key_b64` are
 //! `null` when the profile has no such key.
 //!
+//! The `auto_*` methods are about the tunnel that follows the network
+//! (`ROADMAP.md` T-28.2). `auto_set` replaces all the settings and brings the
+//! profiles that the rules may start. `subscribe` answers with the status in
+//! `auto` too, and `{"event": "auto", "auto": {...}}` follows on every change.
+//! A service that cannot tell networks apart leaves the field out and refuses
+//! the calls.
+//!
 //! The `update_*` methods are about new versions of the client itself
 //! (`ROADMAP.md` T-26.2, `docs/updates.md`). An app that sees the phase
 //! [`UpdatePhase::Installing`] must close at once: the installer cannot
@@ -66,6 +75,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use zeroize::Zeroizing;
 
+use super::rules::{check_tunnels, Rules, TunnelRule};
 use crate::client::{Transport, TunnelStats};
 
 /// Version of this protocol; `hello` reports it. A change that an older GUI
@@ -133,6 +143,10 @@ pub enum Request {
     JournalClear,
     /// A key or profile call of the desktop GUI ([`super::codec`]).
     Codec(CodecRequest),
+    /// What the rules see and do ([`super::rules`]).
+    AutoStatus,
+    /// New rules, and the text they came in, to be kept.
+    AutoSet(Box<AutoConfig>, Zeroizing<Vec<u8>>),
     /// A call about new versions of the client ([`super::updates`]).
     Update(UpdateRequest),
 }
@@ -184,6 +198,124 @@ pub enum CodecRequest {
         /// ML-KEM-768 seed, if any.
         pq_private_key: Option<Zeroizing<Vec<u8>>>,
     },
+}
+
+/// Settings of the tunnel that follows the network. Holds the keys of the
+/// profiles; no `Debug` (`CLAUDE.md` §6.4).
+#[derive(Default, PartialEq, Eq)]
+pub struct AutoConfig {
+    /// The rules, with the tunnels without their profiles.
+    pub rules: Rules,
+    /// The profiles, in the order of the tunnels in `rules`.
+    profiles: Vec<Zeroizing<Vec<u8>>>,
+}
+
+/// A tunnel of [`AutoConfig`].
+pub struct AutoTunnel<'a> {
+    /// Its name.
+    pub name: &'a String,
+    /// The profile with its keys.
+    pub profile: &'a Zeroizing<Vec<u8>>,
+}
+
+impl AutoConfig {
+    /// Parses the params of `auto_set`. Errors never echo the input.
+    pub fn parse(text: &[u8]) -> Result<Self, &'static str> {
+        let p: AutoParams<'_> = serde_json::from_slice(text).map_err(|_| "malformed params")?;
+        let mut tunnels = Vec::with_capacity(p.tunnels.len());
+        let mut profiles = Vec::with_capacity(p.tunnels.len());
+        for t in p.tunnels {
+            tunnels.push(TunnelRule {
+                name: check_name(&t.name)?,
+                id: t.id,
+                wifi: t.wifi,
+            });
+            profiles.push(decode_b64(t.profile_b64)?);
+        }
+        check_tunnels(&tunnels)?;
+        Ok(Self {
+            rules: Rules {
+                enabled: p.enabled,
+                on_wifi: p.on_wifi,
+                on_ethernet: p.on_ethernet,
+                trusted_wifi: p.trusted_wifi,
+                exact_wifi: p.exact_wifi,
+                use_wildcards: p.use_wildcards,
+                stop_on_no_network: p.stop_on_no_network,
+                wifi_stop_delay: std::time::Duration::from_secs(p.wifi_stop_delay_secs.into()),
+                default_tunnel: p.default_tunnel,
+                wifi_tunnel: p.wifi_tunnel,
+                ethernet_tunnel: p.ethernet_tunnel,
+                tunnels,
+            },
+            profiles,
+        })
+    }
+
+    /// The tunnel with this id.
+    #[must_use]
+    pub fn tunnel(&self, id: &str) -> Option<AutoTunnel<'_>> {
+        let at = self.rules.tunnels.iter().position(|t| t.id == id)?;
+        Some(AutoTunnel {
+            name: &self.rules.tunnels.get(at)?.name,
+            profile: self.profiles.get(at)?,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AutoParams<'a> {
+    enabled: bool,
+    on_wifi: bool,
+    on_ethernet: bool,
+    trusted_wifi: Vec<String>,
+    exact_wifi: Vec<String>,
+    use_wildcards: bool,
+    stop_on_no_network: bool,
+    wifi_stop_delay_secs: u32,
+    #[serde(default)]
+    default_tunnel: Option<String>,
+    #[serde(default)]
+    wifi_tunnel: Option<String>,
+    #[serde(default)]
+    ethernet_tunnel: Option<String>,
+    #[serde(borrow)]
+    tunnels: Vec<AutoTunnelParams<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AutoTunnelParams<'a> {
+    id: String,
+    name: String,
+    wifi: Vec<String>,
+    // Borrowed, as in `UpParams`.
+    profile_b64: &'a str,
+}
+
+/// What the rules see and do.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoStatus {
+    /// The rules are on.
+    pub enabled: bool,
+    /// The user started or stopped a tunnel by hand: the rules wait for
+    /// another network.
+    pub held: bool,
+    /// Kind of the network, `None` without one or before it is known.
+    pub network: Option<AutoNetwork>,
+    /// Name of the Wi-Fi, if it is known.
+    pub ssid: Option<String>,
+}
+
+/// Kind of a network in [`AutoStatus`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoNetwork {
+    /// A wired network.
+    Ethernet,
+    /// Wi-Fi, or another network whose name is not known.
+    Wifi,
 }
 
 /// A request that could not be parsed. `id` is set when the envelope was
@@ -329,6 +461,13 @@ pub fn parse_request(line: &[u8]) -> Result<(u64, Request), BadRequest> {
             Request::Journal { after: p.after }
         }
         "journal_clear" => no_params(envelope.params).map(|()| Request::JournalClear)?,
+        "auto_status" => no_params(envelope.params).map(|()| Request::AutoStatus)?,
+        "auto_set" => {
+            let raw = envelope.params.ok_or_else(|| bad("missing params"))?;
+            let text = raw.get().as_bytes();
+            let config = AutoConfig::parse(text).map_err(&bad)?;
+            Request::AutoSet(Box::new(config), Zeroizing::new(text.to_vec()))
+        }
         "key_generate" => {
             no_params(envelope.params).map(|()| Request::Codec(CodecRequest::KeyGenerate))?
         }
@@ -641,6 +780,19 @@ pub fn update_event_line(update: &UpdateStatus) -> Zeroizing<Vec<u8>> {
     line(&Event {
         event: "update",
         update,
+    })
+}
+
+/// Serializes an event of the tunnel that follows the network plus a newline.
+pub fn auto_event_line(auto: &AutoStatus) -> Zeroizing<Vec<u8>> {
+    #[derive(Serialize)]
+    struct Event<'a> {
+        event: &'static str,
+        auto: &'a AutoStatus,
+    }
+    line(&Event {
+        event: "auto",
+        auto,
     })
 }
 

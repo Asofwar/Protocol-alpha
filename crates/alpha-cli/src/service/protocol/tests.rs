@@ -480,3 +480,54 @@ fn codec_errors_never_echo_the_input() {
         assert!(!err.message.contains(secret), "{}", err.message);
     }
 }
+
+/// The text of an `auto_set` with one tunnel; `change` edits its params.
+fn auto_set(change: impl Fn(&mut serde_json::Value)) -> String {
+    let mut params = serde_json::json!({
+        "enabled": true, "on_wifi": true, "on_ethernet": false,
+        "trusted_wifi": ["Home"], "exact_wifi": [], "use_wildcards": false,
+        "stop_on_no_network": false, "wifi_stop_delay_secs": 10,
+        "tunnels": [{"id": "a", "name": "vpn", "wifi": ["Office"],
+                     "profile_b64": STANDARD.encode("SECRET-KEY")}],
+    });
+    change(&mut params);
+    serde_json::json!({"id": 8, "method": "auto_set", "params": params}).to_string()
+}
+
+#[test]
+fn rules_by_network() {
+    let Ok((8, Request::AutoSet(config, raw))) = parse(&auto_set(|_| {})) else {
+        panic!("auto_set");
+    };
+    assert_eq!(config.rules.trusted_wifi, ["Home"]);
+    assert_eq!(config.rules.wifi_stop_delay.as_secs(), 10);
+    let tunnel = config.tunnel("a").expect("tunnel");
+    assert_eq!(tunnel.name, "vpn");
+    assert_eq!(tunnel.profile.as_slice(), b"SECRET-KEY");
+    assert!(config.tunnel("b").is_none());
+    // The text that is kept says the same.
+    assert!(AutoConfig::parse(&raw).is_ok_and(|kept| kept == *config));
+}
+
+#[test]
+fn negative_bad_rules_do_not_echo_the_input() {
+    let bad: [fn(&mut serde_json::Value); 7] = [
+        |p| p["surprise"] = "SECRET-KEY".into(),
+        |p| p["enabled"] = "SECRET-KEY".into(),
+        |p| p["wifi_stop_delay_secs"] = (-1).into(),
+        |p| p["tunnels"][0]["profile_b64"] = "SECRET-KEY!".into(),
+        |p| p["tunnels"][0]["name"] = "".into(),
+        |p| p["tunnels"][0]["id"] = "".into(),
+        |p| {
+            let twin = p["tunnels"][0].clone();
+            p["tunnels"].as_array_mut().expect("list").push(twin);
+        },
+    ];
+    for (i, change) in bad.into_iter().enumerate() {
+        let Err(err) = parse(&auto_set(change)) else {
+            panic!("case {i} was accepted");
+        };
+        assert_eq!(err.id, Some(8), "case {i}");
+        assert!(!err.message.contains("SECRET"), "case {i}: {}", err.message);
+    }
+}
