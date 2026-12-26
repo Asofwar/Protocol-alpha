@@ -150,7 +150,9 @@ class DesktopPlatformServices(
                 .getProperty("version")
 
         /** What a computer supports for now. */
-        val TRAITS = PlatformTraits(
+        val TRAITS = traitsFor(System.getProperty("os.name").orEmpty())
+
+        internal fun traitsFor(os: String) = PlatformTraits(
             isAndroid = false,
             hasMobileData = false,
             canScanQr = false,
@@ -159,6 +161,7 @@ class DesktopPlatformServices(
             supportsStartOnBoot = false,
             hasSystemVpnSettings = false,
             canShowQr = true,
+            supportsBssid = !os.startsWith("Windows", ignoreCase = true),
         )
     }
 }

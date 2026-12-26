@@ -117,7 +117,7 @@ fun AutoTunnelScreen(controller: AppController) {
                     null
                 }
             ListGroup {
-                HintText(Strings.AUTO_TRUSTED_HINT, Modifier.padding(top = 8.dp))
+                HintText(Strings.trustedWifiHint(traits), Modifier.padding(top = 8.dp))
                 prefs.exactWifi.forEach { saved ->
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 16.dp),
@@ -135,7 +135,7 @@ fun AutoTunnelScreen(controller: AppController) {
                 EntryListEditor(
                     entries = prefs.trustedWifi,
                     onChange = { list -> update { it.copy(trustedWifi = list) } },
-                    placeholder = Strings.AUTO_ENTRY,
+                    placeholder = Strings.autoEntry(traits),
                     extraAction = addCurrent,
                 )
                 GroupDivider()
