@@ -49,6 +49,7 @@
 | T-29.14b | UDP через IPv6 на первом участке стенда по выбору | T-29.14a | `scripts/bench-cascade*.sh`, `docs/benchmarks.md` | done (PR #314) |
 | T-29.14e | Убирать просроченные запросы задержки во время замера | T-29.14 | `scripts/bench-cascade*.mjs` | done (PR #320) |
 | T-29.14f | Считать прямой и обратный трафик на обоих участках стенда | T-29.14e | `scripts/bench-cascade*`, `docs/benchmarks.md` | done (PR #324) |
+| T-29.25a | Собирать профили четырёх процессов Alpha на стенде IPv6 | T-29.14f | `scripts/bench-cascade*.sh`, `docs/benchmarks.md` | done (PR #325) |
 | T-11 | Укрепление, документация, релизы | T-07 | `.github/workflows/*`, `README.md`, `docs/*` | done (PR #19, #20) |
 | T-12 | Скорость выше `wireguard-go` | T-10 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*` | done |
 | T-29.17 | Проверка sendmmsg при перестановке датаграмм | T-12 | `platform/dataplane.rs` | done (PR #286) |

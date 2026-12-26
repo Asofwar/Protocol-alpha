@@ -9,21 +9,30 @@ if [[ $FIRST_HOP != h2 && $FIRST_HOP != udp ]]; then
     echo "FIRST_HOP must be h2 or udp" >&2
     exit 2
 fi
-if [[ $EUID != 0 || $# != 1 || ! $SECS =~ ^[1-9][0-9]{0,2}$ || ! $STREAMS =~ ^[1-8]$ ]] ||
+pgo=0
+if [[ ${1-} == --pgo ]]; then
+    shift
+    if [[ -t 1 ]]; then echo "Redirect --pgo stdout to a private tar file or pipe" >&2; exit 2; fi
+    pgo=1
+fi
+if [[ $EUID != 0 || $# != 1 || -z ${1-} || $1 == -* || ! $SECS =~ ^[1-9][0-9]{0,2}$ || ! $STREAMS =~ ^[1-8]$ ]] ||
     (( SECS < 2 || SECS > 180 )); then
-    echo "Usage: sudo SECS=2..180 STREAMS=1..8 bash $0 /path/to/alpha" >&2
+    echo "Usage: sudo SECS=2..180 STREAMS=1..8 bash $0 [--pgo] /path/to/alpha" >&2
     exit 2
 fi
 bin=$(realpath -e "$1")
 helper=$(realpath -e "$(dirname "$0")/bench-cascade.mjs")
-export bin helper SECS STREAMS
+export bin helper SECS STREAMS pgo
 
 lab() {
-    local relay_first relay_second hz page_size
+    local relay_first relay_second hz page_size size=16m
+    local -a pids=()
+    if (( pgo )); then size=64m; fi
     hz=$(getconf CLK_TCK)
     page_size=$(getconf PAGESIZE)
-    mount -t tmpfs -o mode=0700,size=16m tmpfs /run
+    mount -t tmpfs -o "mode=0700,size=$size" tmpfs /run
     cd /run
+    if (( pgo )); then export LLVM_PROFILE_FILE=/run/helper-%m.profraw; fi
     mkdir netns
     for n in client relay exit; do
         ip netns add "$n"
@@ -46,6 +55,11 @@ lab() {
         done
         echo "No listener on $1 port $3" >&2
         exit 1
+    }
+
+    up() {
+        if (( pgo )); then export LLVM_PROFILE_FILE="/run/$2.profraw"; fi
+        exec ip netns exec "$1" "$bin" up "/run/$2.toml" --interface "$3"
     }
 
     hop() {
@@ -95,14 +109,16 @@ https_ca_file = "/run/ca.pem"
 https_framing = "h2"
 EOF
         fi
-        ip netns exec "$right" "$bin" up "/run/r$i.toml" --interface "srv$i" >&2 &
+        up "$right" "r$i" "srv$i" >&2 &
+        pids+=("$!")
         if [[ $right == relay ]]; then relay_first=$!; fi
         if [[ $transport == udp ]]; then
             ready "$right" lu 51820
         else
             ready "$right" lt 8443
         fi
-        ip netns exec "$left" "$bin" up "/run/l$i.toml" --interface "cli$i" >&2 &
+        up "$left" "l$i" "cli$i" >&2 &
+        pids+=("$!")
         if [[ $left == relay ]]; then relay_second=$!; fi
     }
     hop 2 relay exit 11 h2
@@ -138,9 +154,30 @@ EOF
             3<"/proc/$relay_first/stat" 4<"/proc/$relay_second/stat" 5<"$relay_net" <<<"$hz $page_size"
         wait "$server"
     done
+    if (( pgo )); then
+        # LLVM flushes profiles on normal exit. Reap all four even if one fails.
+        local pid status=0
+        kill -TERM "${pids[@]}" || status=1
+        for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+        return "$status"
+    fi
+}
+
+run_lab() {
+    if (( ! pgo )); then lab; return; fi
+    # Reserve stdout for tar. Do not inherit an archive descriptor in the children.
+    lab >&2
+    local file profiles=(r1.profraw l1.profraw r2.profraw l2.profraw)
+    for file in "${profiles[@]}"; do
+        if [[ -L $file || ! -f $file || ! -s $file || $(stat -c %h "$file") != 1 ]]; then
+            echo "Missing or invalid PGO profile: $file" >&2
+            return 1
+        fi
+    done
+    TAR_OPTIONS='' tar -cf - -- "${profiles[@]}"
 }
 
 # Bash is PID 1. Its exit tears down all helpers and disposable keys together.
 exec timeout -k 3 "$((SECS * 2 + 60))" unshare --net --mount --pid --fork \
     --mount-proc --propagation private --kill-child=KILL \
-    bash -euo pipefail -c "$(declare -f lab); lab"
+    bash -euo pipefail -c "$(declare -f lab run_lab); run_lab"
