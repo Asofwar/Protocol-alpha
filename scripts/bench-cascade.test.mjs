@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { iperfArgs, summarize } from './bench-cascade.mjs';
+import { iperfArgs, RttSampler, summarize } from './bench-cascade.mjs';
 
 function fixture(reverse = false) {
     const intervals = [100, 0, 50, 49, 100, 100, 100].map((mbps, start) => ({
@@ -16,6 +16,45 @@ function fixture(reverse = false) {
         end: { sum_received: { bits_per_second: 71e6 }, sum_sent: { retransmits: 12 } },
     };
 }
+
+test('no replies in a maximum run leave only outstanding probes', () => {
+    const rtt = new RttSampler(1000, '180');
+    for (let now = 1000; now < 182000; now += 50) {
+        const msg = rtt.probe(now);
+        assert.equal(Boolean(msg), now >= 2500);
+        assert.ok(rtt.pending.size <= 8);
+    }
+    assert.equal(rtt.sent, 3590);
+    assert.equal(rtt.pending.size, 8);
+    assert.equal(rtt.probe(182000), undefined);
+    assert.equal(rtt.probe(182400), undefined);
+    assert.equal(rtt.pending.size, 0);
+    const result = summarize(fixture(), rtt.sent, rtt.replies);
+    assert.equal(result.replies, 0);
+    assert.equal(result.p95_ms, null);
+});
+
+test('only the first valid echo of a live probe counts', () => {
+    const rtt = new RttSampler(1000, '2');
+    const first = rtt.probe(2500);
+    const second = rtt.probe(2550);
+    const third = rtt.probe(2600);
+    assert.equal(first.length, 56);
+    assert.equal(first.readDoubleBE(), 2500);
+    rtt.echo(second.subarray(0, 8), 2610);
+    rtt.echo(second, 2625);
+    rtt.echo(second, 2626);
+    rtt.echo(first, 2899.5);
+    rtt.echo(third, 3000);
+    const fourth = rtt.probe(3100);
+    const last = rtt.probe(3900);
+    rtt.echo(fourth, 3901);
+    assert.deepEqual(rtt.replies, [75, 399.5]);
+    assert.equal(rtt.pending.size, 1);
+    assert.equal(rtt.probe(4000), undefined);
+    rtt.echo(last, 4299);
+    assert.deepEqual(rtt.replies, [75, 399.5, 399]);
+});
 
 test('report only receiver windows, excluding warm-up and partial results', () => {
     for (const reverse of [false, true]) {
