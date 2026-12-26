@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { iperfArgs, RttSampler, summarize } from './bench-cascade.mjs';
+import { closeSync, mkdtempSync, openSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { iperfArgs, readLinkStats, RttSampler, summarize } from './bench-cascade.mjs';
 
 function fixture(reverse = false) {
     const intervals = [100, 0, 50, 49, 100, 100, 100].map((mbps, start) => ({
@@ -105,6 +108,67 @@ function measured(reverse = false) {
     if (!reverse) receiver.end = { sum_received: { ...report.end.sum_received } };
     return report;
 }
+
+function device(name, rx, tx) {
+    return ` ${name}:${rx} 1 0 0 0 0 0 0 ${tx} 1 0 0 0 0 0 0\n`;
+}
+
+test('read both named devices twice at offset zero and reject partial snapshots', t => {
+    const dir = mkdtempSync(join(tmpdir(), 'alpha-links-'));
+    const file = join(dir, 'dev');
+    const fd = openSync(file, 'wx+');
+    t.after(() => { closeSync(fd); unlinkSync(file); rmdirSync(dir); });
+    function read(text) {
+        writeFileSync(file, text);
+        return readLinkStats(fd);
+    }
+    assert.equal(readLinkStats(-1), null);
+    const large = 2n ** 60n + 1n;
+    const a = device('r1', large, 13);
+    const b = device('l2', 27, 55);
+    assert.deepEqual(read(b + device('r10', 7, 9) + a), { r1: [large, 13n], l2: [27n, 55n] });
+    assert.equal(read(device('r1', large + 1n, 13) + b).r1[0], large + 1n);
+    for (const invalid of ['', a, b, a + a + b, a + b.trimEnd(), a + ' l2: 1\n',
+        a + device('l2', -1, 1), a + device('l2', 1, 2n ** 64n)]) {
+        assert.equal(read(invalid), null);
+    }
+});
+
+test('cost each leg once in the transfer direction including receiver warm-up', () => {
+    const first = 600 * MiB, second = 550 * MiB, payload = 512 * MiB;
+    const snapshot = usage();
+    snapshot.netBefore = { r1: [1n, 2n], l2: [3n, 4n] };
+    for (const reverse of [false, true]) {
+        const r1 = [first, 40 * MiB], l2 = [10 * MiB, second];
+        if (reverse) { r1.reverse(); l2.reverse(); }
+        snapshot.netAfter = {
+            r1: r1.map((n, i) => BigInt(n) + snapshot.netBefore.r1[i]),
+            l2: l2.map((n, i) => BigInt(n) + snapshot.netBefore.l2[i]),
+        };
+        const report = measured(reverse);
+        assert.deepEqual(summarize(report, 1, [], snapshot).links, {
+            payload_bytes: payload,
+            first_hop: { forward_bytes: first, return_bytes: 40 * MiB, extra_percent: 20 },
+            second_hop: { forward_bytes: second, return_bytes: 10 * MiB, extra_percent: 8.57 },
+        });
+        (reverse ? report : report.server_output_json).intervals.shift();
+        assert.equal(summarize(report, 1, [], snapshot).links, null);
+    }
+});
+
+test('unusable link counters do not discard throughput or CPU', () => {
+    const start = { r1: [1n, 5n], l2: [6n, 3n] };
+    const p = 512n * BigInt(MiB);
+    for (const r1 of [null, [p, 9n], [p + 1n, 4n], [p + 1n, 5n], [2n ** 53n, 9n]]) {
+        const end = r1 && { r1, l2: [50n, p + 4n] };
+        const result = summarize(measured(), 1, [], { ...usage(), netBefore: start, netAfter: end });
+        assert.equal(result.links, null);
+        assert.ok(result.mbps > 0);
+        assert.equal(result.relay.total.cpu_seconds, 0.5);
+    }
+    const end = { r1: [p + 9n, 9n], l2: [3n, p + 4n] };
+    assert.equal(summarize(measured(), 1, [], { ...usage(), netBefore: start, netAfter: end }).links, null);
+});
 
 function parallelReport(reverse) {
     const report = measured(reverse);
