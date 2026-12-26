@@ -24,7 +24,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -483,7 +483,7 @@ pub(crate) async fn start_server_with_timeouts(
         site_dir: settings.site_dir,
         http2: settings.http2,
         hub: Arc::clone(&hub),
-        inbound,
+        inbound: super::InboundQueue::new("server", inbound),
         timeouts,
     });
     tokio::spawn(accept_loop(listener, shared));
@@ -522,7 +522,7 @@ struct Shared {
     site_dir: Option<PathBuf>,
     http2: bool,
     hub: Arc<HttpsHub>,
-    inbound: SyncSender<(SocketAddr, Vec<u8>)>,
+    inbound: super::InboundQueue,
     timeouts: Timeouts,
 }
 
@@ -819,9 +819,8 @@ async fn run_websocket(
             }
             incoming = ws.next() => match incoming {
                 Some(Ok(Message::Binary(data))) => {
-                    match shared.inbound.try_send((remote, data.to_vec())) {
-                        Ok(()) | Err(TrySendError::Full(_)) => {}
-                        Err(TrySendError::Disconnected(_)) => break,
+                    if !shared.inbound.push_websocket(remote, &data) {
+                        break;
                     }
                 }
                 // Text is ignored (SPEC §12.4); ping, pong and close are
@@ -1032,12 +1031,7 @@ async fn run_h2_tunnel(
                 Some(Ok(frame)) => {
                     // Trailers carry nothing for the tunnel.
                     let Ok(data) = frame.into_data() else { continue };
-                    let delivered = decoder.drain_chunk(&data, |record| {
-                        !matches!(
-                            inbound.try_send((remote, record.to_vec())),
-                            Err(TrySendError::Disconnected(_))
-                        )
-                    });
+                    let delivered = decoder.drain_chunk(&data, |record| inbound.push_h2(remote, record));
                     match delivered {
                         Ok(None) => {}
                         Ok(Some(_)) => break,

@@ -13,7 +13,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -522,6 +522,7 @@ async fn manager(
     signals: Arc<Signals>,
     journal: Option<TunnelJournal>,
 ) {
+    let inbound = super::InboundQueue::new("client", inbound);
     let note = |event: Event| {
         if let Some(journal) = &journal {
             journal.note(event);
@@ -993,7 +994,7 @@ async fn run_session(
     conn: Conn,
     remote: SocketAddr,
     outbound: super::QueueReceiver,
-    inbound: &SyncSender<(SocketAddr, Vec<u8>)>,
+    inbound: &super::InboundQueue,
     enabled: &mut watch::Receiver<bool>,
 ) -> SessionEnd {
     match conn {
@@ -1008,7 +1009,7 @@ async fn run_ws_session(
     mut ws: Ws,
     remote: SocketAddr,
     mut outbound: super::QueueReceiver,
-    inbound: &SyncSender<(SocketAddr, Vec<u8>)>,
+    inbound: &super::InboundQueue,
     enabled: &mut watch::Receiver<bool>,
 ) -> SessionEnd {
     loop {
@@ -1034,12 +1035,9 @@ async fn run_ws_session(
             }
             incoming = ws.next() => match incoming {
                 Some(Ok(Message::Binary(data))) => {
-                    match inbound.try_send((remote, data.to_vec())) {
-                        Ok(()) | Err(TrySendError::Full(_)) => {}
-                        Err(TrySendError::Disconnected(_)) => {
-                            close_ws(ws).await;
-                            return SessionEnd::Shutdown;
-                        }
+                    if !inbound.push_websocket(remote, &data) {
+                        close_ws(ws).await;
+                        return SessionEnd::Shutdown;
                     }
                 }
                 // Text is ignored (SPEC §12.4); ping, pong and close are
@@ -1063,7 +1061,7 @@ async fn run_h2_session(
     mut tunnel: H2Tunnel,
     remote: SocketAddr,
     mut outbound: super::QueueReceiver,
-    inbound: &SyncSender<(SocketAddr, Vec<u8>)>,
+    inbound: &super::InboundQueue,
     enabled: &mut watch::Receiver<bool>,
 ) -> SessionEnd {
     let mut decoder = RecordDecoder::new();
@@ -1107,12 +1105,7 @@ async fn run_h2_session(
                 Some(Ok(frame)) => {
                     // Trailers carry nothing for the tunnel.
                     let Ok(data) = frame.into_data() else { continue };
-                    let delivered = decoder.drain_chunk(&data, |record| {
-                        !matches!(
-                            inbound.try_send((remote, record.to_vec())),
-                            Err(TrySendError::Disconnected(_))
-                        )
-                    });
+                    let delivered = decoder.drain_chunk(&data, |record| inbound.push_h2(remote, record));
                     match delivered {
                         Ok(Some(_)) => {
                             // Release the DATA frame before waiting for peer shutdown.
@@ -2166,8 +2159,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn debug_log_names_the_framing_but_not_the_path() {
+    fn capture_debug_log() -> (LogBuf, tracing::subscriber::DefaultGuard, tracing::Dispatch) {
         let logs = LogBuf::default();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::DEBUG)
@@ -2175,13 +2167,94 @@ mod tests {
             .finish();
         // Thread-local: the test runtime, server and client all run on
         // this thread.
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let guard = tracing::subscriber::set_default(subscriber);
         // While only one dispatcher exists, tracing-core caches a callsite's
         // interest from the default of whichever thread hits it first, so a
         // test on another thread could disable these callsites for this one.
         // A second live dispatcher makes it consult every dispatcher.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         tracing::callsite::rebuild_interest_cache();
+        (logs, guard, second)
+    }
+
+    #[tokio::test]
+    async fn inbound_drops_are_bounded_and_do_not_stop_a_full_queue() {
+        for framing in [HttpsFraming::WebSocket, HttpsFraming::H2] {
+            let (logs, _guard, _second) = capture_debug_log();
+            let drops = |role: &str| {
+                let prefix = format!(
+                    "HTTPS inbound drops role={role} framing={} ",
+                    framing_name(framing)
+                );
+                let bytes = logs.0.lock().unwrap();
+                std::str::from_utf8(&bytes)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| {
+                        line.split_once(prefix.as_str())
+                            .map(|(_, tail)| tail.to_owned())
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let server = start_server_with(Timeouts::default(), true).await;
+            let connect = || {
+                let c = client_with(
+                    &server,
+                    &server.ws_path,
+                    trusting(&server.cert_der),
+                    framing,
+                );
+                c.client.set_enabled(true);
+                c
+            };
+            let c = connect();
+            wait_for("connection", || c.client.is_connected()).await;
+            let remote = client_addr_at_server(&server, &c).await;
+            // Both test channels hold 64 messages. Let eight more arrive.
+            for _ in 0..72 {
+                assert!(c.client.send(b"private-test-data"));
+                assert!(server.hub.send(remote, b"private-test-data"));
+            }
+            wait_for("both receive queues to overflow", || {
+                ["server", "client"]
+                    .iter()
+                    .all(|role| drops(role).iter().any(|s| s.ends_with("total=8")))
+            })
+            .await;
+            let full = [1, 2, 4, 8].map(|n| format!("reason=\"full\" total={n}"));
+            for (role, rx) in [("client", &c.inbound), ("server", &server.inbound)] {
+                assert_eq!(drops(role), full);
+                assert_eq!(rx.try_iter().count(), 64);
+            }
+            assert_eq!(client_addr_at_server(&server, &c).await, remote);
+            assert!(server.hub.send(remote, b"next"));
+            assert_eq!(recv(&c.inbound).await.1, b"next");
+
+            drop(c.inbound);
+            assert!(server.hub.send(remote, b"closed"));
+            wait_for("client shutdown", || !c.client.is_connected()).await;
+            assert_eq!(drops("client")[4], "reason=\"closed\" total=1");
+
+            // A different connection feeds the same server queue.
+            let next = connect();
+            wait_for("next connection", || next.client.is_connected()).await;
+            for _ in 0..72 {
+                assert!(next.client.send(b"private-test-data"));
+            }
+            wait_for("shared server counter", || drops("server").len() >= 5).await;
+            drop(server.inbound);
+            assert!(next.client.send(b"closed"));
+            wait_for("closed server queue", || drops("server").len() >= 6).await;
+            assert_eq!(
+                &drops("server")[4..],
+                ["reason=\"full\" total=16", "reason=\"closed\" total=1"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn debug_log_names_the_framing_but_not_the_path() {
+        let (logs, _guard, _second) = capture_debug_log();
         let server = start_server_with(Timeouts::default(), true).await;
         connects_with(&server, HttpsFraming::H2, HttpsFraming::H2).await;
         connects_with(&server, HttpsFraming::WebSocket, HttpsFraming::WebSocket).await;
