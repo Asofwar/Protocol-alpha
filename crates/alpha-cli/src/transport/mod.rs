@@ -5,12 +5,21 @@
 
 mod certificate;
 #[cfg(target_os = "linux")]
+mod counts;
+#[cfg(target_os = "linux")]
 mod delay;
 pub mod https;
 pub mod https_client;
 pub mod records;
 pub mod select;
 mod slots;
+
+#[cfg(target_os = "linux")]
+pub use counts::HttpsCounters;
+#[cfg(target_os = "linux")]
+use counts::Stream;
+#[cfg(not(target_os = "linux"))]
+use tokio::net::TcpStream as Stream;
 
 use crate::AtomicU64;
 use std::net::SocketAddr;
@@ -161,6 +170,8 @@ impl SendQueue {
         let (counter, reason) = if closed {
             (&self.closed, "closed")
         } else {
+            #[cfg(target_os = "linux")]
+            counts::overflow(count);
             (&self.full, "full")
         };
         let previous = counter.fetch_add(count as u64, Ordering::Relaxed);

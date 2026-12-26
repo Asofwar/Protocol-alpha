@@ -86,7 +86,7 @@ const ALPN_HTTP11: &[u8] = b"http/1.1";
 /// `content-type` of both bodies of the tunnel stream (`SPEC.md` §12.4.2).
 const TUNNEL_CONTENT_TYPE: &str = "application/octet-stream";
 
-type Ws = WebSocketStream<TlsStream<TcpStream>>;
+type Ws = WebSocketStream<TlsStream<super::Stream>>;
 
 /// Builds the client TLS configuration (`SPEC.md` §12.2): `rustls` with the
 /// ring provider, TLS 1.3 only, the `webpki-roots` trust anchors, ALPN
@@ -887,6 +887,8 @@ async fn connect_address(
         tracing::debug!(error = %e, "set TCP_NODELAY failed");
     }
 
+    #[cfg(target_os = "linux")]
+    let tcp = super::Stream::new(tcp, None);
     let tls = TlsConnector::from(Arc::clone(&settings.tls))
         .connect(server_name, tcp)
         .await
@@ -920,7 +922,7 @@ async fn connect_address(
 /// the secret path with a streaming body. Succeeds once the server answered
 /// `200`; the response body then carries the server's records.
 async fn connect_h2(
-    tls: TlsStream<TcpStream>,
+    tls: TlsStream<super::Stream>,
     settings: &HttpsClientSettings,
 ) -> Result<H2Tunnel, ConnectError> {
     let mut builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
