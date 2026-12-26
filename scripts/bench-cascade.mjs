@@ -82,7 +82,7 @@ function parseStat(line) {
 // iperf3 3.16 samples each interval counter before resetting it. Data
 // received in between is included in the final stream totals, but can be
 // absent from the intervals (iperf_api.c, iperf_stats_callback).
-function receiverBytes(receiver, numStreams, intervals) {
+function receiverBytes(receiver, { num_streams, reverse }, intervals) {
     const total = receiver.end?.sum_received;
     const windows = intervals.filter(w => !w.omitted);
     if (windows.reduce((sum, w) => sum + w.bytes, 0) === total?.bytes) return total.bytes;
@@ -90,14 +90,23 @@ function receiverBytes(receiver, numStreams, intervals) {
     // For a mismatch, require complete, contiguous receiver windows and
     // confirmation by every receiving stream. Allow the same 0.1 s jitter at
     // the start as for full windows, including a merged warm-up interval.
+    function reject(reason) {
+        throw new Error(`${reverse ? 'down' : 'up'} receiver: ${reason}`);
+    }
     const streams = receiver.end?.streams;
-    if (!Array.isArray(streams) || streams.length !== numStreams ||
-        !streams.every(s => s?.receiver?.sender === false && count(s.receiver.bytes)) ||
-        streams.reduce((sum, s) => sum + s.receiver.bytes, 0) !== total?.bytes ||
-        !windows.length || windows[0].end - windows[0].seconds > 0.1 ||
-        windows.at(-1).end !== total.seconds ||
-        windows.some((w, i) => !Number.isFinite(w.end) || (i > 0 && w.start !== windows[i - 1].end))) {
-        throw new Error('Incomplete receiver intervals or stream totals');
+    if (!Array.isArray(streams) || streams.length !== num_streams) reject('missing or unexpected streams');
+    if (!streams.every(s => s?.receiver?.sender === false && count(s.receiver.bytes))) {
+        reject('invalid stream counter');
+    }
+    if (streams.reduce((sum, s) => sum + s.receiver.bytes, 0) !== total?.bytes) {
+        reject('stream bytes disagree with total');
+    }
+    if (!windows.length) reject('no measured intervals');
+    if (windows.some(w => !Number.isFinite(w.end))) reject('invalid interval end');
+    if (windows[0].end - windows[0].seconds > 0.1) reject('first interval starts late');
+    if (windows.at(-1).end !== total.seconds) reject('last interval misses the reported end');
+    if (windows.some((w, i) => i > 0 && w.start !== windows[i - 1].end)) {
+        reject('intervals are not contiguous');
     }
     return total.bytes;
 }
@@ -106,7 +115,7 @@ function relayCost(report, receiver, { before, after, hz, pageSize }) {
     const { duration, omit } = report.start.test_start;
     const received = receiver.end?.sum_received;
     const intervals = receiver.intervals.map(i => i.sum);
-    const measured = receiverBytes(receiver, report.start.test_start.num_streams, intervals);
+    const measured = receiverBytes(receiver, report.start.test_start, intervals);
     if (omit !== 1 || !count(duration) || duration < 2 || !count(measured) || !measured ||
         measured !== report.end.sum_received.bytes ||
         !Number.isFinite(received.seconds) || Math.abs(received.seconds - duration) >= 1 ||
