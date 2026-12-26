@@ -61,6 +61,7 @@
 | T-29.14b | UDP через IPv6 на первом участке стенда по выбору | T-29.14a | `scripts/bench-cascade*.sh`, `docs/benchmarks.md` | done (PR #314) |
 | T-29.14e | Убирать просроченные запросы задержки во время замера | T-29.14 | `scripts/bench-cascade*.mjs` | done (PR #320) |
 | T-29.14m | Указывать направление и причину отклонения отчёта iperf3 | T-29.14d | `scripts/bench-cascade*.mjs` | done |
+| T-29.14q | Считать пропущенные подряд ответы UDP при тесте каскада | T-29.14m | `scripts/{bench,compare}-cascade*.mjs`, `docs/benchmarks.md` | done |
 | T-29.14f | Считать прямой и обратный трафик на обоих участках стенда | T-29.14e | `scripts/bench-cascade*`, `docs/benchmarks.md` | done (PR #324) |
 | T-29.25a | Собирать профили четырёх процессов Alpha на стенде IPv6 | T-29.14f | `scripts/bench-cascade*.sh`, `docs/benchmarks.md` | done (PR #325) |
 | T-29.25b | Проверять и собирать Linux-бинарник по профилю каскада | T-29.25a | `scripts/build-pgo*.sh`, `docs/benchmarks.md` | done (PR #326) |

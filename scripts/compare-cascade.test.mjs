@@ -44,6 +44,32 @@ test('keep zero values, omit missing values in pairs, never divide by zero', () 
     assert.deepEqual(up.echo, { base: { probes: 20, replies: 12 }, candidate: { probes: 20, replies: 10 } });
 });
 
+test('keep the longest echo gap within a phase only for fully measured sides', () => {
+    const base = [...session(), ...session()].map(r => ({ ...r, max_consecutive_misses: 0 }));
+    Object.assign(base[0], { replies: 2, max_consecutive_misses: 3 });
+    Object.assign(base[2], { replies: 2, max_consecutive_misses: 8 });
+    const candidate = base.map(r => ({ ...r }));
+    delete candidate[2].max_consecutive_misses;
+    delete base[1].max_consecutive_misses;
+    const { up, down } = compare(text(base), text(candidate));
+    assert.deepEqual(up.echo.base, { probes: 20, replies: 4, max_consecutive_misses: 8 });
+    assert.deepEqual(up.echo.candidate, { probes: 20, replies: 4 });
+    assert.deepEqual(down.echo.base, { probes: 20, replies: 20 });
+    assert.deepEqual(down.echo.candidate, { probes: 20, replies: 20, max_consecutive_misses: 0 });
+});
+
+test('reject echo gaps inconsistent with the number of probes and replies', () => {
+    const rows = session();
+    const gap = (replies, max_consecutive_misses) => {
+        Object.assign(rows[1], { replies, max_consecutive_misses, p95_ms: replies ? 20 : null });
+        return compare(one, text(rows)).down.echo.candidate;
+    };
+    for (const bad of [-1, 2, 3.5, 9, '3', null]) assert.throws(() => gap(2, bad), /Invalid echo/);
+    assert.throws(() => gap(10, 1), /Invalid echo/);
+    assert.throws(() => gap(0, 9), /Invalid echo/);
+    assert.equal(gap(0, 10).max_consecutive_misses, 10);
+});
+
 test('unlimited runs cannot mix with a target, even in later matching pairs', () => {
     const rows = session();
     for (const r of rows) { delete r.per_stream_bps; delete r.target_bps; }

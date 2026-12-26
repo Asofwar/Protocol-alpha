@@ -223,7 +223,8 @@ const echoDeadlineMs = 400;
 
 /** Track probes issued under load using monotonic times in milliseconds. */
 export class RttSampler {
-    pending = new Set();
+    pending = new Map();
+    #received = [];
     replies = [];
     sent = 0;
 
@@ -235,16 +236,15 @@ export class RttSampler {
 
     /** Return an echo request only inside the sampling window. */
     probe(now) {
-        // Set iteration follows send order. Stop at the first live request.
-        for (const stamp of this.pending) {
+        // Map keys follow send order. Stop at the first live request.
+        for (const stamp of this.pending.keys()) {
             if (now - stamp < echoDeadlineMs) break;
             this.pending.delete(stamp);
         }
         if (now < this.first || now >= this.end) return;
         const msg = Buffer.alloc(56);
         msg.writeDoubleBE(now);
-        this.pending.add(now);
-        this.sent++;
+        this.pending.set(now, ++this.sent);
         return msg;
     }
 
@@ -253,7 +253,23 @@ export class RttSampler {
         if (msg.length !== 56) return;
         const stamp = msg.readDoubleBE();
         const elapsed = now - stamp;
-        if (this.pending.delete(stamp) && elapsed < echoDeadlineMs) this.replies.push(elapsed);
+        const index = this.pending.get(stamp);
+        if (index === undefined) return;
+        this.pending.delete(stamp);
+        if (elapsed < echoDeadlineMs) {
+            this.replies.push(elapsed);
+            this.#received.push(index);
+        }
+    }
+
+    /** Count missing requests in send order, including both ends of the run. */
+    maxConsecutiveMisses() {
+        let previous = 0, longest = 0;
+        for (const index of this.#received.slice().sort(numeric)) {
+            longest = Math.max(longest, index - previous - 1);
+            previous = index;
+        }
+        return Math.max(longest, this.sent - previous);
     }
 }
 
@@ -283,6 +299,7 @@ async function measure(socket, seconds, args) {
         if (result.relay.warmup_bytes === null) {
             console.error('Missing separate receiver warm-up interval. CPU seconds per GiB unavailable.');
         }
+        result.max_consecutive_misses = rtt.maxConsecutiveMisses();
         console.log(JSON.stringify(result));
     } finally {
         clearInterval(timer);

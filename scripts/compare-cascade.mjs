@@ -50,12 +50,17 @@ function parse(text, label) {
         assert(value(r.mbps) && count(r.windows) && r.windows > 0, 'Invalid throughput in ' + where);
         assert(count(probes) && count(replies) && replies <= probes &&
             (replies ? value(p95_ms) && p95_ms <= 400 : p95_ms === null), 'Invalid RTT in ' + where);
+        const { max_consecutive_misses: gap } = r;
+        const misses = probes - replies;
+        // Replies split the misses into at most replies + 1 runs.
+        assert(gap === undefined || (count(gap) && gap <= misses &&
+            gap >= Math.ceil(misses / (replies + 1))), 'Invalid echo gap in ' + where);
         const settings = { streams, per_stream_bps: per ?? null, target_bps: rate ?? null,
             first_hop: first_hop ?? null, seconds: seconds ?? null,
             // Earlier reports always dialed the second hop from the relay.
             ...(second_dialer === 'exit' && { second_dialer }),
             ...(relay_cpu !== undefined && { relay_cpu }) };
-        return { settings, probes, replies, p95_ms, mbps: r.mbps, ...relayMetrics(r) };
+        return { settings, probes, replies, gap, p95_ms, mbps: r.mbps, ...relayMetrics(r) };
     });
 }
 
@@ -81,7 +86,13 @@ function echo(pairs, side) {
     const sum = key => pairs.reduce((total, pair) => total + pair[side][key], 0);
     const probes = sum('probes'), replies = sum('replies');
     assert(count(probes) && count(replies), 'Echo counter overflow');
-    return { probes, replies };
+    let longest = 0;
+    for (const pair of pairs) {
+        const { gap } = pair[side];
+        if (gap === undefined) return { probes, replies };
+        longest = Math.max(longest, gap);
+    }
+    return { probes, replies, max_consecutive_misses: longest };
 }
 
 /** Compare paired NDJSON reports. Missing values remove only the affected metric pair. */
