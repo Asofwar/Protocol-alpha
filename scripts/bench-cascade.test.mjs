@@ -222,19 +222,25 @@ test('use the receiver total despite an interval counter race in either directio
     }
 });
 
-test('reject a missing interval or inconsistent per-stream totals', () => {
-    for (const change of [
-        r => r.intervals.pop(),
-        r => r.intervals.splice(1, 1),
-        r => r.intervals.splice(2, 1),
-        r => r.end.streams.pop(),
-        r => { r.end.streams[0].receiver.bytes++; },
-        r => { r.end.streams[0].receiver.sender = true; },
-        r => { delete r.end.streams; },
-    ]) {
-        const { report, receiver } = parallelReport(true);
-        change(receiver);
-        assert.throws(() => summarize(report, 4, [], usage()), /receiver/i);
+test('identify the failed receiver check in either direction', () => {
+    for (const reverse of [false, true]) {
+        for (const [change, reason] of [
+            [r => r.intervals.pop(), 'last interval misses the reported end'],
+            [r => r.intervals.splice(1, 1), 'first interval starts late'],
+            [r => r.intervals.splice(2, 1), 'intervals are not contiguous'],
+            [r => { delete r.intervals[1].sum.end; }, 'invalid interval end'],
+            [r => r.end.streams.pop(), 'missing or unexpected streams'],
+            [r => { r.end.streams[0].receiver.bytes++; }, 'stream bytes disagree with total'],
+            [r => { r.end.streams[0].receiver.sender = true; }, 'invalid stream counter'],
+            [r => { r.end.streams[0].receiver.bytes = 'private'; }, 'invalid stream counter'],
+            [r => { delete r.end.streams; }, 'missing or unexpected streams'],
+        ]) {
+            const { report, receiver } = parallelReport(reverse);
+            change(receiver);
+            assert.throws(() => summarize(report, 4, [], usage()), {
+                message: `${reverse ? 'down' : 'up'} receiver: ${reason}`,
+            });
+        }
     }
 });
 
