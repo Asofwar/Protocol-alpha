@@ -56,6 +56,20 @@ pub fn parse_ip_packet_addrs(packet: &[u8]) -> Option<(IpAddr, IpAddr)> {
     }
 }
 
+// Two addresses share a prefix when all their differing bits are outside
+// its mask. This also handles a configured address with nonzero host bits.
+fn prefix_contains(prefix: &IpNet, addr: IpAddr) -> bool {
+    match (*prefix, addr) {
+        (IpNet::V4(net), IpAddr::V4(ip)) => {
+            (net.addr().to_bits() ^ ip.to_bits()) & net.netmask().to_bits() == 0
+        }
+        (IpNet::V6(net), IpAddr::V6(ip)) => {
+            (net.addr().to_bits() ^ ip.to_bits()) & net.netmask().to_bits() == 0
+        }
+        _ => false,
+    }
+}
+
 // Short lists are cheaper to scan than to index.
 const HOST_INDEX_THRESHOLD: usize = 64;
 const SOURCE_INDEX_THRESHOLD: usize = 8;
@@ -115,9 +129,9 @@ impl RoutingTable {
             // Disjoint networks in descending address order: only the first
             // network starting at or below src can contain it.
             let i = allowed.partition_point(|net| net.addr() > src);
-            return allowed.get(i).is_some_and(|net| net.contains(&src));
+            return allowed.get(i).is_some_and(|net| prefix_contains(net, src));
         }
-        allowed.iter().any(|prefix| prefix.contains(&src))
+        allowed.iter().any(|prefix| prefix_contains(prefix, src))
     }
 
     /// Finds the peer responsible for `packet`'s destination address using
@@ -130,7 +144,7 @@ impl RoutingTable {
         }
         self.routes
             .iter()
-            .find(|(prefix, _)| prefix.contains(&dst))
+            .find(|(prefix, _)| prefix_contains(prefix, dst))
             .map(|&(_, peer_id)| peer_id)
     }
 }
@@ -153,6 +167,30 @@ mod tests {
         pkt[8..24].copy_from_slice(&src.octets());
         pkt[24..40].copy_from_slice(&dst.octets());
         pkt
+    }
+
+    #[test]
+    fn prefix_membership_matches_ipnet_at_every_boundary() {
+        let v4 = Ipv4Addr::new(192, 0, 2, 171);
+        let v6 = Ipv6Addr::new(0x2001, 0xdb8, 3, 4, 5, 6, 7, 0xabcd);
+        for bits in 0..=32 {
+            let net = IpNet::new(v4.into(), bits).unwrap();
+            assert!(prefix_contains(&net, v4.into()));
+            assert!(!prefix_contains(&net, v6.into()));
+            for bit in 0..32 {
+                let ip = IpAddr::V4(Ipv4Addr::from_bits(v4.to_bits() ^ (1 << bit)));
+                assert_eq!(prefix_contains(&net, ip), net.contains(&ip), "{net} {ip}");
+            }
+        }
+        for bits in 0..=128 {
+            let net = IpNet::new(v6.into(), bits).unwrap();
+            assert!(prefix_contains(&net, v6.into()));
+            assert!(!prefix_contains(&net, v4.into()));
+            for bit in 0..128 {
+                let ip = IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() ^ (1 << bit)));
+                assert_eq!(prefix_contains(&net, ip), net.contains(&ip), "{net} {ip}");
+            }
+        }
     }
 
     #[test]
