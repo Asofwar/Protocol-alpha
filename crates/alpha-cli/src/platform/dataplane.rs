@@ -590,9 +590,12 @@ impl TunQueue {
     /// Empties the queue after a write and keeps the buffers, wiping the
     /// plaintext they held (`CLAUDE.md` §6.4).
     fn recycle(&mut self) {
-        for mut buf in self.packets.drain(..) {
+        // push() pops from the back. Keep the leading GRO slots in order,
+        // even when a batch overflows the spare pool.
+        let keep = TUN_SPARE_MAX.saturating_sub(self.spare.len());
+        for (i, mut buf) in self.packets.drain(..).enumerate().rev() {
             buf.as_mut_slice().zeroize();
-            if self.spare.len() < TUN_SPARE_MAX && buf.capacity() >= TUN_BUF_CAP {
+            if i < keep && buf.capacity() >= TUN_BUF_CAP {
                 self.spare.push(buf);
             }
         }
@@ -1496,6 +1499,34 @@ mod tests {
         assert!(queue.push(&routing(), PeerId(0), &short));
         assert!(queue.spare.is_empty());
         assert_eq!(queue.packets[0].len(), VIRTIO_NET_HDR_LEN + short.len());
+    }
+
+    #[test]
+    fn tun_queue_reuses_the_same_prefix_across_batch_sizes() {
+        let routing = routing();
+        let pkt = ipv4_packet([10, 77, 0, 2].into(), [10, 77, 0, 1].into());
+        let mut queue = TunQueue::default();
+        let mut slots = Vec::new();
+        for count in [4, 1, 3, 4, TUN_SPARE_MAX + 1, 4] {
+            let retained = queue.spare.len().max(count).min(TUN_SPARE_MAX);
+            for _ in 0..count {
+                assert!(queue.push(&routing, PeerId(0), &pkt));
+            }
+            if slots.is_empty() {
+                slots.extend(queue.packets.iter().map(Vec::as_ptr));
+            }
+            for (frame, &slot) in queue.packets.iter_mut().zip(&slots) {
+                assert_eq!(frame.as_ptr(), slot);
+                assert_eq!(&frame[..VIRTIO_NET_HDR_LEN], &[0; VIRTIO_NET_HDR_LEN]);
+                assert_eq!(&frame[VIRTIO_NET_HDR_LEN..], &pkt[..]);
+                // A GRO merge can leave a longer plaintext tail in this slot.
+                frame.resize(4096, 0xa5);
+            }
+            queue.recycle();
+            assert!(queue.packets.is_empty());
+            assert_eq!(queue.spare.len(), retained);
+            assert!(queue.spare.iter().flatten().all(|&b| b == 0));
+        }
     }
 
     #[test]
