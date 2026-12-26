@@ -284,18 +284,19 @@ private fun ProfileSections(controller: AppController, id: String, profile: Prof
         InfoRow(Strings.PSK, if (profile.hasPsk) Strings.PSK_SET else Strings.PSK_NONE)
     }
 
+    val traits = controller.platform.traits
     SectionHeader(Strings.SECTION_AUTO)
     ListGroup {
         HintText(Strings.WIFI_FOR_TUNNEL)
         EntryListEditor(
             entries = wifiEntries,
             onChange = { controller.setWifiEntries(id, it) },
-            placeholder = Strings.AUTO_ENTRY,
+            placeholder = Strings.autoEntry(traits),
         )
-        HintText(Strings.WIFI_FOR_TUNNEL_HINT)
+        HintText(Strings.wifiForTunnelHint(traits))
     }
 
-    if (controller.platform.traits.supportsSplitTunneling) {
+    if (traits.supportsSplitTunneling) {
         SectionHeader(Strings.SECTION_APPS)
         val apps = when {
             profile.includedApps.isNotEmpty() -> "${Strings.APPS_ONLY}: ${profile.includedApps.size}"

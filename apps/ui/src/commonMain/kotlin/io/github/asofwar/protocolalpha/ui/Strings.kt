@@ -70,7 +70,10 @@ object Strings {
     const val DEFAULT = "по умолчанию"
     const val DEFAULT_CHOICE = "По умолчанию"
     const val WIFI_FOR_TUNNEL = "Wi-Fi, на которых выбирать этот туннель"
-    const val WIFI_FOR_TUNNEL_HINT = "Имя сети или адрес точки доступа. Шаблоны * ? ! работают, если они включены в автовключении."
+    private const val WIFI_PATTERNS = "Шаблоны * ? ! работают, если они включены в автовключении."
+    private const val NO_BSSID = "В Windows служба пропустит весь список, если в нём есть исключение по адресу точки (BSSID)."
+    fun wifiForTunnelHint(traits: PlatformTraits): String =
+        if (traits.supportsBssid) "$AUTO_ENTRY. $WIFI_PATTERNS" else "$NO_BSSID $WIFI_PATTERNS"
     const val APPS_ALL = "Все приложения идут через туннель"
     const val APPS_ONLY = "Только выбранные приложения"
     const val APPS_EXCEPT = "Все, кроме выбранных"
@@ -128,10 +131,14 @@ object Strings {
     const val AUTO_ON_MOBILE = "В мобильной сети"
     const val AUTO_ON_ETHERNET = "По кабелю (Ethernet)"
     const val AUTO_TRUSTED = "Доверенные Wi-Fi"
-    const val AUTO_TRUSTED_HINT = "На этих сетях туннель выключается."
+    private const val AUTO_TRUSTED_HINT = "На этих сетях туннель выключается."
+    fun trustedWifiHint(traits: PlatformTraits): String =
+        if (traits.supportsBssid) AUTO_TRUSTED_HINT else "$AUTO_TRUSTED_HINT $NO_BSSID"
     const val AUTO_ADD_CURRENT = "Добавить текущую сеть"
     const val AUTO_ADD = "Добавить"
-    const val AUTO_ENTRY = "Имя сети или адрес точки доступа"
+    private const val AUTO_ENTRY = "Имя сети или адрес точки доступа"
+    fun autoEntry(traits: PlatformTraits): String =
+        if (traits.supportsBssid) AUTO_ENTRY else "Имя сети Wi-Fi"
     const val AUTO_WILDCARDS = "Шаблоны в именах"
     const val AUTO_WILDCARDS_HINT = "* любые символы, ? один символ, ! в начале исключает сеть, \\ перед символом делает его обычным."
     const val AUTO_TUNNELS = "Какой туннель включать"
