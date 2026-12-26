@@ -208,6 +208,8 @@ sudo alpha up client1.toml --channels balanced --channel client2.toml   # на �
 
 Имя интерфейса: от 1 до 15 символов, только латинские буквы, цифры, `-` и `_`, иначе `error: invalid interface name`.
 
+Чтобы распределять потоки между несколькими TCP-соединениями, [настройте каналы HTTP/2](channels.md) на обоих узлах Linux.
+
 ### Что происходит на Linux
 
 1. Конфиг проверяется так же, как в `check-config`, читаются ключи, в том числе ключ ML-KEM. Если есть постквантовые собеседники, в журнале появляется `post-quantum handshake v0.2 enabled peers=N`.
