@@ -5,6 +5,25 @@ use crate::system::tests::Temp;
 use serde_json::json;
 
 #[test]
+fn full_route_event_has_no_collision_with_any_segment_or_reserve() {
+    let whole = json!({"action":"speedtest","number":8});
+    for hops in [1, 8] {
+        assert_eq!(
+            json!(Event::request(&Action::SpeedtestChain { hops })),
+            whole
+        );
+    }
+    for hop in 0..=9 {
+        let cmd = format!(r#"{{"action":"speedtest","hop":{hop}}}"#);
+        if let Some(action) = crate::system::request::parse(cmd.as_bytes()) {
+            assert_ne!(json!(Event::request(&action)), whole);
+        } else {
+            assert_eq!(hop, WHOLE_CASCADE);
+        }
+    }
+}
+
+#[test]
 fn map_only_mutations_without_request_payloads() {
     for action in [
         Action::Snapshot {},

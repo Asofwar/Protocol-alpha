@@ -202,6 +202,102 @@ fn assert_counters(stats: &TunnelStats, tx: usize, rx: usize) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tx_excludes_packets_waiting_for_a_session() {
+    let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let setup = client_setup(listener.local_addr().unwrap().port(), false);
+    let (tun, ends) = channel_tun();
+    let control = Control::new();
+    let client = spawn(setup, tun, Arc::clone(&control));
+    ends.send.send(up_packet(b"local-counter-control")).unwrap();
+    // The Init proves the TUN packet was read. No Resp means it stays queued.
+    timeout(
+        WAIT,
+        listener.recv_from(&mut [0; alpha_core::constants::MAX_HANDSHAKE_PAYLOAD]),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    control.stop();
+    timeout(WAIT, client).await.unwrap().unwrap().unwrap();
+    assert_counters(&control.stats(), 0, 0);
+}
+
+fn test_sender(setup: TunnelSetup, https: Option<Arc<HttpsClient>>) -> Shared<ChannelTun> {
+    let (tun, _ends) = channel_tun();
+    Shared {
+        endpoint: Mutex::new(setup.endpoint),
+        routing: setup.routing,
+        udp: StdUdpSocket::bind("127.0.0.1:0").unwrap(),
+        udp_v6: false,
+        https,
+        tun,
+        control: Control::new(),
+        clock: setup.clock,
+        mtu: setup.mtu,
+        timer: Timer::new(),
+        stopping: AtomicBool::new(false),
+        batch_sends: AtomicBool::new(false),
+        gro: false,
+    }
+}
+
+#[test]
+fn tx_udp_fallback_skips_a_refused_datagram_and_continues() {
+    let socket = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+    let dst = socket.local_addr().unwrap();
+    let shared = test_sender(client_setup(dst.port(), false), None);
+    let oversized = vec![0; batch::MAX_BYTES + 1];
+    let accepted = shared.send_batched(dst, &[&[0; 80], &oversized, &[0; 90]], &[31, 42, 53]);
+    assert_eq!(accepted, 31 + 53);
+}
+
+#[tokio::test]
+async fn tx_counts_only_the_sealed_prefix_accepted_by_https() {
+    let mut setup = client_setup(51820, false);
+    let mut server = server_setup(51820, false).endpoint;
+    crate::client::tests::establish_https_session(&mut setup.endpoint, &mut server, 0);
+    let peer = PeerId(0);
+    let Some(PeerAddr::Https(remote)) = setup.endpoint.peer_addr(peer) else {
+        panic!("expected an HTTPS session");
+    };
+    let (https, mut queue) = crate::client::tests::https_test_queue(remote);
+    let shared = test_sender(setup, Some(https));
+    let send = || {
+        let sizes = [31, 42, 53];
+        let mut bufs = sizes.map(|len| vec![0; SEAL_HEADROOM + len]);
+        let packets = bufs.each_ref().map(|buf| &buf[SEAL_HEADROOM..]);
+        let prepared = shared
+            .endpoint()
+            .prepare_send_with_tx(
+                Duration::ZERO,
+                current_tai64n().unwrap(),
+                peer,
+                &packets,
+                &mut OsRng,
+            )
+            .unwrap();
+        // The first seal fails. Only the second packet fits the queue.
+        bufs[0].clear();
+        let run = [(peer, 0), (peer, 1), (peer, 2)];
+        seal_and_send(
+            &shared,
+            prepared,
+            &run,
+            &mut bufs,
+            &sizes,
+            &mut TunWriter::default(),
+        );
+    };
+    send();
+    assert_counters(&shared.control.stats(), 42, 0);
+    send(); // Still full.
+    assert_counters(&shared.control.stats(), 42, 0);
+    queue.try_recv().unwrap();
+    send();
+    assert_counters(&shared.control.stats(), 84, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn packets_cross_a_threaded_loopback_tunnel_both_ways() {
     for psk in [false, true] {
         let port = free_udp_port();
@@ -572,6 +668,26 @@ async fn negative_a_broken_tun_device_ends_the_tunnel_with_an_error() {
     );
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn udp_idle_wait_leaves_the_socket_ready_for_the_next_packet() {
+    let rx = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+    let tx = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+    tune_udp(&rx).unwrap();
+    // A timed-out blocking Winsock receive can consume a datagram arriving
+    // at that deadline. The timeout belongs to the readiness wait instead.
+    assert_eq!(rx.read_timeout().unwrap(), None);
+    let mut buf = [0; 64];
+    let start = std::time::Instant::now();
+    let err = batch::recv_coalesced(&rx, &mut buf).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::TimedOut);
+    assert!(start.elapsed() >= STOP_POLL / 2);
+    tx.send_to(&[1; 23], rx.local_addr().unwrap()).unwrap();
+    let (len, addr, _) = batch::recv_coalesced(&rx, &mut buf).unwrap();
+    assert_eq!(len, 23);
+    assert_eq!(addr, tx.local_addr().unwrap());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_tunnel_stops_promptly() {
     let (tun, _ends) = channel_tun();
@@ -917,24 +1033,25 @@ async fn client_runs_over_the_https_transport_on_threads() {
     let mut events = control.subscribe();
     let client = spawn(setup, tun, Arc::clone(&control));
     assert_eq!(next_event(&mut events).await, TunnelEvent::Connecting);
-    // The handshake answer comes back through the HTTPS reader thread.
+    // Delivery through the reader thread must not wait for a timer tick.
+    let packet = up_packet(b"over https");
+    ends.send.send(packet.clone()).unwrap();
+    let got = timeout(SUPERVISOR_PERIOD * 3 / 4, server.delivered.recv())
+        .await
+        .expect("HTTPS startup waited for the supervisor timer")
+        .unwrap();
+    assert_eq!(got, packet);
     assert_eq!(
         next_event(&mut events).await,
         TunnelEvent::Up {
             transport: Transport::Https
         }
     );
-    let packet = up_packet(b"over https");
-    ends.send.send(packet.clone()).unwrap();
-    let got = timeout(WAIT, server.delivered.recv())
-        .await
-        .expect("no packet over HTTPS")
-        .unwrap();
-    assert_eq!(got, packet);
     assert_eq!(control.stats().transport, Some(Transport::Https));
 
     control.stop();
     assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
+    assert_counters(&control.stats(), packet.len(), 0);
 }
 
 #[test]

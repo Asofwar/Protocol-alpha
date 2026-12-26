@@ -3,7 +3,7 @@
 use std::{
     env, fs,
     io::Write,
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     os::unix::{fs::PermissionsExt, net::UnixStream},
     path::Path,
     process::Command,
@@ -13,6 +13,7 @@ use std::{
 };
 
 use socket2::{Domain, Socket, Type};
+use tokio::io::AsyncReadExt;
 
 use super::{
     bounded, failover,
@@ -22,12 +23,16 @@ use super::{
     read_json, Result,
 };
 
+#[path = "observer/process.rs"]
+mod process;
+
 const PORT: u16 = 41085;
 const IPC: &str = "/run/alpha-observer/status";
 const TIMEOUT: Duration = Duration::from_millis(1200);
 
 pub(super) fn local(first: u8) -> Option<Vec<Hop>> {
     let stream = UnixStream::connect(IPC).ok()?;
+    let _ = stream.shutdown(Shutdown::Write);
     stream
         .set_read_timeout(Some(Duration::from_millis(200)))
         .ok()?;
@@ -50,6 +55,7 @@ pub(super) fn downstream(index: u8) -> Option<Vec<Hop>> {
     let addr = SocketAddr::from(([10, 253, index, 2], PORT));
     sock.connect_timeout(&addr.into(), TIMEOUT).ok()?;
     let stream: TcpStream = sock.into();
+    let _ = stream.shutdown(Shutdown::Write);
     stream.set_read_timeout(Some(TIMEOUT)).ok()?;
     // Enforce an absolute deadline even when a peer trickles data.
     let expires = Instant::now() + TIMEOUT;
@@ -72,7 +78,44 @@ pub(super) fn downstream(index: u8) -> Option<Vec<Hop>> {
     }
 }
 
-type Cache = Arc<RwLock<Vec<u8>>>;
+// Older clients reject unknown fields. A new reader half-closes immediately,
+// without sending any bytes, so it can also read from an old observer. A late
+// FIN merely selects the original report for this sampling interval.
+#[derive(Default)]
+struct Reports {
+    legacy: Vec<u8>,
+    detailed: Vec<u8>,
+}
+
+impl Reports {
+    fn encode(mut route: Vec<Hop>) -> Self {
+        let detailed = serde_json::to_vec(&route).unwrap_or_default();
+        for hop in &mut route {
+            hop.alpha.clear();
+        }
+        let legacy = serde_json::to_vec(&route).unwrap_or_default();
+        Self { legacy, detailed }
+    }
+}
+
+type Cache = Arc<RwLock<Reports>>;
+
+fn report(cache: &Cache, extended: bool) -> Vec<u8> {
+    let data = cache
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if extended && data.detailed.len() <= MAX {
+        data.detailed.clone()
+    } else {
+        data.legacy.clone()
+    }
+}
+
+fn write_report(socket: &mut TcpStream, cache: &Cache) -> std::io::Result<()> {
+    socket.set_read_timeout(Some(Duration::from_millis(80)))?;
+    socket.set_write_timeout(Some(Duration::from_millis(200)))?;
+    socket.write_all(&report(cache, matches!(socket.peek(&mut [0]), Ok(0))))
+}
 
 fn listen(index: u8, cache: Cache) -> Result<()> {
     let sock = socket(b"pa-up")?;
@@ -86,12 +129,7 @@ fn listen(index: u8, cache: Cache) -> Result<()> {
     while id()? == initial {
         match listener.accept() {
             Ok((mut socket, peer)) if peer.ip() == Ipv4Addr::new(10, 253, index, 1) => {
-                socket.set_write_timeout(Some(Duration::from_millis(200)))?;
-                let bytes = cache
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                let _ = socket.write_all(&bytes);
+                let _ = write_report(&mut socket, &cache);
             }
             Ok(_) => (),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -331,6 +369,7 @@ pub(super) fn serve() -> Result<()> {
     }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_io()
+        .enable_time()
         .build()?;
     rt.block_on(async move {
         if Path::new(IPC).exists() {
@@ -338,6 +377,7 @@ pub(super) fn serve() -> Result<()> {
         }
         let socket = tokio::net::UnixListener::bind(IPC)?;
         fs::set_permissions(IPC, fs::Permissions::from_mode(0o666))?;
+        let samples = process::Samples::start(index, node.next.is_some());
         let dest = cache.clone();
         thread::spawn(move || {
             let mut previous_cpu = None;
@@ -356,37 +396,38 @@ pub(super) fn serve() -> Result<()> {
                     .filter(|v| v.valid(now()))
                     .or_else(|| missing_probe(&mode, now()));
                 let managed = index > 0 && Path::new("/run/alpha-links/managed").is_file();
-                let resources = if managed || index == 0 {
-                    resources(&mut previous_cpu)
+                let at = now();
+                let (resources, alpha) = if managed || index == 0 {
+                    (resources(&mut previous_cpu), samples.current(at))
                 } else {
-                    None
+                    (None, Vec::new())
                 };
                 peers.insert(
                     0,
                     Hop {
                         managed,
                         resources,
+                        alpha,
                         available: Path::new("/run/alpha-links/available").is_file(),
                         index,
-                        at: now(),
+                        at,
                         next,
                         internet,
                     },
                 );
+                let reports = Reports::encode(peers);
                 *dest
                     .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    serde_json::to_vec(&peers).unwrap_or_default();
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = reports;
                 thread::sleep(Duration::from_secs(4));
             }
         });
         loop {
-            let (socket, _) = socket.accept().await?;
+            let (mut socket, _) = socket.accept().await?;
             if socket.peer_cred()?.uid() == 0 {
-                let bytes = cache
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
+                let fin =
+                    tokio::time::timeout(Duration::from_millis(10), socket.read(&mut [0])).await;
+                let bytes = report(&cache, matches!(fin, Ok(Ok(0))));
                 // A local reader must never stall sample publication.
                 if socket.writable().await.is_ok() {
                     let _ = socket.try_write(&bytes);
@@ -504,6 +545,33 @@ pub(super) fn doctor(dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_half_closed_readers_receive_the_extended_report() {
+        let sample = br#"[{"index":1,"at":100,"next":null,"internet":null,"managed":true,
+            "alpha":[{"name":"pa-up","at":100,"queue_drops":5}]}]"#;
+        let cache = Arc::new(RwLock::new(Reports::encode(parse(sample, 1, 101).unwrap())));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        for current in [false, true] {
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(TIMEOUT)).unwrap();
+            if current {
+                client.shutdown(Shutdown::Write).unwrap();
+            }
+            let mut server = listener.accept().unwrap().0;
+            write_report(&mut server, &cache).unwrap();
+            drop(server);
+            let bytes = bounded(client, MAX).unwrap();
+            let route = parse(&bytes, 1, 101).unwrap();
+            if current {
+                assert_eq!(route[0].alpha[0].queue_drops, Some(5));
+            } else {
+                assert!(!std::str::from_utf8(&bytes).unwrap().contains("alpha"));
+            }
+        }
+        cache.write().unwrap().detailed.resize(MAX + 1, 0);
+        assert_eq!(report(&cache, true), report(&cache, false));
+    }
+
     #[test]
     fn utilization_excludes_idle_wait_and_duplicate_guest_time() {
         assert_eq!(cpu_totals("cpu 14 1 5 72 3 1 3 1 10 1"), Some((100, 25)));

@@ -127,6 +127,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "channel_flows"
+path = "fuzz_targets/channel_flows.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "app_profile"
 path = "fuzz_targets/app_profile.rs"
 test = false

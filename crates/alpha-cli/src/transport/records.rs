@@ -11,16 +11,17 @@
 //! partial record buffered.
 //!
 //! The module also holds what the server and the client share for sending:
-//! [`encode_batch`], which packs queued messages into one body chunk, and
+//! `BatchEncoder`, which packs queued messages into one body chunk, and
 //! the channel-backed body that carries those chunks.
 
 use std::convert::Infallible;
 use std::fmt;
+use std::io::Cursor;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use alpha_core::constants::MAX_WS_MESSAGE;
-use bytes::{Buf as _, BufMut as _, Bytes, BytesMut};
+use bytes::{buf::Chain, Buf, BufMut as _, Bytes, BytesMut};
 use hyper::body::{Body, Frame};
 use tokio::sync::mpsc;
 
@@ -59,18 +60,22 @@ impl fmt::Display for RecordError {
 
 impl std::error::Error for RecordError {}
 
+fn record_len(msg: &[u8]) -> Option<u16> {
+    if msg.is_empty() || msg.len() > MAX_RECORD {
+        return None;
+    }
+    u16::try_from(msg.len()).ok()
+}
+
 /// Appends `msg` as one record to `out`.
 ///
 /// Returns `false` and leaves `out` unchanged if `msg` is empty or longer
 /// than [`MAX_RECORD`]; the caller drops such a message like a lost UDP
 /// packet. The protocol core never produces one.
 pub fn encode_record(msg: &[u8], out: &mut BytesMut) -> bool {
-    let Ok(len) = u16::try_from(msg.len()) else {
+    let Some(len) = record_len(msg) else {
         return false;
     };
-    if msg.is_empty() || msg.len() > MAX_RECORD {
-        return false;
-    }
     out.reserve(RECORD_HEADER_LEN + msg.len());
     out.put_u16(len);
     out.extend_from_slice(msg);
@@ -87,14 +92,64 @@ pub fn encode_record(msg: &[u8], out: &mut BytesMut) -> bool {
 /// hand out stay queued for the next batch. Messages that cannot be encoded
 /// (empty or longer than [`MAX_RECORD`]) are dropped like lost UDP packets.
 /// The result is empty only if every message taken was dropped.
-pub fn encode_batch(first: &[u8], mut next: impl FnMut() -> Option<Bytes>) -> Bytes {
-    let mut out = BytesMut::with_capacity(RECORD_HEADER_LEN + first.len());
-    encode_record(first, &mut out);
+pub fn encode_batch(first: &[u8], next: impl FnMut() -> Option<Bytes>) -> Bytes {
+    let mut out = BytesMut::with_capacity(RECORD_HEADER_LEN + first.len().min(MAX_RECORD));
+    append_batch(&mut out, first, next);
+    out.freeze()
+}
+
+fn append_batch(out: &mut BytesMut, first: &[u8], mut next: impl FnMut() -> Option<Bytes>) {
+    encode_record(first, out);
     while out.len() + RECORD_HEADER_LEN + MAX_RECORD <= BATCH_LIMIT {
         let Some(msg) = next() else { break };
-        encode_record(&msg, &mut out);
+        encode_record(&msg, out);
     }
-    out.freeze()
+}
+
+/// One HTTP/2 body chunk. Hyper consumes both parts as a single `Buf`.
+pub(super) type BodyChunk = Chain<Cursor<[u8; RECORD_HEADER_LEN]>, Bytes>;
+
+/// A complete batch or a static page already contains all its body bytes.
+pub(super) fn unprefixed(data: Bytes) -> BodyChunk {
+    let mut chunk = Cursor::new([0; RECORD_HEADER_LEN]).chain(data);
+    chunk.advance(RECORD_HEADER_LEN);
+    chunk
+}
+
+/// Reusable space for queued records on one tunnel (SPEC §12.4.2, §12.7).
+#[derive(Default)]
+pub(super) struct BatchEncoder {
+    buf: BytesMut,
+}
+
+impl BatchEncoder {
+    /// Send an isolated packet immediately. For a burst, use the queue depth
+    /// as a size hint and keep polling without waiting for another packet.
+    pub(super) fn encode(
+        &mut self,
+        first: Bytes,
+        queued: usize,
+        next: impl FnMut() -> Option<Bytes>,
+    ) -> BodyChunk {
+        if queued == 0 {
+            let Some(len) = record_len(&first) else {
+                return unprefixed(Bytes::new());
+            };
+            return Cursor::new(len.to_be_bytes()).chain(first);
+        }
+
+        // A previous chunk may still be owned by hyper. Only reclaim space
+        // that is no longer in use, otherwise start a separate allocation.
+        let record = RECORD_HEADER_LEN + first.len().min(MAX_RECORD);
+        let hint = record
+            .saturating_mul(queued.saturating_add(1))
+            .min(BATCH_LIMIT);
+        if !self.buf.try_reclaim(hint) {
+            self.buf = BytesMut::with_capacity(hint);
+        }
+        append_batch(&mut self.buf, &first, next);
+        unprefixed(self.buf.split().freeze())
+    }
 }
 
 /// Incremental record decoder for one direction of one stream.
@@ -198,32 +253,38 @@ impl RecordDecoder {
     ) -> Result<Option<&'a [u8]>, RecordError> {
         while let Some(size) = self.record_size(chunk)? {
             // A prior push() or stop may have buffered several whole records.
-            let needed = size.saturating_sub(self.buf.len());
+            let buffered = self.buf.len();
+            let needed = size.saturating_sub(buffered);
             let Some((head, rest)) = chunk.split_at_checked(needed) else {
+                // The length is validated. Once payload bytes arrive, size
+                // scratch for this record even if it spans many tiny frames.
+                if self.buf.capacity() < size && buffered + chunk.len() > RECORD_HEADER_LEN {
+                    self.buf.reserve(needed);
+                }
                 break;
             };
-            let frame = if self.buf.is_empty() {
-                head
+            // The checked split supplies exactly the missing bytes. If only
+            // the header was split, the whole payload is in this DATA frame.
+            let payload = if buffered <= RECORD_HEADER_LEN {
+                &head[RECORD_HEADER_LEN - buffered..]
             } else {
                 self.buf.extend_from_slice(head);
-                &self.buf[..]
+                &self.buf[RECORD_HEADER_LEN..size]
             };
-            // size includes the header. The checked split supplies exactly
-            // the missing bytes if the buffer did not already hold them all.
-            let more = deliver(&frame[RECORD_HEADER_LEN..size]);
-            if !self.buf.is_empty() {
-                if self.buf.len() == size {
-                    self.buf.clear();
-                } else {
-                    self.buf.advance(size);
-                }
+            let more = deliver(payload);
+            if buffered > size {
+                self.buf.advance(size);
+            } else if buffered != 0 {
+                self.buf.clear();
             }
             if !more {
                 return Ok(Some(rest));
             }
             chunk = rest;
         }
-        self.buf.extend_from_slice(chunk);
+        if !chunk.is_empty() {
+            self.buf.extend_from_slice(chunk);
+        }
         Ok(None)
     }
 
@@ -240,13 +301,13 @@ impl RecordDecoder {
 /// hyper polls the body only while the stream has send capacity, so a full
 /// channel means the peer stopped reading. The body ends (`END_STREAM`) once
 /// every sender is dropped and the channel is drained.
-pub(crate) struct ChannelBody {
-    rx: mpsc::Receiver<Bytes>,
+pub(crate) struct ChannelBody<D = BodyChunk> {
+    rx: mpsc::Receiver<D>,
 }
 
-impl ChannelBody {
+impl<D> ChannelBody<D> {
     /// A body that yields the chunks sent into `rx`.
-    pub(crate) fn new(rx: mpsc::Receiver<Bytes>) -> Self {
+    pub(crate) fn new(rx: mpsc::Receiver<D>) -> Self {
         Self { rx }
     }
 }
@@ -254,7 +315,10 @@ impl ChannelBody {
 /// Waits for room in the body channel `tx`, then sends the batch held in
 /// `pending` and clears it. Returns `false` if the body is gone (the stream
 /// ended). Cancel-safe: `pending` is taken only together with the send.
-pub(crate) async fn send_pending(tx: &mpsc::Sender<Bytes>, pending: &mut Option<Bytes>) -> bool {
+pub(crate) async fn send_pending(
+    tx: &mpsc::Sender<BodyChunk>,
+    pending: &mut Option<BodyChunk>,
+) -> bool {
     let Ok(permit) = tx.reserve().await else {
         return false;
     };
@@ -264,14 +328,14 @@ pub(crate) async fn send_pending(tx: &mpsc::Sender<Bytes>, pending: &mut Option<
     true
 }
 
-impl Body for ChannelBody {
-    type Data = Bytes;
+impl<D: Buf> Body for ChannelBody<D> {
+    type Data = D;
     type Error = Infallible;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+    ) -> Poll<Option<Result<Frame<D>, Infallible>>> {
         self.rx
             .poll_recv(cx)
             .map(|chunk| chunk.map(|data| Ok(Frame::data(data))))
@@ -372,6 +436,93 @@ mod tests {
         let mut dec = RecordDecoder::new();
         dec.push(&[0xff, 0xff]);
         assert_eq!(dec.next_record(), Err(RecordError::TooLong(0xffff)));
+    }
+
+    #[test]
+    fn single_record_keeps_the_original_payload_after_the_header() {
+        let first = Bytes::from(vec![9; MAX_RECORD]);
+        let payload = first.as_ptr();
+        let mut batch = BatchEncoder::default().encode(first, 0, || None);
+        assert_eq!(batch.remaining(), RECORD_HEADER_LEN + MAX_RECORD);
+        assert_eq!(batch.get_u16() as usize, MAX_RECORD);
+        assert_eq!(batch.chunk().as_ptr(), payload);
+    }
+
+    #[test]
+    fn queued_batches_reuse_released_space_but_leave_in_flight_data_alone() {
+        let mut encoder = BatchEncoder::default();
+        let mut send_pair = |byte| {
+            let mut second = Some(Bytes::from_static(b"end"));
+            encoder.encode(Bytes::from(vec![byte; MAX_RECORD]), 1, || second.take())
+        };
+        let in_flight = send_pair(1);
+        let released = send_pair(2);
+        let ptr = released.chunk().as_ptr();
+        drop(released);
+        let next = send_pair(3);
+        assert_eq!(next.chunk().as_ptr(), ptr);
+        assert_eq!(next.chunk(), encode_all(&[&[3; MAX_RECORD], b"end"]));
+        assert_eq!(in_flight.chunk(), encode_all(&[&[1; MAX_RECORD], b"end"]));
+    }
+
+    #[test]
+    fn queued_batches_preserve_framing_despite_an_inexact_size_hint() {
+        let mut encoder = BatchEncoder::default();
+        for first in [Bytes::new(), Bytes::from(vec![1; MAX_RECORD + 1])] {
+            assert!(!encoder.encode(first, 0, || None).has_remaining());
+        }
+        let mut queue: std::collections::VecDeque<_> = (0..=64)
+            .map(|i| Bytes::from(vec![i; if i % 2 == 0 { MAX_RECORD } else { 1 }]))
+            .collect();
+        let mut reference = queue.clone();
+        while let Some(first) = queue.pop_front() {
+            let expected = encode_batch(&reference.pop_front().unwrap(), || reference.pop_front());
+            let mut batch = encoder.encode(first, 1, || queue.pop_front());
+            assert!(batch.remaining() <= BATCH_LIMIT);
+            assert_eq!(batch.copy_to_bytes(batch.remaining()), expected);
+            assert_eq!(queue.len(), reference.len());
+        }
+    }
+
+    #[test]
+    fn split_length_does_not_copy_the_complete_payload_into_scratch() {
+        let wire = encode_all(&[&[5; MAX_RECORD]]);
+        for split in 1..=RECORD_HEADER_LEN {
+            let mut decoder = RecordDecoder::new();
+            assert_eq!(decoder.drain_chunk(&wire[..split], |_| false), Ok(None));
+            let mut received = false;
+            let result = decoder.drain_chunk(&wire[split..], |record| {
+                assert_eq!(record.as_ptr(), wire[RECORD_HEADER_LEN..].as_ptr());
+                received = true;
+                true
+            });
+            assert_eq!(result, Ok(None));
+            assert!(received);
+        }
+    }
+
+    #[test]
+    fn split_payload_reuses_one_bounded_buffer_across_fragments() {
+        let wire = encode_all(&[&[9; MAX_RECORD]]);
+        let mut decoder = RecordDecoder::new();
+        for _ in 0..2 {
+            assert_eq!(decoder.drain_chunk(&wire[..3], |_| false), Ok(None));
+            assert_eq!(decoder.buffered(), 3);
+            assert!(decoder.buf.capacity() >= wire.len());
+            let scratch = decoder.buf.as_ptr();
+            let mut received = false;
+            for fragment in wire[3..].chunks(7) {
+                let result = decoder.drain_chunk(fragment, |record| {
+                    assert_eq!(record, &wire[RECORD_HEADER_LEN..]);
+                    received = true;
+                    true
+                });
+                assert_eq!(result, Ok(None));
+                assert_eq!(decoder.buf.as_ptr(), scratch);
+            }
+            assert!(received);
+            assert_eq!(decoder.buffered(), 0);
+        }
     }
 
     #[test]

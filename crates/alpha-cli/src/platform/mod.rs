@@ -2,6 +2,8 @@
 //! T-15).
 
 #[cfg(target_os = "linux")]
+pub(crate) mod channels;
+#[cfg(target_os = "linux")]
 mod dataplane;
 #[cfg(target_os = "linux")]
 mod linux;

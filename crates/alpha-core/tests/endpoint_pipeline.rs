@@ -5,6 +5,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use alpha_core::constants::DEFAULT_TUN_MTU;
 use alpha_core::endpoint::{
     Action, Endpoint, EndpointConfig, EndpointRole, PeerAddr, PeerConfig, PeerId,
 };
@@ -164,6 +165,56 @@ fn seal_batch(
 const C_ADDR: &str = "192.0.2.10:40000";
 const S_ADDR: &str = "203.0.113.1:51820";
 
+fn tx_datagrams(actions: Vec<(Action, usize)>) -> Vec<(Vec<u8>, usize)> {
+    actions
+        .into_iter()
+        .filter_map(|(action, ip_bytes)| match action {
+            Action::SendDatagram { bytes, .. } => Some((bytes, ip_bytes)),
+            _ => {
+                assert_eq!(ip_bytes, 0);
+                None
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn tx_lengths_follow_only_packets_actually_flushed_after_handshake() {
+    let (c, s) = (udp(C_ADDR), udp(S_ADDR));
+    let (mut client, mut server, mut rng) = make_pair(c, s, None);
+    let t = Duration::ZERO;
+    let peer = PeerId(0);
+    let init = tx_datagrams(client.send_ip_packet_with_tx(t, unix_at(t), peer, b"stale", &mut rng));
+    assert_eq!(init[0].1, 0);
+    let resp = tx_datagrams(server.handle_datagram_with_tx(t, unix_at(t), c, &init[0].0, &mut rng));
+    assert_eq!(resp[0].1, 0);
+    let dropped = server.send_ip_packet_with_tx(t, unix_at(t), peer, b"no session", &mut rng);
+    assert!(tx_datagrams(dropped).is_empty());
+
+    // Delay the response until only the first packet has expired (§12.7).
+    let later = Duration::from_secs(alpha_core::constants::PENDING_PACKET_TTL_SECS);
+    let packets: [&[u8]; 2] = [b"a", b"second"];
+    let Err(queued) = client.prepare_send_with_tx(later, unix_at(later), peer, &packets, &mut rng)
+    else {
+        panic!("no session yet");
+    };
+    assert!(tx_datagrams(queued).is_empty());
+    let flushed = tx_datagrams(client.handle_datagram_with_tx(
+        later,
+        unix_at(later),
+        s,
+        &resp[0].0,
+        &mut rng,
+    ));
+    assert_eq!(client.pending_drops(peer).unwrap().expired, 1);
+    assert_eq!(flushed.len(), packets.len());
+    for ((bytes, length), packet) in flushed.into_iter().zip(packets) {
+        let (_, delivered) = receive(&mut server, c, &bytes, later, &mut rng);
+        assert_eq!(length, packet.len());
+        assert_eq!(length, delivered[0].1.len());
+    }
+}
+
 /// Runs the handshake through the pipelined receive path. Returns endpoints
 /// with established sessions on both sides; the server's session is confirmed
 /// by the client's queued packets.
@@ -211,6 +262,19 @@ fn establish() -> (Endpoint, Endpoint, TestRng, Duration) {
 }
 
 #[test]
+fn tx_lengths_exclude_interleaved_rekey_init_and_keepalive() {
+    let (mut client, _, mut rng, now) = establish();
+    let at = now + Duration::from_secs(alpha_core::constants::REKEY_AFTER_SECS);
+    let packets: [&[u8]; 3] = [b"one", b"", b"four"];
+    let Err(actions) = client.prepare_send_with_tx(at, unix_at(at), PeerId(0), &packets, &mut rng)
+    else {
+        panic!("rekey requires the slow path");
+    };
+    let lengths: Vec<_> = tx_datagrams(actions).into_iter().map(|(_, n)| n).collect();
+    assert_eq!(lengths, [3, 0, 0, 4]);
+}
+
+#[test]
 fn handshake_and_flush_through_pipeline_promotes_unconfirmed_session() {
     let (_client, mut server, mut rng, now) = establish();
     // First committed packet promoted the responder session to current.
@@ -240,6 +304,45 @@ fn bidirectional_batches_including_reverse_seal_order() {
     let wires = seal_batch(&mut server, &[b"down"], now, &mut rng, false);
     let (_, delivered) = receive(&mut client, s_addr, &wires[0], now, &mut rng);
     assert_eq!(delivered, vec![(PeerId(0), b"down".to_vec())]);
+}
+
+#[test]
+fn oversized_packet_keeps_the_initiator_session() {
+    check_mixed_batch(EndpointRole::Initiator);
+}
+
+#[test]
+fn oversized_packet_keeps_the_responder_session() {
+    check_mixed_batch(EndpointRole::Responder);
+}
+
+fn check_mixed_batch(role: EndpointRole) {
+    let (client, server, mut rng, now) = establish();
+    let (mut sender, mut receiver, src) = match role {
+        EndpointRole::Initiator => (client, server, udp(C_ADDR)),
+        EndpointRole::Responder => (server, client, udp(S_ADDR)),
+    };
+    let id = PeerId(0);
+    let status = sender.handshake_status(now, id);
+    let mtu = usize::from(DEFAULT_TUN_MTU);
+    let oversized = vec![0x42; mtu + 1];
+    let packets: [&[u8]; 3] = [&oversized[..mtu], &oversized, b"after"];
+    let Err(actions) = sender.prepare_send(now, unix_at(now), id, &packets, &mut rng) else {
+        panic!("oversized packet must trigger per-packet handling");
+    };
+    assert_eq!(sender.handshake_status(now, id), status);
+    assert_eq!(sender.pending_drops(id).unwrap().no_session, 0);
+    let wires = datagrams(actions);
+    assert_eq!(wires.len(), 2);
+    for (wire, expected) in wires.iter().zip([packets[0], packets[2]]) {
+        let (out, delivered) = receive(&mut receiver, src, wire, now, &mut rng);
+        assert!(out.is_empty());
+        assert_eq!(delivered.len(), 1);
+        assert!(delivered[0].1 == expected);
+    }
+    assert!(sender
+        .prepare_send(now, unix_at(now), id, &[b"next"], &mut rng)
+        .is_ok());
 }
 
 #[test]
@@ -340,6 +443,92 @@ fn timer_deadline_matches_schedule_tick() {
     });
     assert_eq!(scheduled, client.timer_deadline(now));
     assert!(client.timer_deadline(now).is_some_and(|at| at >= now));
+}
+
+#[test]
+fn slow_batch_matches_single_sends_at_rekey_and_expiry() {
+    use alpha_core::constants::{REJECT_AFTER_SECS, REKEY_AFTER_SECS};
+
+    let peer = PeerId(0);
+    let packets: [&[u8]; 4] = [b"first", b"", b"second", b"last"];
+    for age in [REKEY_AFTER_SECS, REJECT_AFTER_SECS] {
+        let (client, server, mut rng, start) = establish();
+        let (single_client, single_server, mut single_rng, _) = establish();
+        let now = start + Duration::from_secs(age);
+        for (mut batch, mut single) in [(client, single_client), (server, single_server)] {
+            let Err(actions) = batch.prepare_send(now, unix_at(now), peer, &packets, &mut rng)
+            else {
+                panic!("slow path expected at age {age}");
+            };
+            let expected: Vec<_> = packets
+                .iter()
+                .flat_map(|p| single.send_ip_packet(now, unix_at(now), peer, p, &mut single_rng))
+                .collect();
+            assert!(
+                actions == expected,
+                "action order or bytes changed at age {age}"
+            );
+            assert_eq!(
+                batch.handshake_status(now, peer),
+                single.handshake_status(now, peer)
+            );
+            assert_eq!(batch.pending_drops(peer), single.pending_drops(peer));
+            assert_eq!(batch.timer_deadline(now), single.timer_deadline(now));
+        }
+    }
+}
+
+#[test]
+fn slow_batch_preserves_other_peers_deadlines_during_queue_eviction() {
+    use alpha_core::constants::PENDING_PACKET_TTL_SECS;
+
+    // Without an address, the queue owns the earliest deadline (SPEC §12.7).
+    let setup = || {
+        let mut rng = TestRng::new(42);
+        let mut cfg =
+            EndpointConfig::new(EndpointRole::Initiator, StaticKeyPair::generate(&mut rng));
+        cfg.max_pending_queue = 2;
+        let peers = (0..3)
+            .map(|_| PeerConfig {
+                public_key: StaticKeyPair::generate(&mut rng).public_bytes(),
+                psk: None,
+                endpoint: None,
+                keepalive_secs: None,
+            })
+            .collect();
+        let mut ep = Endpoint::new(cfg, peers);
+        for id in 0..3 {
+            let at = Duration::from_secs(id as u64);
+            ep.send_ip_packet(at, unix_at(at), PeerId(id), b"old", &mut rng);
+        }
+        (ep, rng)
+    };
+    let (mut batch, mut rng) = setup();
+    let (mut single, mut single_rng) = setup();
+    let now = Duration::from_secs(PENDING_PACKET_TTL_SECS);
+    let peer = PeerId(1);
+    let packets: [&[u8]; 32] = [b"new"; 32];
+    let Err(actions) = batch.prepare_send(now, unix_at(now), peer, &packets, &mut rng) else {
+        panic!("queue expected");
+    };
+    let expected: Vec<_> = packets
+        .iter()
+        .flat_map(|p| single.send_ip_packet(now, unix_at(now), peer, p, &mut single_rng))
+        .collect();
+    assert!(actions == expected);
+    // Peer 0 already expired. Evicting peer 1's old packet makes peer 2 due next.
+    assert_eq!(batch.pending_drops(PeerId(0)).unwrap().expired, 1);
+    assert_eq!(batch.pending_drops(peer).unwrap().full, 31);
+    let due = now + Duration::from_secs(2);
+    assert_eq!(actions.len(), packets.len());
+    assert!(
+        matches!(actions[0], Action::ScheduleTick { at } if at == now + Duration::from_secs(1))
+    );
+    assert!(actions[1..]
+        .iter()
+        .all(|a| *a == Action::ScheduleTick { at: due }));
+    batch.tick(due, unix_at(due), &mut rng);
+    assert_eq!(batch.pending_drops(PeerId(2)).unwrap().expired, 1);
 }
 
 /// `SPEC.md` §5: on the split data path, `prepare_send` starts the dead

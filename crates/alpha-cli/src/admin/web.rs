@@ -208,6 +208,7 @@ async fn rpc(action: Action, app: &State) -> Result<Reply> {
         Action::Snapshot {}
         | Action::History { .. }
         | Action::Speedtest { .. }
+        | Action::SpeedtestChain { .. }
         | Action::Transport { .. }
         | Action::SelectExit { .. }
         | Action::LabelNode { .. } => Ok(respond(StatusCode::OK, JSON, Bytes::from_owner(bytes))),
