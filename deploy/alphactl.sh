@@ -320,7 +320,15 @@ case "${1:-status}" in
                 ;;
             allow)
                 ((previous > 0)) || fail 'У этого узла нет предыдущего соседа.'
-                touch /run/alpha-speedtest.allow
+                # Publish one boot-relative timestamp for the unprivileged observer.
+                read -r uptime _ </proc/uptime
+                [[ $uptime =~ ^[0-9]+\.[0-9]{2}$ ]] || fail 'Не удалось узнать время работы узла.'
+                grant=$(mktemp /run/.alpha-speedtest.XXXXXXXXXX)
+                trap 'rm -f -- "$grant"' EXIT
+                printf '%s\n' "$uptime" >"$grant"
+                chmod 0644 "$grant"
+                mv -fT -- "$grant" /run/alpha-speedtest.allow
+                trap - EXIT
                 echo 'Предыдущий узел может начать замер в течение двух минут.'
                 ;;
             primary|reserve|[1-8])
