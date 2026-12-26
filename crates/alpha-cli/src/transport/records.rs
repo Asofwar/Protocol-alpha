@@ -76,10 +76,27 @@ pub fn encode_record(msg: &[u8], out: &mut BytesMut) -> bool {
     let Some(len) = record_len(msg) else {
         return false;
     };
-    out.reserve(RECORD_HEADER_LEN + msg.len());
+    let extra = RECORD_HEADER_LEN + msg.len();
+    if !out.try_reclaim(extra) {
+        grow_records(out, extra);
+    }
     out.put_u16(len);
     out.extend_from_slice(msg);
     true
+}
+
+// A short first record can underestimate a batch. Avoid doubling the
+// allocation past one HTTP/2 frame when the batch still fits (SPEC §12.7).
+#[cold]
+fn grow_records(out: &mut BytesMut, extra: usize) {
+    let size = out.len() + extra;
+    if size > BATCH_LIMIT {
+        out.reserve(extra);
+        return;
+    }
+    let mut grown = BytesMut::with_capacity(size.next_power_of_two().min(BATCH_LIMIT));
+    grown.extend_from_slice(out);
+    *out = grown;
 }
 
 /// Encodes `first` and then further messages taken from `next` as records
@@ -463,6 +480,50 @@ mod tests {
         assert_eq!(next.chunk().as_ptr(), ptr);
         assert_eq!(next.chunk(), encode_all(&[&[3; MAX_RECORD], b"end"]));
         assert_eq!(in_flight.chunk(), encode_all(&[&[1; MAX_RECORD], b"end"]));
+    }
+
+    fn check_mixed_batch_capacity(encoder: &mut BatchEncoder) {
+        let mut next = (1..64).map(|i| Bytes::from(vec![i; 1410]));
+        let mut batch = encoder.encode(Bytes::from_static(&[0; 96]), next.len(), || next.next());
+        let capacity = batch.remaining() + encoder.buf.capacity();
+        assert_eq!(batch.get_u16(), 96);
+        assert_eq!(batch.copy_to_bytes(96), &[0; 96][..]);
+        for i in 1..=11 {
+            assert_eq!(batch.get_u16(), 1410);
+            assert_eq!(batch.copy_to_bytes(1410), &[i; 1410][..]);
+        }
+        assert!(!batch.has_remaining());
+        assert_eq!(next.len(), 52);
+        drop(batch);
+        assert!(capacity <= BATCH_LIMIT, "reserved {capacity} bytes");
+        assert!(!encoder.buf.try_reclaim(BATCH_LIMIT + 1));
+    }
+
+    #[test]
+    fn mixed_batch_stays_within_one_frame() {
+        check_mixed_batch_capacity(&mut BatchEncoder::default());
+    }
+
+    #[test]
+    fn mixed_batch_stays_bounded_after_a_previous_send() {
+        let mut encoder = BatchEncoder::default();
+        // The next hint fits in this tail, but the actual batch does not.
+        let mut small = (0..8).map(|_| Bytes::from_static(&[2; 96]));
+        drop(
+            encoder.encode(Bytes::from_static(&[1; MAX_RECORD]), small.len(), || {
+                small.next()
+            }),
+        );
+        assert!((64 * (96 + RECORD_HEADER_LEN)..BATCH_LIMIT).contains(&encoder.buf.capacity()));
+        check_mixed_batch_capacity(&mut encoder);
+    }
+
+    #[test]
+    fn standalone_records_can_still_span_multiple_frames() {
+        let mut out = BytesMut::with_capacity(BATCH_LIMIT);
+        out.resize(BATCH_LIMIT, 0);
+        assert!(encode_record(b"more", &mut out));
+        assert_eq!(&out[BATCH_LIMIT..], b"\x00\x04more");
     }
 
     #[test]
