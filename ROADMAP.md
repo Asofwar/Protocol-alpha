@@ -36,6 +36,7 @@
 | T-29.13 | Настройка ядер CPU для промежуточного узла | T-07 | `deploy/*`, `docs/console.md` | done (PR #264) |
 | T-08 | Windows-клиент через wintun | T-07 | `crates/alpha-cli/src/platform/windows*` | done (PR #13) |
 | T-29.1 | Тесты службы Windows без прав администратора | T-08 | `service/windows/tests.rs` | done (PR #258) |
+| T-29.1a | Дождаться ручного подключения перед проверкой автоправил | T-29.1 | `service/server/tests.rs` | done (PR #300) |
 | T-09 | Сквозные тесты и проверка обфускации в CI | T-07 | `tests/e2e/*`, `scripts/*`, `.github/workflows/*` | done (PR #14) |
 | T-29.18 | Точное время сеанса при коррекции часов | T-09 | `alpha-android`, `client/tests.rs` | done (PR #288) |
 | T-10 | Производительность и бенчмарки | T-09 | `crates/*/benches/*`, горячие пути | done (PR #15, #16, #17, #18) |
