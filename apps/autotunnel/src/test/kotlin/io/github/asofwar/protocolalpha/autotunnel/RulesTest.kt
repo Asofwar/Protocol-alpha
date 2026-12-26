@@ -31,6 +31,42 @@ class RulesTest {
     }
 
     @Test
+    fun missingIdentifiersCannotClearTrustExceptions() {
+        val clear = "11:22:33:44:55:66"
+        val ap = "aa:bb:cc:dd:ee:ff"
+        val wildcard = on.copy(useWildcards = true, trustedWifi = listOf("*", "!aa:bb:cc:*"))
+        val picked = wildcard.copy(trustedWifi = listOf("!aa:bb:cc:*"), exactWifi = listOf("Cafe"))
+        val address = wildcard.copy(trustedWifi = listOf(ap, "!Guest*"))
+        val trusted = Target.Off(OffReason.TRUSTED_WIFI)
+        for (missing in listOf(null, "")) {
+            assertEquals(Target.On("first"), decide(wifi("Cafe", missing), wildcard, tunnels))
+            assertEquals(Target.On("first"), decide(wifi(missing, clear), wildcard, tunnels))
+            assertEquals(Target.On("first"), decide(wifi("Cafe", missing), picked, tunnels))
+            assertEquals(Target.On("first"), decide(wifi(missing, ap), address, tunnels))
+            assertEquals(trusted, decide(wifi(missing, ap), address.copy(useWildcards = false), tunnels))
+        }
+        assertEquals(trusted, decide(wifi("Cafe", clear), picked, tunnels))
+    }
+
+    @Test
+    fun missingIdentifiersSkipOnlyTheMappingWithAnUncheckedException() {
+        val ap = "aa:bb:cc:dd:ee:ff"
+        val s = on.copy(useWildcards = true)
+        val mapped = listOf(
+            TunnelRule("fallback"),
+            TunnelRule("cafe", listOf("Cafe", "!aa:bb:cc:*")),
+            TunnelRule("ap", listOf(ap, "!Guest*")),
+        )
+        for (missing in listOf(null, "")) {
+            assertEquals(Target.On("fallback"), decide(wifi("Cafe", missing), s, mapped))
+            assertEquals(Target.On("fallback"), decide(wifi(missing, ap), s, mapped))
+        }
+        assertEquals(Target.On("ap"), decide(wifi("Cafe", ap), s, mapped))
+        val another = TunnelRule("other", listOf("Ca*"))
+        assertEquals(Target.On("other"), decide(wifi("Cafe"), s, mapped + another))
+    }
+
+    @Test
     fun networkPriority() {
         assertEquals(ethernet, activeNetwork(listOf(mobile, wifi("Home"), ethernet), true))
         assertEquals(wifi("Home"), activeNetwork(listOf(mobile, wifi("Home")), true))
