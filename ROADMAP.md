@@ -37,6 +37,7 @@
 | T-08 | Windows-клиент через wintun | T-07 | `crates/alpha-cli/src/platform/windows*` | done (PR #13) |
 | T-29.1 | Тесты службы Windows без прав администратора | T-08 | `service/windows/tests.rs` | done (PR #258) |
 | T-29.1a | Дождаться ручного подключения перед проверкой автоправил | T-29.1 | `service/server/tests.rs` | done (PR #300) |
+| T-28.2a | Отложить действие по правилам до подтверждения сети | T-20 | `service/server/{auto,tests}.rs` | done (PR #306) |
 | T-09 | Сквозные тесты и проверка обфускации в CI | T-07 | `tests/e2e/*`, `scripts/*`, `.github/workflows/*` | done (PR #14) |
 | T-29.18 | Точное время сеанса при коррекции часов | T-09 | `alpha-android`, `client/tests.rs` | done (PR #288) |
 | T-29.18a | Единый отсчёт времени в тестах диагностики | T-29.18 | `diagnose.rs` | done (PR #301) |

@@ -1144,6 +1144,50 @@ async fn a_network_seen_once_does_not_count() {
     assert_eq!(service.state(), State::Down);
 }
 
+/// Drive readings by hand so that none arrive between a change and its confirmation.
+async fn on_cafe(rules: Value) -> Rig {
+    let mut rig = Rig::new();
+    rig.service = Arc::clone(&rig.service).with_networks(Box::new(|| unreachable!()));
+    rig.connect().call("auto_set", rules).await;
+    rig.service.see(wifi("Cafe")).await;
+    rig.service.see(wifi("Cafe")).await;
+    wait_for_state(&rig.service, |s| is_up(s, "vpn")).await;
+    rig
+}
+
+#[tokio::test]
+async fn pending_network_suspends_a_due_stop() {
+    let mut rules = auto_rules(true);
+    rules["wifi_stop_delay_secs"] = json!(1);
+    let rig = on_cafe(rules).await;
+    let service = &rig.service;
+    service.see(wifi("Home")).await;
+    service.see(wifi("Home")).await;
+    assert!(is_up(&service.state(), "vpn"));
+    // No background reader: the next reading is the first one after the deadline.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    service.see(wifi("Cafe")).await;
+    assert!(is_up(&service.state(), "vpn"));
+    service.see(wifi("Cafe")).await;
+    assert_eq!(rig.log(), ["run profile-vpn"]);
+}
+
+#[tokio::test]
+async fn pending_network_defers_rule_edits_until_the_previous_network_returns() {
+    let mut rules = auto_rules(true);
+    let rig = on_cafe(rules.clone()).await;
+    let mut client = rig.connect();
+    rig.service.see(wifi("Office")).await;
+    rules["trusted_wifi"] = json!(["Cafe"]);
+    for _ in 0..2 {
+        let answer = client.call("auto_set", rules.clone()).await;
+        assert_eq!(answer["result"]["auto"]["ssid"], "Cafe");
+        assert!(is_up(&rig.service.state(), "vpn"));
+    }
+    rig.service.see(wifi("Cafe")).await;
+    assert_eq!(rig.service.state(), State::Down);
+}
+
 #[tokio::test]
 async fn negative_rules_are_refused() {
     // Not a service that sees the network.
