@@ -571,6 +571,8 @@ async fn handle_connection(
 ) {
     // One limit covers TLS and the plain HTTP phase of either version.
     let deadline = Instant::now() + shared.timeouts.http_phase;
+    #[cfg(target_os = "linux")]
+    let tcp = super::Stream::new(tcp, Some(&slot));
     let tls = match tokio::time::timeout_at(deadline, shared.acceptor.accept(tcp)).await {
         Ok(Ok(tls)) => tls,
         Ok(Err(e)) => {
@@ -599,7 +601,7 @@ async fn handle_connection(
 /// HTTP/1.1 phase of one connection: the decoy site and the WebSocket
 /// Upgrade (`SPEC.md` §12.4.1).
 async fn serve_http1(
-    tls: TlsStream<TcpStream>,
+    tls: TlsStream<super::Stream>,
     remote: SocketAddr,
     shared: Arc<Shared>,
     slot: Arc<Slot>,
@@ -866,7 +868,7 @@ type TunnelSlot = Arc<Mutex<Option<oneshot::Sender<TunnelStart>>>>;
 /// it lives exactly as long as the tunnel. Either way it is closed by
 /// dropping it: the TCP connection ends without GOAWAY.
 async fn serve_http2(
-    tls: TlsStream<TcpStream>,
+    tls: TlsStream<super::Stream>,
     remote: SocketAddr,
     shared: &Arc<Shared>,
     deadline: Instant,
