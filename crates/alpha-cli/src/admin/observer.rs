@@ -23,6 +23,9 @@ use super::{
     read_json, Result,
 };
 
+#[path = "observer/process.rs"]
+mod process;
+
 const PORT: u16 = 41085;
 const IPC: &str = "/run/alpha-observer/status";
 const TIMEOUT: Duration = Duration::from_millis(1200);
@@ -374,6 +377,7 @@ pub(super) fn serve() -> Result<()> {
         }
         let socket = tokio::net::UnixListener::bind(IPC)?;
         fs::set_permissions(IPC, fs::Permissions::from_mode(0o666))?;
+        let samples = process::Samples::start(index, node.next.is_some());
         let dest = cache.clone();
         thread::spawn(move || {
             let mut previous_cpu = None;
@@ -392,20 +396,21 @@ pub(super) fn serve() -> Result<()> {
                     .filter(|v| v.valid(now()))
                     .or_else(|| missing_probe(&mode, now()));
                 let managed = index > 0 && Path::new("/run/alpha-links/managed").is_file();
-                let resources = if managed || index == 0 {
-                    resources(&mut previous_cpu)
+                let at = now();
+                let (resources, alpha) = if managed || index == 0 {
+                    (resources(&mut previous_cpu), samples.current(at))
                 } else {
-                    None
+                    (None, Vec::new())
                 };
                 peers.insert(
                     0,
                     Hop {
                         managed,
                         resources,
-                        alpha: Vec::new(),
+                        alpha,
                         available: Path::new("/run/alpha-links/available").is_file(),
                         index,
-                        at: now(),
+                        at,
                         next,
                         internet,
                     },
