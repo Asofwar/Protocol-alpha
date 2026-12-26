@@ -27,6 +27,7 @@
 | T-05 | Endpoint: сеансы, таймеры, разбор входящих пакетов | T-04 | `crates/alpha-core/src/endpoint/*` | done (PR #10) |
 | T-29.2 | Отброс одного пакета сверх MTU с сохранением сеанса | T-05 | `alpha-core`, `docs/architecture.md` | done (PR #259) |
 | T-29.7 | Общий расчёт сроков для пачки исходящих пакетов | T-29.2 | `alpha-core/src/endpoint`, `alpha-core/tests` | done (PR #262) |
+| T-29.23 | Обновлять окно принятых номеров без сдвига всей карты | T-02 | `alpha-core/src/replay.rs`, `alpha-core/benches/core.rs` | done (PR #321) |
 | T-29.5a | Размеры IP-пакетов для учёта отправки | T-29.7 | `alpha-core/src/endpoint`, `alpha-core/tests` | done (PR #267) |
 | T-29.5b | Учёт отправки клиента после принятия пакетов транспортом | T-29.5a | `client`, `transport/https_client.rs` | done (PR #270) |
 | T-29.16 | Ожидание готовности сокета Windows | T-29.5b | `client/threads` | done (PR #280) |
@@ -67,10 +68,12 @@
 | T-29.4b | Переподключение при смене адреса Linux | T-29.4 | `platform/dataplane`, `transport/https_client` | done (PR #274) |
 | T-17 | HTTPS-транспорт и автопереход на Windows | T-13 | `crates/alpha-cli/src/platform/{mod,windows}.rs`, `crates/alpha-cli/src/transport/select.rs` | done |
 | T-29.4 | Подключение HTTPS без ожидания секундного таймера | T-17 | `client`, `transport`, `platform/dataplane.rs` | done (PR #261) |
+| T-29.24 | Сохранять одно ожидание отключения на весь сеанс HTTP/2 | T-29.4 | `transport/https_client.rs` | done (PR #322) |
 | T-29.6 | Ожидание места в очереди HTTPS по сигналу | T-29.4 | `transport/{mod,https,https_client}.rs` | done (PR #265) |
 | T-29.8a | Чтение записей без лишней копии | T-29.6 | `transport/records.rs` | done (PR #275) |
 | T-29.8b | Пакетная отправка через HTTP/2 | T-29.8a | `transport` | done (PR #278) |
 | T-29.8c | Повторное использование буферов TUN при разных размерах пачки | T-29.8b | `platform/dataplane.rs` | done (PR #298) |
+| T-29.8d | Ограничить рост буфера при отправке записей HTTP/2 разного размера | T-29.8b | `transport/records.rs` | done (PR #323) |
 | T-29.11c | Счётчики процессов и соединений | T-29.8b | `transport`, `docs/architecture.md` | done (PR #283) |
 | T-29.11d | Выдача метрик для наблюдателя | T-29.11c | `platform/linux`, `alpha-managed@.service` | done (PR #285) |
 | T-18 | Постквантовая аутентификация (SPEC 0.2) | T-13 | `SPEC.md`, `crates/alpha-core/src/{handshake,handshake_v2,kem,assembly,obfs,constants}.rs`, `crates/alpha-core/src/endpoint/*`, `crates/alpha-cli/src/{keys,config,client,diagnose,main}.rs`, `crates/alpha-cli/src/platform/linux.rs`, `scripts/netns-test.sh`, `fuzz/*` | done |
@@ -92,6 +95,7 @@
 | T-25 | Установка приложения без ручных шагов | T-20 | `apps/desktop/*`, `scripts/{msi-test.ps1,windows/*}`, `.github/workflows/desktop-packages.yml`, `docs/*` | done (PR #237) |
 | T-28.2d | Проверка поддержки автоправил при смене версии службы | T-28.2b, T-28.2c | `apps/desktop`, `docs/desktop-app.md` | done (PR #309) |
 | T-28.2e | Дождаться хранилища профилей при повторном подключении к службе | T-28.2d | `apps/desktop` | done (PR #310) |
+| T-28.2h | Проверить ручную остановку на Wi-Fi без имени и переход на кабель | T-28.2b | `service/server/tests.rs` | done (PR #319) |
 | T-26 | Автообновление клиентов | T-25 | `crates/alpha-cli/src/{update,service}*`, `crates/alpha-android/*`, `apps/*`, `.github/workflows/release.yml`, `docs/*` | done (PR #239, #240, #242, #244, #247, #248, #250, #251, #252) |
 | T-27 | Журнал подключений в приложениях | T-20, T-24 | `crates/alpha-cli/src/{journal,client,service}*`, `crates/alpha-android/*`, `apps/*`, `docs/*` | done (PR #241, #243, #246, #249) |
 | T-28.3 | Проверка пути XDG в тестах приложения на Windows и Unix | T-20 | `apps/desktop`, `StorageTest.kt` | done (PR #305) |

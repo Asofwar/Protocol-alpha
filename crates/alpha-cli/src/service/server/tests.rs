@@ -1074,6 +1074,66 @@ async fn the_rules_leave_a_manual_change_alone_until_another_network() {
 }
 
 #[tokio::test]
+async fn unnamed_wifi_keeps_a_manual_stop_until_ethernet_takes_over() {
+    use super::super::protocol::AutoNetwork;
+
+    // Down alone cannot tell us whether the service has seen a new network.
+    async fn check(auto: &AutoRig, network: Option<AutoNetwork>, ssid: Option<&str>, held: bool) {
+        let mut changes = auto.rig.service.auto.get().expect("auto").watch();
+        let status = tokio::time::timeout(
+            Duration::from_secs(5),
+            changes.wait_for(|s| s.network == network && s.ssid.as_deref() == ssid),
+        )
+        .await
+        .expect("network in time")
+        .expect("service alive");
+        assert_eq!(status.held, held);
+    }
+
+    let auto = AutoRig::of(Rig::new(), wifi("Home"));
+    let mut client = auto.rig.connect();
+    let mut rules = auto_rules(true);
+    rules["on_ethernet"] = json!(true);
+    rules["wifi_tunnel"] = json!("a");
+    rules["ethernet_tunnel"] = json!("b");
+    client.call("auto_set", rules).await;
+    check(&auto, Some(AutoNetwork::Wifi), Some("Home"), false).await;
+    assert_eq!(auto.rig.service.state(), State::Down);
+
+    // Without a name, Wi-Fi no longer inherits the trust of Home.
+    let unnamed = Some(Network::Wifi {
+        ssid: None,
+        bssid: None,
+    });
+    auto.join(unnamed.clone());
+    auto.wait(|s| is_up(s, "vpn")).await;
+    client.call("down", Value::Null).await;
+    drop(client);
+    check(&auto, Some(AutoNetwork::Wifi), None, true).await;
+
+    auto.join(None);
+    check(&auto, None, None, true).await;
+    auto.join(unnamed);
+    check(&auto, Some(AutoNetwork::Wifi), None, true).await;
+    assert_eq!(auto.rig.service.state(), State::Down);
+
+    auto.join(Some(Network::Ethernet));
+    check(&auto, Some(AutoNetwork::Ethernet), None, false).await;
+    auto.wait(|s| is_up(s, "work")).await;
+    auto.join(wifi("Home"));
+    auto.wait(|s| *s == State::Down).await;
+    assert_eq!(
+        auto.rig.log(),
+        [
+            "run profile-vpn",
+            "stop profile-vpn",
+            "run profile-work",
+            "stop profile-work"
+        ]
+    );
+}
+
+#[tokio::test]
 async fn the_rules_survive_a_restart() {
     let auto = AutoRig::new();
     let mut client = auto.rig.connect();
