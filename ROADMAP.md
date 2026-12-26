@@ -37,6 +37,7 @@
 | T-08 | Windows-клиент через wintun | T-07 | `crates/alpha-cli/src/platform/windows*` | done (PR #13) |
 | T-29.1 | Тесты службы Windows без прав администратора | T-08 | `service/windows/tests.rs` | done (PR #258) |
 | T-09 | Сквозные тесты и проверка обфускации в CI | T-07 | `tests/e2e/*`, `scripts/*`, `.github/workflows/*` | done (PR #14) |
+| T-29.18 | Точное время сеанса при коррекции часов | T-09 | `alpha-android`, `client/tests.rs` | done (PR #288) |
 | T-10 | Производительность и бенчмарки | T-09 | `crates/*/benches/*`, горячие пути | done (PR #15, #16, #17, #18) |
 | T-29.14 | Стенд проверки скорости и просадок на двух участках | T-10 | `scripts/bench-cascade*`, `docs/benchmarks.md` | done (PR #272) |
 | T-11 | Укрепление, документация, релизы | T-07 | `.github/workflows/*`, `README.md`, `docs/*` | done (PR #19, #20) |

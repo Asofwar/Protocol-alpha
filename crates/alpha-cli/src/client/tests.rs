@@ -826,6 +826,32 @@ fn drain(events: &mut broadcast::Receiver<TunnelEvent>) -> Vec<TunnelEvent> {
 }
 
 #[test]
+fn handshake_time_uses_the_session_age_at_first_observation() {
+    let control = Control::new();
+    let mut tracker = StatusTracker::new(Some(PeerId(0)));
+    let addr = Some(PeerAddr::Udp(UDP.parse().unwrap()));
+    let mut observe = |elapsed_ms, wall_ms| {
+        tracker.observe(
+            status(Some(7), 0),
+            addr,
+            Duration::from_millis(elapsed_ms),
+            UNIX_EPOCH + Duration::from_millis(wall_ms),
+            &control,
+        );
+    };
+
+    // The handshake started 875 ms before the first poll.
+    observe(7_875, 1_766_188_800_998);
+    let expected = UNIX_EPOCH + Duration::from_millis(1_766_188_800_123);
+    assert_eq!(control.stats().last_handshake, Some(expected));
+    // Neither a backward nor a forward clock adjustment moves that handshake.
+    observe(8_000, 1_766_188_798_123);
+    assert_eq!(control.stats().last_handshake, Some(expected));
+    observe(9_000, 1_766_188_805_123);
+    assert_eq!(control.stats().last_handshake, Some(expected));
+}
+
+#[test]
 fn tracker_reports_handshakes_transports_and_loss() {
     let control = Control::new();
     let mut events = control.subscribe();
