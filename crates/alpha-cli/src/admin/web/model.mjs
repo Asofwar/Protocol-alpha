@@ -9,6 +9,17 @@ export function size(value, rate = false) {
   return decimal.format(value) + "\u00a0" + ["Б","КБ","МБ","ГБ","ТБ"][index] + (rate ? "/с" : "");
 }
 
+// Rates are bytes per second, like the aggregate chart. Stored totals
+// outlive a failed poll, but its rates can no longer be shown as current.
+export function transfer(client,live) {
+  const t = client.traffic;
+  const row = (name,kind,bytes) => ({name,kind,
+    volume:bytes == null ? "Нет данных" : size(bytes),
+    rate:live && t?.[kind] != null ? size(t[kind],true) : null
+  });
+  return [row("Получено","rx",t?.received),row("Отправлено","tx",t?.sent)];
+}
+
 export const exhausted = c => c.quota_mib > 0 && c.used_bytes >= c.quota_mib * 1048576;
 
 export function active(c, at) {
