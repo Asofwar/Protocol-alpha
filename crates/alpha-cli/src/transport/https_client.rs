@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use alpha_core::constants::{MAX_WS_MESSAGE, WS_SEND_QUEUE};
-use bytes::Bytes;
+use bytes::Buf as _;
 use futures_util::{SinkExt as _, StreamExt as _};
 use http_body_util::BodyExt as _;
 use hyper::body::Incoming;
@@ -38,7 +38,7 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::WebSocketStream;
 
 use super::https::{ring_provider, HttpsError};
-use super::records::{send_pending, ChannelBody, RecordDecoder};
+use super::records::{send_pending, BatchEncoder, BodyChunk, ChannelBody, RecordDecoder};
 use crate::journal::{Event, HttpsFailure, TunnelJournal};
 
 /// Time limit for one TCP connect attempt to one resolved address.
@@ -797,7 +797,7 @@ struct H2Tunnel {
     _requests: SendRequest<ChannelBody>,
     /// Request body: chunks of records to the server. Dropping it ends the
     /// request body (`END_STREAM`).
-    body_tx: mpsc::Sender<Bytes>,
+    body_tx: mpsc::Sender<BodyChunk>,
     /// Response body: records from the server.
     incoming: Incoming,
 }
@@ -1057,15 +1057,16 @@ async fn run_h2_session(
     let mut decoder = RecordDecoder::new();
     // A batch waiting for the request body, and the stall timer armed for
     // it: a send stalled SEND_STALL_TIMEOUT ends the connection.
-    let mut pending: Option<Bytes> = None;
+    let mut pending: Option<BodyChunk> = None;
+    let mut encoder = BatchEncoder::default();
     let stall = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(stall);
     loop {
         tokio::select! {
-            msg = outbound.recv_batch(), if pending.is_none() => {
+            msg = outbound.recv_batch(&mut encoder), if pending.is_none() => {
                 // The sender lives in `Live` until this session returns.
                 let Some(batch) = msg else { return SessionEnd::Lost };
-                if batch.is_empty() {
+                if !batch.has_remaining() {
                     continue;
                 }
                 match tunnel.body_tx.try_send(batch) {
@@ -2375,7 +2376,7 @@ mod tests {
                     };
                     let service = hyper::service::service_fn(move |req: Request<Incoming>| {
                         let (tx, rx) = mpsc::channel(1);
-                        let _ = tx.try_send(Bytes::from_static(payload));
+                        let _ = tx.try_send(bytes::Bytes::from_static(payload));
                         // Keep both bodies open as long as the stream lives.
                         tokio::spawn(async move {
                             let _request_body = req.into_body();
