@@ -145,6 +145,8 @@ dependencies = [
  "webauthn-authenticator-rs",
  "webauthn-rs",
  "webpki-roots",
+ "windows",
+ "windows-collections",
  "windows-service",
  "windows-sys 0.61.2",
  "zeroize",
