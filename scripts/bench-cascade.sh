@@ -127,12 +127,15 @@ EOF
     echo "FIRST_HOP=$FIRST_HOP" >&2
     ip netns exec exit node "$helper" echo &
     ready exit u 43129
+    # Open relay interface counters before ip switches to the client's network namespace.
+    local relay_net="/proc/$relay_first/net/dev"
+    [[ -r $relay_net ]] || relay_net=/dev/null
     for direction in up down; do
         ip netns exec exit iperf3 -s -1 -6 -B fd77:2::1 -J >/dev/null &
         server=$!
         ready exit lt 5201
         ip netns exec client node "$helper" "$direction" "$SECS" "$STREAMS" \
-            3<"/proc/$relay_first/stat" 4<"/proc/$relay_second/stat" <<<"$hz $page_size"
+            3<"/proc/$relay_first/stat" 4<"/proc/$relay_second/stat" 5<"$relay_net" <<<"$hz $page_size"
         wait "$server"
     done
 }

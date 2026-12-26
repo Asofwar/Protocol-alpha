@@ -25,6 +25,48 @@ function relayStats() {
 const count = n => Number.isSafeInteger(n) && n >= 0;
 const fullWindow = w => w.seconds >= 0.9 && w.seconds <= 1.1;
 
+/** Read /proc/<relay pid>/net/dev from the beginning on every sample. */
+export function readLinkStats(fd = 5) {
+    const data = Buffer.alloc(8192);
+    let size;
+    try {
+        size = readSync(fd, data, 0, data.length, 0);
+    } catch {
+        return null;
+    }
+    if (!size || size === data.length || data[size - 1] !== 10) return null;
+    const links = {};
+    for (const line of data.toString('utf8', 0, size).split('\n')) {
+        const match = /^\s*(r1|l2):\s*(.*)$/.exec(line);
+        if (!match) continue;
+        const [, name, fields] = match;
+        const values = fields.trim().split(/\s+/);
+        if (links[name] || values.length !== 16 ||
+            values.some(v => !/^\d{1,20}$/.test(v) || BigInt(v) >= 2n ** 64n)) return null;
+        links[name] = [BigInt(values[0]), BigInt(values[8])]; // RX, TX
+    }
+    return links.r1 && links.l2 ? links : null;
+}
+
+function linkCost(reverse, relay, { netBefore, netAfter }) {
+    if (!netBefore || !netAfter || relay.warmup_bytes === null) return null;
+    const payload = relay.received_bytes + relay.warmup_bytes;
+    if (!count(payload)) return null;
+    function hop(dev, sending) {
+        const [rx, tx] = netAfter[dev].map((n, i) => Number(n - netBefore[dev][i]));
+        const [forward, back] = sending ? [tx, rx] : [rx, tx];
+        const total = forward + back;
+        if (!count(total) || forward < payload || back <= 0) return null;
+        return {
+            forward_bytes: forward, return_bytes: back,
+            extra_percent: round(100 * (total - payload) / total),
+        };
+    }
+    // Uploads enter the relay on r1 and leave it on l2. Count each leg once.
+    const first = hop('r1', reverse), second = hop('l2', !reverse);
+    return first && second ? { payload_bytes: payload, first_hop: first, second_hop: second } : null;
+}
+
 function parseStat(line) {
     // comm can have spaces and parentheses. The remaining fields start at 3.
     const match = /^(\d+) \(.*\) ([^\n]+)$/s.exec(line?.trim() ?? '');
@@ -120,10 +162,11 @@ export function summarize(report, probes, replies, usage) {
     const median = rates.length % 2 ? rates[mid] : (rates[mid - 1] + rates[mid]) / 2;
     const dips = windows.filter(w => w.bits_per_second === 0 || w.bits_per_second < median / 2);
     const rtt = replies.slice().sort(numeric);
+    const relay = usage && relayCost(report, receiver, usage);
     return {
         direction: reverse ? 'down' : 'up', streams: num_streams,
         ...(target_bitrate ? { per_stream_bps: target_bitrate, target_bps: target_bitrate * num_streams } : {}),
-        ...(usage && { relay: relayCost(report, receiver, usage) }),
+        ...(usage && { relay, links: linkCost(reverse, relay, usage) }),
         mbps: round(rate / 1e6),
         retransmits: report.end.sum_sent.retransmits ?? null,
         probes, replies: rtt.length,
@@ -193,7 +236,7 @@ async function measure(socket, seconds, args) {
     let timer;
     try {
         const [hz, pageSize] = readFileSync(0, 'ascii').trim().split(/\s+/).map(Number);
-        const before = relayStats();
+        const before = relayStats(), netBefore = readLinkStats();
         const rtt = new RttSampler(performance.now(), seconds);
         socket.on('message', msg => rtt.echo(msg, performance.now()));
         timer = setInterval(() => {
@@ -203,11 +246,13 @@ async function measure(socket, seconds, args) {
         const { stdout } = await promisify(execFile)('iperf3', args, {
             timeout: (Number(seconds) + 12) * 1000, maxBuffer: 16 * 1024 * 1024,
         });
-        const after = relayStats();
+        const netAfter = readLinkStats(), after = relayStats();
         clearInterval(timer);
         await sleep(echoDeadlineMs);
         if (!rtt.sent) throw new Error('No RTT samples scheduled');
-        const result = summarize(JSON.parse(stdout), rtt.sent, rtt.replies, { before, after, hz, pageSize });
+        const result = summarize(JSON.parse(stdout), rtt.sent, rtt.replies, {
+            before, after, hz, pageSize, netBefore, netAfter,
+        });
         if (result.relay.warmup_bytes === null) {
             console.error('Missing separate receiver warm-up interval. CPU seconds per GiB unavailable.');
         }
