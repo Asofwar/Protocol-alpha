@@ -152,10 +152,32 @@ export function switchResult(state, job, time) {
   return {done:false, message:segment+". Проверяем связь по "+mode+"…"};
 }
 
-// The request names a segment, never a hostname or a URL.
+// Only segment indexes or the primary hop count may leave the browser.
+export function speedCommand(target) {
+  return target.hops ? {action:"speedtest_chain",hops:target.hops} : {action:"speedtest",hop:target.hop};
+}
+
+// A partial report can end at a relay. Only an explicit exit confirms the
+// length of the primary route. The reserve, even if active, is a separate test.
+function chainTarget(state,route) {
+  if (state.role !== "entry" || !state.next || !state.ok || route.length < 2 || route.length > 9 ||
+      !Number.isSafeInteger(state.at) || route.at(-1)?.next !== null) return null;
+  const hops = route.length-1, modes = [];
+  for (let i = 0; i <= hops; i++) {
+    const hop = route[i];
+    // Match the observer's clock skew and report expiry.
+    if (hop?.index !== i || !Number.isSafeInteger(hop.at) || hop.at > state.at+5 || state.at-hop.at > 45) return null;
+    if (i === hops) break;
+    if (!hop.next?.reached || typeof hop.next.tcp !== "boolean" || (i && !hop.managed)) return null;
+    modes.push(hop.next.tcp ? "TCP" : "UDP");
+  }
+  return {hops,title:label(state,route[0])+" → "+label(state,route[hops]),
+    transport:modes.join(" → "),allow:!route[hops].managed};
+}
 export function speedTarget(state, index) {
   const route = state?.network;
   if (!route?.length) return null;
+  if (index === "chain") return chainTarget(state,route);
   if (index === 9 && state.reserve && state.exits?.reserve_connected)
     return {hop:index, title:label(state,route[0])+" → "+label(state,{index}), transport:"TCP", allow:true};
   if (!Number.isInteger(index) || index < 0 || index >= 8 || !route[index+1] ||
@@ -165,17 +187,21 @@ export function speedTarget(state, index) {
 }
 
 export function speedView(report,target) {
-  if (!target || report?.hop !== target.hop) return null;
+  if (!target || !report || typeof report !== "object") return null;
+  const chain = target.hops != null;
+  if (chain ? report.hops !== target.hops || "hop" in report :
+      report.hop !== target.hop || "hops" in report) return null;
   const samples = [report.up,report.down];
   if (samples.some(s => !Number.isInteger(s?.bytes) || s.bytes <= 0 || s.bytes > 64*1024**2 ||
       s.bytes%32768 || !Number.isInteger(s.us) || s.us < 1 || s.us > 15000000)) return null;
   const rate = s => s.bytes*8000000/s.us;
   return '<p>'+esc(target.title)+' · '+esc(target.transport)+'</p><div class="group speed-result">' +
     samples.map((s,i) => '<div class="line"><div class="rate">'+
-      '<span class="'+(i ? 'rx' : 'tx')+'">'+symbol(i ? "down" : "up")+(i ? "Обратно" : "К соседу")+
+      '<span class="'+(i ? 'rx' : 'tx')+'">'+symbol(i ? "down" : "up")+(i ? "Обратно" : chain ? "К выходу" : "К соседу")+
       '</span><strong>'+bits(rate(s))+'</strong></div><small>'+number.format(s.bytes/1024**2)+
       ' МиБ<br>за '+number.format(s.us/1000000)+' с</small></div>').join("") +
-      '</div><p class="foot">Результат одного TCP-потока внутри туннеля. Повторить проверку можно через минуту.</p>';
+      '</div><p class="foot">'+(chain ? "Скорость одного потока от входа до основного выхода." :
+        "Результат одного TCP-потока внутри туннеля.")+" Повторить проверку можно через минуту.</p>";
 }
 
 // Three four-second observer intervals, also the lifetime of a process sample.

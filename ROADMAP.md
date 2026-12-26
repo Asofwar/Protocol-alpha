@@ -43,6 +43,7 @@
 | T-29.12c | История просадок и сопутствующих событий | T-29.12b | `admin/web`, `deploy/tests` | done (PR #284) |
 | T-21 | Общий профиль приложений и постквантовые ключи в нём | T-16, T-18 | `crates/alpha-cli/src/profile*`, `crates/alpha-android/*`, `apps/tunnel-api/*`, `apps/tunnel/*`, `fuzz/fuzz_targets/app_profile.rs`, `docs/android.md` | done |
 | T-22 | Документация, вики, README и лицензия | T-11 | `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `LICENSE-*`, `docs/*` (кроме `android.md`, `benchmarks.md`, `macos.md`) | done (PR #72) |
+| T-29.10c | Сквозной замер в панели | T-29.12c | `admin/web`, `deploy/tests` | done (PR #287) |
 | T-23 | Исправления по итогам документации | T-22 | по подзадачам, см. раздел T-23 | done (PR #73, #75, #78, #81, #82, #85, #87, #88, #89, #90) |
 | T-29.10a | Сквозной замер скорости из командной строки | T-23 | `admin/{speed,measure,observer}`, `deploy` | done (PR #268) |
 | T-24 | Подготовка к первому выпуску | T-23 | по подзадачам, см. раздел T-24 | done (PR #212, #214–#235); ручная проверка на устройствах по `docs/release-checklist.md` |
