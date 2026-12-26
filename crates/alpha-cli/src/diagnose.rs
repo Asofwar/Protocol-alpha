@@ -517,7 +517,11 @@ impl Clock {
     }
 
     fn unix_now() -> Result<Tai64n, String> {
-        let dur = SystemTime::now()
+        #[cfg(not(test))]
+        let wall = SystemTime::now();
+        #[cfg(test)]
+        let wall = tests::handshake_time();
+        let dur = wall
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "system clock is before 1970".to_owned())?;
         Tai64n::from_unix(dur.as_secs(), dur.subsec_nanos())
@@ -1562,6 +1566,18 @@ mod tests {
             EndpointConfig::new(EndpointRole::Responder, server),
             vec![peer],
         )
+    }
+
+    // A running tunnel and both diagnostic probes share a test peer. Keep
+    // their timestamps on the same timeline even if the VM corrects its clock
+    // between requests. No test changes the host clock or the peer checks.
+    pub(super) fn handshake_time() -> SystemTime {
+        use std::sync::LazyLock;
+        use std::time::Instant;
+
+        static START: LazyLock<(SystemTime, Instant)> =
+            LazyLock::new(|| (SystemTime::now(), Instant::now()));
+        START.0 + START.1.elapsed()
     }
 
     fn unix_now() -> Tai64n {
