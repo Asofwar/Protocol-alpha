@@ -109,6 +109,21 @@ function measured(reverse = false) {
     return report;
 }
 
+test('store both settings for comparing like-for-like measurements', () => {
+    for (const firstHop of ['h2', 'udp']) {
+        for (const reverse of [false, true]) {
+            const result = summarize(measured(reverse), 1, [10], { ...usage(), firstHop });
+            assert.equal(result.first_hop, firstHop);
+            assert.equal(result.seconds, 2);
+        }
+    }
+    for (const firstHop of ['', 'tcp', 'auto', null]) {
+        assert.throws(() => summarize(measured(), 1, [], { ...usage(), firstHop }), /FIRST_HOP/);
+    }
+    const old = summarize(measured(), 1, [], usage());
+    assert.ok(!('first_hop' in old) && !('seconds' in old));
+});
+
 function device(name, rx, tx) {
     return ` ${name}:${rx} 1 0 0 0 0 0 0 ${tx} 1 0 0 0 0 0 0\n`;
 }

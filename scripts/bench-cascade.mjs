@@ -163,8 +163,13 @@ export function summarize(report, probes, replies, usage) {
     const dips = windows.filter(w => w.bits_per_second === 0 || w.bits_per_second < median / 2);
     const rtt = replies.slice().sort(numeric);
     const relay = usage && relayCost(report, receiver, usage);
+    const firstHop = usage?.firstHop;
+    if (firstHop !== undefined && firstHop !== 'h2' && firstHop !== 'udp') {
+        throw new Error('FIRST_HOP must be h2 or udp');
+    }
     return {
         direction: reverse ? 'down' : 'up', streams: num_streams,
+        ...(firstHop && { first_hop: firstHop, seconds: report.start.test_start.duration }),
         ...(target_bitrate ? { per_stream_bps: target_bitrate, target_bps: target_bitrate * num_streams } : {}),
         ...(usage && { relay, links: linkCost(reverse, relay, usage) }),
         mbps: round(rate / 1e6),
@@ -251,7 +256,7 @@ async function measure(socket, seconds, args) {
         await sleep(echoDeadlineMs);
         if (!rtt.sent) throw new Error('No RTT samples scheduled');
         const result = summarize(JSON.parse(stdout), rtt.sent, rtt.replies, {
-            before, after, hz, pageSize, netBefore, netAfter,
+            before, after, hz, pageSize, netBefore, netAfter, firstHop: process.env.FIRST_HOP,
         });
         if (result.relay.warmup_bytes === null) {
             console.error('Missing separate receiver warm-up interval. CPU seconds per GiB unavailable.');
