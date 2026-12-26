@@ -8,6 +8,13 @@ use crate::constants::REPLAY_WINDOW_SIZE;
 use crate::AlphaError;
 
 const WORDS: usize = (REPLAY_WINDOW_SIZE as usize) / 64;
+const _: () = assert!(REPLAY_WINDOW_SIZE > 0 && REPLAY_WINDOW_SIZE.is_multiple_of(64));
+
+// Every counter in the active window has a distinct slot (SPEC.md §5).
+fn slot(counter: u64) -> (usize, u64) {
+    let index = counter % REPLAY_WINDOW_SIZE;
+    ((index / 64) as usize, index % 64)
+}
 
 /// A fixed-size sliding bitmap window tracking seen packet counters.
 ///
@@ -55,8 +62,7 @@ impl ReplayWindow {
             return Err(AlphaError::ReplayedPacket);
         }
 
-        let word_idx = (diff / 64) as usize;
-        let bit_idx = diff % 64;
+        let (word_idx, bit_idx) = slot(counter);
         if (self.bitmap[word_idx] & (1u64 << bit_idx)) != 0 {
             return Err(AlphaError::ReplayedPacket);
         }
@@ -75,21 +81,16 @@ impl ReplayWindow {
         if !self.initialized {
             self.initialized = true;
             self.highest = counter;
-            self.bitmap[0] = 1;
-            return Ok(());
-        }
-
-        if counter > self.highest {
-            let shift = counter - self.highest;
-            self.shift_left(shift);
+        } else if counter > self.highest {
+            // The arriving counter overwrites its own slot. Only skipped
+            // counters need clearing when old slots re-enter the window.
+            if counter - self.highest > 1 {
+                self.clear_gap(counter);
+            }
             self.highest = counter;
-            self.bitmap[0] |= 1;
-        } else {
-            let diff = self.highest - counter;
-            let word_idx = (diff / 64) as usize;
-            let bit_idx = diff % 64;
-            self.bitmap[word_idx] |= 1u64 << bit_idx;
         }
+        let (word, bit) = slot(counter);
+        self.bitmap[word] |= 1u64 << bit;
 
         Ok(())
     }
@@ -104,25 +105,33 @@ impl ReplayWindow {
         }
     }
 
-    fn shift_left(&mut self, shift: u64) {
-        if shift >= REPLAY_WINDOW_SIZE {
-            self.bitmap = [0u64; WORDS];
+    fn clear_gap(&mut self, counter: u64) {
+        if counter - self.highest >= REPLAY_WINDOW_SIZE {
+            self.bitmap.fill(0);
             return;
         }
 
-        let word_shift = (shift / 64) as usize;
-        let bit_shift = (shift % 64) as u32;
+        // Only called for a gap of at least one missing counter.
+        let first = self.highest + 1;
+        let last = counter - 1;
+        let (start, low) = slot(first);
+        let (end, high) = slot(last);
+        let from_low = u64::MAX << low;
+        let to_high = u64::MAX >> (63 - high);
+        if first / 64 == last / 64 {
+            self.bitmap[start] &= !(from_low & to_high);
+            return;
+        }
 
-        for i in (0..WORDS).rev() {
-            let mut val = if i >= word_shift {
-                self.bitmap[i - word_shift] << bit_shift
-            } else {
-                0
-            };
-            if bit_shift > 0 && i > word_shift {
-                val |= self.bitmap[i - word_shift - 1] >> (64 - bit_shift);
-            }
-            self.bitmap[i] = val;
+        // A gap can wrap back into the same physical word. Clear both
+        // ends separately and preserve the still-live bits between them.
+        self.bitmap[start] &= !from_low;
+        self.bitmap[end] &= !to_high;
+        if start < end {
+            self.bitmap[start + 1..end].fill(0);
+        } else {
+            self.bitmap[start + 1..].fill(0);
+            self.bitmap[..end].fill(0);
         }
     }
 }
@@ -220,6 +229,44 @@ mod tests {
         assert_eq!(w.check(u64::MAX - 10), Err(AlphaError::ReplayedPacket));
         assert_eq!(w.check(u64::MAX), Err(AlphaError::ReplayedPacket));
         assert!(w.check(u64::MAX - 1).is_ok());
+    }
+
+    #[test]
+    fn advancing_by_one_does_not_move_previous_bits() {
+        let mut w = ReplayWindow::new();
+        w.update(47).unwrap();
+        w.update(211).unwrap();
+        let before = w.bitmap;
+        w.update(212).unwrap();
+        let changes: u32 = before
+            .iter()
+            .zip(w.bitmap)
+            .map(|(a, b)| (a ^ b).count_ones())
+            .sum();
+        assert_eq!(changes, 1);
+    }
+
+    #[test]
+    fn wrapped_gaps_free_only_the_slots_they_replace() {
+        const SIZE: u64 = REPLAY_WINDOW_SIZE;
+        for high in [2 * SIZE + 3, u64::MAX] {
+            for gap in [1, 2, 63, 64, 65, 129, SIZE - 2, SIZE - 1, SIZE, SIZE + 1] {
+                let previous = high - gap;
+                let mut w = ReplayWindow::new();
+                for n in previous + 1 - SIZE..=previous {
+                    w.update(n).unwrap();
+                }
+                w.update(high).unwrap();
+                for age in 0..=SIZE {
+                    let n = high - age;
+                    let unseen = age > 0 && age < gap && age < SIZE;
+                    assert_eq!(w.check(n).is_ok(), unseen);
+                    assert_eq!(w.update(n).is_ok(), unseen);
+                    assert_eq!(w.check(n), Err(AlphaError::ReplayedPacket));
+                }
+                assert_eq!(w.highest(), Some(high));
+            }
+        }
     }
 
     #[test]
