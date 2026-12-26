@@ -49,6 +49,7 @@
 | T-29.14c | Задавать скорость всех потоков стенда вместе | T-29.14a | `scripts/bench-cascade*.mjs`, `docs/benchmarks.md` | done (PR #317) |
 | T-29.14g | Сохранять транспорт первого участка и длительность замера в JSON | T-29.14f | `scripts/bench-cascade*.mjs`, `docs/benchmarks.md` | done (PR #327) |
 | T-29.14h | Сравнивать парные замеры скорости, задержки и затрат CPU | T-29.14g | `scripts/compare-cascade*.mjs`, `docs/benchmarks.md` | done (PR #328) |
+| T-29.14j | Закреплять оба процесса транзитного узла за одним CPU на стенде | T-29.14i | `scripts/bench-cascade*`, `scripts/compare-cascade*`, `docs/benchmarks.md` | done |
 | T-29.14i | Запускать парное сравнение двух сборок на стенде каскада | T-29.14h | `scripts/bench-cascade-pair.mjs`, `scripts/compare-cascade.test.mjs`, `docs/benchmarks.md` | done (PR #337) |
 | T-29.14d | Сверять объём приёма по потокам при расхождении счётчиков iperf3 | T-29.14a | `scripts/bench-cascade*.mjs`, `docs/benchmarks.md` | done (PR #315) |
 | T-29.14a | Процессорное время и память обоих процессов на транзитном узле | T-29.14 | `scripts/bench-cascade*`, `docs/benchmarks.md` | done (PR #313) |

@@ -9,6 +9,10 @@ if [[ $FIRST_HOP != h2 && $FIRST_HOP != udp ]]; then
     echo "FIRST_HOP must be h2 or udp" >&2
     exit 2
 fi
+if [[ -v RELAY_CPU && ! $RELAY_CPU =~ ^(0|[1-9][0-9]{0,5})$ ]]; then
+    echo 'RELAY_CPU must be a single CPU number (0..999999)' >&2
+    exit 2
+fi
 pgo=0
 if [[ ${1-} == --pgo ]]; then
     shift
@@ -20,12 +24,26 @@ if [[ $EUID != 0 || $# != 1 || -z ${1-} || $1 == -* || ! $SECS =~ ^[1-9][0-9]{0,
     echo "Usage: sudo SECS=2..180 STREAMS=1..8 bash $0 [--pgo] /path/to/alpha" >&2
     exit 2
 fi
+# Do not widen an inherited affinity mask, even when running as root.
+if [[ -v RELAY_CPU ]] && ! awk -v cpu="$RELAY_CPU" '
+    /^Cpus_allowed_list:/ {
+        n = split($2, ranges, ",")
+        for (i = 1; i <= n; ++i) {
+            k = split(ranges[i], bounds, "-")
+            if (bounds[1] <= cpu && cpu <= bounds[k]) allowed = 1
+        }
+    }
+    END { exit !allowed }
+' /proc/self/status; then
+    echo "RELAY_CPU=$RELAY_CPU is outside the allowed CPU list" >&2
+    exit 2
+fi
 bin=$(realpath -e "$1")
 helper=$(realpath -e "$(dirname "$0")/bench-cascade.mjs")
 export bin helper SECS STREAMS pgo
 
 lab() {
-    local relay_first relay_second hz page_size size=16m
+    local relay_first relay_second pid hz page_size size=16m
     local -a pids=()
     if (( pgo )); then size=64m; fi
     hz=$(getconf CLK_TCK)
@@ -59,7 +77,9 @@ lab() {
 
     up() {
         if (( pgo )); then export LLVM_PROFILE_FILE="/run/$2.profraw"; fi
-        exec ip netns exec "$1" "$bin" up "/run/$2.toml" --interface "$3"
+        local -a pin=()
+        if [[ $1 == relay && -v RELAY_CPU ]]; then pin=(taskset -c "$RELAY_CPU"); fi
+        exec ip netns exec "$1" "${pin[@]}" "$bin" up "/run/$2.toml" --interface "$3"
     }
 
     hop() {
@@ -140,6 +160,15 @@ EOF
     else
         ip netns exec client ss -6Hnt state established 'dport = :8443' | grep -q .
     fi
+    if [[ -v RELAY_CPU ]]; then
+        for pid in "$relay_first" "$relay_second"; do
+            if ! grep -Eq "^Cpus_allowed_list:[[:space:]]+$RELAY_CPU$" "/proc/$pid/status"; then
+                echo "Unexpected relay CPU affinity" >&2
+                exit 1
+            fi
+        done
+        echo "RELAY_CPU=$RELAY_CPU" >&2
+    fi
     echo "FIRST_HOP=$FIRST_HOP" >&2
     ip netns exec exit node "$helper" echo &
     ready exit u 43129
@@ -156,7 +185,7 @@ EOF
     done
     if (( pgo )); then
         # LLVM flushes profiles on normal exit. Reap all four even if one fails.
-        local pid status=0
+        local status=0
         kill -TERM "${pids[@]}" || status=1
         for pid in "${pids[@]}"; do wait "$pid" || status=1; done
         return "$status"

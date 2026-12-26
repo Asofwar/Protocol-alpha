@@ -32,7 +32,9 @@ function parse(text, label) {
         try { r = JSON.parse(line); } catch { throw new Error('Invalid JSON in ' + where); }
         assert(r?.direction === (i % 2 ? 'down' : 'up'), 'Unexpected direction in ' + where);
         const { streams, per_stream_bps: per, target_bps: rate, probes, replies, p95_ms } = r;
-        const { first_hop, seconds } = r;
+        const { first_hop, seconds, relay_cpu } = r;
+        assert(relay_cpu === undefined || (first_hop !== undefined && count(relay_cpu) &&
+            relay_cpu <= 999999), 'Invalid relay CPU in ' + where);
         assert((first_hop === undefined && seconds === undefined) ||
             (['udp', 'h2'].includes(first_hop) && count(seconds) && seconds >= 2 && seconds <= 180),
             'Invalid transport or duration in ' + where);
@@ -43,7 +45,8 @@ function parse(text, label) {
         assert(count(probes) && count(replies) && replies <= probes &&
             (replies ? value(p95_ms) && p95_ms <= 400 : p95_ms === null), 'Invalid RTT in ' + where);
         const settings = { streams, per_stream_bps: per ?? null, target_bps: rate ?? null,
-            first_hop: first_hop ?? null, seconds: seconds ?? null };
+            first_hop: first_hop ?? null, seconds: seconds ?? null,
+            ...(relay_cpu !== undefined && { relay_cpu }) };
         return { settings, probes, replies, p95_ms, mbps: r.mbps, cpu_seconds_per_gib: cpu(r.relay) };
     });
 }

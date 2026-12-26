@@ -101,6 +101,31 @@ test('reject non-finite metrics and percentage or echo counter overflow', () => 
 
 const trial = speed => session(speed).map(r => ({ ...r, first_hop: 'udp', seconds: 5 }));
 
+test('compare only runs with the same relay CPU setting on every row', () => {
+    const pinned = relay_cpu => text(trial(100).map(r => ({ ...r, relay_cpu })));
+    const free = text(trial(100)), zero = pinned(0), last = pinned(999999);
+    assert.ok(!('relay_cpu' in compare(free, free)));
+    assert.ok(!('relay_cpu' in compare(one, one)));
+    assert.equal(compare(zero, zero).relay_cpu, 0);
+    assert.equal(compare(last, last).relay_cpu, 999999);
+    for (const other of [free, last]) {
+        assert.throws(() => compare(zero, other));
+        assert.throws(() => compare(zero + other, zero + other));
+    }
+    const rows = trial(100);
+    rows[1].relay_cpu = 0;
+    assert.throws(() => compare(text(rows), text(rows)));
+});
+
+test('reject invalid relay CPU settings even when both files agree', () => {
+    for (const relay_cpu of ['', '0', -1, 1.5, null, false, 1000000]) {
+        const bad = text(trial(100).map(r => ({ ...r, relay_cpu })));
+        assert.throws(() => compare(bad, bad));
+    }
+    const legacy = text(session().map(r => ({ ...r, relay_cpu: 0 })));
+    assert.throws(() => compare(legacy, legacy));
+});
+
 test('run in balanced blocks and keep original measurements with the correct side', () => {
     const ab = ['base', 'candidate'], ba = ['candidate', 'base'];
     for (const count of [2, 4, 16]) {
