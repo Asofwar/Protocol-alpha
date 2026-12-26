@@ -1020,10 +1020,14 @@ impl Endpoint {
             slot.last_sent = now;
             peer.note_sent(now, true);
         }
+        // The reservation iterator has no lower size hint. Avoid growing the
+        // vector under the endpoint lock when we already know the batch size.
+        let mut slots = Vec::with_capacity(packets.len());
+        slots.extend(reservation.zip(paddings));
         Some(PreparedSend {
             addr,
             cipher,
-            slots: reservation.zip(paddings).collect(),
+            slots,
         })
     }
 
