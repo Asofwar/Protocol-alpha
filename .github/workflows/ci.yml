@@ -34,11 +34,12 @@ jobs:
       - name: Check cascade benchmark scripts
         if: steps.cargo.outputs.present == 'true'
         run: |
-          shellcheck scripts/bench-cascade{,.test}.sh scripts/build-pgo{,.test}.sh
+          shellcheck scripts/bench-cascade{,.test,-pair.test}.sh scripts/build-pgo{,.test}.sh
           bash -n scripts/build-pgo.sh
           bash scripts/build-pgo.test.sh
           bash -n scripts/bench-cascade.sh
           bash scripts/bench-cascade.test.sh
+          bash scripts/bench-cascade-pair.test.sh
           node --check scripts/bench-cascade.mjs
           node --check scripts/compare-cascade.mjs
           node --test scripts/bench-cascade.test.mjs scripts/compare-cascade.test.mjs
