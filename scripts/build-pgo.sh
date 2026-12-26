@@ -41,6 +41,10 @@ inputs() {
 verify() {
     inputs | cmp -s "$out/inputs" - || die 'Build inputs changed'
 }
+verify_profiles() {
+    (cd "$out" && printf '%s\n' "$profile_hashes" | sha256sum --check --quiet) ||
+        die 'Training profiles changed'
+}
 build() {
     local name=$1 extra=${2:-} dir="$out/target-$1"
     local args=(--frozen --release --target "$host" --target-dir "$dir" -p alpha-cli --bin alpha)
@@ -52,6 +56,7 @@ build() {
     [[ $name == base ]] || cmp -s "$out/target-base/cfg" "$dir/cfg" || die 'Build cfg differs from the baseline'
     cargo build "${args[@]}"
     verify
+    if [[ $name == pgo ]]; then verify_profiles; fi
     [[ ! -e $out/$name && ! -L $out/$name ]] || die 'Refusing to overwrite a binary'
     cp "$dir/$host/release/alpha" "$out/$name"
 }
@@ -76,13 +81,17 @@ raw=("$out/raw"/*)
 for file in "$out/raw"/{l1,r1,l2,r2}.profraw; do
     [[ -f $file && -s $file && ! -L $file ]] || die 'Missing or invalid raw profile'
 done
+profile_hashes=$(cd "$out" && sha256sum raw/{l1,l2,r1,r2}.profraw)
 mkdir "$out/profile"
 merged="$out/profile/merged.profdata"
 "$prof" merge -o "$merged" "${raw[@]}" 2>"$out/profile/merge.log" ||
     die 'Cannot merge training profiles'
 [[ -s $merged && ! -s $out/profile/merge.log ]] || die 'Check profile/merge.log'
+profile_hashes+=$'\n'$(cd "$out" && sha256sum profile/merged.profdata)
 "$prof" show "$merged" >"$out/profile/stats"
 grep -Eq '^Maximum function count: [1-9][0-9]*$' "$out/profile/stats" ||
     die 'No training activity'
+verify_profiles
 build pgo "-Cprofile-use=$merged"
+(cd "$out" && { printf '%s\n' "$profile_hashes"; sha256sum pgo; } >profiles.sha256)
 (cd "$out" && sha256sum base pgo >builds.sha256 && sha256sum -c builds.sha256)
