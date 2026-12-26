@@ -67,7 +67,7 @@ jobs:
         if: steps.cargo.outputs.present == 'true'
         run: |
           rustup target add armv5te-unknown-linux-musleabi
-          CC_armv5te_unknown_linux_musleabi=clang cargo check --locked -p alpha-cli --features openwrt --bin alpha --target armv5te-unknown-linux-musleabi
+          CC_armv5te_unknown_linux_musleabi=clang cargo check --locked -p alpha-cli --features openwrt --bin alpha --tests --target armv5te-unknown-linux-musleabi
       - name: Check OpenWrt and LuCI integration
         if: steps.cargo.outputs.present == 'true'
         run: |
