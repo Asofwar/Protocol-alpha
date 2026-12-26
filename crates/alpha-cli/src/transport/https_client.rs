@@ -201,6 +201,8 @@ pub struct HttpsClientSettings {
     pub tls: Arc<rustls::ClientConfig>,
     /// Framing inside TLS: HTTP/2 stream or WebSocket.
     pub framing: HttpsFraming,
+    /// Request BBR on this client's Linux TCP sockets, including reconnects.
+    pub tcp_bbr: bool,
 }
 
 /// A server name whose addresses were not known at the start: whoever looks
@@ -894,6 +896,14 @@ async fn connect_address(
     if let Err(e) = socket2::SockRef::from(&tcp).set_tcp_user_timeout(Some(SEND_STALL_TIMEOUT)) {
         tracing::debug!(error = %e, "could not set TCP_USER_TIMEOUT");
     }
+    // Set congestion control on each new socket, including reconnects.
+    // Other peers and the Linux default keep their own settings.
+    #[cfg(target_os = "linux")]
+    if settings.tcp_bbr {
+        if let Err(error) = socket2::SockRef::from(&tcp).set_tcp_congestion(b"bbr") {
+            tracing::warn!(%error, "TCP BBR unavailable for the HTTPS client, keeping the system default");
+        }
+    }
     if let Err(e) = tcp.set_nodelay(true) {
         tracing::debug!(error = %e, "set TCP_NODELAY failed");
     }
@@ -1312,6 +1322,7 @@ mod tests {
     ) -> Client {
         let (tx, rx) = sync_channel(64);
         let settings = HttpsClientSettings {
+            tcp_bbr: false,
             host: "localhost".to_string(),
             port: server.hub.local_addr().port(),
             addrs: Vec::new(),
@@ -1427,6 +1438,7 @@ mod tests {
     async fn send_is_false_without_connection_and_when_queue_is_full() {
         let (tx, _rx) = sync_channel(1);
         let settings = HttpsClientSettings {
+            tcp_bbr: false,
             host: "localhost".to_string(),
             port: 9,
             addrs: Vec::new(),
@@ -1720,6 +1732,7 @@ mod tests {
         let server = start_server(Timeouts::default()).await;
         let (tx, _rx) = sync_channel(64);
         let mut settings = HttpsClientSettings {
+            tcp_bbr: false,
             host: "localhost".to_string(),
             port: server.hub.local_addr().port(),
             addrs: Vec::new(),
@@ -1754,6 +1767,7 @@ mod tests {
         let connect_with = |addrs: Vec<SocketAddr>| {
             let (tx, rx) = sync_channel(64);
             let settings = HttpsClientSettings {
+                tcp_bbr: false,
                 host: "localhost".to_string(),
                 port,
                 addrs,
@@ -1801,6 +1815,7 @@ mod tests {
     ) -> Vec<Event> {
         let (tx, _rx) = sync_channel(64);
         let settings = HttpsClientSettings {
+            tcp_bbr: false,
             host: "localhost".to_string(),
             port,
             addrs: vec![SocketAddr::from(([127, 0, 0, 1], port))],
@@ -2080,6 +2095,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (tx, _rx) = sync_channel(1);
         let settings = HttpsClientSettings {
+            tcp_bbr: false,
             host: "localhost".to_string(),
             port: addr.port(),
             addrs: vec![addr],
@@ -2492,6 +2508,7 @@ mod tests {
     fn client_of_raw(addr: SocketAddr, cert: &CertificateDer<'static>) -> Client {
         let (tx, rx) = sync_channel(64);
         let settings = HttpsClientSettings {
+            tcp_bbr: false,
             host: "localhost".to_string(),
             port: addr.port(),
             addrs: vec![addr],
@@ -2550,6 +2567,7 @@ mod tests {
         Arc::make_mut(&mut tls).alpn_protocols = client_alpn(HttpsFraming::H2);
         let address = second.hub.local_addr();
         let mut settings = HttpsClientSettings {
+            tcp_bbr: false,
             host: "localhost".into(),
             port: address.port(),
             addrs: vec![first.hub.local_addr(), address],
@@ -2577,6 +2595,7 @@ mod tests {
         let bad = stub.local_addr().unwrap();
         let (tx, _inbound) = sync_channel(64);
         let settings = HttpsClientSettings {
+            tcp_bbr: false,
             host: "localhost".into(),
             port: good.port(),
             addrs: vec![bad, good],

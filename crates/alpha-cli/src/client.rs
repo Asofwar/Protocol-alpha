@@ -698,6 +698,7 @@ pub fn https_client_settings(
         },
         // SPEC §12.8: the client offers ALPN by this setting.
         framing: peer.effective_https_framing(),
+        tcp_bbr: peer.https_tcp_bbr.unwrap_or(false),
     }))
 }
 

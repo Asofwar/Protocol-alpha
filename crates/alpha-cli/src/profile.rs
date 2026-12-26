@@ -442,6 +442,7 @@ impl Profile {
                 https_ca_file: None,
                 // `auto`: HTTP/2 when the server picks ALPN h2 (SPEC.md §12.8).
                 https_framing: None,
+                https_tcp_bbr: None,
                 transport,
             }],
             https: None,

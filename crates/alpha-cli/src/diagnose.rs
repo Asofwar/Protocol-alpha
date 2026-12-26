@@ -1192,6 +1192,8 @@ async fn https_handshake(
         // The client sets the ALPN list by the framing.
         tls: Arc::clone(&opts.tls),
         framing: target.framing,
+        // The diagnostic checks reachability, not transfer speed.
+        tcp_bbr: false,
         // The address the TCP and TLS steps reached: test the same server.
         addrs: vec![addr],
     };

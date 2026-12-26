@@ -146,6 +146,7 @@ MTU интерфейса туннеля, то есть наибольший IP-�
 | `https_ca_file` | путь | нет | только `webpki-roots` | клиент |
 | `transport` | `"udp"`, `"https"`, `"auto"` | нет | см. ниже | клиент |
 | `https_framing` | `"auto"`, `"h2"`, `"websocket"` | нет | `"auto"` | клиент |
+| `https_tcp_bbr` | `true` или `false` | нет | `false` | клиент Linux |
 
 ### `public_key`
 
@@ -242,6 +243,14 @@ IPv6-адрес пишется в квадратных скобках: `"[2001:d
 
 Имена пишутся строчными буквами. Подробно о выборе: [Транспорт HTTPS](https-transport.md).
 
+### `https_tcp_bbr`
+
+В Linux HTTPS-клиент может использовать BBR для передачи данных серверу. В нужной секции `[[peer]]` с `https_endpoint` укажите `https_tcp_bbr = true` и перезапустите подключение. В режиме `auto` настройка действует только при переходе на HTTPS. Клиент заново запрашивает BBR для каждого TCP-соединения. Если ядро или права процесса не позволяют его включить, клиент запишет предупреждение и продолжит с системным алгоритмом. На других платформах настройка не действует.
+
+Проверить алгоритм можно на клиенте во время передачи командой `ss -nti 'dport = :443'`. Подставьте порт своего сервера. В начале строки с показателями TCP будет имя алгоритма. Чтобы сравнить варианты, проверьте скорость, задержку и загрузку процессора в обоих направлениях. На стороне сервера за передачу клиенту отвечает отдельный параметр `tcp_bbr` в секции `[https]`.
+
+Для возврата к системному алгоритму удалите `https_tcp_bbr` и перезапустите подключение. Перед откатом на версию без этой настройки строку нужно удалить даже при значении `false`, иначе старая версия отклонит файл.
+
 ### Проверки `[[peer]]`
 
 Вместо `N` в сообщении стоит номер собеседника.
@@ -256,7 +265,7 @@ IPv6-адрес пишется в квадратных скобках: `"[2001:d
 | порт `endpoint` не 0 | `config validation error: peer[N].endpoint port must be greater than 0` |
 | путь к PSK не пустой | `config validation error: peer[N].psk_file must not be empty` |
 | файл PSK это 32 байта в base64 | `key error: invalid PSK: expected 32-byte base64` |
-| настройки HTTPS не на сервере | `config validation error: peer[N].https_endpoint, https_path, https_ca_file, https_framing and transport are client settings; the server uses [https]` |
+| настройки HTTPS не на сервере | `config validation error: peer[N].https_endpoint, https_path, https_ca_file, https_framing, https_tcp_bbr and transport are client settings; the server uses [https]` |
 | `https_path` вместе с адресом | `config validation error: peer[N].https_path needs https_endpoint` |
 | `https_framing` вместе с адресом | `config validation error: peer[N].https_framing needs https_endpoint` |
 | форма `https_path` | `config validation error: peer[N].https_path must start with '/' and use only letters, digits and -_.~/` |
