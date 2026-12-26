@@ -1650,6 +1650,7 @@ mod tests {
             .map(|(i, &len)| (PeerAddr::Udp(dst), vec![i as u8; len]))
             .collect();
         let unsent = unsent_after_mmsg(tx, to, &queue);
+        assert_eq!(queue.len() - unsent.len(), accepted, "accepted prefix");
         assert_eq!(unsent, &queue[accepted..]);
         for (_, packet) in unsent {
             let result = tx.send_to(packet, to);
@@ -1665,13 +1666,20 @@ mod tests {
 
         rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let mut buf = [0u8; 1500];
-        for (_, packet) in queue
+        // UDP can reorder even on loopback. Match each complete datagram once.
+        let mut expected: Vec<_> = queue
             .iter()
-            .filter(|(_, packet)| packet.len() <= udp_batch::MAX_BYTES)
-        {
+            .map(|(_, packet)| packet.as_slice())
+            .filter(|packet| packet.len() <= udp_batch::MAX_BYTES)
+            .collect();
+        while !expected.is_empty() {
             let (n, src) = rx.recv_from(&mut buf).unwrap();
             assert_eq!(src, udp_family::canonical(tx.local_addr().unwrap()));
-            assert_eq!(&buf[..n], packet);
+            let index = expected
+                .iter()
+                .position(|&packet| packet == &buf[..n])
+                .expect("duplicate or unexpected datagram");
+            expected.swap_remove(index);
         }
         rx.set_nonblocking(true).unwrap();
         assert_eq!(
@@ -1691,6 +1699,19 @@ mod tests {
         mmsg_loopback(&tx, &rx, &[65536, 91], 0);
         let max = udp_batch::MAX_MESSAGES;
         mmsg_loopback(&tx, &rx, &[73; udp_batch::MAX_MESSAGES + 1], max);
+    }
+
+    #[test]
+    fn mmsg_submits_packets_in_queue_order() {
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // EMSGSIZE at position i must stop sendmmsg after exactly i packets,
+        // regardless of the order in which the receiver sees them.
+        for i in 0..udp_batch::MAX_MESSAGES {
+            let mut sizes = [73; udp_batch::MAX_MESSAGES + 1];
+            sizes[i] = 65_536;
+            mmsg_loopback(&tx, &rx, &sizes, i);
+        }
     }
 
     #[test]
