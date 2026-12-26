@@ -5,6 +5,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use alpha_core::constants::DEFAULT_TUN_MTU;
 use alpha_core::endpoint::{
     Action, Endpoint, EndpointConfig, EndpointRole, PeerAddr, PeerConfig, PeerId,
 };
@@ -240,6 +241,45 @@ fn bidirectional_batches_including_reverse_seal_order() {
     let wires = seal_batch(&mut server, &[b"down"], now, &mut rng, false);
     let (_, delivered) = receive(&mut client, s_addr, &wires[0], now, &mut rng);
     assert_eq!(delivered, vec![(PeerId(0), b"down".to_vec())]);
+}
+
+#[test]
+fn oversized_packet_keeps_the_initiator_session() {
+    check_mixed_batch(EndpointRole::Initiator);
+}
+
+#[test]
+fn oversized_packet_keeps_the_responder_session() {
+    check_mixed_batch(EndpointRole::Responder);
+}
+
+fn check_mixed_batch(role: EndpointRole) {
+    let (client, server, mut rng, now) = establish();
+    let (mut sender, mut receiver, src) = match role {
+        EndpointRole::Initiator => (client, server, udp(C_ADDR)),
+        EndpointRole::Responder => (server, client, udp(S_ADDR)),
+    };
+    let id = PeerId(0);
+    let status = sender.handshake_status(now, id);
+    let mtu = usize::from(DEFAULT_TUN_MTU);
+    let oversized = vec![0x42; mtu + 1];
+    let packets: [&[u8]; 3] = [&oversized[..mtu], &oversized, b"after"];
+    let Err(actions) = sender.prepare_send(now, unix_at(now), id, &packets, &mut rng) else {
+        panic!("oversized packet must trigger per-packet handling");
+    };
+    assert_eq!(sender.handshake_status(now, id), status);
+    assert_eq!(sender.pending_drops(id).unwrap().no_session, 0);
+    let wires = datagrams(actions);
+    assert_eq!(wires.len(), 2);
+    for (wire, expected) in wires.iter().zip([packets[0], packets[2]]) {
+        let (out, delivered) = receive(&mut receiver, src, wire, now, &mut rng);
+        assert!(out.is_empty());
+        assert_eq!(delivered.len(), 1);
+        assert!(delivered[0].1 == expected);
+    }
+    assert!(sender
+        .prepare_send(now, unix_at(now), id, &[b"next"], &mut rng)
+        .is_ok());
 }
 
 #[test]

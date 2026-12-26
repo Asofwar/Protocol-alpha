@@ -770,6 +770,9 @@ impl Endpoint {
 
     /// Queues or encrypts an outgoing IP packet destined for `peer_id`.
     ///
+    /// Drops packets larger than the tunnel MTU (`SPEC.md` §6.4, §7) without
+    /// changing the session or the pending queue.
+    ///
     /// Initiates a handshake if no valid session exists, and triggers a
     /// background rekey when `REKEY_AFTER_SECS` or `RekeyRequired` is hit.
     pub fn send_ip_packet(
@@ -781,6 +784,9 @@ impl Endpoint {
         rng: &mut impl CryptoRngCore,
     ) -> Vec<Action> {
         let mut actions = Vec::new();
+        if ip_packet.len() > usize::from(self.tun_mtu) {
+            return actions;
+        }
         self.expire_sessions(now);
 
         let Some(peer) = self.peers.get(peer_id.0) else {
@@ -830,7 +836,8 @@ impl Endpoint {
     /// Prepares a batch of outgoing IP packets for `peer_id`.
     ///
     /// Fast path: when the peer has an address and a current session that is
-    /// neither expired nor due for rekey, reserves one send counter per packet,
+    /// neither expired nor due for rekey and all packets fit the tunnel MTU,
+    /// reserves one send counter per packet,
     /// picks padding for each packet and returns them with the session's send
     /// cipher, so sealing can happen without the endpoint.
     ///
@@ -1793,6 +1800,35 @@ mod tests {
                 EndpointRole::Initiator => assert_eq!((drops.no_session, drops.full), (0, 2)),
             }
         }
+    }
+
+    #[test]
+    fn oversized_packet_does_not_start_a_handshake_or_fill_the_queue() {
+        let now = Duration::ZERO;
+        let wall = Tai64n::from_unix(1_700_000_000, 0).unwrap();
+        let id = PeerId(0);
+        let mut ep = endpoint(EndpointRole::Initiator, 1);
+        ep.tun_mtu = 1280;
+        let oversized = vec![0; usize::from(ep.tun_mtu) + 1];
+
+        let actions = ep.send_ip_packet(now, wall, id, &oversized, &mut OsRng);
+        assert!(actions.is_empty());
+        assert!(ep.peers[0].pending_handshake.is_none());
+        assert!(ep.peers[0].pending_queue.is_empty());
+    }
+
+    #[test]
+    fn oversized_packet_does_not_displace_a_pending_packet() {
+        let now = Duration::ZERO;
+        let wall = Tai64n::from_unix(1_700_000_000, 0).unwrap();
+        let id = PeerId(0);
+        let mut ep = endpoint(EndpointRole::Initiator, 1);
+        let oversized = vec![0; usize::from(ep.tun_mtu) + 1];
+        ep.send_ip_packet(now, wall, id, b"pending", &mut OsRng);
+        ep.send_ip_packet(now, wall, id, &oversized, &mut OsRng);
+        assert_eq!(ep.pending_drops(id), Some(PendingDrops::default()));
+        assert_eq!(ep.peers[0].pending_queue.len(), 1);
+        assert!(ep.peers[0].pending_queue[0].1 == b"pending");
     }
 
     #[test]
