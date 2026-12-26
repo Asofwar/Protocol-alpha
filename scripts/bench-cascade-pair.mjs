@@ -56,8 +56,10 @@ function digest(file) {
     return createHash('sha256').update(readFileSync(file)).digest('hex');
 }
 
-function main([base, candidate, ...rest]) {
-    assert(base && candidate && !rest.length, 'Usage: node scripts/bench-cascade-pair.mjs BASE CANDIDATE');
+function main(args) {
+    const relayOnly = args[0] === '--relay-only';
+    const [base, candidate, ...rest] = relayOnly ? args.slice(1) : args;
+    assert(base && candidate && !rest.length, 'Usage: node scripts/bench-cascade-pair.mjs [--relay-only] BASE CANDIDATE');
     const rounds = process.env.ROUNDS ?? '4';
     assert(/^[1-9]\d?$/.test(rounds), 'Invalid ROUNDS');
     const bench = fileURLToPath(new URL('./bench-cascade.sh', import.meta.url));
@@ -68,18 +70,22 @@ function main([base, candidate, ...rest]) {
     }
     let index = 0;
     const result = runPairs(Number(rounds), side => {
-        check(side);
+        // In relay-only mode the candidate run uses both binaries.
+        const active = relayOnly && side === 'candidate' ? ['base', side] : [side];
+        active.forEach(check);
         console.error('Pair ' + (Math.floor(index++ / 2) + 1) + '/' + rounds + ' ' + side);
-        const child = spawnSync('bash', ['--', bench, files[side]], {
+        const bins = relayOnly ? ['--relay-only', files.base, files[side]] : [files[side]];
+        const child = spawnSync('bash', ['--', bench, ...bins], {
             encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'],
         });
         if (child.error) throw child.error;
         assert(child.status === 0, side + ' benchmark failed: ' + (child.signal ?? child.status));
-        check(side);
+        active.forEach(check);
         return child.stdout;
     });
     check('base');
     check('candidate');
+    if (relayOnly) result.relay_only = true;
     console.log(JSON.stringify({ sha256, same_binary: sha256.base === sha256.candidate, ...result }));
 }
 
