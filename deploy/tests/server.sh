@@ -17,10 +17,25 @@ ca=$lab/ca.pem
 bin=/usr/local/lib/alpha-console/alpha
 routes=()
 step() { echo "== $*"; }
+# The lab CA listens on 443 in far. Only sockets in the host namespace
+# can block setup. Keep diagnostics separate from the installer's checks.
+port_443() {
+    local listeners
+    listeners=$(ss -H -lntup "$@" 'sport = :443') || listeners='ss failed'
+    printf '%s\n' "${listeners:-none}"
+}
 finish() {
     local status=$?
     set +e
     if ((status)); then
+        if [[ -f $lab/setup.log ]] && grep -Fxq 'Порт 443 уже занят.' "$lab/setup.log"; then
+            printf 'TCP/UDP 443 on host before network setup\n%s\n' "$initial_443"
+            printf 'TCP/UDP 443 on host before install\n%s\n' "$preflight_443"
+            echo 'TCP/UDP 443 on host after setup failure'
+            port_443
+            echo 'TCP/UDP 443 in far (lab CA)'
+            port_443 -N far
+        fi
         journalctl -b --no-pager -o short-monotonic -u 'alpha-*' | tail -60 | cut -c1-300
         tail -n 20 "$lab"/*.log | cut -c1-300
     fi
@@ -36,6 +51,7 @@ finish() {
 trap finish EXIT
 
 step 'network'
+initial_443=$(port_443)
 # Docker, if present, drops forwarded packets by policy.
 if command -v iptables >/dev/null; then iptables -P FORWARD ACCEPT; fi
 cat >"$lab/apt.conf" <<APT
@@ -185,6 +201,7 @@ with open(f"{out}/{name}.toml", "w") as config:
 PANEL
 
 step 'install with the panel on port 443, as before HTTPS for clients'
+preflight_443=$(port_443)
 APT_CONFIG=$lab/apt.conf bash "$bundle/setup.sh" --role server --endpoint 198.51.100.1:51830 --pool 10.84.0.0/24 --dns 1.1.1.1 --domain "$domain" --panel-port 443 >"$lab/setup.log" 2>&1
 running
 expect "https://$domain/" '200 *Protocol Alpha*'
