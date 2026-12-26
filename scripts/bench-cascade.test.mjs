@@ -125,6 +125,29 @@ test('store both settings for comparing like-for-like measurements', () => {
     assert.ok(!('first_hop' in old) && !('seconds' in old));
 });
 
+test('only an exit-initiated second hop adds metadata to either transfer direction', () => {
+    for (const [firstHop, reverse] of [['udp', false], ['h2', true]]) {
+        const report = measured(reverse);
+        const settings = { ...usage(), firstHop, relayCpu: 0 };
+        const original = summarize(report, 1, [10], settings);
+        assert.ok(!('second_dialer' in original));
+        assert.deepEqual(summarize(report, 1, [10], { ...settings, secondDialer: 'relay' }), original);
+        assert.deepEqual(summarize(report, 1, [10], { ...settings, secondDialer: 'exit' }),
+            { ...original, second_dialer: 'exit' });
+    }
+});
+
+test('reject invalid second dialers and exit-initiated runs without hop metadata', () => {
+    for (const secondDialer of ['', 'EXIT', 'unknown', null, false]) {
+        assert.throws(() => summarize(measured(), 1, [], { ...usage(), firstHop: 'udp', secondDialer }),
+            /SECOND_DIALER/);
+    }
+    assert.throws(() => summarize(measured(), 1, [], { ...usage(), secondDialer: 'exit' }), /SECOND_DIALER/);
+    const report = measured();
+    delete report.start.test_start.duration;
+    assert.throws(() => summarize(report, 1, [], { ...usage(), firstHop: 'udp', secondDialer: 'exit' }));
+});
+
 test('record the optional relay CPU index, including zero, for either direction', () => {
     for (const [firstHop, reverse, relayCpu] of [['udp', false, 0], ['h2', true, 999999]]) {
         const result = summarize(measured(reverse), 1, [], { ...usage(), firstHop, relayCpu });
@@ -181,6 +204,8 @@ test('cost each leg once in the transfer direction including receiver warm-up', 
             first_hop: { forward_bytes: first, return_bytes: 40 * MiB, extra_percent: 20 },
             second_hop: { forward_bytes: second, return_bytes: 10 * MiB, extra_percent: 8.57 },
         });
+        const exit = summarize(report, 1, [], { ...snapshot, firstHop: 'udp', secondDialer: 'exit' });
+        assert.deepEqual(exit.links, summarize(report, 1, [], snapshot).links);
         (reverse ? report : report.server_output_json).intervals.shift();
         assert.equal(summarize(report, 1, [], snapshot).links, null);
     }

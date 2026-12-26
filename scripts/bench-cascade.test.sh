@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # CLI and archive tests without root, namespaces or an Alpha binary.
 set -euo pipefail
-unset RELAY_CPU
+unset RELAY_CPU SECOND_DIALER
 cd "$(dirname "$0")"
 check() {
     local expected=$1 value=$2 msg rc=0
     shift 2
     msg=$(FIRST_HOP="$value" bash ./bench-cascade.sh "$@" 2>&1) || rc=$?
     if [[ $rc != 2 || $msg != "$expected"* ]]; then
-        printf 'unexpected validation for FIRST_HOP=%q RELAY_CPU=%q (status %d): %s\n' \
-            "$value" "${RELAY_CPU-unset}" "$rc" "$msg" >&2
+        printf 'unexpected validation for FIRST_HOP=%q SECOND_DIALER=%q RELAY_CPU=%q (status %d): %s\n' \
+            "$value" "${SECOND_DIALER-unset}" "${RELAY_CPU-unset}" "$rc" "$msg" >&2
         return 1
     fi
 }
@@ -18,6 +18,13 @@ for value in '' auto UDP 'udp ' 'h2;udp'; do
 done
 for value in h2 udp; do
     check 'Usage:' "$value"
+done
+for dialer in '' client EXIT 'relay ' 'relay;exit'; do
+    SECOND_DIALER="$dialer" check 'SECOND_DIALER must be relay or exit' h2
+done
+for dialer in relay exit; do
+    SECOND_DIALER="$dialer" check 'Usage:' h2
+    SECOND_DIALER="$dialer" check 'Usage:' udp
 done
 check 'Usage:' h2 --pgo
 check 'Usage:' h2 --pgo --pgo

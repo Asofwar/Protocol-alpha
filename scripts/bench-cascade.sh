@@ -9,6 +9,11 @@ if [[ $FIRST_HOP != h2 && $FIRST_HOP != udp ]]; then
     echo "FIRST_HOP must be h2 or udp" >&2
     exit 2
 fi
+export SECOND_DIALER=${SECOND_DIALER-relay}
+if [[ $SECOND_DIALER != relay && $SECOND_DIALER != exit ]]; then
+    echo "SECOND_DIALER must be relay or exit" >&2
+    exit 2
+fi
 if [[ -v RELAY_CPU && ! $RELAY_CPU =~ ^(0|[1-9][0-9]{0,5})$ ]]; then
     echo 'RELAY_CPU must be a single CPU number (0..999999)' >&2
     exit 2
@@ -68,7 +73,7 @@ lab() {
         -keyout ca.key -out ca.pem
     openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj '/CN=lab.test' \
         -keyout link.key -out link.csr
-    echo 'subjectAltName=IP:2001:db8:1::1,IP:2001:db8:2::1' >link.ext
+    echo 'subjectAltName=IP:2001:db8:1::1,IP:2001:db8:2::1,IP:2001:db8:2::2' >link.ext
     openssl x509 -req -in link.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
         -days 1 -extfile link.ext -out link.pem
 
@@ -103,10 +108,19 @@ lab() {
             ip netns exec "$n" tc qdisc add dev "$dev" root netem limit 4096 delay "$delay"ms
             "$bin" genkey --output "$dev.key" >/dev/null
         done
+        # Keep addresses, interfaces and profile names tied to the traffic path.
+        # Only the initiator of the second HTTP/2 connection changes.
+        local listener=$right dialer=$left srv=r$i cli=l$i host=1
+        local left_port='' right_port='listen_port = 51820'
+        if [[ $i == 2 && $SECOND_DIALER == exit ]]; then
+            listener=$left dialer=$right srv=l$i cli=r$i host=2
+            # The first listener already owns UDP port 51820 on the relay.
+            left_port='listen_port = 51821' right_port=''
+        fi
         cat >"r$i.toml" <<EOF
 [interface]
 private_key_file = "/run/r$i.key"
-listen_port = 51820
+$right_port
 address = ["fd77:$i::1/64"]
 [[peer]]
 public_key = "$("$bin" pubkey <"l$i.key")"
@@ -115,6 +129,7 @@ EOF
         cat >"l$i.toml" <<EOF
 [interface]
 private_key_file = "/run/l$i.key"
+$left_port
 address = ["fd77:$i::2/128"]
 [[peer]]
 public_key = "$("$bin" pubkey <"r$i.key")"
@@ -126,42 +141,51 @@ transport = "udp"
 endpoint = "[2001:db8:$i::1]:51820"
 EOF
         else
-            cat >>"r$i.toml" <<EOF
+            cat >>"$srv.toml" <<EOF
 [https]
-listen = "[2001:db8:$i::1]:8443"
+listen = "[2001:db8:$i::$host]:8443"
 cert_file = "/run/link.pem"
 key_file = "/run/link.key"
 EOF
-            cat >>"l$i.toml" <<EOF
+            cat >>"$cli.toml" <<EOF
 transport = "https"
-https_endpoint = "[2001:db8:$i::1]:8443"
+https_endpoint = "[2001:db8:$i::$host]:8443"
 https_ca_file = "/run/ca.pem"
 https_framing = "h2"
 EOF
         fi
-        up "$right" "r$i" "srv$i" >&2 &
+        up "$listener" "$srv" "srv$i" >&2 &
         pids+=("$!")
-        if [[ $right == relay ]]; then relay_first=$!; fi
-        if [[ $transport == udp ]]; then
-            ready "$right" lu 51820
-        else
-            ready "$right" lt 8443
+        if [[ $i == 1 ]]; then
+            relay_first=$!
+        elif [[ $listener == relay ]]; then
+            relay_second=$!
         fi
-        up "$left" "l$i" "cli$i" >&2 &
+        if [[ $transport == udp ]]; then
+            ready "$listener" lu 51820
+        else
+            ready "$listener" lt 8443
+        fi
+        up "$dialer" "$cli" "cli$i" >&2 &
         pids+=("$!")
-        if [[ $left == relay ]]; then relay_second=$!; fi
+        if [[ $dialer == relay ]]; then relay_second=$!; fi
     }
     hop 2 relay exit 11 h2
     # A listening server can still be setting up its TUN.
-    timeout 5 ip netns exec exit bash -c '
-        until ip -6 route replace fd77:1::2/128 dev srv2 2>/dev/null; do sleep 0.05; done'
+    local listener=exit destination=fd77:1::2/128
+    if [[ $SECOND_DIALER == exit ]]; then listener=relay destination=fd77:2::1/128; fi
+    # $1 is the destination inside the server's namespace.
+    # shellcheck disable=SC2016
+    timeout 5 ip netns exec "$listener" bash -c '
+        until ip -6 route replace "$1" dev srv2 2>/dev/null; do sleep 0.05; done' _ "$destination"
     hop 1 client relay 2 "$FIRST_HOP"
     timeout 15 ip netns exec client bash -c '
         until ping -6 -n -c 1 -W 1 fd77:2::1 >/dev/null 2>&1; do sleep 0.1; done'
-    ip netns exec relay ss -6Hnt state established 'dport = :8443' | grep -q .
+    ip netns exec "$SECOND_DIALER" ss -6Hnt state established 'dport = :8443' | grep -q .
     if [[ $FIRST_HOP == udp ]]; then
-        local listeners connections
-        listeners=$(ip netns exec relay ss -Hnlt 'sport = :8443')
+        local listeners connections filter='sport = :8443'
+        if [[ $SECOND_DIALER == exit ]]; then filter+=' and not src [2001:db8:2::2]'; fi
+        listeners=$(ip netns exec relay ss -Hnlt "$filter")
         connections=$(ip netns exec client ss -Hnt 'dport = :8443')
         if [[ -n $listeners || -n $connections ]]; then
             echo "Unexpected TCP socket on UDP first hop" >&2
@@ -180,6 +204,7 @@ EOF
         echo "RELAY_CPU=$RELAY_CPU" >&2
     fi
     echo "FIRST_HOP=$FIRST_HOP" >&2
+    echo "SECOND_DIALER=$SECOND_DIALER" >&2
     ip netns exec exit node "$helper" echo &
     ready exit u 43129
     # Open relay interface counters before ip switches to the client's network namespace.

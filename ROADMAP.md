@@ -51,6 +51,7 @@
 | T-29.14h | Сравнивать парные замеры скорости, задержки и затрат CPU | T-29.14g | `scripts/compare-cascade*.mjs`, `docs/benchmarks.md` | done (PR #328) |
 | T-29.14n | Сравнивать принятый объём с планом за весь запуск, включая прогрев | T-29.14h | `scripts/compare-cascade*.mjs`, `docs/benchmarks.md` | done |
 | T-29.14o | Сравнивать сборки на транзитном узле с неизменными клиентом и выходом | T-29.14i | `scripts/bench-cascade*`, `docs/benchmarks.md` | done |
+| T-29.14p | Выбирать, какой узел устанавливает соединение на втором участке стенда | T-29.14o | `scripts/{bench,compare}-cascade*`, `docs/benchmarks.md` | done |
 | T-29.14j | Закреплять оба процесса транзитного узла за одним CPU на стенде | T-29.14i | `scripts/bench-cascade*`, `scripts/compare-cascade*`, `docs/benchmarks.md` | done |
 | T-29.14i | Запускать парное сравнение двух сборок на стенде каскада | T-29.14h | `scripts/bench-cascade-pair.mjs`, `scripts/compare-cascade.test.mjs`, `docs/benchmarks.md` | done (PR #337) |
 | T-29.14k | Показывать влияние порядка запусков и самые медленные передачи в парном замере | T-29.14i | `scripts/bench-cascade-pair.mjs`, `scripts/compare-cascade.test.mjs`, `docs/benchmarks.md` | done |
