@@ -1,0 +1,73 @@
+// A block of four pairs tests both build orders twice (AB BA BA AB).
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { accessSync, constants, readFileSync, statSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { compare } from './compare-cascade.mjs';
+
+/** Keep each complete lab run with its partner, including the original measurements. */
+export function runPairs(count, run) {
+    assert(Number.isInteger(count) && count >= 2 && count <= 16 && count % 2 === 0,
+        'ROUNDS must be an even number from 2 to 16');
+    const rounds = [];
+    const files = { base: [], candidate: [] };
+    for (let i = 0; i < count; i++) {
+        const order = i % 4 === 0 || i % 4 === 3 ? ['base', 'candidate'] : ['candidate', 'base'];
+        const pair = { order };
+        for (const side of order) {
+            const report = run(side).trim();
+            // Reject a partial run or changed settings before starting the next one.
+            const check = compare(files.base[0] ?? report, report);
+            assert(check.up.pairs === 1 && check.first_hop && check.seconds,
+                'Expected one up/down run with transport and duration');
+            pair[side] = report.split(/\r?\n/).map(line => JSON.parse(line));
+            files[side].push(report);
+        }
+        rounds.push(pair);
+    }
+    return { rounds, comparison: compare(files.base.join('\n'), files.candidate.join('\n')) };
+}
+
+function digest(file) {
+    assert(statSync(file).isFile(), 'Expected a regular file');
+    accessSync(file, constants.X_OK);
+    return createHash('sha256').update(readFileSync(file)).digest('hex');
+}
+
+function main([base, candidate, ...rest]) {
+    assert(base && candidate && !rest.length, 'Usage: node scripts/bench-cascade-pair.mjs BASE CANDIDATE');
+    const rounds = process.env.ROUNDS ?? '4';
+    assert(/^[1-9]\d?$/.test(rounds), 'Invalid ROUNDS');
+    const bench = fileURLToPath(new URL('./bench-cascade.sh', import.meta.url));
+    const files = { base: resolve(base), candidate: resolve(candidate) };
+    const sha256 = { base: digest(files.base), candidate: digest(files.candidate) };
+    function check(side) {
+        assert(digest(files[side]) === sha256[side], side + ' changed during the benchmark');
+    }
+    let index = 0;
+    const result = runPairs(Number(rounds), side => {
+        check(side);
+        console.error('Pair ' + (Math.floor(index++ / 2) + 1) + '/' + rounds + ' ' + side);
+        const child = spawnSync('bash', ['--', bench, files[side]], {
+            encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'],
+        });
+        if (child.error) throw child.error;
+        assert(child.status === 0, side + ' benchmark failed: ' + (child.signal ?? child.status));
+        check(side);
+        return child.stdout;
+    });
+    check('base');
+    check('candidate');
+    console.log(JSON.stringify({ sha256, ...result }));
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+    try {
+        main(process.argv.slice(2));
+    } catch (error) {
+        console.error(error.message);
+        process.exitCode = 1;
+    }
+}

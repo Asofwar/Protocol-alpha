@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compare } from './compare-cascade.mjs';
+import { runPairs } from './bench-cascade-pair.mjs';
 
 function session(mbps = 100) {
     return ['up', 'down'].map(direction => ({
@@ -96,4 +97,58 @@ test('reject non-finite metrics and percentage or echo counter overflow', () => 
     const rows = [...session(), ...session()];
     rows[0].probes = Number.MAX_SAFE_INTEGER;
     assert.throws(() => compare(text(rows), text(rows)));
+});
+
+const trial = speed => session(speed).map(r => ({ ...r, first_hop: 'udp', seconds: 5 }));
+
+test('run in balanced blocks and keep original measurements with the correct side', () => {
+    const ab = ['base', 'candidate'], ba = ['candidate', 'base'];
+    for (const count of [2, 4, 16]) {
+        const calls = [];
+        const data = Array.from({ length: count * 2 }, (_, i) => trial(100 + i));
+        const result = runPairs(count, side => {
+            calls.push(side);
+            return text(data[calls.length - 1]);
+        });
+        const expected = Array.from({ length: count }, (_, i) => {
+            const order = [ab, ba, ba, ab][i % 4];
+            return { order, [order[0]]: data[2 * i], [order[1]]: data[2 * i + 1] };
+        });
+        assert.deepEqual(calls, expected.flatMap(r => r.order));
+        assert.deepEqual(result.rounds, expected);
+        assert.deepEqual(result.comparison, compare(text(expected.flatMap(r => r.base)),
+            text(expected.flatMap(r => r.candidate))));
+    }
+});
+
+test('reject invalid round counts before either side starts', () => {
+    let calls = 0;
+    for (const n of [0, 1, 3, 4.5, 18, NaN, Infinity, '2', null, undefined]) {
+        assert.throws(() => runPairs(n, () => { calls++; throw new Error('unexpected launch'); }));
+    }
+    assert.equal(calls, 0);
+});
+
+test('require exactly one complete modern session per run and matching settings', () => {
+    const rows = trial(100), good = text(rows);
+    for (const bad of [text(rows.slice(0, 1)), good + good, text(rows.slice().reverse()),
+        text(rows.map(r => ({ ...r, seconds: 6 }))), text(rows.map(r => ({ ...r, first_hop: 'h2' })))]) {
+        let calls = 0;
+        assert.throws(() => runPairs(2, () => ++calls === 2 ? bad : good));
+    }
+    assert.throws(() => runPairs(2, () => one));
+    for (const key of ['first_hop', 'seconds']) {
+        const missing = trial(100);
+        for (const row of missing) delete row[key];
+        assert.throws(() => runPairs(2, () => text(missing)));
+    }
+});
+
+test('stop on the first failed launch', () => {
+    let calls = 0;
+    assert.throws(() => runPairs(2, () => {
+        if (++calls === 2) throw new Error('benchmark failed');
+        return text(trial(100));
+    }));
+    assert.equal(calls, 2);
 });
