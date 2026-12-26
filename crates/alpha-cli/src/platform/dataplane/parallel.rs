@@ -218,6 +218,61 @@ mod tests {
         assert_eq!(routes.select(&healthy, PeerId(0)), Some(PeerId(0)));
     }
 
+    #[tokio::test]
+    async fn client_reassigns_a_flow_after_all_connections_go_down() {
+        use alpha_cli::client::https_client_settings;
+        use alpha_cli::config::PeerFileConfig;
+        use alpha_cli::transport::https_client::start_client;
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        let remote = "[::1]:8443".parse().unwrap();
+        let peer = PeerId(0);
+        let public = [7; 32];
+        let config: PeerFileConfig = toml::from_str(&format!(
+            r#"public_key = "{}"
+allowed_ips = ["::/0"]
+https_endpoint = "{remote}"
+transport = "https"
+https_framing = "h2""#,
+            STANDARD.encode(public)
+        ))
+        .unwrap();
+        let client = || {
+            let mut lane = lane();
+            lane.endpoint().set_peer_addr(peer, PeerAddr::Https(remote));
+            let settings = https_client_settings(&config, &public).unwrap().unwrap();
+            // Managers start disabled. No connection or TUN is needed.
+            let https = start_client(settings, mpsc::sync_channel(1).0);
+            Arc::get_mut(&mut lane).unwrap().https = Some(HttpsSide::Client(https));
+            assert!(available(&lane, peer, |_, _| true));
+            assert!(!available(&lane, peer, connected));
+            lane
+        };
+        let main = client();
+        let other = client();
+        let mut routes = Distribution::new(Mode::Balanced, vec![other.clone()]);
+        let mut packet = [0u8; 40];
+        packet[0] = 0x60;
+        packet[6] = 59;
+        let secondary = |lane: &Shared, _: SocketAddr| std::ptr::eq(lane, other.as_ref());
+        routes.refresh_with(&main, secondary);
+        assert_eq!(routes.select(&packet, peer), Some(PeerId(1)));
+
+        // Poll the actual disconnected managers with both sessions intact.
+        routes.refresh = Duration::ZERO;
+        routes.begin(&main);
+        assert_eq!(routes.ready, 1);
+        assert_eq!(routes.select(&packet, peer), Some(peer));
+
+        // Only the secondary returns, then the primary. Keep the flow pinned.
+        for ready in [2, 3] {
+            routes.refresh = Duration::ZERO;
+            routes.refresh_with(&main, |lane, addr| ready == 3 || secondary(lane, addr));
+            assert_eq!(routes.ready, ready);
+            assert_eq!(routes.select(&packet, peer), Some(PeerId(1)));
+        }
+    }
+
     #[test]
     fn server_only_uses_ready_members_and_keeps_the_replacement() {
         let mut routes = Distribution::new(Mode::Balanced, Vec::new());
