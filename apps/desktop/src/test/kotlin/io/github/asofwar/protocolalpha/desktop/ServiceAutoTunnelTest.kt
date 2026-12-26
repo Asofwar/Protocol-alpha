@@ -24,6 +24,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlin.test.AfterTest
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -39,10 +40,15 @@ class ServiceAutoTunnelTest {
     }
 
     /** `AutoStatus` of the service. */
-    private fun status(enabled: Boolean, held: Boolean = false, ssid: String? = null) = buildJsonObject {
+    private fun status(
+        enabled: Boolean,
+        held: Boolean = false,
+        ssid: String? = null,
+        network: String? = if (ssid != null) "wifi" else null,
+    ) = buildJsonObject {
         put("enabled", enabled)
         put("held", held)
-        put("network", if (ssid != null) "wifi" else null)
+        put("network", network)
         put("ssid", ssid)
     }
 
@@ -60,7 +66,7 @@ class ServiceAutoTunnelTest {
                 codec.handle(seen) ?: store.handle(seen) ?: Reply.Err("unknown method")
             }
         }).also { it.auto = first }
-        private val client = ServiceClient(fake, scope) { Backoff(10, 40) }
+        val client = ServiceClient(fake, scope) { Backoff(10, 40) }
         val settings = JsonSettingsStore(null)
         val tunnels: FileTunnelStore
         val auto = ServiceAutoTunnel(client.control, ServiceProfileCodec(client.data), scope, settleMillis = 20)
@@ -159,6 +165,39 @@ class ServiceAutoTunnelTest {
         assertEquals(1, rig.sent.size, "another network is no reason to send them")
         rig.fake.dropAll()
         eventually { rig.sent.size == 2 }
+    }
+
+    @Test
+    fun supportComesFromTheSubscriptionAndNotTheCurrentWifiName() {
+        val prefs = AutoTunnelPrefs(enabled = true, exactWifi = listOf("Home"))
+        val rig = Rig(first = null, prefs = prefs)
+        rig.awaitNotice(DesktopStrings.AUTO_UNSUPPORTED)
+        assertTrue(rig.sent.isEmpty())
+
+        // The same version number can advertise different capabilities.
+        rig.fake.auto = status(false)
+        rig.fake.dropAll()
+        eventually { rig.client.control.auto.value?.get("enabled") == JsonPrimitive(true) }
+        assertEquals("""["Home"]""", rig.sent.single()["exact_wifi"].toString())
+        rig.fake.pushAuto(status(true, ssid = "Home"))
+        eventually { rig.auto.wifiName.value == "Home" }
+
+        // The service can report Wi-Fi even if Windows withholds the name.
+        rig.fake.pushAuto(status(true, network = "wifi"))
+        eventually { rig.auto.wifiName.value == null }
+        assertTrue(rig.auto.supported.value)
+        assertEquals(prefs, rig.settings.settings.value.autoTunnel)
+        assertEquals(1, rig.sent.size)
+
+        // A rollback to a service without auto rules must leave the settings intact.
+        rig.fake.auto = null
+        rig.fake.dropAll()
+        rig.awaitNotice(DesktopStrings.AUTO_UNSUPPORTED)
+        eventually { !rig.auto.supported.value }
+        assertEquals(prefs, rig.settings.settings.value.autoTunnel)
+        assertEquals(1, rig.sent.size)
+        assertContains(DesktopStrings.AUTO_UNSUPPORTED, "Windows")
+        assertContains(DesktopStrings.AUTO_UNSUPPORTED, "Linux")
     }
 
     @Test

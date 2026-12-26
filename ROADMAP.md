@@ -84,6 +84,7 @@
 | T-29.11a | Совместимый формат наблюдения за процессами | T-29.10a | `admin/{observer,observation}.rs` | done (PR #276) |
 | T-29.11b | Метрики участков и смена поколения счётчиков | T-29.11a | `admin/{metrics,observer}` | done (PR #281) |
 | T-25 | Установка приложения без ручных шагов | T-20 | `apps/desktop/*`, `scripts/{msi-test.ps1,windows/*}`, `.github/workflows/desktop-packages.yml`, `docs/*` | done (PR #237) |
+| T-28.2d | Проверка поддержки автоправил при смене версии службы | T-28.2b, T-28.2c | `apps/desktop`, `docs/desktop-app.md` | done (PR #309) |
 | T-26 | Автообновление клиентов | T-25 | `crates/alpha-cli/src/{update,service}*`, `crates/alpha-android/*`, `apps/*`, `.github/workflows/release.yml`, `docs/*` | done (PR #239, #240, #242, #244, #247, #248, #250, #251, #252) |
 | T-27 | Журнал подключений в приложениях | T-20, T-24 | `crates/alpha-cli/src/{journal,client,service}*`, `crates/alpha-android/*`, `apps/*`, `docs/*` | done (PR #241, #243, #246, #249) |
 | T-28.3 | Проверка пути XDG в тестах приложения на Windows и Unix | T-20 | `apps/desktop`, `StorageTest.kt` | done (PR #305) |
