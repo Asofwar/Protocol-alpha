@@ -98,6 +98,7 @@ fn peer(vault: &Vault<'_>, data: &Value, client: bool) -> Result<PeerFileConfig>
         https_ca_file: None,
         transport: None,
         https_framing: None,
+        https_tcp_bbr: None,
     };
     if client {
         p.transport = text(data, "transport")

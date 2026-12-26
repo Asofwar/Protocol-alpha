@@ -49,6 +49,7 @@
 | T-29.19 | Отдельный учёт раннего сброса и нехватки места | T-29.11c | `transport/mod.rs`, `docs/architecture.md` | done (PR #289) |
 | T-29.20 | Причины потерь на приёме HTTP/2 и WebSocket | T-29.19 | `transport`, `docs/architecture.md` | done (PR #291) |
 | T-29.21 | Совместная отправка готовых сообщений WebSocket | T-29.20 | `transport/{mod,https,https_client}.rs` | done (PR #297) |
+| T-29.22 | Выбор BBR для исходящего HTTPS-соединения в Linux | T-29.21 | `config`, `client`, `transport/https_client`, `docs/configuration.md` | done (PR #302) |
 | T-14 | Максимальная скорость | T-12 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*`, `crates/alpha-cli/src/client*`, `docs/benchmarks.md`, `scripts/bench-pair.sh` | done (PR #43, #46, #55, #56, #59, #63, #67, #70, #74, #76, #79, #84) |
 | T-29.9a | Распределение IP-потоков между каналами | T-14 | `alpha-cli/src/flow.rs`, `fuzz` | done (PR #266) |
 | T-29.9b | Проверка профилей многоканального участка | T-29.9a | `alpha-cli`, `docs/cli.md` | done (PR #269) |

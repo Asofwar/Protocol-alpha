@@ -1511,6 +1511,23 @@ fn https_settings_for_auto_and_https_peers() {
 }
 
 #[test]
+fn https_tcp_bbr_is_opt_in_per_client_peer() {
+    for (extra, enabled) in [
+        ("", false),
+        ("\nhttps_tcp_bbr = false", false),
+        ("\nhttps_tcp_bbr = true", true),
+        (
+            "\nendpoint = \"203.0.113.1:51820\"\nhttps_tcp_bbr = true",
+            true,
+        ),
+    ] {
+        let p = peer(&format!("https_endpoint = \"[2001:db8::1]:443\"{extra}"));
+        let settings = https_client_settings(&p, &SERVER_PUB).unwrap().unwrap();
+        assert_eq!(settings.tcp_bbr, enabled);
+    }
+}
+
+#[test]
 fn https_settings_carry_the_configured_framing() {
     use crate::transport::https_client::HttpsFraming;
     let base = "https_endpoint = \"203.0.113.1\"";

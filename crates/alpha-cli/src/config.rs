@@ -235,6 +235,9 @@ pub struct PeerFileConfig {
     /// `h2` and the WebSocket otherwise, `h2` requires HTTP/2, `websocket`
     /// offers only `http/1.1`. Needs `https_endpoint`.
     pub https_framing: Option<HttpsFraming>,
+    /// Request BBR for this client's HTTPS connections on Linux. Requires
+    /// `https_endpoint`. Absent or false keeps the system TCP default.
+    pub https_tcp_bbr: Option<bool>,
 }
 
 /// Default TCP port of the HTTPS transport (`SPEC.md` §12.2).
@@ -530,10 +533,11 @@ fn validate_peer_transport(
         || peer.https_path.is_some()
         || peer.https_ca_file.is_some()
         || peer.https_framing.is_some()
+        || peer.https_tcp_bbr.is_some()
         || peer.transport.is_some_and(|t| t != TransportMode::Udp);
     if is_server && uses_https {
         return err(
-            "https_endpoint, https_path, https_ca_file, https_framing and transport \
+            "https_endpoint, https_path, https_ca_file, https_framing, https_tcp_bbr and transport \
              are client settings; the server uses [https]",
         );
     }
@@ -542,6 +546,9 @@ fn validate_peer_transport(
     }
     if peer.https_framing.is_some() && peer.https_endpoint.is_none() {
         return err("https_framing needs https_endpoint");
+    }
+    if peer.https_tcp_bbr.is_some() && peer.https_endpoint.is_none() {
+        return err("https_tcp_bbr needs https_endpoint");
     }
     if let Some(path) = &peer.https_path {
         if !valid_ws_path(path) {
@@ -901,6 +908,21 @@ mod tests {
     }
 
     #[test]
+    fn https_tcp_bbr_requires_a_client_https_endpoint() {
+        let https = r#"https_endpoint = "[2001:db8::1]:443""#;
+        for v in ["true", "false"] {
+            client_peer(&format!("{https}\nhttps_tcp_bbr = {v}")).unwrap();
+            assert!(client_peer(&format!(
+                "endpoint = \"203.0.113.1:51820\"\nhttps_tcp_bbr = {v}"
+            ))
+            .is_err());
+        }
+        for bad in ["1", "\"true\"", "\"bbr\""] {
+            assert!(client_peer(&format!("{https}\nhttps_tcp_bbr = {bad}")).is_err());
+        }
+    }
+
+    #[test]
     fn https_framing_defaults_to_auto() {
         let cfg =
             client_peer("endpoint = \"203.0.113.1:51820\"\nhttps_endpoint = \"vpn.example.com\"")
@@ -1049,6 +1071,8 @@ mod tests {
             "transport = \"auto\"",
             "https_framing = \"h2\"",
             "https_framing = \"websocket\"",
+            "https_tcp_bbr = true",
+            "https_tcp_bbr = false",
         ] {
             let toml = format!(
                 "[interface]\nprivate_key_file = \"/k\"\nlisten_port = 51820\n\
