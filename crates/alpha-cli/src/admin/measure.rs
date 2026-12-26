@@ -6,6 +6,8 @@ use std::{
     thread::{self, JoinHandle},
 };
 
+use serde::Serialize;
+
 use super::{
     links,
     observation::{measurement, Measurement, Throughput, RESERVE},
@@ -42,6 +44,22 @@ pub(super) fn command(dir: &Path, hop: u8) -> Result<()> {
     Ok(())
 }
 
+#[derive(Serialize)]
+struct ChainMeasurement {
+    hops: u8,
+    up: Throughput,
+    down: Throughput,
+}
+
+fn measure_chain(dir: &Path, hops: u8) -> Result<ChainMeasurement> {
+    let result = speed::run(dir, false, Some(hops))?;
+    Ok(ChainMeasurement {
+        hops,
+        up: sample(result.up),
+        down: sample(result.down),
+    })
+}
+
 pub(super) fn command_chain(dir: &Path, hops: Option<u8>) -> Result<()> {
     // The cached length is only a hint. Each peer checks its own role before sending data.
     let hops = hops
@@ -51,10 +69,10 @@ pub(super) fn command_chain(dir: &Path, hops: Option<u8>) -> Result<()> {
             (exit.index > 0 && exit.next.is_none()).then_some(exit.index)
         })
         .ok_or("Нет полного отчёта о каскаде. Проверьте узлы командой alphactl doctor.")?;
-    let result = speed::run(dir, false, Some(hops))
-        .map_err(|_| "Не удалось завершить замер по всему каскаду.")?;
+    let result =
+        measure_chain(dir, hops).map_err(|_| "Не удалось завершить замер по всему каскаду.")?;
     println!("Основной маршрут · узел 1 → узел {}", hops + 1);
-    print_rates("К выходу", sample(result.up), sample(result.down));
+    print_rates("К выходу", result.up, result.down);
     Ok(())
 }
 
@@ -79,7 +97,25 @@ impl Job {
         dir: &Path,
         here: u8,
         target: u8,
+        reply: impl Write + Send + 'static,
+    ) -> Result<()> {
+        self.spawn(dir, reply, move |dir| measure(dir, here, target))
+    }
+
+    pub(super) fn start_chain(
+        &mut self,
+        dir: &Path,
+        hops: u8,
+        reply: impl Write + Send + 'static,
+    ) -> Result<()> {
+        self.spawn(dir, reply, move |dir| measure_chain(dir, hops))
+    }
+
+    fn spawn<T: Serialize>(
+        &mut self,
+        dir: &Path,
         mut reply: impl Write + Send + 'static,
+        run: impl FnOnce(&Path) -> Result<T> + Send + 'static,
     ) -> Result<()> {
         if self.0.as_ref().is_some_and(|thread| !thread.is_finished()) {
             reply.write_all(br#"{"error":"speed_busy"}"#)?;
@@ -90,7 +126,7 @@ impl Job {
             thread::Builder::new()
                 .name("alpha-measure".into())
                 .spawn(move || {
-                    let bytes = measure(&dir, here, target)
+                    let bytes = run(&dir)
                         .and_then(|report| Ok(serde_json::to_vec(&report)?))
                         .unwrap_or_else(|_| br#"{"error":"speedtest"}"#.to_vec());
                     let _ = reply.write_all(&bytes);
@@ -129,6 +165,11 @@ mod tests {
         let (mut reader, writer) = UnixStream::pair().unwrap();
         job.start(Path::new("/unused"), 0, 0, writer).unwrap();
         let mut result = String::new();
+        reader.read_to_string(&mut result).unwrap();
+        assert_eq!(result, r#"{"error":"speed_busy"}"#);
+        let (mut reader, writer) = UnixStream::pair().unwrap();
+        job.start_chain(Path::new("/unused"), 8, writer).unwrap();
+        result.clear();
         reader.read_to_string(&mut result).unwrap();
         assert_eq!(result, r#"{"error":"speed_busy"}"#);
         tx.send(()).unwrap();
