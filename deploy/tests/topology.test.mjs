@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {speedTarget, speedView, exitRows, pathChange, selectAllowed, canSwitch, switchResult, bits, commandFor, pendingLink, checkRoute, routeMap, exits, hopDetails, changes} from "../../crates/alpha-cli/src/admin/web/topology.mjs";
+import {speedTarget, speedView, exitRows, pathChange, selectAllowed, canSwitch, switchResult, bits, commandFor,
+  pendingLink, checkRoute, routeMap, exits, hopDetails, changes, sampleLinks, linkReadings} from "../../crates/alpha-cli/src/admin/web/topology.mjs";
 
 const node = {index:0, at:99, next:{tcp:true,reached:true,rtt_us:2300,attempts:10,missed:1,tx_bps:1200000,rx_bps:null}};
 const exit = {index:1,at:93,next:null,internet:{check6:true,ipv6:"2001:db8::80",at:87}};
@@ -141,4 +142,67 @@ test("confirmed goodput uses bits per second and rejects stale or incomplete sam
       {...data,down:{bytes:128*1024**2,us:20000}}]) {
     assert.equal(speedView(bad,target),null);
   }
+});
+
+test("link charts use a distinct, bounded series per segment and transport", () => {
+  const relay = {...node,index:1,at:100};
+  let log = sampleLinks([], [node,relay,exit]);
+  assert.deepEqual(log.map(series => series.length),[1,1,0]);
+  log = sampleLinks(log,[node,{...relay,at:104}]);
+  assert.deepEqual(log.map(series => series.length),[1,2]);
+  for (let at=100; at<=420; at++) log = sampleLinks(log,[{...node,at}]);
+  assert.ok(log[0].length <= 100);
+  assert.equal(log[0].at(-1).at,420);
+  assert.equal(sampleLinks(log,[{...node,at:721}])[0].length,1);
+  assert.equal(sampleLinks(log,[node])[0].length,1);
+  assert.equal(sampleLinks(log,[{...node,at:424,next:{...node.next,tcp:false}}])[0].length,1);
+  assert.deepEqual(sampleLinks(log,[]),[]);
+});
+
+test("plots break across missing readings and long pauses without inventing zeros", () => {
+  const sample = (at,rtt_us) => ({...node,at,next:{...node.next,rx_bps:0,rtt_us}});
+  let log=[];
+  for (const hop of [sample(90,4400),sample(94,null),sample(98,1000),sample(124,1200)]) {
+    log = sampleLinks(log,[hop]);
+  }
+  const html = hopDetails({...state,network:[sample(124,1200),exit]},0,JSON.stringify,log)[1];
+  assert.match(html,/4,4\sмс/);
+  assert.match(html,/1,2\sМбит\/с/);
+  assert.match(html,/0\sбит\/с/);
+  assert.doesNotMatch(html,/NaN|Infinity/);
+  assert.match(html,/id="link-readings"/);
+  // All three valid RTT observations must stand alone: one missing echo
+  // followed by a long pause. No line may connect them.
+  const path = html.match(/class="line latency".*?<path d="([^"]+)"/s)[1];
+  assert.equal(path.match(/M/g).length,3);
+  assert.doesNotMatch(path,/L/);
+  const readings=linkReadings(log[0],0);
+  assert.match(readings,/Нет замера/);
+  assert.match(readings,/data-hop="0"/);
+  assert.doesNotMatch(readings,/NaN|Infinity/);
+});
+
+test("optional process metrics are distinct from host utilization and unrelated packet loss", () => {
+  const alpha = [
+    {name:"pa-down",at:98,cpu:177,rss_bytes:42000000,queue_drops:0,tcp_retrans:23},
+    {name:"pa-users",cpu:null,rss_bytes:null,queue_drops:null,tcp_retrans:null},
+    {name:"<b>client</b>",cpu:987}
+  ];
+  const html = hopDetails({...state,network:[{...node,alpha},exit]},0,JSON.stringify)[1];
+  assert.match(html,/177\s%/);
+  assert.match(html,/42\sМБ/);
+  assert.match(html,/Повторы TCP.+23/);
+  assert.match(html,/Сбросы.+0/);
+  assert.doesNotMatch(html,/<b>client|987|null|undefined|<script/);
+  assert.doesNotMatch(hopDetails(state,0,JSON.stringify)[1],/Процессы Alpha|Сбросы|Повторы TCP/);
+});
+
+test("a reporting peer can miss every ICMP echo", () => {
+  const silent = {...node,next:{...node.next,rtt_us:null,missed:10}};
+  const report = {...state,network:[silent,exit]};
+  assert.equal(checkRoute(report),"");
+  assert.match(routeMap(report),/Потери ICMP 100\s%/);
+  const html = hopDetails(report,0,JSON.stringify)[1];
+  assert.match(html,/передаёт отчёты/);
+  assert.doesNotMatch(html,/id="link-readings"|0\sмс/);
 });
