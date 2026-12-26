@@ -210,7 +210,9 @@ button.line .chev { margin-left:auto; width:17px; color:var(--muted); }
 #chart-note { margin:14px 0 0; }
 #breakdown .line { display:grid; grid-template-columns: minmax(0,1.7fr) minmax(95px,1fr) minmax(95px,1fr); align-items:center; min-height:74px; }
 #breakdown button.line { color:var(--ink); }
-#breakdown .line>.bytes { justify-self:end; }
+#breakdown .line>.bytes { justify-self:end; text-align:right; align-items:flex-start; }
+#breakdown .bytes small { display:block; color:var(--muted); font-size:.82rem; font-weight:450; }
+#client-stats { margin-bottom:20px; }
 .bytes { white-space:nowrap; }
 #breakdown .empty { padding:34px 15px; color:var(--muted); }
 dialog { width:min(470px,calc(100vw - 40px)); max-width:100%; border-radius:26px; padding:0; margin:auto; border:none; background:var(--bg); color:var(--ink); box-shadow:0 28px 108px #060c2330; max-height:90vh; max-height:92dvh; overscroll-behavior:contain; }

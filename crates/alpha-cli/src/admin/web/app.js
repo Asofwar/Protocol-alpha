@@ -6,7 +6,7 @@ import {sessionsView, confirmRevoke} from "./access.mjs";
 import {installPanel, instructions} from "./install.mjs";
 import {clientLink} from "./invite.mjs";
 import {fieldsFor, limitSummary, limitView} from "./limits.mjs";
-import {active, activity, exhausted, matching, groups, termNote, escape as esc, initials, size, total, date, csv} from "./model.mjs";
+import {active, activity, exhausted, matching, groups, termNote, escape as esc, initials, size, total, transfer, date, csv} from "./model.mjs";
 
 import {speedTarget, speedView, exitNames, selectAllowed, exitRows, pathChange, canSwitch, switchResult, commandFor,
   pendingLink, checkRoute, routeMap, exits, hopDetails, changes, sampleLinks, linkReadings} from "./topology.mjs";
@@ -575,6 +575,8 @@ function render() {
   if (page === "path") network();
   if (page === "usage") usage();
   if (page === "host") host();
+  const stats = $("client-stats");
+  if (stats) stats.innerHTML = clientStats(state.clients.find(c => c.id === selected?.id));
 }
 function graph(points) {
   const chart = $("chart");
@@ -620,9 +622,10 @@ function usage() {
     "Скорость всех клиентов за последние пять минут. Обновление каждые 3 секунды.";
   const sorted = state.clients.slice().sort((a,b) => total(b)-total(a));
   const focusId = $("breakdown").contains(document.activeElement) && document.activeElement.dataset.view;
+  const cell = ({name,kind,volume,rate}) => `<span class="bytes ${kind}">${icon(kind === "rx" ? "down" : "up")}
+    <span><span class="sr">${name} </span>${volume}${rate ? `<small>${rate}</small>` : ""}</span></span>`;
   $("breakdown").innerHTML = sorted.map(c => `<button class="line" data-view="${c.id}">
-    ${person(c)}<span class="bytes rx">${icon("down")}<span class="sr">Принято </span>${size(c.traffic?.received || 0)}</span>
-    <span class="bytes tx">${icon("up")}<span class="sr">Отправлено </span>${size(c.traffic?.sent || 0)}</span></button>`).join("") ||
+    ${person(c)}${transfer(c,state.ok && verified).map(cell).join("")}</button>`).join("") ||
       '<p class="empty">Здесь появится трафик клиентов.</p>';
   if (focusId) $("breakdown").querySelector('[data-view="'+focusId+'"]')?.focus({preventScroll:true});
   $("period").textContent = "Данные с " + date(state.since) + ". График показывает последние 100 замеров.";
@@ -643,6 +646,13 @@ function button(action,label,symbol,danger = false) {
   return `<button class="line${danger ? " red" : ""}" data-edit="${action}">${icon(symbol)}${label}${icon("right","chev")}</button>`;
 }
 
+function clientStats(c) {
+  if (!c) return '<div class="line">Профиль удалён.</div>';
+  const rates = transfer(c,state.ok && verified);
+  return values([["Активность",c.traffic?.last ? date(c.traffic.last) : "Нет данных"],
+    ...rates.map(({name,volume,rate}) => [name,rate ? volume+" · "+rate : volume])]);
+}
+
 function details(c) {
   selected = {...c, revision:state.revision};
   const rows = [
@@ -650,12 +660,9 @@ function details(c) {
     ["Срок",c.expires_at ? date(c.expires_at) : "Бессрочно"],
     ["Группа",c.group || "Без группы"],
     ["IPv4",c.ip], ["IPv6",c.ipv6],
-    ["Профиль выдан",date(c.issued)],
-    ["Активность",c.traffic?.last ? date(c.traffic.last) : "Нет данных"],
-    ["Получено",size(c.traffic?.received || 0)],
-    ["Отправлено",size(c.traffic?.sent || 0)]
+    ["Профиль выдан",date(c.issued)]
   ];
-  openSheet(c.name,values(rows) + '<div class="group">' +
+  openSheet(c.name,values(rows) + `<h2>Трафик</h2><div id="client-stats">${clientStats(c)}</div><div class="group">` +
     button("limits",state.role === "entry" ? "Маршрут и лимиты" : "Лимиты","network") +
     button("history","История трафика","traffic") +
     (state.domain && c.enabled ? button("offer",c.offered_until ? "Управлять ссылкой" : "Пригласить по ссылке","key") : "") +
