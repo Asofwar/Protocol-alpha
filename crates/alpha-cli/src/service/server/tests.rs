@@ -1068,6 +1068,7 @@ async fn the_rules_leave_a_manual_change_alone_until_another_network() {
     auto.join(wifi("Home"));
     auto.wait(|s| *s == State::Down).await;
     client.up("mine", "profile-mine").await;
+    auto.wait(|s| is_up(s, "mine")).await;
     auto.settle().await;
     assert!(is_up(&auto.rig.service.state(), "mine"));
 }
