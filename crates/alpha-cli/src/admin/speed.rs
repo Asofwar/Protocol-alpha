@@ -153,13 +153,45 @@ fn managed() -> bool {
     Path::new("/run/alpha-links").is_dir()
 }
 
+// Linux reports time since boot, including suspend, in hundredths of a second.
+// The grant lives in /run and must not depend on adjustments to wall time.
+fn uptime_ticks(value: &str) -> Option<u64> {
+    let (seconds, fraction) = value.split_once('.')?;
+    if fraction.len() != 2
+        || !seconds
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    seconds
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(100)?
+        .checked_add(fraction.parse().ok()?)
+}
+
+fn grant_active(grant: &str, uptime: &str) -> bool {
+    let Some(start) = grant.strip_suffix('\n').and_then(uptime_ticks) else {
+        return false;
+    };
+    uptime
+        .split_whitespace()
+        .next()
+        .and_then(uptime_ticks)
+        .and_then(|now| now.checked_sub(start))
+        .is_some_and(|age| age < 120 * 100)
+}
+
 fn allowed() -> bool {
-    managed()
-        || fs::metadata("/run/alpha-speedtest.allow")
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age < Duration::from_secs(120))
+    if managed() {
+        return true;
+    }
+    let Ok(grant) = fs::read_to_string("/run/alpha-speedtest.allow") else {
+        return false;
+    };
+    fs::read_to_string("/proc/uptime").is_ok_and(|uptime| grant_active(&grant, &uptime))
 }
 
 fn listen(index: u8, relay: bool, last: &mut Option<Instant>) -> Result<()> {
@@ -284,6 +316,34 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let server = listener.accept().unwrap().0;
         (client, server)
+    }
+
+    #[test]
+    fn temporary_grant_is_bounded_by_boot_time() {
+        let grant = "123.45\n";
+        assert!(grant_active(grant, "123.45 0.00\n"));
+        assert!(grant_active(grant, "243.44 54321.00\n"));
+        assert!(!grant_active(grant, "243.45 0.00\n"));
+        assert!(!grant_active(grant, "600.00 0.00\n"));
+        assert!(!grant_active(grant, "123.44 0.00\n"));
+        assert!(!grant_active(grant, "0.01 0.00\n"));
+        for bad in [
+            "",
+            "123",
+            "123.4",
+            "123.450",
+            "123.+4",
+            "+123.45",
+            ".45",
+            "123.45 0.00",
+            "184467440737095516.16",
+            "18446744073709551615.00",
+        ] {
+            assert!(!grant_active(&format!("{bad}\n"), "124.00 0.00\n"));
+        }
+        assert!(!grant_active("123.45", "124.00 0.00\n"));
+        assert!(!grant_active(grant, ""));
+        assert!(!grant_active(grant, "invalid 124.00\n"));
     }
 
     #[test]
