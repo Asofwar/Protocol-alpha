@@ -15,6 +15,10 @@ path = "src/main.rs"
 name = "alpha-admin"
 path = "src/admin/main.rs"
 
+[[example]]
+name = "bench_clock"
+test = true
+
 [features]
 # The OpenWrt package runs alpha under netifd and exposes a restricted rpcd API.
 openwrt = []

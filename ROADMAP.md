@@ -52,6 +52,7 @@
 | T-29.14j | Закреплять оба процесса транзитного узла за одним CPU на стенде | T-29.14i | `scripts/bench-cascade*`, `scripts/compare-cascade*`, `docs/benchmarks.md` | done |
 | T-29.14i | Запускать парное сравнение двух сборок на стенде каскада | T-29.14h | `scripts/bench-cascade-pair.mjs`, `scripts/compare-cascade.test.mjs`, `docs/benchmarks.md` | done (PR #337) |
 | T-29.14k | Показывать влияние порядка запусков и самые медленные передачи в парном замере | T-29.14i | `scripts/bench-cascade-pair.mjs`, `scripts/compare-cascade.test.mjs`, `docs/benchmarks.md` | done |
+| T-29.14l | Проверять часы Linux перед замером каскада | T-29.14 | `alpha-cli/examples/bench_clock.rs`, `docs/benchmarks.md` | done |
 | T-29.14d | Сверять объём приёма по потокам при расхождении счётчиков iperf3 | T-29.14a | `scripts/bench-cascade*.mjs`, `docs/benchmarks.md` | done (PR #315) |
 | T-29.14a | Процессорное время и память обоих процессов на транзитном узле | T-29.14 | `scripts/bench-cascade*`, `docs/benchmarks.md` | done (PR #313) |
 | T-29.14b | UDP через IPv6 на первом участке стенда по выбору | T-29.14a | `scripts/bench-cascade*.sh`, `docs/benchmarks.md` | done (PR #314) |
