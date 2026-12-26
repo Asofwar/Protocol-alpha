@@ -1722,7 +1722,7 @@ mod tests {
             .unwrap_or(0);
         // The counter keeps parallel tests apart where the clock is coarse
         // (macOS), which otherwise made them share and overwrite one directory.
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static NEXT: crate::AtomicU64 = crate::AtomicU64::new(0);
         let seq = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "alpha-diagnose-{}-{nanos}-{seq}",
