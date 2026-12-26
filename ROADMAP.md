@@ -29,6 +29,7 @@
 | T-08 | Windows-клиент через wintun | T-07 | `crates/alpha-cli/src/platform/windows*` | done (PR #13) |
 | T-09 | Сквозные тесты и проверка обфускации в CI | T-07 | `tests/e2e/*`, `scripts/*`, `.github/workflows/*` | done (PR #14) |
 | T-10 | Производительность и бенчмарки | T-09 | `crates/*/benches/*`, горячие пути | done (PR #15, #16, #17, #18) |
+| T-29.14 | Стенд проверки скорости и просадок на двух участках | T-10 | `scripts/bench-cascade*`, `docs/benchmarks.md` | done (PR #272) |
 | T-11 | Укрепление, документация, релизы | T-07 | `.github/workflows/*`, `README.md`, `docs/*` | done (PR #19, #20) |
 | T-12 | Скорость выше `wireguard-go` | T-10 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*` | done |
 | T-13 | Второй транспорт: настоящий HTTPS | T-12 | `SPEC.md`, `crates/alpha-cli/src/transport/*`, `scripts/*` | done |
