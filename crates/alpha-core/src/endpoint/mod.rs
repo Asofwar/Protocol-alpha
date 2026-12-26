@@ -783,15 +783,61 @@ impl Endpoint {
         ip_packet: &[u8],
         rng: &mut impl CryptoRngCore,
     ) -> Vec<Action> {
+        self.send_slow(now, unix_now, peer_id, &[ip_packet], rng)
+    }
+
+    fn send_slow(
+        &mut self,
+        now: Duration,
+        unix_now: Tai64n,
+        peer_id: PeerId,
+        packets: &[&[u8]],
+        rng: &mut impl CryptoRngCore,
+    ) -> Vec<Action> {
         let mut actions = Vec::new();
-        if ip_packet.len() > usize::from(self.tun_mtu) {
+        let mtu = usize::from(self.tun_mtu);
+        let mut packets = packets.iter().filter(|p| p.len() <= mtu).peekable();
+        if packets.peek().is_none() {
             return actions;
         }
-        self.expire_sessions(now);
-
-        let Some(peer) = self.peers.get(peer_id.0) else {
+        if peer_id.0 >= self.peers.len() {
+            self.expire_sessions(now);
             return actions;
-        };
+        }
+
+        // Only the destination changes between packets at the same instant.
+        // Sweep the other peers once, keeping the assembly timeout (§6.2.1).
+        let others = self.peers.iter_mut().enumerate().filter_map(|(i, peer)| {
+            if i == peer_id.0 {
+                return None;
+            }
+            peer.expire_sessions(now);
+            Some(&*peer)
+        });
+        let other_deadline =
+            Self::deadline_for(self.role, now, others, self.init_assembler.next_deadline());
+        for packet in packets {
+            self.peers[peer_id.0].expire_sessions(now);
+            self.send_one(now, unix_now, peer_id, packet, rng, &mut actions);
+            // A queue eviction can change the deadline mid-batch (§12.7).
+            let peer = &self.peers[peer_id.0];
+            if let Some(at) = Self::deadline_for(self.role, now, [peer], other_deadline) {
+                actions.push(Action::ScheduleTick { at });
+            }
+        }
+        actions
+    }
+
+    fn send_one(
+        &mut self,
+        now: Duration,
+        unix_now: Tai64n,
+        peer_id: PeerId,
+        ip_packet: &[u8],
+        rng: &mut impl CryptoRngCore,
+        actions: &mut Vec<Action>,
+    ) {
+        let peer = &self.peers[peer_id.0];
         let needs_rekey = peer
             .current
             .as_ref()
@@ -802,10 +848,9 @@ impl Endpoint {
             if let Some(action) = self.encrypt_for_peer(peer_id, now, ip_packet, rng) {
                 actions.push(action);
                 if needs_rekey && self.role == EndpointRole::Initiator {
-                    self.maybe_start_handshake(peer_id, now, unix_now, rng, &mut actions);
+                    self.maybe_start_handshake(peer_id, now, unix_now, rng, actions);
                 }
-                self.push_next_tick(now, &mut actions);
-                return actions;
+                return;
             }
             // RekeyRequired hit on the current session: drop it and start fresh handshake.
             if let Some(p) = self.peers.get_mut(peer_id.0) {
@@ -827,10 +872,8 @@ impl Endpoint {
                 let expires = now.saturating_add(Duration::from_secs(PENDING_PACKET_TTL_SECS));
                 peer.pending_queue.push_back((expires, ip_packet.to_vec()));
             }
-            self.maybe_start_handshake(peer_id, now, unix_now, rng, &mut actions);
+            self.maybe_start_handshake(peer_id, now, unix_now, rng, actions);
         }
-        self.push_next_tick(now, &mut actions);
-        actions
     }
 
     /// Prepares a batch of outgoing IP packets for `peer_id`.
@@ -860,11 +903,7 @@ impl Endpoint {
         if let Some(prepared) = self.try_prepare_fast(now, peer_id, packets, rng) {
             return Ok(prepared);
         }
-        let mut actions = Vec::new();
-        for packet in packets {
-            actions.extend(self.send_ip_packet(now, unix_now, peer_id, packet, rng));
-        }
-        Err(actions)
+        Err(self.send_slow(now, unix_now, peer_id, packets, rng))
     }
 
     fn try_prepare_fast(
@@ -1686,7 +1725,12 @@ impl Endpoint {
     /// `now`), or `None` when no timer is pending (`SPEC.md` §4.5, §5).
     #[must_use]
     pub fn timer_deadline(&self, now: Duration) -> Option<Duration> {
-        self.deadline_for(now, &self.peers, self.init_assembler.next_deadline())
+        Self::deadline_for(
+            self.role,
+            now,
+            &self.peers,
+            self.init_assembler.next_deadline(),
+        )
     }
 
     /// Earliest deadline for the peers changed by a successful
@@ -1707,11 +1751,11 @@ impl Endpoint {
             }
             self.peers.get(id.0)
         });
-        self.deadline_for(now, peers, None)
+        Self::deadline_for(self.role, now, peers, None)
     }
 
     fn deadline_for<'a>(
-        &self,
+        role: EndpointRole,
         now: Duration,
         peers: impl IntoIterator<Item = &'a Peer>,
         mut earliest: Option<Duration>,
@@ -1720,7 +1764,7 @@ impl Endpoint {
             if let Some(at) = peer.unanswered_received_at {
                 earliest = min_opt(earliest, at + Duration::from_secs(PASSIVE_KEEPALIVE_SECS));
             }
-            if self.role == EndpointRole::Initiator {
+            if role == EndpointRole::Initiator {
                 if let Some((at, _)) = peer.pending_queue.front() {
                     earliest = min_opt(earliest, *at);
                 }
@@ -1734,7 +1778,7 @@ impl Endpoint {
             if let Some(slot) = &peer.current {
                 let reject_at = slot.created_at + Duration::from_secs(REJECT_AFTER_SECS);
                 earliest = min_opt(earliest, reject_at);
-                if self.role == EndpointRole::Initiator && peer.pending_handshake.is_none() {
+                if role == EndpointRole::Initiator && peer.pending_handshake.is_none() {
                     let rekey_at = slot.created_at + Duration::from_secs(REKEY_AFTER_SECS);
                     earliest = min_opt(earliest, rekey_at);
                 }
