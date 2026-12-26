@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {speedTarget, speedView, exitRows, pathChange, selectAllowed, canSwitch, switchResult, bits, commandFor,
+import {speedTarget, speedCommand, speedView, exitRows, pathChange, selectAllowed, canSwitch, switchResult, bits, commandFor,
   pendingLink, checkRoute, routeMap, exits, hopDetails, changes, sampleLinks, linkReadings} from "../../crates/alpha-cli/src/admin/web/topology.mjs";
 
 const node = {index:0, at:99, next:{tcp:true,reached:true,rtt_us:2300,attempts:10,missed:1,tx_bps:1200000,rx_bps:null}};
@@ -128,6 +128,42 @@ test("measure only connected legs reachable via authorized relays", () => {
   assert.equal(speedTarget(series,1),null);
   assert.equal(speedTarget({...state,reserve:true},9),null);
   assert.equal(speedTarget({...state,reserve:true,exits:{reserve_connected:true}},9).hop,9);
+});
+
+test("the chain test names only the length of the complete primary route", () => {
+  const entry = {...state,ok:true,role:"entry",next:"peer",labels:["<in>","Middle","Exit"]};
+  const single = speedTarget(entry,"chain");
+  assert.equal(single.hops,1);
+  assert.equal(single.allow,true);
+  assert.deepEqual(speedCommand(single),{action:"speedtest_chain",hops:1});
+  assert.deepEqual(speedCommand(speedTarget(state,0)),{action:"speedtest",hop:0});
+  const relay = {...node,index:1,managed:true,next:{reached:true,tcp:false}};
+  const end = {...exit,index:2,managed:true};
+  const full = {...entry,network:[node,relay,end],reserve:true,exits:{active:"reserve"}};
+  const target = speedTarget(full,"chain");
+  assert.equal(target.hops,2);
+  assert.equal(target.allow,false);
+  assert.equal(target.transport,"TCP → UDP");
+  assert.deepEqual(speedCommand(target),{action:"speedtest_chain",hops:2});
+  const sample = {bytes:67108864,us:2000000};
+  const report = {hops:2,up:sample,down:sample};
+  const html = speedView(report,target);
+  assert.match(html,/&lt;in&gt;.*Exit/);
+  assert.match(html,/К выходу.*268,44\sМбит\/с.*64 МиБ.*2 с/s);
+  assert.doesNotMatch(html,/К соседу|<in>/);
+  for (const bad of [null,{...report,hops:1},{...report,hop:0},{hop:1,up:sample,down:sample}])
+    assert.equal(speedView(bad,target),null);
+  assert.equal(speedView(report,speedTarget(state,0)),null);
+  const long = Array.from({length:8},(_,index) => ({...relay,index}));
+  assert.equal(speedTarget({...entry,network:[...long,{...exit,index:8}]},"chain").hops,8);
+  for (const invalid of [
+    {ok:false},{role:"relay"},{next:null},{network:[node]},{network:[node,relay]},
+    {network:[node,exit,end]},{network:[node,{...relay,managed:false},end]},
+    {network:[node,{...relay,next:{reached:false,tcp:true}},end]},
+    {network:[node,{...relay,index:0},end]},{network:[node,{...exit,next:undefined}]},
+    {network:[node,{...exit,at:54}]},{network:[node,{...exit,at:106}]},
+    {network:[...long,{...relay,index:8},{...exit,index:9}]}
+  ]) assert.equal(speedTarget({...entry,...invalid},"chain"),null);
 });
 
 test("confirmed goodput uses bits per second and rejects stale or incomplete samples", () => {

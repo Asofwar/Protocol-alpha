@@ -8,7 +8,7 @@ import {clientLink} from "./invite.mjs";
 import {fieldsFor, limitSummary, limitView} from "./limits.mjs";
 import {active, activity, exhausted, matching, groups, termNote, escape as esc, initials, size, total, transfer, date, csv} from "./model.mjs";
 
-import {speedTarget, speedView, exitNames, selectAllowed, exitRows, pathChange, canSwitch, switchResult, commandFor,
+import {speedTarget, speedCommand, speedView, exitNames, selectAllowed, exitRows, pathChange, canSwitch, switchResult, commandFor,
   pendingLink, checkRoute, routeMap, exits, hopDetails, changes, sampleLinks, linkReadings} from "./topology.mjs";
 
 import {summarize, dailyCsv, historyView} from "./history.mjs";
@@ -19,6 +19,7 @@ const icon = (name, css = "") => `<svg aria-hidden="true" class="${css}"><use hr
 const pages = {clients:"Клиенты",path:"Сеть",usage:"Трафик",host:"Сервер"};
 const messages = {
   speedtest:"Не удалось измерить скорость. Проверьте доступ к соседу и версию Alpha на обоих узлах. Между замерами должна пройти минута.",
+  chain:"Замер не завершён. Проверьте связь с выходом и версию Alpha на всех узлах. Повторите через минуту.",
   speed_busy:"Уже идёт замер. Дождитесь его окончания.",
   expired:"Срок доступа истёк. Продлите его в карточке клиента.",
   label:"Название уже изменилось или его не удалось сохранить. Откройте карточку заново.",
@@ -346,44 +347,56 @@ function announce(note,tag) {
 }
 
 function refreshLinkButtons() {
+  const chain = $("chain-test");
+  chain.hidden = state?.role !== "entry" || !state.next;
+  const ready = verified && speedTarget(state,"chain");
+  chain.disabled = !ready || !!transportJob || !!measuring;
+  const note = $("chain-note");
+  note.hidden = chain.hidden || !!ready;
+  if (!note.hidden) note.textContent = "Для замера нужны свежие отчёты всех узлов и управление на промежуточных серверах.";
   for (const id of ["speed-test","change-link"]) {
     if ($(id)) $(id).disabled = !!transportJob || !!measuring || !verified;
   }
 }
 
-function testLink() {
-  const hop = Number(sheet.dataset.hop);
+function testLink(hop) {
+  const chain = hop === "chain";
   const target = speedTarget(state,hop);
   if (!target || !verified || transportJob || measuring) return;
   delete sheet.dataset.hop;
-  openSheet("Измерить скорость",`
-    <p>${esc(target.title)} · ${target.transport}</p>
+  openSheet(chain ? "Проверить весь каскад" : "Измерить скорость",`
+    <p>${esc(target.title)} · ${esc(target.transport)}</p>
+    ${chain ? "<p>Проверим основной маршрут от входа до выхода. Подключение клиентов не изменится.</p>" : ""}
     <p>Проверка нагрузит канал на несколько секунд. Через туннель пройдёт до 64 МиБ в каждую сторону.</p>
-    ${target.allow ? '<p>Если на соседнем узле выключено управление, сначала выполните на нём <code>sudo alphactl speedtest allow</code>.</p>' : ""}
+    ${target.allow ? '<p>Перед замером выполните на '+(chain ? "выходе" : "соседнем узле")+
+      ' <code>sudo alphactl speedtest allow</code>. Разрешение действует две минуты.</p>' : ""}
     <button class="wide primary" id="run-speed">Начать замер</button>
     <button class="wide plain" id="cancel">Отмена</button>`);
   const run = $("run-speed");
   run.onclick = async () => {
     if (measuring || transportJob) return;
-    if (!verified || speedTarget(state,hop)?.transport !== target.transport) {
-      message($("sheet-error"),"Связь или транспорт изменились. Откройте участок заново.");
+    const current = speedTarget(state,hop);
+    if (!verified || !current || current.transport !== target.transport || current.hops !== target.hops ||
+        current.title !== target.title || current.allow !== target.allow) {
+      message($("sheet-error"),"Маршрут изменился или связь прервалась. Начните проверку заново.");
       return;
     }
     measuring = target;
+    refreshLinkButtons();
     run.disabled = true;
     run.textContent = "Измеряем скорость…";
     run.setAttribute("aria-busy","true");
     message($("sheet-error"),"");
     $("cancel").textContent = "Закрыть";
     try {
-      const report = await request("/api",{action:"speedtest",hop});
+      const report = await request("/api",speedCommand(target));
       if (measuring !== target || !sheet.open || !run.isConnected) return;
       const html = speedView(report,target);
-      if (!html) throw new Error(messages.speedtest);
-      openSheet("Скорость участка",html+'<button class="wide primary" id="cancel">Готово</button>');
+      if (!html) throw new Error(chain ? messages.chain : messages.speedtest);
+      openSheet(chain ? "Скорость каскада" : "Скорость участка",html+'<button class="wide primary" id="cancel">Готово</button>');
     } catch (e) {
       if (measuring !== target || !sheet.open || !run.isConnected) return;
-      message($("sheet-error"),e.message);
+      message($("sheet-error"),chain && e.code === "speedtest" ? messages.chain : e.message);
       run.disabled = false;
       run.removeAttribute("aria-busy");
       run.textContent = "Повторить";
@@ -511,9 +524,9 @@ function network() {
     const restore = ["change-link","name-node","speed-test","link-readings"].find(id => document.activeElement?.id === id);
     $("sheet-title").textContent = title;
     $("sheet-inner").innerHTML = html;
-    refreshLinkButtons();
     if (restore) ($(restore) || $("close-sheet")).focus({preventScroll:true});
   }
+  refreshLinkButtons();
   $("path-choice").hidden = !state.reserve;
   if (state.reserve) {
     for (const button of document.querySelectorAll("[data-route]")) {
@@ -1232,7 +1245,8 @@ document.addEventListener("click",event => {
   if (key.end) { sessions(key.end); return; }
   if (key.copy) { copy(key.copy,button); return; }
   if (!state) return;
-  if (button.id === "speed-test") { testLink(); return; }
+  if (button.id === "chain-test") { testLink("chain"); return; }
+  if (button.id === "speed-test") { testLink(Number(sheet.dataset.hop)); return; }
   if (button.id === "link-readings") {
     const index = Number(sheet.dataset.hop);
     delete sheet.dataset.hop;
