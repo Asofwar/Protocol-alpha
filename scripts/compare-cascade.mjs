@@ -36,12 +36,14 @@ function parse(text, label) {
         try { r = JSON.parse(line); } catch { throw new Error('Invalid JSON in ' + where); }
         assert(r?.direction === (i % 2 ? 'down' : 'up'), 'Unexpected direction in ' + where);
         const { streams, per_stream_bps: per, target_bps: rate, probes, replies, p95_ms } = r;
-        const { first_hop, seconds, relay_cpu } = r;
+        const { first_hop, seconds, relay_cpu, second_dialer } = r;
         assert(relay_cpu === undefined || (first_hop !== undefined && count(relay_cpu) &&
             relay_cpu <= 999999), 'Invalid relay CPU in ' + where);
         assert((first_hop === undefined && seconds === undefined) ||
             (['udp', 'h2'].includes(first_hop) && count(seconds) && seconds >= 2 && seconds <= 180),
             'Invalid transport or duration in ' + where);
+        assert(second_dialer === undefined || (first_hop !== undefined &&
+            ['relay', 'exit'].includes(second_dialer)), 'Invalid second-hop dialer in ' + where);
         assert(count(streams) && streams >= 1 && streams <= 8 &&
             ((rate === undefined && per === undefined) ||
                 (count(rate) && rate > 0 && count(per) && rate === per * streams)), 'Invalid load in ' + where);
@@ -50,6 +52,8 @@ function parse(text, label) {
             (replies ? value(p95_ms) && p95_ms <= 400 : p95_ms === null), 'Invalid RTT in ' + where);
         const settings = { streams, per_stream_bps: per ?? null, target_bps: rate ?? null,
             first_hop: first_hop ?? null, seconds: seconds ?? null,
+            // Earlier reports always dialed the second hop from the relay.
+            ...(second_dialer === 'exit' && { second_dialer }),
             ...(relay_cpu !== undefined && { relay_cpu }) };
         return { settings, probes, replies, p95_ms, mbps: r.mbps, ...relayMetrics(r) };
     });

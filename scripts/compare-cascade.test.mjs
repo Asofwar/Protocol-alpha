@@ -136,6 +136,42 @@ test('reject non-finite metrics and percentage or echo counter overflow', () => 
 
 const trial = speed => session(speed).map(r => ({ ...r, first_hop: 'udp', seconds: 5 }));
 
+test('older sessions and explicit relay dialing share the default output', () => {
+    const implicit = text(trial(100));
+    const dial = second_dialer => text(trial(100).map(r => ({ ...r, second_dialer })));
+    const relay = dial('relay'), exit = dial('exit');
+    const standard = compare(implicit, implicit);
+    assert.ok(!('second_dialer' in standard));
+    assert.deepEqual(compare(implicit, relay), standard);
+    assert.deepEqual(compare(relay, implicit), standard);
+    assert.deepEqual(compare(exit, exit), { ...standard, second_dialer: 'exit' });
+    assert.throws(() => compare(relay, exit), /Different benchmark settings/);
+});
+
+test('reject a second-hop dialer change in either direction of any round', () => {
+    for (const i of [0, 1, 2, 3]) {
+        const rows = [...trial(100), ...trial(100)];
+        rows[i].second_dialer = 'exit';
+        const mixed = text(rows);
+        assert.throws(() => compare(mixed, mixed), /Different benchmark settings/);
+    }
+    let calls = 0;
+    const exit = text(trial(100).map(r => ({ ...r, second_dialer: 'exit' })));
+    assert.throws(() => runPairs(2, () => ++calls === 3 ? text(trial(100)) : exit));
+    assert.equal(calls, 3);
+});
+
+test('require a known transport and duration for an explicit second-hop dialer', () => {
+    for (const second_dialer of ['', null, 'EXIT', 'server', false, 0, ['exit']]) {
+        const bad = text(trial(100).map(r => ({ ...r, second_dialer })));
+        assert.throws(() => compare(bad, bad), /Invalid second/);
+    }
+    for (const second_dialer of ['relay', 'exit']) {
+        const legacy = text(session().map(r => ({ ...r, second_dialer })));
+        assert.throws(() => compare(legacy, legacy), /Invalid second/);
+    }
+});
+
 test('compare only runs with the same relay CPU setting on every row', () => {
     const pinned = relay_cpu => text(trial(100).map(r => ({ ...r, relay_cpu })));
     const free = text(trial(100)), zero = pinned(0), last = pinned(999999);
