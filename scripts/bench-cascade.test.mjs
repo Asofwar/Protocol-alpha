@@ -47,3 +47,85 @@ test('use the middle pair and still report a complete stop with a zero median', 
     for (const { sum } of report.intervals) sum.bits_per_second = 0;
     assert.equal(summarize(report, 1, []).dips.length, 4);
 });
+
+const MiB = 2 ** 20;
+
+function measured(reverse = false) {
+    const report = fixture(reverse);
+    const receiver = reverse ? report : report.server_output_json;
+    report.start.test_start = { ...report.start.test_start, duration: 2, omit: 1 };
+    receiver.intervals = [64, 192, 192, 64].map((mb, i) => {
+        const seconds = i === 3 ? 0.2 : 1;
+        const sum = {
+            omitted: !i, sender: false, start: Math.max(i - 1, 0), seconds,
+            bytes: mb * MiB, bits_per_second: mb * MiB * 8 / seconds,
+        };
+        return { sum };
+    });
+    report.end.sum_received = { bytes: 448 * MiB, seconds: 2.2, bits_per_second: 448 * MiB * 8 / 2.2 };
+    if (!reverse) receiver.end = { sum_received: { ...report.end.sum_received } };
+    return report;
+}
+
+function stat(pid, user, system, rss, born = 42) {
+    // /proc/PID/stat fields 14, 15, 22, 24, with child CPU time as a decoy.
+    return `${pid} (a ) relay) S 1 2 3 4 5 6 7 8 9 10 ${user} ${system} 901 902 0 0 0 0 ${born} 0 ${rss}\n`;
+}
+
+function usage() {
+    return {
+        hz: 250, pageSize: 16384,
+        before: [stat(11, 100, 10, 2), stat(13, 80, 30, 3)],
+        after: [stat(11, 124, 36, 6), stat(13, 145, 40, 7)],
+    };
+}
+
+test('relay CPU includes system ticks, warm-up and the partial receiver interval', () => {
+    for (const reverse of [false, true]) {
+        const { relay } = summarize(measured(reverse), 1, [], usage());
+        assert.deepEqual(relay, {
+            received_bytes: 448 * MiB, warmup_bytes: 64 * MiB,
+            first_hop: { cpu_seconds: 0.2, cpu_seconds_per_gib: 0.4, rss_kib: 96 },
+            second_hop: { cpu_seconds: 0.3, cpu_seconds_per_gib: 0.6, rss_kib: 112 },
+            total: { cpu_seconds: 0.5, cpu_seconds_per_gib: 1 },
+        });
+    }
+});
+
+test('a missing warm-up keeps measured speed and CPU but has no normalized cost', () => {
+    const report = measured(true);
+    report.intervals[0].sum.seconds = 0.4;
+    assert.equal(summarize(report, 4, [], usage()).relay.warmup_bytes, null);
+    report.intervals.shift();
+    const { mbps, relay } = summarize(report, 4, [], usage());
+    assert.ok(mbps > 0);
+    assert.equal(relay.warmup_bytes, null);
+    assert.equal(relay.first_hop.rss_kib, 96);
+    assert.equal(relay.total.cpu_seconds, 0.5);
+    for (const role of ['first_hop', 'second_hop', 'total']) {
+        assert.equal(relay[role].cpu_seconds_per_gib, null);
+    }
+});
+
+test('reject invalid relay snapshots and incomplete receiver totals', () => {
+    for (const bad of [stat(12, 124, 36, 6), stat(11, 124, 36, 6, 99), stat(11, 99, 36, 6),
+        stat(11, 124, 9, 6), stat(11, 124, 36, -1), 'truncated']) {
+        const snapshot = usage();
+        snapshot.after[0] = bad;
+        assert.throws(() => summarize(measured(), 4, [], snapshot), /relay/i);
+    }
+    for (const bad of [{ hz: 0 }, { pageSize: NaN }]) {
+        assert.throws(() => summarize(measured(), 4, [], { ...usage(), ...bad }), /relay/i);
+    }
+    const duplicate = usage();
+    duplicate.before[1] = duplicate.before[0];
+    assert.throws(() => summarize(measured(), 4, [], duplicate), /distinct/);
+    const report = measured();
+    report.server_output_json.intervals.pop();
+    assert.throws(() => summarize(report, 4, [], usage()), /receiver/i);
+    for (const bytes of [0, NaN, -1, 12]) {
+        const wrong = measured();
+        wrong.end.sum_received.bytes = bytes;
+        assert.throws(() => summarize(wrong, 4, [], usage()), /receiver/i);
+    }
+});

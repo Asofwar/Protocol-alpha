@@ -14,6 +14,9 @@ helper=$(realpath -e "$(dirname "$0")/bench-cascade.mjs")
 export bin helper SECS STREAMS
 
 lab() {
+    local relay_first relay_second hz page_size
+    hz=$(getconf CLK_TCK)
+    page_size=$(getconf PAGESIZE)
     mount -t tmpfs -o mode=0700,size=16m tmpfs /run
     cd /run
     mkdir netns
@@ -77,8 +80,10 @@ https_ca_file = "/run/ca.pem"
 https_framing = "h2"
 EOF
         ip netns exec "$right" "$bin" up "/run/r$i.toml" --interface "srv$i" >&2 &
+        if [[ $right == relay ]]; then relay_first=$!; fi
         ready "$right" lt 8443
         ip netns exec "$left" "$bin" up "/run/l$i.toml" --interface "cli$i" >&2 &
+        if [[ $left == relay ]]; then relay_second=$!; fi
     }
     hop 2 relay exit 11
     # A listening server can still be setting up its TUN.
@@ -96,7 +101,8 @@ EOF
         ip netns exec exit iperf3 -s -1 -6 -B fd77:2::1 -J >/dev/null &
         server=$!
         ready exit lt 5201
-        ip netns exec client node "$helper" "$direction" "$SECS" "$STREAMS"
+        ip netns exec client node "$helper" "$direction" "$SECS" "$STREAMS" \
+            3<"/proc/$relay_first/stat" 4<"/proc/$relay_second/stat" <<<"$hz $page_size"
         wait "$server"
     done
 }
