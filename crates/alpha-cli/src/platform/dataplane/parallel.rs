@@ -3,6 +3,7 @@
 
 use super::{HttpsSide, Mode, PeerAddr, PeerId, Shared};
 use alpha_cli::flow::FlowMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -47,10 +48,8 @@ impl Distribution {
             ready: 0,
         }
     }
-}
 
-impl Routes for Distribution {
-    fn begin(&mut self, main: &Shared) {
+    fn refresh_with(&mut self, main: &Shared, online: impl Fn(&Shared, SocketAddr) -> bool) {
         self.now = main.now();
         if self.now < self.refresh {
             return;
@@ -61,16 +60,23 @@ impl Routes for Distribution {
         self.ready = 0;
         for i in 0..self.count {
             if let Some((lane, id)) = self.channel(main, PeerId(i)) {
-                if available(lane, id) {
+                if available(lane, id, &online) {
                     self.ready |= 1 << i;
                 }
             }
         }
         if self.ready == 0 && !self.clients.is_empty() {
-            // The initiator queues traffic during the initial handshake, once,
-            // on its primary endpoint (SPEC §12.7).
+            // At startup or during a complete outage only the primary client
+            // handles pending traffic. No fan-out or fallback to UDP. A server
+            // leaves the mask empty and drops traffic until a peer is ready.
             self.ready = 1;
         }
+    }
+}
+
+impl Routes for Distribution {
+    fn begin(&mut self, main: &Shared) {
+        self.refresh_with(main, connected);
     }
 
     fn select(&mut self, packet: &[u8], _peer: PeerId) -> Option<PeerId> {
@@ -90,7 +96,11 @@ impl Routes for Distribution {
     }
 }
 
-fn available(lane: &Shared, peer: PeerId) -> bool {
+fn available(
+    lane: &Shared,
+    peer: PeerId,
+    online: impl FnOnce(&Shared, SocketAddr) -> bool,
+) -> bool {
     let addr = {
         let ep = lane.endpoint();
         if !ep
@@ -104,6 +114,10 @@ fn available(lane: &Shared, peer: PeerId) -> bool {
     let Some(PeerAddr::Https(remote)) = addr else {
         return false;
     };
+    online(lane, remote)
+}
+
+fn connected(lane: &Shared, remote: SocketAddr) -> bool {
     match &lane.https {
         Some(HttpsSide::Server(hub)) => hub.has_verified_connection(remote),
         Some(HttpsSide::Client(client)) => client.remote_addr() == Some(remote),
@@ -113,7 +127,96 @@ fn available(lane: &Shared, peer: PeerId) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::*;
     use super::*;
+
+    // Real established sessions without I/O. Distribution never calls io().
+    fn lane() -> Arc<Shared> {
+        let (endpoint, _) = super::super::tests::established_pair(Duration::ZERO);
+        let (stopped_tx, stopped_rx) = mpsc::channel();
+        Arc::new(Shared {
+            endpoint: Mutex::new(endpoint),
+            clock: TunnelClock::new(),
+            queues: Arc::from([]),
+            https: None,
+            routing: RoutingTable::new(vec![]),
+            mtu: 1380,
+            udp_gso: AtomicBool::new(false),
+            moved: AtomicBool::new(false),
+            timer: Timer {
+                deadline: Mutex::new(None),
+                changed: Condvar::new(),
+            },
+            bufs: Arc::new(BufPool::new()),
+            read_bufs: ReadBufs::new(),
+            stopped_tx,
+            stopped_rx: Mutex::new(Some(stopped_rx)),
+        })
+    }
+
+    #[test]
+    fn client_runs_use_the_sealing_endpoint_and_only_its_peer() {
+        let main = lane();
+        let clients = vec![lane(), lane(), lane()];
+        let mut routes = Distribution::new(Mode::Performance, clients.clone());
+        assert!(routes.flush_run());
+        let mut server = Distribution::new(Mode::Balanced, vec![]);
+        assert!(!server.flush_run());
+        let (chosen, peer) = server.channel(&main, PeerId(1)).unwrap();
+        assert!(std::ptr::eq(chosen, main.as_ref()));
+        assert_eq!(peer, PeerId(1));
+        server.begin(&main);
+        assert_eq!(server.ready, 0);
+        for (i, expected) in std::iter::once(&main).chain(&clients).enumerate() {
+            let (chosen, id) = routes.channel(&main, PeerId(i)).unwrap();
+            assert!(std::ptr::eq(chosen, expected.as_ref()));
+            assert_eq!(id, PeerId(0));
+            assert!(!available(chosen, id, |_, _| true)); // UDP session
+            chosen
+                .endpoint()
+                .set_peer_addr(id, PeerAddr::Https("[::1]:8443".parse().unwrap()));
+            assert!(!available(chosen, id, connected)); // no connection
+            assert!(!available(chosen, PeerId(1), |_, _| true)); // no session
+        }
+        assert!(routes.channel(&main, PeerId(4)).is_none());
+        routes.begin(&main);
+        assert_eq!(routes.ready, 1);
+    }
+
+    #[test]
+    fn closing_one_client_keeps_healthy_flows_pinned_after_reconnect() {
+        let main = lane();
+        let other = lane();
+        let remote = "[::1]:8443".parse().unwrap();
+        for client in [&main, &other] {
+            client
+                .endpoint()
+                .set_peer_addr(PeerId(0), PeerAddr::Https(remote));
+        }
+        let mut routes = Distribution::new(Mode::Balanced, vec![other.clone()]);
+        routes.refresh_with(&main, |_, addr| addr == remote);
+        assert_eq!(routes.ready, 3);
+        let mut packet = [0u8; 40];
+        packet[0] = 0x60;
+        packet[6] = 59;
+        let healthy = packet;
+        assert_eq!(routes.select(&healthy, PeerId(0)), Some(PeerId(0)));
+        // Search for an independent bucket even on a randomized hash collision.
+        assert!((1..=255).any(|i| {
+            packet[39] = i;
+            routes.select(&packet, PeerId(0)) == Some(PeerId(1))
+        }));
+        routes.refresh = Duration::ZERO;
+        routes.refresh_with(&main, |lane, _| !std::ptr::eq(lane, other.as_ref()));
+        assert_eq!(routes.ready, 1);
+        assert_eq!(routes.select(&healthy, PeerId(0)), Some(PeerId(0)));
+        assert_eq!(routes.select(&packet, PeerId(0)), Some(PeerId(0)));
+        routes.refresh = Duration::ZERO;
+        routes.refresh_with(&main, |_, _| true);
+        assert_eq!(routes.ready, 3);
+        assert_eq!(routes.select(&packet, PeerId(0)), Some(PeerId(0)));
+        assert_eq!(routes.select(&healthy, PeerId(0)), Some(PeerId(0)));
+    }
 
     #[test]
     fn server_only_uses_ready_members_and_keeps_the_replacement() {
