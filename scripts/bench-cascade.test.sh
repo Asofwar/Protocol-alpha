@@ -22,6 +22,15 @@ done
 check 'Usage:' h2 --pgo
 check 'Usage:' h2 --pgo --pgo
 check 'Usage:' h2 --pgo one two
+check 'Usage:' h2 --relay-only
+check 'Usage:' h2 --relay-only base
+check 'Usage:' h2 --relay-only base relay extra
+check 'Usage:' h2 --pgo --relay-only base relay
+check 'Usage:' h2 --relay-only --pgo base relay
+for path in '' -bad --pgo --relay-only; do
+    check 'Usage:' h2 --relay-only "$path" relay
+    check 'Usage:' h2 --relay-only base "$path"
+done
 for cpu in '' +1 -1 ' 1' '1 ' 00 01 1,2 1-2 '1 2' 1.5 1000000; do
     RELAY_CPU="$cpu" check 'RELAY_CPU' h2
 done
@@ -29,9 +38,22 @@ for cpu in 0 7 999999; do
     RELAY_CPU="$cpu" check 'Usage:' h2
 done
 
-# Substitute the lab only. A failed run must not publish even a complete set.
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
+# Invoke the real up() selector with a recorder in place of ip. Never enter a namespace.
+sed -n '/^    up() {/,/^    }/p' bench-cascade.sh >"$work/selector"
+# shellcheck disable=SC1091
+source "$work/selector"
+printf '%s\n' '#!/bin/bash' 'printf "[%s]" "$@"' >"$work/ip"
+chmod +x "$work/ip"
+declare -F up >/dev/null
+record() ( PATH="$work" bin='base alpha' relay_bin='relay alpha' pgo=0 up "$1" id tun; )
+[[ $(record client) == '[netns][exec][client][base alpha][up][/run/id.toml][--interface][tun]' ]]
+[[ $(record exit) == '[netns][exec][exit][base alpha][up][/run/id.toml][--interface][tun]' ]]
+[[ $(record relay) == '[netns][exec][relay][relay alpha][up][/run/id.toml][--interface][tun]' ]]
+[[ $(RELAY_CPU=0 record relay) == '[netns][exec][relay][taskset][-c][0][relay alpha][up][/run/id.toml][--interface][tun]' ]]
+
+# Substitute the lab only. A failed run must not publish even a complete set.
 lab() { echo measurement; return "${status:-0}"; }
 {
     declare -f lab

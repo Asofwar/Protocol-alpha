@@ -14,14 +14,18 @@ if [[ -v RELAY_CPU && ! $RELAY_CPU =~ ^(0|[1-9][0-9]{0,5})$ ]]; then
     exit 2
 fi
 pgo=0
+relay_path=
 if [[ ${1-} == --pgo ]]; then
     shift
     if [[ -t 1 ]]; then echo "Redirect --pgo stdout to a private tar file or pipe" >&2; exit 2; fi
     pgo=1
+elif [[ ${1-} == --relay-only && $# == 3 && -n $2 && $2 != -* && -n $3 && $3 != -* ]]; then
+    relay_path=$3
+    set -- "$2"
 fi
 if [[ $EUID != 0 || $# != 1 || -z ${1-} || $1 == -* || ! $SECS =~ ^[1-9][0-9]{0,2}$ || ! $STREAMS =~ ^[1-8]$ ]] ||
     (( SECS < 2 || SECS > 180 )); then
-    echo "Usage: sudo SECS=2..180 STREAMS=1..8 bash $0 [--pgo] /path/to/alpha" >&2
+    echo "Usage: sudo SECS=2..180 STREAMS=1..8 bash $0 [--pgo] ALPHA | --relay-only BASE RELAY" >&2
     exit 2
 fi
 # Do not widen an inherited affinity mask, even when running as root.
@@ -39,8 +43,10 @@ if [[ -v RELAY_CPU ]] && ! awk -v cpu="$RELAY_CPU" '
     exit 2
 fi
 bin=$(realpath -e "$1")
+relay_bin=$bin
+if [[ -n $relay_path ]]; then relay_bin=$(realpath -e "$relay_path"); fi
 helper=$(realpath -e "$(dirname "$0")/bench-cascade.mjs")
-export bin helper SECS STREAMS pgo
+export bin relay_bin helper SECS STREAMS pgo
 
 lab() {
     local relay_first relay_second pid hz page_size size=16m
@@ -77,9 +83,13 @@ lab() {
 
     up() {
         if (( pgo )); then export LLVM_PROFILE_FILE="/run/$2.profraw"; fi
+        local program=$bin
         local -a pin=()
-        if [[ $1 == relay && -v RELAY_CPU ]]; then pin=(taskset -c "$RELAY_CPU"); fi
-        exec ip netns exec "$1" "${pin[@]}" "$bin" up "/run/$2.toml" --interface "$3"
+        if [[ $1 == relay ]]; then
+            program=$relay_bin
+            if [[ -v RELAY_CPU ]]; then pin=(taskset -c "$RELAY_CPU"); fi
+        fi
+        exec ip netns exec "$1" "${pin[@]}" "$program" up "/run/$2.toml" --interface "$3"
     }
 
     hop() {
