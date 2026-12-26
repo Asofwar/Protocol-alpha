@@ -103,6 +103,7 @@
 | T-26 | Автообновление клиентов | T-25 | `crates/alpha-cli/src/{update,service}*`, `crates/alpha-android/*`, `apps/*`, `.github/workflows/release.yml`, `docs/*` | done (PR #239, #240, #242, #244, #247, #248, #250, #251, #252) |
 | T-27 | Журнал подключений в приложениях | T-20, T-24 | `crates/alpha-cli/src/{journal,client,service}*`, `crates/alpha-android/*`, `apps/*`, `docs/*` | done (PR #241, #243, #246, #249) |
 | T-28.3 | Проверка пути XDG в тестах приложения на Windows и Unix | T-20 | `apps/desktop`, `StorageTest.kt` | done (PR #305) |
+| T-28.4 | Применять начальное состояние службы до первой команды приложения | T-20 | `ServiceTunnelBackend.kt`, `CodecAndBackendTest.kt` | done (PR #334) |
 | T-28 | Удобство настольного приложения | T-20, T-27 | `apps/{desktop,tunnel-api,ui}/*`, `service/*`, `docs/*` | по подзадачам, см. раздел T-28 |
 | T-28.2b | Автовключение туннеля по сети в службе Windows | T-20 | `service/windows`, `docs/desktop-service.md` | done (PR #307), проверка Wi-Fi на устройстве впереди |
 | T-28.2f | Подсказки Windows в правилах сети и в профиле | T-28.2b, T-28.2c | `apps/desktop`, `apps/ui` | done (PR #311) |
