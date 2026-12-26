@@ -84,12 +84,16 @@ enum Mode {
     },
     /// Collect link samples outside the HTTP and forwarding processes.
     Observe,
-    /// Measure traffic to the next tunnel peer only.
+    /// Measure a tunnel segment or the primary cascade, never an external host.
     Speedtest {
         #[arg(long)]
         reserve: bool,
         #[arg(long,conflicts_with="reserve",value_parser=clap::value_parser!(u8).range(1..=8))]
         segment: Option<u8>,
+        /// Require the complete primary route, optionally checking its length.
+        #[arg(long, conflicts_with_all = ["reserve", "segment"], value_name = "HOPS",
+            value_parser = clap::value_parser!(u8).range(1..=8))]
+        chain: Option<Option<u8>>,
     },
     /// Check local and downstream status.
     Doctor,
@@ -164,9 +168,12 @@ pub(super) fn run() -> Result<()> {
         Mode::ChooseExit { mode } => failover::choose(dir, mode, None),
         Mode::Links => links::serve(dir),
         Mode::Observe => observer::serve(),
-        Mode::Speedtest { reserve, segment } => {
-            if segment.is_some() && !dir.join("pa-users.toml").is_file() {
-                return Err("Выбрать номер участка можно только на входе.".into());
+        Mode::Speedtest { reserve, segment, chain } => {
+            if (segment.is_some() || chain.is_some()) && !dir.join("pa-users.toml").is_file() {
+                return Err("Выбрать участок или весь каскад можно только на входе.".into());
+            }
+            if let Some(hops) = chain {
+                return measure::command_chain(dir, hops);
             }
             measure::command(
                 dir,
@@ -312,6 +319,36 @@ fn checked(cmd: &mut Command) -> Result<()> {
 mod tests {
     use super::*;
     use std::{os::unix::fs::DirBuilderExt, path::PathBuf};
+
+    #[test]
+    fn speedtest_chain_accepts_only_a_bounded_primary_route() {
+        let accepts = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["alpha-admin", "speedtest"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .is_ok()
+        };
+        for valid in [
+            &["--chain"][..],
+            &["--chain", "1"],
+            &["--chain", "8"],
+            &["--segment", "8"],
+            &["--reserve"],
+        ] {
+            assert!(accepts(valid));
+        }
+        for bad in [
+            &["--chain", "0"][..],
+            &["--chain", "9"],
+            &["--chain", "example.org"],
+            &["--chain", "--reserve"],
+            &["--chain", "--segment", "2"],
+        ] {
+            assert!(!accepts(bad));
+        }
+    }
 
     pub(super) struct Temp(pub PathBuf);
     impl Temp {

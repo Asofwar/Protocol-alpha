@@ -9,7 +9,7 @@ use std::{
 use super::{
     links,
     observation::{measurement, Measurement, Throughput, RESERVE},
-    request, speed, Result,
+    observer, request, speed, Result,
 };
 
 fn sample(value: speed::Sample) -> Throughput {
@@ -28,7 +28,7 @@ fn measure(dir: &Path, here: u8, target: u8) -> Result<Measurement> {
         let reply = links::forward(here, 8, target)?;
         return measurement(&reply, target).ok_or_else(|| "invalid speed report".into());
     }
-    let result = speed::run(dir, reserve)?;
+    let result = speed::run(dir, reserve, None)?;
     Ok(Measurement {
         hop: target,
         up: sample(result.up),
@@ -38,7 +38,28 @@ fn measure(dir: &Path, here: u8, target: u8) -> Result<Measurement> {
 
 pub(super) fn command(dir: &Path, hop: u8) -> Result<()> {
     let result = measure(dir, 0, hop).map_err(|_| "Не удалось завершить замер.")?;
-    for (label, sample) in [("К соседу", result.up), ("Обратно", result.down)] {
+    print_rates("К соседу", result.up, result.down);
+    Ok(())
+}
+
+pub(super) fn command_chain(dir: &Path, hops: Option<u8>) -> Result<()> {
+    // The cached length is only a hint. Each peer checks its own role before sending data.
+    let hops = hops
+        .or_else(|| {
+            let route = observer::local(0)?;
+            let exit = route.last()?;
+            (exit.index > 0 && exit.next.is_none()).then_some(exit.index)
+        })
+        .ok_or("Нет полного отчёта о каскаде. Проверьте узлы командой alphactl doctor.")?;
+    let result = speed::run(dir, false, Some(hops))
+        .map_err(|_| "Не удалось завершить замер по всему каскаду.")?;
+    println!("Основной маршрут · узел 1 → узел {}", hops + 1);
+    print_rates("К выходу", sample(result.up), sample(result.down));
+    Ok(())
+}
+
+fn print_rates(forward: &str, up: Throughput, down: Throughput) {
+    for (label, sample) in [(forward, up), ("Обратно", down)] {
         println!(
             "{} · {:.2} Мбит/с · {} байт за {:.3} с",
             label,
@@ -47,7 +68,6 @@ pub(super) fn command(dir: &Path, hop: u8) -> Result<()> {
             sample.us as f64 * 1e-6
         );
     }
-    Ok(())
 }
 
 #[derive(Default)]

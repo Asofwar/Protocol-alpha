@@ -310,8 +310,14 @@ case "${1:-status}" in
         if [[ -e $conf/domain ]]; then panel; fi
         ;;
     speedtest)
-        (( $# <= 2 )) || fail 'Укажите номер участка от 1 до 8, primary, reserve или allow.'
+        (( $# <= 2 )) || [[ $2 == chain && $# == 3 && $3 =~ ^[1-8]$ ]] ||
+            fail 'Укажите номер участка от 1 до 8, primary, reserve, allow или chain с числом участков от 1 до 8.'
         case "${2:-primary}" in
+            chain)
+                [[ $role == entry && -s $conf/pa-down.toml ]] || fail 'Проверить весь каскад можно только на входе.'
+                "$lib/alpha-admin" speedtest --chain "${@:3}" ||
+                    fail 'Проверьте длину каскада, связь и версии узлов. На промежуточных серверах нужно управление, на выходе без управления выполните sudo alphactl speedtest allow. Между замерами нужна минута.'
+                ;;
             allow)
                 ((previous > 0)) || fail 'У этого узла нет предыдущего соседа.'
                 touch /run/alpha-speedtest.allow
@@ -332,7 +338,7 @@ case "${1:-status}" in
                 "$lib/alpha-admin" speedtest "${flags[@]}" ||
                     fail 'Проверьте связь и версию узлов. На соседнем узле без управления выполните sudo alphactl speedtest allow. Между замерами нужна минута.'
                 ;;
-            *) fail 'Укажите номер участка от 1 до 8, primary, reserve или allow.' ;;
+            *) fail 'Укажите номер участка от 1 до 8, primary, reserve, chain или allow.' ;;
         esac
         ;;
     doctor)

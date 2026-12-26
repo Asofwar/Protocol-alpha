@@ -298,6 +298,7 @@ pub(super) fn serve() -> Result<()> {
         .parse()?;
     if index > super::observation::RESERVE
         || (index == 0) != node.role.users()
+        || node.role.downstream() != node.next.is_some()
         || (index >= 8 && node.next.is_some())
     {
         return Err("invalid hop".into());
@@ -305,7 +306,8 @@ pub(super) fn serve() -> Result<()> {
     let config = fs::read_to_string(dir.join("probe"))?;
     let cache = Cache::default();
     if index != 0 {
-        thread::spawn(move || super::speed::serve(index));
+        let relay = node.next.is_some();
+        thread::spawn(move || super::speed::serve(index, relay));
         let tx = cache.clone();
         thread::spawn(move || loop {
             let _ = listen(index, tx.clone());
