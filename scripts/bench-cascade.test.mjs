@@ -115,6 +115,7 @@ test('store both settings for comparing like-for-like measurements', () => {
             const result = summarize(measured(reverse), 1, [10], { ...usage(), firstHop });
             assert.equal(result.first_hop, firstHop);
             assert.equal(result.seconds, 2);
+            assert.ok(!('relay_cpu' in result));
         }
     }
     for (const firstHop of ['', 'tcp', 'auto', null]) {
@@ -122,6 +123,20 @@ test('store both settings for comparing like-for-like measurements', () => {
     }
     const old = summarize(measured(), 1, [], usage());
     assert.ok(!('first_hop' in old) && !('seconds' in old));
+});
+
+test('record the optional relay CPU index, including zero, for either direction', () => {
+    for (const [firstHop, reverse, relayCpu] of [['udp', false, 0], ['h2', true, 999999]]) {
+        const result = summarize(measured(reverse), 1, [], { ...usage(), firstHop, relayCpu });
+        assert.equal(result.relay_cpu, relayCpu);
+    }
+});
+
+test('reject an invalid relay CPU index or one without a first hop', () => {
+    for (const relayCpu of ['', '0', -1, 1.5, null, false, 1000000]) {
+        assert.throws(() => summarize(measured(), 1, [], { ...usage(), firstHop: 'udp', relayCpu }));
+    }
+    assert.throws(() => summarize(measured(), 1, [], { ...usage(), relayCpu: 0 }));
 });
 
 function device(name, rx, tx) {

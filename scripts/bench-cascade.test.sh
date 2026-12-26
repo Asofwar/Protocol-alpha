@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # CLI and archive tests without root, namespaces or an Alpha binary.
 set -euo pipefail
+unset RELAY_CPU
 cd "$(dirname "$0")"
 check() {
     local expected=$1 value=$2 msg rc=0
     shift 2
     msg=$(FIRST_HOP="$value" bash ./bench-cascade.sh "$@" 2>&1) || rc=$?
     if [[ $rc != 2 || $msg != "$expected"* ]]; then
-        printf 'unexpected validation for FIRST_HOP=%q (status %d): %s\n' "$value" "$rc" "$msg" >&2
+        printf 'unexpected validation for FIRST_HOP=%q RELAY_CPU=%q (status %d): %s\n' \
+            "$value" "${RELAY_CPU-unset}" "$rc" "$msg" >&2
         return 1
     fi
 }
@@ -20,6 +22,12 @@ done
 check 'Usage:' h2 --pgo
 check 'Usage:' h2 --pgo --pgo
 check 'Usage:' h2 --pgo one two
+for cpu in '' +1 -1 ' 1' '1 ' 00 01 1,2 1-2 '1 2' 1.5 1000000; do
+    RELAY_CPU="$cpu" check 'RELAY_CPU' h2
+done
+for cpu in 0 7 999999; do
+    RELAY_CPU="$cpu" check 'Usage:' h2
+done
 
 # Substitute the lab only. A failed run must not publish even a complete set.
 work=$(mktemp -d)
