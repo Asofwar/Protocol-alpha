@@ -178,13 +178,22 @@ export function speedView(report,target) {
       '</div><p class="foot">Результат одного TCP-потока внутри туннеля. Повторить проверку можно через минуту.</p>';
 }
 
+// Three four-second observer intervals, also the lifetime of a process sample.
+const maxGap = 12;
+
 // Reports arrive independently at each hop. Never stitch two transports
 // together or retain a missing segment, even if its index is reused.
 export function sampleLinks(previous, route = []) {
-  return route.map(({index,at,next}) => {
+  return route.map(({index,at,next,alpha,resources}) => {
     if (!next) return [];
     const history = previous[index] || [], last = history.at(-1);
-    const sample = {...next,at};
+    const {tcp,reached,rx_bps,tx_bps,rtt_us,missed,attempts} = next;
+    const sample = {at,tcp,reached,rx_bps,tx_bps,rtt_us,missed,attempts,uptime:resources?.uptime};
+    const proc = alpha?.find(p => p.name === "pa-down");
+    if (proc && proc.at <= at && at-proc.at <= maxGap) {
+      const {cpu,rss_bytes,generation,tcp_retrans,queue_drops} = proc;
+      sample.proc = {at:proc.at,cpu,rss_bytes,generation,tcp_retrans,queue_drops};
+    }
     if (!last || at < last.at || last.tcp !== next.tcp) return [sample];
     if (at === last.at) return history;
     return [...history.filter(p => at-p.at <= 300).slice(-99),sample];
@@ -205,8 +214,7 @@ function trend(points,key,format) {
     if (!Number.isFinite(p[key])) { previous = null; continue; }
     const x = (200*(p.at-start)/duration).toFixed(1);
     const y = (40-36*p[key]/(peak || 1)).toFixed(1);
-    // The observer samples every four seconds. Break the line on a gap.
-    path += previous && p.at-previous.at <= 12 ? `L${x} ${y}` : `M${x} ${y}h0`;
+    path += previous && p.at-previous.at <= maxGap ? `L${x} ${y}` : `M${x} ${y}h0`;
     previous = p;
   }
   return `<div class="trend"><svg aria-hidden="true" viewBox="0 0 200 44" preserveAspectRatio="none">
@@ -232,12 +240,70 @@ function linkView(index,link,points) {
     </section>`;
 }
 
+const counters = [["queue_drops","Сбросы HTTPS"],["tcp_retrans","Повторы TCP"]];
+
+// A lower rate alone can be a finished transfer. Only correlate observations
+// on the same link. Counter samples have their own clock and restart marker.
+function diagnose(p,i,points) {
+  const prior = points[i-1];
+  const before = prior && p.at-prior.at <= maxGap ? prior : null;
+  const stats = [], signs = [], changes = [];
+  const now = p.proc, old = before?.proc;
+  let increased = false;
+  if (now) {
+    stats.push("Alpha в "+stamp(now.at));
+    if (now.cpu != null) stats.push(number.format(now.cpu)+" % CPU");
+    if (now.rss_bytes != null) stats.push(size(now.rss_bytes)+" RSS");
+    const identified = old?.generation != null && now.generation != null;
+    const restart = old && (p.uptime < before.uptime || (identified && old.generation !== now.generation) ||
+      counters.some(([key]) => old[key] != null && now[key] != null && now[key] < old[key]));
+    if (restart) stats.push("Новая серия счётчиков");
+    const same = identified && !restart && now.at > before.at && now.at-old.at <= maxGap;
+    for (const [key,name] of counters) {
+      if (now[key] == null) continue;
+      const delta = same && old[key] != null ? now[key]-old[key] : null;
+      if (delta > 0) increased = true;
+      stats.push(name+(delta == null ? " "+number.format(now[key]) : " +"+number.format(delta)));
+    }
+  }
+  if (before?.reached) {
+    if (!p.reached) changes.push("Узел не ответил");
+    if (before.attempts && p.attempts >= before.attempts && p.missed > before.missed)
+      signs.push(`Без ответа ICMP ${p.missed} из ${p.attempts}, раньше ${before.missed} из ${before.attempts}`);
+    if (before.rtt_us > 0 && p.rtt_us > 1.5*before.rtt_us && p.rtt_us-before.rtt_us > 10000)
+      signs.push("Задержка выросла с "+latency(before.rtt_us)+" до "+latency(p.rtt_us));
+    if (p.reached && (increased || signs.length)) {
+      for (const [key,label] of [["rx_bps","Приём снизился"],["tx_bps","Отправка снизилась"]])
+        if (p[key] > 0 && p[key] <= before[key]/2)
+          changes.push(label+" с "+bits(before[key])+" до "+bits(p[key]));
+    }
+  }
+  return {p,stats:stats.join(" · "),event:changes.length ? [...changes,...signs].join(". ") : ""};
+}
+
 export function linkReadings(points,index) {
+  const rows = points.map(diagnose).reverse();
+  const events = rows.filter(row => row.event).slice(0,3);
   return `<button class="wide plain" data-hop="${index}">К узлу ${index+1}</button>
-    <dl class="group readings">${points.slice().reverse().map(p => `<div class="line">
+    <h2>Просадки и сбои связи</h2>
+    ${events.length ? `<ul class="group episodes">${events.map(({p,event,stats}) =>
+      `<li><strong>${stamp(p.at)}</strong> ${event}${stats ? `<small>${stats}</small>` : ""}</li>`).join("")}</ul>` :
+      '<p class="foot">За время наблюдения таких эпизодов не было.</p>'}
+    <details class="criteria"><summary>Как панель выбирает эпизоды</summary>
+      Панель сравнивает соседние отчёты с интервалом до ${maxGap} с и показывает три последних эпизода.
+      Сюда попадают случаи, когда узел перестал отвечать. Для просадки скорость приёма или отправки
+      должна упасть минимум вдвое и остаться выше нуля. В то же время должно вырасти число пропусков ICMP,
+      сбросов HTTPS или повторов TCP. Подходит и рост задержки более чем на 50 % и 10 мс одновременно.
+      Совпадение по времени не доказывает причину.
+      Знак «+» показывает прирост счётчика с прошлого замера. Без него виден итог с запуска процесса.
+    </details>
+    <h2>Все замеры</h2>
+    <dl class="group readings">${rows.map(({p,stats,event}) => `<div class="line">
       <dt>${stamp(p.at)}<small>${latency(p.rtt_us)}</small><small>Потери ICMP ${loss(p)}</small></dt>
       <dd><span class="rx">Приём ${bits(p.rx_bps)}</span>
-      <span class="tx">Отправка ${bits(p.tx_bps)}</span></dd></div>`).join("")}</dl>`;
+      <span class="tx">Отправка ${bits(p.tx_bps)}</span></dd>
+      ${event || stats ? `<dd class="observation">${event}<small>${stats}</small></dd>` : ""}
+      </div>`).join("")}</dl>`;
 }
 
 const roles = new Map([["pa-users","Клиенты"],["pa-down","К следующему узлу"],

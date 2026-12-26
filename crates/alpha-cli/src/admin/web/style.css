@@ -434,6 +434,14 @@ body:has(dialog[open]) { overflow:hidden; }
 #link-readings small,.process small { margin-left:auto; }
 .readings small,.readings span { display:block; }
 .readings .line { flex-wrap:wrap; }
+.episodes li { display:block; padding:12px 16px; font-size:.93rem; }
+.episodes li+li { border-top:1px solid var(--line); }
+.episodes strong { display:block; margin-bottom:3px; }
+.readings .observation { flex-basis:100%; text-align:left; font-size:.88rem; color:var(--ink); }
+.episodes small,.readings .observation small { display:block; color:var(--muted); margin-top:5px; font-size:.84rem; }
+.criteria { font-size:.87rem; color:var(--muted); margin:6px 6px 16px; }
+.criteria summary { cursor:pointer; color:var(--accent); padding-block:12px; font-weight:550; }
+#sheet-inner .criteria+h2 { font-size:1.06rem; margin:0 6px 10px; }
 .process { padding:14px 16px; display:flex; align-items:baseline; flex-wrap:wrap; gap:8px; }
 .process+.process { border-top:1px solid var(--line); }
 .process dl { width:100%; font-size:.91rem; }
