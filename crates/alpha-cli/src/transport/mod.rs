@@ -104,6 +104,9 @@ struct SendQueue {
     remote: SocketAddr,
     full: AtomicU64,
     closed: AtomicU64,
+    // Subset of full. The delay monitor and process counter need both causes.
+    #[cfg(target_os = "linux")]
+    early: AtomicU64,
     #[cfg(target_os = "linux")]
     // One early drop for a full data burst. Only the HTTP/2 server sets it.
     pressure: AtomicBool,
@@ -124,6 +127,8 @@ impl SendQueue {
             remote,
             full: AtomicU64::new(0),
             closed: AtomicU64::new(0),
+            #[cfg(target_os = "linux")]
+            early: AtomicU64::new(0),
             #[cfg(target_os = "linux")]
             pressure: AtomicBool::new(false),
         })
@@ -151,17 +156,22 @@ impl SendQueue {
         // Give a sustained overload one early signal only when this
         // connection already lacks room for the whole data burst.
         #[cfg(target_os = "linux")]
-        let packets = {
+        let (packets, early) = {
             let signal = count > 2
                 && writer.wait == BURST_WAIT
                 && self.pressure.load(Ordering::Relaxed)
                 && self.tx.capacity() < count
                 && self.pressure.swap(false, Ordering::Relaxed);
-            packets.take(count - usize::from(signal))
+            (packets.take(count - usize::from(signal)), signal)
         };
         let sent = writer.send(self, packets);
         if sent < count {
-            self.record_drop(count - sent, self.tx.is_closed());
+            let closed = self.tx.is_closed();
+            #[cfg(target_os = "linux")]
+            if early && !closed {
+                self.early.fetch_add(1, Ordering::Relaxed);
+            }
+            self.record_drop(count - sent, closed);
         }
         sent
     }
@@ -178,6 +188,14 @@ impl SendQueue {
         let total = previous.saturating_add(count as u64);
         // Log the first drop and changes of order of magnitude, never payloads.
         if previous.leading_zeros() != total.leading_zeros() {
+            #[cfg(target_os = "linux")]
+            if !closed {
+                // Concurrent writers can advance the subset before this total.
+                let early = self.early.load(Ordering::Relaxed).min(total);
+                tracing::debug!(remote = %self.remote, reason, total, early,
+                    capacity = total - early, "HTTPS outbound drops");
+                return;
+            }
             tracing::debug!(remote = %self.remote, reason, total, "HTTPS outbound drops");
         }
     }
@@ -359,6 +377,65 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn drop_log_splits_pressure_and_capacity_without_changing_totals() {
+        let log = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(Mutex::new(Vec::<u8>::new()))
+                .finish(),
+        );
+        let _guard = tracing::dispatcher::set_default(&log);
+        // Other transport tests may already have cached this callsite as disabled.
+        let _other = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::callsite::rebuild_interest_cache();
+
+        let (q, rx) = SendQueue::channel("127.0.0.1:443".parse().unwrap(), 2);
+        assert!(q.send(b"old"));
+        q.pressure.store(true, Ordering::Relaxed);
+        let burst = [b"payload".as_slice(); 4];
+        assert_eq!(
+            q.send_batch(&mut TunWriter::dedicated(), burst.into_iter()),
+            1
+        );
+        // One early drop and two without space, then 61 ordinary overflows.
+        for _ in 0..61 {
+            assert!(!q.send(b"control"));
+        }
+        drop(rx);
+        q.pressure.store(true, Ordering::Relaxed);
+        assert_eq!(
+            q.send_batch(&mut TunWriter::dedicated(), burst.into_iter()),
+            0
+        );
+        assert_eq!(q.full.load(Ordering::Relaxed), 64);
+        assert_eq!(q.closed.load(Ordering::Relaxed), 4);
+        assert_eq!(q.early.load(Ordering::Relaxed), 1);
+
+        let bytes = log
+            .downcast_ref::<Mutex<Vec<u8>>>()
+            .unwrap()
+            .lock()
+            .unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        let drops: Vec<_> = text
+            .lines()
+            .filter(|s| s.contains("HTTPS outbound drops"))
+            .collect();
+        assert_eq!(drops.len(), 7, "{text}");
+        assert!(
+            drops[0].contains("reason=\"full\" total=3 early=1 capacity=2"),
+            "{text}"
+        );
+        assert!(
+            drops[5].contains("reason=\"full\" total=64 early=1 capacity=63"),
+            "{text}"
+        );
+        assert!(drops[6].contains("reason=\"closed\" total=4"), "{text}");
+        assert!(!text.contains("payload"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn pressure_only_shortens_a_burst_that_already_lacks_space() {
         let (tx, mut rx) = mpsc::channel(4);
         let q = SendQueue::new("127.0.0.1:443".parse().unwrap(), tx);
@@ -378,6 +455,7 @@ mod tests {
         );
         assert!(!q.pressure.load(Ordering::Relaxed));
         assert_eq!(q.full.load(Ordering::Relaxed), 1);
+        assert_eq!(q.early.load(Ordering::Relaxed), 1);
         for msg in [b"b", b"c", b"a", b"b"] {
             assert_eq!(rx.try_recv().unwrap(), &msg[..]);
         }
@@ -402,6 +480,7 @@ mod tests {
             0
         );
         assert!(q.pressure.load(Ordering::Relaxed));
+        assert_eq!(q.early.load(Ordering::Relaxed), 0);
     }
 
     #[test]
