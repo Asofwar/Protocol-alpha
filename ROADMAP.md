@@ -27,6 +27,7 @@
 | T-05 | Endpoint: сеансы, таймеры, разбор входящих пакетов | T-04 | `crates/alpha-core/src/endpoint/*` | done (PR #10) |
 | T-29.2 | Отброс одного пакета сверх MTU с сохранением сеанса | T-05 | `alpha-core`, `docs/architecture.md` | done (PR #259) |
 | T-29.7 | Общий расчёт сроков для пачки исходящих пакетов | T-29.2 | `alpha-core/src/endpoint`, `alpha-core/tests` | done (PR #262) |
+| T-29.23 | Обновлять окно принятых номеров без сдвига всей карты | T-02 | `alpha-core/src/replay.rs`, `alpha-core/benches/core.rs` | done (PR #321) |
 | T-29.5a | Размеры IP-пакетов для учёта отправки | T-29.7 | `alpha-core/src/endpoint`, `alpha-core/tests` | done (PR #267) |
 | T-29.5b | Учёт отправки клиента после принятия пакетов транспортом | T-29.5a | `client`, `transport/https_client.rs` | done (PR #270) |
 | T-29.16 | Ожидание готовности сокета Windows | T-29.5b | `client/threads` | done (PR #280) |
