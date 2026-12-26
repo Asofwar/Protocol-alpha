@@ -273,7 +273,7 @@ pub struct HttpsClient {
 impl HttpsClient {
     /// Attach a queue with no connection task so tests can control its capacity.
     #[cfg(test)]
-    pub(crate) fn set_test_queue(&self, remote: SocketAddr, tx: mpsc::Sender<Bytes>) {
+    pub(crate) fn set_test_queue(&self, remote: SocketAddr, tx: mpsc::Sender<bytes::Bytes>) {
         *lock(&self.live) = Live {
             tx: Some(super::SendQueue::new(remote, tx)),
             remote: Some(remote),
