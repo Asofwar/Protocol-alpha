@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use alpha_core::constants::{MAX_WS_MESSAGE, WS_SEND_QUEUE};
 use bytes::Buf as _;
-use futures_util::{SinkExt as _, StreamExt as _};
+use futures_util::StreamExt as _;
 use http_body_util::BodyExt as _;
 use hyper::body::Incoming;
 use hyper::client::conn::http2::SendRequest;
@@ -1017,7 +1017,8 @@ async fn run_ws_session(
             msg = outbound.recv() => {
                 // The sender lives in `Live` until this session returns.
                 let Some(msg) = msg else { return SessionEnd::Lost };
-                let send = tokio::time::timeout(SEND_STALL_TIMEOUT, ws.send(Message::Binary(msg)));
+                let write = outbound.send_websocket(&mut ws, msg);
+                let send = tokio::time::timeout(SEND_STALL_TIMEOUT, write);
                 tokio::select! {
                     r = send => match r {
                         Ok(Ok(())) => {}
@@ -1485,6 +1486,16 @@ mod tests {
         assert_eq!(recv(&server.inbound).await.1, max);
         assert!(server.hub.send(local, &max));
         assert_eq!(recv(&c.inbound).await.1, max);
+
+        // Cross a flush boundary in each direction over the real WebSocket.
+        for n in 0..9u8 {
+            assert!(c.client.send(&[n]));
+            assert!(server.hub.send(local, &[n]));
+        }
+        for n in 0..9u8 {
+            assert_eq!(recv(&server.inbound).await.1, [n]);
+            assert_eq!(recv(&c.inbound).await.1, [n]);
+        }
     }
 
     #[tokio::test]
