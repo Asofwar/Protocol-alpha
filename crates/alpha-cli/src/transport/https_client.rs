@@ -1081,7 +1081,9 @@ async fn run_h2_session(
     let mut pending: Option<BodyChunk> = None;
     let mut encoder = BatchEncoder::default();
     let stall = tokio::time::sleep(Duration::ZERO);
-    tokio::pin!(stall);
+    // Keep the watch registration when a frame or an outbound batch wins.
+    let disabled = until_disabled(enabled);
+    tokio::pin!(stall, disabled);
     loop {
         tokio::select! {
             msg = outbound.recv_batch(&mut encoder), if pending.is_none() => {
@@ -1141,7 +1143,7 @@ async fn run_h2_session(
                     return SessionEnd::Lost;
                 }
             },
-            stop = until_disabled(enabled) => {
+            stop = &mut disabled => {
                 close_h2(tunnel).await;
                 return session_end(stop);
             }
@@ -2341,6 +2343,33 @@ mod tests {
         assert!(server.inbound.try_recv().is_err());
         let text = format!("{}", ConnectError::H2Status(StatusCode::NOT_FOUND));
         assert!(text.contains("404") && !text.contains("/wrong"));
+    }
+
+    #[test]
+    fn h2_stop_watch_survives_ready_frames_until_disable_or_shutdown() {
+        use futures_util::FutureExt;
+
+        for disable in [true, false] {
+            let (tx, mut rx) = watch::channel(true);
+            let stop = until_disabled(&mut rx);
+            tokio::pin!(stop);
+            // Other branches can repeatedly win the session select.
+            for _ in 0..8 {
+                assert!(stop.as_mut().now_or_never().is_none());
+            }
+            // The latest value still wins if the client was re-enabled
+            // between polls. A stale notification must not end the session.
+            tx.send(false).unwrap();
+            tx.send(true).unwrap();
+            assert!(stop.as_mut().now_or_never().is_none());
+            if disable {
+                tx.send(false).unwrap();
+                assert!(matches!(stop.now_or_never(), Some(Stop::Disabled)));
+            } else {
+                drop(tx);
+                assert!(matches!(stop.now_or_never(), Some(Stop::Shutdown)));
+            }
+        }
     }
 
     #[tokio::test]
