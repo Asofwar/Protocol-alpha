@@ -66,6 +66,7 @@
 | T-29.4b | Переподключение при смене адреса Linux | T-29.4 | `platform/dataplane`, `transport/https_client` | done (PR #274) |
 | T-17 | HTTPS-транспорт и автопереход на Windows | T-13 | `crates/alpha-cli/src/platform/{mod,windows}.rs`, `crates/alpha-cli/src/transport/select.rs` | done |
 | T-29.4 | Подключение HTTPS без ожидания секундного таймера | T-17 | `client`, `transport`, `platform/dataplane.rs` | done (PR #261) |
+| T-29.24 | Сохранять одно ожидание отключения на весь сеанс HTTP/2 | T-29.4 | `transport/https_client.rs` | done (PR #322) |
 | T-29.6 | Ожидание места в очереди HTTPS по сигналу | T-29.4 | `transport/{mod,https,https_client}.rs` | done (PR #265) |
 | T-29.8a | Чтение записей без лишней копии | T-29.6 | `transport/records.rs` | done (PR #275) |
 | T-29.8b | Пакетная отправка через HTTP/2 | T-29.8a | `transport` | done (PR #278) |
