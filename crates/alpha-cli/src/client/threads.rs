@@ -395,7 +395,7 @@ impl<T: BlockingTun> Shared<T> {
         match addr {
             PeerAddr::Udp(dst) => {
                 let to = udp_family::for_socket(dst, self.udp_v6);
-                match self.udp.send_to(bytes, to) {
+                match batch::send_to(&self.udp, bytes, to) {
                     Ok(n) => n == bytes.len(),
                     Err(err) => {
                         debug!(%addr, %err, "failed to send UDP datagram");
@@ -613,8 +613,7 @@ impl Timer {
     }
 }
 
-/// Large socket buffers, and a read timeout so the UDP reader notices a
-/// stop.
+/// Large socket buffers and a bounded wait so the UDP reader notices a stop.
 fn tune_udp(udp: &UdpSocket) -> io::Result<()> {
     let sock = socket2::SockRef::from(udp);
     for (what, result) in [
@@ -625,6 +624,13 @@ fn tune_udp(udp: &UdpSocket) -> io::Result<()> {
             info!(%err, "cannot enlarge the UDP {what} buffer");
         }
     }
+    // Winsock can lose a datagram arriving at the SO_RCVTIMEO deadline.
+    // Wait for readiness in `batch`, never time out a receive in progress.
+    #[cfg(target_os = "windows")]
+    {
+        udp.set_nonblocking(true)
+    }
+    #[cfg(not(target_os = "windows"))]
     udp.set_read_timeout(Some(STOP_POLL))
 }
 

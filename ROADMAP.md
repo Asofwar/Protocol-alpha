@@ -29,6 +29,7 @@
 | T-29.7 | Общий расчёт сроков для пачки исходящих пакетов | T-29.2 | `alpha-core/src/endpoint`, `alpha-core/tests` | done (PR #262) |
 | T-29.5a | Размеры IP-пакетов для учёта отправки | T-29.7 | `alpha-core/src/endpoint`, `alpha-core/tests` | done (PR #267) |
 | T-29.5b | Учёт отправки клиента после принятия пакетов транспортом | T-29.5a | `client`, `transport/https_client.rs` | done (PR #270) |
+| T-29.16 | Ожидание готовности сокета Windows | T-29.5b | `client/threads` | done (PR #280) |
 | T-06 | CLI: ключи и конфигурация | T-02 | `crates/alpha-cli/*` | done (PR #11) |
 | T-29.3 | Индекс точных адресов и подсетей | T-06 | `routing.rs` | done (PR #260) |
 | T-07 | Linux: UDP, TUN, клиент и сервер | T-05, T-06 | `crates/alpha-cli/*`, `scripts/*` | done (PR #12) |

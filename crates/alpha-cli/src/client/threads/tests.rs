@@ -668,6 +668,26 @@ async fn negative_a_broken_tun_device_ends_the_tunnel_with_an_error() {
     );
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn udp_idle_wait_leaves_the_socket_ready_for_the_next_packet() {
+    let rx = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+    let tx = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+    tune_udp(&rx).unwrap();
+    // A timed-out blocking Winsock receive can consume a datagram arriving
+    // at that deadline. The timeout belongs to the readiness wait instead.
+    assert_eq!(rx.read_timeout().unwrap(), None);
+    let mut buf = [0; 64];
+    let start = std::time::Instant::now();
+    let err = batch::recv_coalesced(&rx, &mut buf).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::TimedOut);
+    assert!(start.elapsed() >= STOP_POLL / 2);
+    tx.send_to(&[1; 23], rx.local_addr().unwrap()).unwrap();
+    let (len, addr, _) = batch::recv_coalesced(&rx, &mut buf).unwrap();
+    assert_eq!(len, 23);
+    assert_eq!(addr, tx.local_addr().unwrap());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_tunnel_stops_promptly() {
     let (tun, _ends) = channel_tun();
