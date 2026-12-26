@@ -69,9 +69,12 @@ impl QueueReceiver {
     }
 
     // HTTP/2 drains several messages per frame. Wake the TUN readers once.
-    async fn recv_batch(&mut self) -> Option<Bytes> {
+    async fn recv_batch(
+        &mut self,
+        encoder: &mut records::BatchEncoder,
+    ) -> Option<records::BodyChunk> {
         let first = self.messages.recv().await?;
-        let batch = records::encode_batch(&first, || self.messages.try_recv().ok());
+        let batch = encoder.encode(first, self.messages.len(), || self.messages.try_recv().ok());
         self.space.notify();
         Some(batch)
     }
@@ -253,7 +256,7 @@ fn queue_burst<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::Bytes;
+    use bytes::{Buf as _, Bytes};
     use futures_util::FutureExt;
     use tokio::sync::mpsc;
 
@@ -287,8 +290,16 @@ mod tests {
                         assert_eq!(rx.recv().now_or_never().flatten().unwrap(), &b"control"[..]);
                     }
                     Drain::H2 => {
-                        let batch = rx.recv_batch().now_or_never().flatten().unwrap();
-                        assert_eq!(batch, &b"\x00\x03old\x00\x07control"[..]);
+                        let mut encoder = records::BatchEncoder::default();
+                        let mut batch = rx
+                            .recv_batch(&mut encoder)
+                            .now_or_never()
+                            .flatten()
+                            .unwrap();
+                        assert_eq!(
+                            batch.copy_to_bytes(batch.remaining()),
+                            &b"\x00\x03old\x00\x07control"[..]
+                        );
                     }
                     Drain::Close => drop(rx),
                 }
@@ -298,6 +309,23 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[test]
+    fn h2_batch_distinguishes_a_dropped_packet_from_a_closed_queue() {
+        let (queue, mut rx) = SendQueue::channel("127.0.0.1:443".parse().unwrap(), 1);
+        let mut encoder = records::BatchEncoder::default();
+        assert!(rx.recv_batch(&mut encoder).now_or_never().is_none());
+        let mut receive = || rx.recv_batch(&mut encoder).now_or_never().unwrap();
+        assert!(queue.send(&[]));
+        assert!(!receive().unwrap().has_remaining());
+        let message = [7; records::MAX_RECORD];
+        assert!(queue.send(&message));
+        let mut valid = receive().unwrap();
+        assert_eq!(usize::from(valid.get_u16()), message.len());
+        assert_eq!(valid.chunk(), message);
+        drop(queue);
+        assert!(receive().is_none());
     }
 
     #[test]
