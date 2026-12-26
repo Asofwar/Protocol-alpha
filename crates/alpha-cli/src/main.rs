@@ -111,6 +111,9 @@ enum Command {
     CheckConfig {
         /// Path to the TOML configuration file.
         file: PathBuf,
+        #[cfg(target_os = "linux")]
+        #[command(flatten)]
+        channels: platform::channels::Options,
     },
     /// Run the installed client listener with root-only peer updates.
     #[cfg(target_os = "linux")]
@@ -240,8 +243,25 @@ fn run(cmd: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
             let pub_b64 = derive_pq_public_key_b64(&input)?;
             outln!("{pub_b64}")?;
         }
-        Command::CheckConfig { file } => {
+        Command::CheckConfig {
+            file,
+            #[cfg(target_os = "linux")]
+            channels,
+        } => {
             let cfg = load_and_check_config(&file)?;
+            #[cfg(target_os = "linux")]
+            {
+                channels.validate(&cfg)?;
+                if channels.count() > 1 {
+                    outln!(
+                        "config OK ({} HTTP/2 channels, mtu={}, padding={:?})",
+                        channels.count(),
+                        cfg.interface.effective_mtu(),
+                        cfg.interface.effective_padding()
+                    )?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+            }
             let pq_peers = cfg
                 .peers
                 .iter()
