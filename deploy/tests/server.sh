@@ -1,59 +1,51 @@
 #!/usr/bin/env bash
 # A real server from the package: the installer, systemd, Caddy, clients over
 # UDP and HTTPS, the switch of the panel's port, a backup and the removal.
-# It changes the system and its default route, so it only runs on a machine
-# made for the test: sudo DISPOSABLE=1 bash deploy/tests/server.sh PACKAGE
+# It changes the system, so it only runs on a machine made for the test:
+# sudo DISPOSABLE=1 bash deploy/tests/server.sh PACKAGE
 #
-# Nothing leaves the machine. `cli` is a client's network, `far` stands for
-# the internet, with a web server and a certificate authority at the address
-# that Caddy knows as Let's Encrypt.
+# Nothing leaves the machine. `server` is the server's network, `cli` is a
+# client's, `far` stands for the internet, with a web server and a certificate
+# authority at the address that Caddy knows as Let's Encrypt.
 set -euo pipefail
 umask 022
 [[ ${DISPOSABLE:-} == 1 && $EUID == 0 ]] || { echo 'Only as root on a disposable machine, with DISPOSABLE=1.' >&2; exit 1; }
+# Some GitHub machines keep a proxy of their own on port 443, which the server
+# needs. In a network of its own the port is free, and the machine keeps its
+# way to the internet.
+if [[ $(ip netns identify $$) != server ]]; then
+    ip netns add server
+    ip -n server link set lo up
+    # The services join it too. An empty file of the same name in the unit's
+    # own directory leaves the certificate service without any network.
+    dropins=/run/systemd/system
+    mkdir -p "$dropins/alpha-.service.d" "$dropins/alpha-certificate.service.d"
+    printf '[Service]\nNetworkNamespacePath=/run/netns/server\n' >"$dropins/alpha-.service.d/lab.conf"
+    : >"$dropins/alpha-certificate.service.d/lab.conf"
+    systemctl daemon-reload
+    # The new /sys of `ip netns exec` comes without the control groups.
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    exec ip netns exec server bash -c 'mount -t cgroup2 cgroup2 /sys/fs/cgroup && exec bash "$@"' bash "$0" "$@"
+fi
 bundle=$(realpath "$1")
 domain=panel.lab.test
 lab=$(mktemp -d /srv/alpha-lab.XXXXXXXXXX)
 ca=$lab/ca.pem
 bin=/usr/local/lib/alpha-console/alpha
-routes=()
 step() { echo "== $*"; }
-# The lab CA listens on 443 in far. Only sockets in the host namespace
-# can block setup. Keep diagnostics separate from the installer's checks.
-port_443() {
-    local listeners
-    listeners=$(ss -H -lntup "$@" 'sport = :443') || listeners='ss failed'
-    printf '%s\n' "${listeners:-none}"
-}
 finish() {
     local status=$?
     set +e
     if ((status)); then
-        if [[ -f $lab/setup.log ]] && grep -Fxq 'Порт 443 уже занят.' "$lab/setup.log"; then
-            printf 'TCP/UDP 443 on host before network setup\n%s\n' "$initial_443"
-            printf 'TCP/UDP 443 on host before install\n%s\n' "$preflight_443"
-            echo 'TCP/UDP 443 on host after setup failure'
-            port_443
-            echo 'TCP/UDP 443 in far (lab CA)'
-            port_443 -N far
-        fi
         journalctl -b --no-pager -o short-monotonic -u 'alpha-*' | tail -60 | cut -c1-300
         tail -n 20 "$lab"/*.log | cut -c1-300
     fi
     kill "$(cat "$lab/ca.pid" 2>/dev/null)" 2>/dev/null || :
-    # The machine gets its own way to the internet back.
-    if ((${#routes[@]})); then
-        ip route del default 2>/dev/null || :
-        # shellcheck disable=SC2086 # a route is several words
-        for route in "${routes[@]}"; do ip route add $route || :; done
-    fi
     exit "$status"
 }
 trap finish EXIT
 
 step 'network'
-initial_443=$(port_443)
-# Docker, if present, drops forwarded packets by policy.
-if command -v iptables >/dev/null; then iptables -P FORWARD ACCEPT; fi
 cat >"$lab/apt.conf" <<APT
 Dir::Etc::sourcelist "$lab/repo.list";
 Dir::Etc::sourceparts "/dev/null";
@@ -63,7 +55,7 @@ chmod 755 "$lab"
 echo "deb [trusted=yes] file:$lab/repo ./" >"$lab/repo.list"
 (
     cd "$lab/repo"
-    apt-get download caddy
+    nsenter --net=/proc/1/ns/net apt-get download caddy
     package=(caddy_*.deb)
     dpkg-deb -x "${package[0]}" "$lab/caddy"
     dpkg-deb -f "${package[0]}" >Packages
@@ -85,9 +77,6 @@ ip -n far address add 192.0.2.80/32 dev lo
 ip -n cli link set eth0 up
 ip -n far link set eth0 up
 ip -n far route add default via 198.51.101.1
-mapfile -t routes < <(ip route show default)
-# shellcheck disable=SC2086 # a route is several words
-for route in "${routes[@]}"; do ip route del $route; done
 ip route add default via 198.51.101.2
 printf '%s\n' "198.51.100.1 $domain" '192.0.2.80 acme-v02.api.letsencrypt.org' >>/etc/hosts
 
@@ -201,7 +190,6 @@ with open(f"{out}/{name}.toml", "w") as config:
 PANEL
 
 step 'install with the panel on port 443, as before HTTPS for clients'
-preflight_443=$(port_443)
 APT_CONFIG=$lab/apt.conf bash "$bundle/setup.sh" --role server --endpoint 198.51.100.1:51830 --pool 10.84.0.0/24 --dns 1.1.1.1 --domain "$domain" --panel-port 443 >"$lab/setup.log" 2>&1
 running
 expect "https://$domain/" '200 *Protocol Alpha*'
