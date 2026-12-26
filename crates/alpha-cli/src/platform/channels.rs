@@ -142,6 +142,12 @@ fn target(config: &Config) -> Result<&PeerFileConfig> {
 }
 
 impl Mode {
+    // sync_channel(0) is a rendezvous. Keep each lane buffered even if
+    // the shared receive budget is smaller than the number of lanes.
+    pub(super) fn receive_depth(self, budget: usize) -> usize {
+        (budget / self.count()).max(1)
+    }
+
     pub(super) fn count(self) -> usize {
         match self {
             Mode::Standard => 1,
@@ -221,5 +227,25 @@ impl Options {
             group.extra.push(identity.client(&extra)?);
         }
         Ok(Some(group))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Mode;
+
+    #[test]
+    fn receive_depth_keeps_each_lane_buffered() {
+        for (mode, lanes) in [
+            (Mode::Standard, 1),
+            (Mode::Balanced, 2),
+            (Mode::Performance, 4),
+            (Mode::Adaptive, 4),
+        ] {
+            assert_eq!(mode.receive_depth(1), 1);
+            assert_eq!(mode.receive_depth(lanes), 1);
+            assert_eq!(mode.receive_depth(256), 256 / lanes);
+            assert_eq!(mode.receive_depth(4096), 4096 / lanes);
+        }
     }
 }
