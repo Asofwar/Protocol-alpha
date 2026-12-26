@@ -39,6 +39,9 @@ else
     [[ $1 == build ]]
     mkdir -p "$7/$5/release"
     echo "$stage" >"$7/$5/release/alpha"
+    if [[ $stage == pgo && ${PROFILE_DRIFT:-} == merged ]]; then
+        echo changed >"${7%/*}/profile/merged.profdata"
+    fi
 fi
 EOF
 cat >"$LLVM_PROFDATA" <<'EOF'
@@ -46,7 +49,11 @@ cat >"$LLVM_PROFDATA" <<'EOF'
 set -eu
 case $1 in
     --version) echo "LLVM version ${VERSION:-2.3.4}-rust-1.2.3-stable" ;;
-    merge) [[ $# == 7 && $2 == -o ]]; echo data >"$3" ;;
+    merge)
+        [[ $# == 7 && $2 == -o ]]
+        echo data >"$3"
+        if [[ ${PROFILE_DRIFT:-} == raw ]]; then echo changed >"$4"; fi
+        ;;
     show) [[ -s $2 ]]; echo 'Maximum function count: 35' ;;
     *) exit 2 ;;
 esac
@@ -72,7 +79,22 @@ rm crates/a/src/added.rs
 echo replaced >'with spaces/train'
 reject finish 'Prepared files changed'
 echo train >'with spaces/train'
+for change in raw merged; do
+    dest="modified $change"
+    cp -R 'with spaces' "$dest"
+    if PROFILE_DRIFT=$change bash scripts/build-pgo.sh finish "$dest" >log 2>&1; then
+        echo "accepted changed $change profile" >&2
+        exit 1
+    fi
+    grep -Fq 'Training profiles changed' log
+    [[ ! -e $dest/pgo && ! -e $dest/builds.sha256 && ! -e $dest/profiles.sha256 ]]
+done
 run finish
+(
+    cd 'with spaces'
+    sha256sum --check --quiet profiles.sha256
+    sha256sum raw/{l1,l2,r1,r2}.profraw profile/merged.profdata pgo | cmp profiles.sha256 -
+)
 [[ $(cat 'with spaces/pgo') == pgo ]]
 DRIFT=train bash scripts/build-pgo.sh prepare changed >log 2>&1 && exit 1
 grep -Fq 'Build cfg differs' log
