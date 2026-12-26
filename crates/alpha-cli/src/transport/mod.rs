@@ -96,6 +96,62 @@ impl Drop for QueueReceiver {
     }
 }
 
+// One channel per listener or client manager, across connections (SPEC §12.4).
+// Keep the two framings separate even when they share that channel.
+struct InboundQueue {
+    tx: std::sync::mpsc::SyncSender<(SocketAddr, Vec<u8>)>,
+    role: &'static str,
+    h2: InboundDrops,
+    websocket: InboundDrops,
+}
+
+#[derive(Default)]
+struct InboundDrops {
+    full: AtomicU64,
+    closed: AtomicU64,
+}
+
+impl InboundQueue {
+    fn new(role: &'static str, tx: std::sync::mpsc::SyncSender<(SocketAddr, Vec<u8>)>) -> Self {
+        Self {
+            tx,
+            role,
+            h2: InboundDrops::default(),
+            websocket: InboundDrops::default(),
+        }
+    }
+
+    fn push_h2(&self, remote: SocketAddr, record: &[u8]) -> bool {
+        self.deliver(remote, record, "h2", &self.h2)
+    }
+
+    fn push_websocket(&self, remote: SocketAddr, message: &[u8]) -> bool {
+        self.deliver(remote, message, "websocket", &self.websocket)
+    }
+
+    // False stops the stream. A full channel drops just this message.
+    fn deliver(
+        &self,
+        remote: SocketAddr,
+        bytes: &[u8],
+        framing: &'static str,
+        drops: &InboundDrops,
+    ) -> bool {
+        use std::sync::mpsc::TrySendError::{Disconnected, Full};
+
+        let (counter, reason, keep_reading) = match self.tx.try_send((remote, bytes.to_vec())) {
+            Ok(()) => return true,
+            Err(Full(_)) => (&drops.full, "full", true),
+            Err(Disconnected(_)) => (&drops.closed, "closed", false),
+        };
+        let total = counter.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        if total.is_power_of_two() {
+            tracing::debug!(role = %self.role, %framing, reason, total, "HTTPS inbound drops");
+        }
+        keep_reading
+    }
+}
+
 /// A connection owns its queue and counters. A late send to an old queue
 /// cannot affect stats for its replacement (SPEC §12.7).
 struct SendQueue {
