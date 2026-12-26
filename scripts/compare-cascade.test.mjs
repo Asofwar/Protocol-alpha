@@ -91,6 +91,41 @@ test('only compare matching transport and duration or two entirely legacy files'
         modern('udp', 181), modern('udp', 2.5), modern(null, null)]) assert.throws(() => compare(bad, bad));
 });
 
+function fixedVolume(received, warm, mbps) {
+    return session(mbps).map(r => ({
+        ...r, first_hop: 'udp', seconds: 3, streams: 4, target_bps: 400e6, per_stream_bps: 100e6,
+        relay: { received_bytes: received, warmup_bytes: warm,
+            total: { cpu_seconds: 0, cpu_seconds_per_gib: warm === null ? null : 0 } },
+    }));
+}
+
+test('compare the target volume including the one-second warm-up', () => {
+    const base = fixedVolume(150e6, 50e6, 400);
+    const next = fixedVolume(175e6, 25e6, 466.67);
+    next[1].relay.warmup_bytes = 35e6;
+    const { up, down } = compare(text(base), text(next));
+    assert.equal(up.mbps.candidate_median, 466.67);
+    assert.deepEqual(up.target_volume_pct, { valid_pairs: 1, change_pairs: 1,
+        base_median: 100, candidate_median: 100, median_change_pct: 0 });
+    assert.equal(down.target_volume_pct.candidate_median, 105);
+    assert.equal(down.target_volume_pct.median_change_pct, 5);
+});
+
+test('skip target volume only where the rate, duration or byte counts are unknown', () => {
+    const full = fixedVolume(150e6, 50e6, 400);
+    const partial = fixedVolume(150e6, null, 400);
+    delete partial[1].relay;
+    const a = text(full);
+    const { up, down } = compare(a + a, a + text(partial));
+    assert.equal(up.target_volume_pct.valid_pairs, 1);
+    assert.equal(down.target_volume_pct.valid_pairs, 1);
+    assert.equal(down.mbps.valid_pairs, 2);
+    assert.ok(!('target_volume_pct' in compare(one, one).up));
+    for (const r of full) { delete r.target_bps; delete r.per_stream_bps; }
+    const unlimited = text(full);
+    assert.ok(!('target_volume_pct' in compare(unlimited, unlimited).up));
+});
+
 test('reject non-finite metrics and percentage or echo counter overflow', () => {
     assert.throws(() => compare(one.replace('"mbps":100', '"mbps":1e500'), one));
     assert.throws(() => compare(text(session(Number.MIN_VALUE)), one));
