@@ -210,12 +210,27 @@ snapshot() {
     for ns in srv cli; do
         if [[ $ns == srv ]]; then filter=sport; else filter=dport; fi
         ip netns exec "$ns" ss -H6tniO state established "$filter = :8443" |
-            awk -v ns="$ns" '{
-                for (i = 5; i <= NF; i++) if ($i ~ /^bytes_received:/) {
-                    split($i, counter, ":")
-                    print ns, (ns == "srv" ? $4 : $3), counter[2]
+            awk -v ns="$ns" -v expected="$lanes" '
+                {
+                    fields = 0
+                    for (i = 5; i <= NF; i++) if ($i ~ /^bytes_received:/) {
+                        fields++
+                        bytes = $i
+                        sub(/^bytes_received:/, "", bytes)
+                    }
+                    if (fields != 1 || bytes !~ /^[0-9]+$/) invalid = 1
+                    else print ns, (ns == "srv" ? $4 : $3), bytes
                 }
-            }'
+                END {
+                    if (NR != expected) {
+                        printf "%s: expected %d established TCP sockets, found %d\n", ns, expected, NR > "/dev/stderr"
+                        exit 1
+                    }
+                    if (invalid) {
+                        print ns ": expected one numeric bytes_received per socket, check ss and tcp_diag" > "/dev/stderr"
+                        exit 1
+                    }
+                }' || return 1
     done
 }
 
