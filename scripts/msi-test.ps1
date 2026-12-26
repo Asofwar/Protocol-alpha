@@ -95,7 +95,14 @@ function Get-Product {
         Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -eq 'ProtocolAlpha' }
 }
 
-function Get-ListedVersion { (@(Get-Product) | ForEach-Object DisplayVersion) -join ', ' }
+# While the installer writes an entry, it can have a name but no version yet. It
+# still counts: Assert-Installed wants the app listed once.
+function Get-ListedVersion {
+    (@(Get-Product) | ForEach-Object {
+        $version = $_.PSObject.Properties['DisplayVersion']
+        if ($version) { $version.Value } else { 'none yet' }
+    }) -join ', '
+}
 
 # The installer as the one of version $Next: another number and other codes, by
 # which Windows Installer tells a new version. The files stay the same. With
