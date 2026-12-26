@@ -149,6 +149,30 @@ pub enum Action {
     },
 }
 
+// Padding hides the IP length (§6.4), so callers that count accepted sends
+// need the length alongside the action, including when a handshake drains
+// the queue (§12.7). Keep the original action type and its allocation size
+// for callers that do not need accounting.
+trait Actions: Default {
+    fn push(&mut self, action: Action) {
+        self.push_ip(action, 0);
+    }
+
+    fn push_ip(&mut self, action: Action, ip_bytes: usize);
+}
+
+impl Actions for Vec<Action> {
+    fn push_ip(&mut self, action: Action, _: usize) {
+        self.push(action);
+    }
+}
+
+impl Actions for Vec<(Action, usize)> {
+    fn push_ip(&mut self, action: Action, ip_bytes: usize) {
+        self.push((action, ip_bytes));
+    }
+}
+
 /// A batch of outgoing IP packets ready to be sealed outside the endpoint.
 ///
 /// Produced by [`Endpoint::prepare_send`]. Each slot pairs a reserved send
@@ -645,7 +669,32 @@ impl Endpoint {
         bytes: &[u8],
         rng: &mut impl CryptoRngCore,
     ) -> Vec<Action> {
-        let mut actions = Vec::new();
+        self.receive(now, unix_now, src_addr, bytes, rng)
+    }
+
+    /// Like [`Self::handle_datagram`], pairing each action with the outgoing
+    /// IP length before padding. Only data flushed from the queue (§12.7)
+    /// has a nonzero length. Count it only if the transport accepts it.
+    pub fn handle_datagram_with_tx(
+        &mut self,
+        now: Duration,
+        unix_now: Tai64n,
+        src_addr: PeerAddr,
+        bytes: &[u8],
+        rng: &mut impl CryptoRngCore,
+    ) -> Vec<(Action, usize)> {
+        self.receive(now, unix_now, src_addr, bytes, rng)
+    }
+
+    fn receive<A: Actions>(
+        &mut self,
+        now: Duration,
+        unix_now: Tai64n,
+        src_addr: PeerAddr,
+        bytes: &[u8],
+        rng: &mut impl CryptoRngCore,
+    ) -> A {
+        let mut actions = A::default();
         self.expire_sessions(now);
 
         if bytes.len() >= DATA_PACKET_OVERHEAD {
@@ -786,15 +835,28 @@ impl Endpoint {
         self.send_slow(now, unix_now, peer_id, &[ip_packet], rng)
     }
 
-    fn send_slow(
+    /// Like [`Self::send_ip_packet`], pairing only a sealed IP packet with
+    /// its original length. Control actions have a length of zero.
+    pub fn send_ip_packet_with_tx(
+        &mut self,
+        now: Duration,
+        unix_now: Tai64n,
+        peer_id: PeerId,
+        ip_packet: &[u8],
+        rng: &mut impl CryptoRngCore,
+    ) -> Vec<(Action, usize)> {
+        self.send_slow(now, unix_now, peer_id, &[ip_packet], rng)
+    }
+
+    fn send_slow<A: Actions>(
         &mut self,
         now: Duration,
         unix_now: Tai64n,
         peer_id: PeerId,
         packets: &[&[u8]],
         rng: &mut impl CryptoRngCore,
-    ) -> Vec<Action> {
-        let mut actions = Vec::new();
+    ) -> A {
+        let mut actions = A::default();
         let mtu = usize::from(self.tun_mtu);
         let mut packets = packets.iter().filter(|p| p.len() <= mtu).peekable();
         if packets.peek().is_none() {
@@ -835,7 +897,7 @@ impl Endpoint {
         peer_id: PeerId,
         ip_packet: &[u8],
         rng: &mut impl CryptoRngCore,
-        actions: &mut Vec<Action>,
+        actions: &mut impl Actions,
     ) {
         let peer = &self.peers[peer_id.0];
         let needs_rekey = peer
@@ -846,7 +908,7 @@ impl Endpoint {
 
         if has_current && peer.addr.is_some() {
             if let Some(action) = self.encrypt_for_peer(peer_id, now, ip_packet, rng) {
-                actions.push(action);
+                actions.push_ip(action, ip_packet.len());
                 if needs_rekey && self.role == EndpointRole::Initiator {
                     self.maybe_start_handshake(peer_id, now, unix_now, rng, actions);
                 }
@@ -895,6 +957,31 @@ impl Endpoint {
         packets: &[&[u8]],
         rng: &mut impl CryptoRngCore,
     ) -> Result<PreparedSend, Vec<Action>> {
+        self.plan_send(now, unix_now, peer_id, packets, rng)
+    }
+
+    /// Like [`Self::prepare_send`], returning the actions of
+    /// [`Self::send_ip_packet_with_tx`] on the slow path. On the fast path
+    /// the caller already has the original IP lengths in slot order.
+    pub fn prepare_send_with_tx(
+        &mut self,
+        now: Duration,
+        unix_now: Tai64n,
+        peer_id: PeerId,
+        packets: &[&[u8]],
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<PreparedSend, Vec<(Action, usize)>> {
+        self.plan_send(now, unix_now, peer_id, packets, rng)
+    }
+
+    fn plan_send<A: Actions>(
+        &mut self,
+        now: Duration,
+        unix_now: Tai64n,
+        peer_id: PeerId,
+        packets: &[&[u8]],
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<PreparedSend, A> {
         // Only this peer: a sweep over every peer per batch would make the
         // send path O(peers) on a busy server. `tick` sweeps the rest.
         if let Some(peer) = self.peers.get_mut(peer_id.0) {
@@ -1186,7 +1273,7 @@ impl Endpoint {
         src_addr: PeerAddr,
         init_bytes: &[u8],
         rng: &mut impl CryptoRngCore,
-        actions: &mut Vec<Action>,
+        actions: &mut impl Actions,
     ) {
         let local_index = self.next_unique_index(rng);
         let by_pubkey = &self.by_pubkey;
@@ -1231,7 +1318,7 @@ impl Endpoint {
         src_addr: PeerAddr,
         init2_bytes: &[u8],
         rng: &mut impl CryptoRngCore,
-        actions: &mut Vec<Action>,
+        actions: &mut impl Actions,
     ) {
         let local_index = self.next_unique_index(rng);
         let Some(pq_static) = &self.local_pq else {
@@ -1301,7 +1388,7 @@ impl Endpoint {
         src_addr: PeerAddr,
         resp_bytes: &[u8],
         rng: &mut impl CryptoRngCore,
-        actions: &mut Vec<Action>,
+        actions: &mut impl Actions,
     ) {
         let mut matched: Option<(PeerId, HandshakeResult)> = None;
 
@@ -1343,7 +1430,7 @@ impl Endpoint {
         second: bool,
         chunk: Box<[u8; RESP2_CHUNK_LEN]>,
         rng: &mut impl CryptoRngCore,
-        actions: &mut Vec<Action>,
+        actions: &mut impl Actions,
     ) {
         let Some(pq_static) = &self.local_pq else {
             return;
@@ -1390,7 +1477,7 @@ impl Endpoint {
         src_addr: PeerAddr,
         result: HandshakeResult,
         rng: &mut impl CryptoRngCore,
-        actions: &mut Vec<Action>,
+        actions: &mut impl Actions,
     ) {
         // Promote new session and update peer address.
         let slot = SessionSlot {
@@ -1422,7 +1509,7 @@ impl Endpoint {
         } else {
             for (_, pkt) in queued {
                 if let Some(action) = self.encrypt_for_peer(peer_id, now, &pkt, rng) {
-                    actions.push(action);
+                    actions.push_ip(action, pkt.len());
                 }
             }
         }
@@ -1568,7 +1655,7 @@ impl Endpoint {
         now: Duration,
         unix_now: Tai64n,
         rng: &mut impl CryptoRngCore,
-        actions: &mut Vec<Action>,
+        actions: &mut impl Actions,
     ) {
         if self.peers[peer_id.0].pending_handshake.is_some() {
             return;
@@ -1589,7 +1676,7 @@ impl Endpoint {
         via: Option<PeerAddr>,
         unix_now: Tai64n,
         rng: &mut impl CryptoRngCore,
-        actions: &mut Vec<Action>,
+        actions: &mut impl Actions,
     ) {
         let Some(addr) = via.or(self.peers[peer_id.0].addr) else {
             return;
@@ -1715,7 +1802,7 @@ impl Endpoint {
         })
     }
 
-    fn push_next_tick(&self, now: Duration, actions: &mut Vec<Action>) {
+    fn push_next_tick(&self, now: Duration, actions: &mut impl Actions) {
         if let Some(at) = self.timer_deadline(now) {
             actions.push(Action::ScheduleTick { at });
         }
