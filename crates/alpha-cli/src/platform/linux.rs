@@ -19,9 +19,8 @@ use tracing::{info, warn};
 use tun_rs::DeviceBuilder;
 
 use crate::config::{peer_pq_public_keys, Config, HttpsFileConfig};
-use crate::keys::{
-    parse_public_key_b64, read_pq_private_key_file, read_private_key_file, read_psk_file,
-};
+use crate::keys::{parse_public_key_b64, read_psk_file};
+use crate::platform::channels::{Group, Identity, Mode};
 use crate::platform::dataplane::{self, HttpsSide, Queue};
 use crate::platform::pidfile::{self, PidFile};
 use crate::platform::uplink::{Router, Tunnel, Uplink, UplinkWatch};
@@ -196,9 +195,13 @@ fn lock_routes(routes: &Mutex<InstalledRoutes>) -> std::sync::MutexGuard<'_, Ins
     routes.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub fn up(
+    config: Config,
+    ifname: &str,
+    group: Option<Group>,
+) -> Result<(), Box<dyn std::error::Error>> {
     validate_ifname(ifname)?;
-    run_up(config, ifname, Network::Standalone)
+    run_link(config, ifname, Network::Standalone, group)
 }
 
 /// Brings the client tunnel of `setup` up and runs it until `control` is
@@ -376,14 +379,24 @@ pub(super) fn run_up(
     ifname: &str,
     network: Network,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let local_static = read_private_key_file(&config.interface.private_key_file)?;
+    run_link(config, ifname, network, None)
+}
+
+fn run_link(
+    config: Config,
+    ifname: &str,
+    network: Network,
+    group: Option<Group>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (identity, extra, channels) = match group {
+        Some(g) => (g.primary, g.extra, g.mode),
+        None => (Identity::read(&config)?, Vec::new(), Mode::Standard),
+    };
+    let Identity {
+        key: local_static,
+        pq: local_pq,
+    } = identity;
     let local_public = local_static.public_bytes();
-    let local_pq = config
-        .interface
-        .pq_private_key_file
-        .as_deref()
-        .map(read_pq_private_key_file)
-        .transpose()?;
     let pq_keys = peer_pq_public_keys(&config)?;
     let mtu = alpha_cli::udp_family::tunnel_mtu(&config);
     let role = if config.interface.listen_port.is_some() {
@@ -480,6 +493,8 @@ pub(super) fn run_up(
         EndpointRole::Initiator => {
             alpha_cli::udp_family::bind_tunnel_udp(bind_addr, role).map(|socket| vec![socket])
         }
+        // One TUN reader owns the flow assignments for this entire link.
+        EndpointRole::Responder if channels != Mode::Standard => bind_udp_group(bind_addr, 1),
         EndpointRole::Responder => bind_udp_group(bind_addr, pipeline_count(role)),
     }
     .map_err(|err| {
@@ -497,6 +512,8 @@ pub(super) fn run_up(
     // rules out both at once (`[https]` is server-only, `https_endpoint`
     // client-only).
     let mut supervisor = None;
+    let mut clients = Vec::new();
+    let mut runtimes = Vec::new();
     let (_https_rt, https_side, https_inbound) = match (&config.https, https_peer) {
         (Some(https), _) => {
             let (rt, hub, inbound) = start_https(https, &local_public)?;
@@ -504,7 +521,14 @@ pub(super) fn run_up(
         }
         (None, Some((peer_id, mode, udp_endpoint, settings))) => {
             let framing = settings.framing;
-            let (rt, client, inbound) = start_https_client(settings)?;
+            // Clone the primary's approved address list (including late DNS
+            // updates). No other channel may resolve a path into the TUN.
+            for endpoint in extra {
+                let (rt, client, inbound) = start_https_client(settings.clone(), channels)?;
+                runtimes.push(rt);
+                clients.push((endpoint, client, inbound));
+            }
+            let (rt, client, inbound) = start_https_client(settings, channels)?;
             info!(?mode, ?framing, "HTTPS transport client ready");
             supervisor = Some((peer_id, Supervisor::new(mode, udp_endpoint)));
             (Some(rt), Some(HttpsSide::Client(client)), Some(inbound))
@@ -540,18 +564,37 @@ pub(super) fn run_up(
     let pipelines = devs.len();
     // A socket without a TUN queue of its own (the device refused more
     // queues) is closed here and leaves the `SO_REUSEPORT` group.
-    let queues = devs
+    let queues: Arc<[_]> = devs
         .into_iter()
         .zip(udps)
         .map(|(dev, udp)| Queue::new(dev, udp))
         .collect();
+    let mut additional = Vec::new();
+    for (endpoint, client, inbound) in clients {
+        let lane = Arc::new(dataplane::Shared::new(
+            endpoint,
+            Arc::clone(&queues),
+            Some(HttpsSide::Client(client)),
+            RoutingTable::new(allowed_lists.clone()),
+            mtu,
+        )?);
+        additional.push((lane, inbound));
+    }
     let shared = Arc::new(dataplane::Shared::new(
         endpoint, queues, https_side, routing, mtu,
     )?);
     if let Network::Managed(pool) = &network {
         pool.clone().listen(Arc::clone(&shared))?;
     }
-    let stopped = dataplane::spawn(Arc::clone(&shared), https_inbound, supervisor)?;
+    let mut all = vec![Arc::clone(&shared)];
+    all.extend(additional.iter().map(|(lane, _)| Arc::clone(lane)));
+    let stopped = dataplane::spawn(
+        Arc::clone(&shared),
+        https_inbound,
+        supervisor,
+        channels,
+        additional,
+    )?;
     #[cfg(feature = "openwrt")]
     let _status = match network {
         Network::Standalone | Network::Managed(_) => None,
@@ -561,7 +604,7 @@ pub(super) fn run_up(
     };
     // Dropped before the routes, which it may be replacing.
     let _uplink = if follow_network {
-        let (stalled, moved) = (Arc::clone(&shared), Arc::clone(&shared));
+        let (stalled, moved) = (all.clone(), all.clone());
         Some(UplinkWatch::start(
             ServerRoutes {
                 ifname: ifname.to_owned(),
@@ -574,10 +617,12 @@ pub(super) fn run_up(
                 late,
             },
             &lock_routes(&installed).routes,
-            move || stalled.is_stalled(),
+            move || stalled.iter().any(|lane| lane.is_stalled()),
             move |uplink| {
                 if uplink == Uplink::Moved {
-                    moved.network_changed();
+                    for lane in &moved {
+                        lane.network_changed();
+                    }
                 }
             },
         )?)
@@ -586,7 +631,9 @@ pub(super) fn run_up(
     };
     info!(ifname, mtu, offload, pipelines, "tunnel interface is up");
     wait_for_shutdown(stopped)?;
-    shared.log_pending_drops();
+    for lane in all {
+        lane.log_pending_drops();
+    }
 
     // `_uplink`, `installed` and `_pid_guard` clean up on return / drop.
     Ok(())
@@ -640,6 +687,7 @@ fn start_https(
 /// and the channel of received messages.
 fn start_https_client(
     settings: HttpsClientSettings,
+    channels: Mode,
 ) -> Result<
     (
         tokio::runtime::Runtime,
@@ -653,7 +701,7 @@ fn start_https_client(
         .thread_name("alpha-https")
         .enable_all()
         .build()?;
-    let (tx, rx) = std::sync::mpsc::sync_channel(HTTPS_INBOUND_DEPTH);
+    let (tx, rx) = std::sync::mpsc::sync_channel(HTTPS_INBOUND_DEPTH / channels.count());
     let client = {
         let _guard = rt.enter();
         start_client(settings, tx)

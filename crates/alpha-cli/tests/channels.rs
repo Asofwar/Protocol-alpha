@@ -118,6 +118,27 @@ fn counts_profiles_on_the_client_and_peers_on_the_server() {
 }
 
 #[test]
+fn up_rejects_unrelated_profiles_before_network_setup() {
+    let link = Link::new("channel-up");
+    let output = Command::new(env!("CARGO_BIN_EXE_alpha"))
+        .current_dir(&link.0)
+        .args([
+            "up",
+            "c1",
+            "--channels",
+            "balanced",
+            "--channel",
+            "c1",
+            "--interface",
+            "invalid/name",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("distinct identities"));
+}
+
+#[test]
 fn rejects_different_links_or_weaker_channels() {
     let link = Link::new("channel-invalid");
     let client = fs::read_to_string(link.0.join("c2")).unwrap();

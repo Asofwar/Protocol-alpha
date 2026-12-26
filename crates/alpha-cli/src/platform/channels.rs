@@ -4,18 +4,20 @@
 use std::path::PathBuf;
 
 use alpha_cli::transport::{https_client::HttpsFraming, select::TransportMode};
+use alpha_core::endpoint::{Endpoint, EndpointConfig, EndpointRole, PeerConfig};
 use alpha_core::{PqPublicKey, PqStaticKeyPair, StaticKeyPair};
 use subtle::ConstantTimeEq;
 
-use crate::config::{load_and_check_config, Config, PeerFileConfig};
+use crate::config::{load_and_check_config, peer_pq_public_keys, Config, PeerFileConfig};
 use crate::keys::{
     parse_pq_public_key_b64, parse_public_key_b64, read_pq_private_key_file, read_private_key_file,
+    read_psk_file,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-#[derive(Debug, Clone, Copy, clap::ValueEnum)]
-enum Mode {
+#[derive(Debug, Clone, Copy, clap::ValueEnum, PartialEq, Eq)]
+pub(super) enum Mode {
     Standard,
     Balanced,
     Performance,
@@ -32,13 +34,19 @@ pub(crate) struct Options {
     channel: Vec<PathBuf>,
 }
 
-struct Identity {
-    key: StaticKeyPair,
-    pq: Option<PqStaticKeyPair>,
+pub(crate) struct Group {
+    pub(super) primary: Identity,
+    pub(super) extra: Vec<Endpoint>,
+    pub(super) mode: Mode,
+}
+
+pub(super) struct Identity {
+    pub(super) key: StaticKeyPair,
+    pub(super) pq: Option<PqStaticKeyPair>,
 }
 
 impl Identity {
-    fn read(config: &Config) -> Result<Self> {
+    pub(super) fn read(config: &Config) -> Result<Self> {
         Ok(Self {
             key: read_private_key_file(&config.interface.private_key_file)?,
             pq: config
@@ -55,6 +63,23 @@ impl Identity {
             self.key.public_bytes(),
             self.pq.as_ref().map(|k| k.public_key().clone()),
         )
+    }
+
+    fn client(self, config: &Config) -> Result<Endpoint> {
+        let peer = target(config)?;
+        let mut settings = EndpointConfig::new(EndpointRole::Initiator, self.key);
+        settings.local_pq = self.pq;
+        settings.padding_mode = config.interface.effective_padding();
+        settings.tun_mtu = config.interface.effective_mtu();
+        let peer = PeerConfig {
+            public_key: parse_public_key_b64(&peer.public_key)?,
+            psk: peer.psk_file.as_deref().map(read_psk_file).transpose()?,
+            endpoint: None,
+            keepalive_secs: peer.keepalive,
+        };
+        let mut endpoint = Endpoint::new(settings, vec![peer]);
+        alpha_cli::client::apply_peer_pq_keys(&mut endpoint, peer_pq_public_keys(config)?);
+        Ok(endpoint)
     }
 }
 
@@ -116,24 +141,36 @@ fn target(config: &Config) -> Result<&PeerFileConfig> {
     Err("each channel requires one HTTPS peer with https_framing = \"h2\"".into())
 }
 
-impl Options {
-    pub(crate) fn count(&self) -> usize {
-        match self.channels {
+impl Mode {
+    pub(super) fn count(self) -> usize {
+        match self {
             Mode::Standard => 1,
             Mode::Balanced => 2,
             Mode::Performance | Mode::Adaptive => 4,
         }
     }
+}
 
-    pub(crate) fn validate(&self, config: &Config) -> Result<()> {
+impl Options {
+    pub(crate) fn count(&self) -> usize {
+        self.channels.count()
+    }
+
+    pub(crate) fn validate(&self, config: &Config) -> Result<Option<Group>> {
         let count = self.count();
         if count == 1 {
             if self.channel.is_empty() {
-                return Ok(());
+                return Ok(None);
             }
             return Err("--channel requires a parallel --channels mode".into());
         }
-        let mut seen = vec![Identity::read(config)?.public()];
+        // Keep the identities we checked, never reopen those key files at startup.
+        let mut group = Group {
+            primary: Identity::read(config)?,
+            extra: Vec::new(),
+            mode: self.channels,
+        };
+        let mut seen = vec![group.primary.public()];
         if config.interface.listen_port.is_some() {
             if !self.channel.is_empty()
                 || config.peers.len() != count
@@ -151,7 +188,7 @@ impl Options {
                 }
                 Public::peer(peer)?.register(&mut seen)?;
             }
-            return Ok(());
+            return Ok(Some(group));
         }
 
         if self.channel.len() != count - 1 {
@@ -179,8 +216,10 @@ impl Options {
             {
                 return Err("channel profiles must use the same server and link settings".into());
             }
-            Identity::read(&extra)?.public().register(&mut seen)?;
+            let identity = Identity::read(&extra)?;
+            identity.public().register(&mut seen)?;
+            group.extra.push(identity.client(&extra)?);
         }
-        Ok(())
+        Ok(Some(group))
     }
 }
