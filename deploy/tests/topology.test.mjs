@@ -206,3 +206,63 @@ test("a reporting peer can miss every ICMP echo", () => {
   assert.match(html,/передаёт отчёты/);
   assert.doesNotMatch(html,/id="link-readings"|0\sмс/);
 });
+
+function reading(at,link={},process={}) {
+  return {...node,at,next:{...node.next,...link},resources:{uptime:at+120},
+    alpha:[{name:"pa-users",cpu:28,queue_drops:500},
+      {name:"pa-down",at,generation:4,cpu:18,rss_bytes:1000000,queue_drops:20,tcp_retrans:2,...process}]};
+}
+
+function previousReadings(...nodes) {
+  const [points] = nodes.reduce((log,hop) => sampleLinks(log,[hop]),[]);
+  return linkReadings(points,0);
+}
+
+test("a rate drop keeps only the relevant historical measurements", () => {
+  const dip = reading(104,{tx_bps:600000,rtt_us:18500,missed:2},{cpu:123,rss_bytes:78000000,queue_drops:23,tcp_retrans:7});
+  const series = sampleLinks(sampleLinks([],[reading(100)]),[dip]);
+  dip.alpha[1].cpu=9;
+  const html = linkReadings(sampleLinks(series,[reading(108,{tx_bps:1000000},{generation:5})])[0],0);
+  const recent = html.split("<details")[0];
+  assert.match(recent,/Отправка снизилась.+1,2\sМбит\/с.+600\sКбит\/с/);
+  assert.match(recent,/Задержка.+18,5\sмс/);
+  assert.match(recent,/ICMP.+2 из 10/);
+  assert.match(recent,/123\s% CPU.+78\sМБ RSS/);
+  assert.match(recent,/Сбросы HTTPS \+3.+Повторы TCP \+5/);
+  assert.doesNotMatch(recent,/9\s% CPU|500|undefined|NaN/);
+  assert.match(html,/Новая серия счётчиков/);
+  assert.doesNotMatch(JSON.stringify(sampleLinks([],[reading(1,{token:"private"},{secret:"private"})])),/private/);
+});
+
+test("ordinary idling, clock gaps, stale counters and resets do not explain a slowdown", () => {
+  const slow = {tx_bps:400000};
+  const base = reading(100);
+  for (const report of [reading(104,slow), reading(104,{tx_bps:0,rtt_us:45000}),
+    reading(104,{...slow,rtt_us:12300}),reading(104,{tx_bps:600001,missed:2}),
+    reading(104,{...slow,tx_bps:null,missed:4}),reading(104,slow,{at:99,tcp_retrans:8}),
+    reading(104,slow,{generation:5,queue_drops:100}),
+    reading(104,slow,{generation:null,tcp_retrans:15}),
+    reading(104,slow,{queue_drops:10,tcp_retrans:15}),
+    reading(104,slow,{at:100,tcp_retrans:18}),
+    {...reading(104,slow,{tcp_retrans:15}),resources:{uptime:1}},
+    reading(120,{...slow,missed:3},{tcp_retrans:9})]) {
+    assert.doesNotMatch(previousReadings(base,report),/class="group episodes"/);
+  }
+  for (const report of [reading(104,slow,{tcp_retrans:3}),reading(104,slow,{queue_drops:21}),
+    reading(104,{...slow,missed:2}),reading(104,{...slow,rtt_us:12301})]) {
+    assert.match(previousReadings(base,report),/class="group episodes"/);
+  }
+  const mirrored = reading(100,{rx_bps:2000,rtt_us:40000},{generation:0});
+  assert.doesNotMatch(previousReadings(mirrored,reading(104,{rx_bps:1000,rtt_us:60000})),/class="group episodes"/);
+  assert.match(previousReadings(mirrored,reading(104,{rx_bps:1000},{generation:0,queue_drops:21})),/Приём снизился/);
+});
+
+test("an outage is reported once, even without counters, and recent episodes are bounded", () => {
+  const offline={...node,next:{...node.next,reached:false,tx_bps:null,rtt_us:null}};
+  const log = previousReadings(node,{...offline,at:103},{...offline,at:107});
+  assert.equal(log.split("<details")[0].match(/Узел не ответил/g).length,1);
+  const events = Array.from({length:12},(_,i)=>({...((i%2) ? offline : node),at:100+i*4}));
+  const all = previousReadings(...events);
+  assert.equal(all.split("<details")[0].match(/Узел не ответил/g).length,3);
+  assert.doesNotMatch(all,/undefined|NaN|CPU|RSS/);
+});
