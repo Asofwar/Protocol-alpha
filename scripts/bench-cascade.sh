@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Local two-hop HTTP/2 lab over IPv6. See docs/benchmarks.md (T-29.14).
+set -euo pipefail
+umask 077
+SECS=${SECS:-30}
+STREAMS=${STREAMS:-4}
+if [[ $EUID != 0 || $# != 1 || ! $SECS =~ ^[1-9][0-9]{0,2}$ || ! $STREAMS =~ ^[1-8]$ ]] ||
+    (( SECS < 2 || SECS > 180 )); then
+    echo "Usage: sudo SECS=2..180 STREAMS=1..8 bash $0 /path/to/alpha" >&2
+    exit 2
+fi
+bin=$(realpath -e "$1")
+helper=$(realpath -e "$(dirname "$0")/bench-cascade.mjs")
+export bin helper SECS STREAMS
+
+lab() {
+    mount -t tmpfs -o mode=0700,size=16m tmpfs /run
+    cd /run
+    mkdir netns
+    for n in client relay exit; do
+        ip netns add "$n"
+        ip -n "$n" link set lo up
+    done
+    ip netns exec relay sysctl -qw net.ipv6.conf.all.forwarding=1
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+        -subj '/CN=Lab CA' -addext 'basicConstraints=critical,CA:TRUE' \
+        -keyout ca.key -out ca.pem
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj '/CN=lab.test' \
+        -keyout link.key -out link.csr
+    echo 'subjectAltName=IP:2001:db8:1::1,IP:2001:db8:2::1' >link.ext
+    openssl x509 -req -in link.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+        -days 1 -extfile link.ext -out link.pem
+
+    ready() {
+        for _ in {1..100}; do
+            if ip netns exec "$1" ss -6Hn"$2" "sport = :$3" | grep -q .; then return; fi
+            sleep 0.05
+        done
+        echo "No listener on $1 port $3" >&2
+        exit 1
+    }
+
+    hop() {
+        local i=$1 left=$2 right=$3 delay=$4 n dev id
+        ip link add "l$i" type veth peer name "r$i"
+        for n in "$left" "$right"; do
+            if [[ $n == "$left" ]]; then dev=l$i; id=2; else dev=r$i; id=1; fi
+            ip link set "$dev" netns "$n"
+            ip -n "$n" -6 addr add "2001:db8:$i::$id/64" dev "$dev" nodad
+            ip -n "$n" link set "$dev" up
+            ip netns exec "$n" tc qdisc add dev "$dev" root netem limit 4096 delay "$delay"ms
+            "$bin" genkey --output "$dev.key" >/dev/null
+        done
+        cat >"r$i.toml" <<EOF
+[interface]
+private_key_file = "/run/r$i.key"
+listen_port = 51820
+address = ["fd77:$i::1/64"]
+[https]
+listen = "[2001:db8:$i::1]:8443"
+cert_file = "/run/link.pem"
+key_file = "/run/link.key"
+[[peer]]
+public_key = "$("$bin" pubkey <"l$i.key")"
+allowed_ips = ["fd77:1::2/128"]
+EOF
+        cat >"l$i.toml" <<EOF
+[interface]
+private_key_file = "/run/l$i.key"
+address = ["fd77:$i::2/128"]
+[[peer]]
+public_key = "$("$bin" pubkey <"r$i.key")"
+allowed_ips = ["fd77:2::1/128"]
+transport = "https"
+https_endpoint = "[2001:db8:$i::1]:8443"
+https_ca_file = "/run/ca.pem"
+https_framing = "h2"
+EOF
+        ip netns exec "$right" "$bin" up "/run/r$i.toml" --interface "srv$i" >&2 &
+        ready "$right" lt 8443
+        ip netns exec "$left" "$bin" up "/run/l$i.toml" --interface "cli$i" >&2 &
+    }
+    hop 2 relay exit 11
+    # A listening server can still be setting up its TUN.
+    timeout 5 ip netns exec exit bash -c '
+        until ip -6 route replace fd77:1::2/128 dev srv2 2>/dev/null; do sleep 0.05; done'
+    hop 1 client relay 2
+    timeout 15 ip netns exec client bash -c '
+        until ping -6 -n -c 1 -W 1 fd77:2::1 >/dev/null 2>&1; do sleep 0.1; done'
+    for n in client relay; do
+        ip netns exec "$n" ss -6Hnt state established 'dport = :8443' | grep -q .
+    done
+    ip netns exec exit node "$helper" echo &
+    ready exit u 43129
+    for direction in up down; do
+        ip netns exec exit iperf3 -s -1 -6 -B fd77:2::1 -J >/dev/null &
+        server=$!
+        ready exit lt 5201
+        ip netns exec client node "$helper" "$direction" "$SECS" "$STREAMS"
+        wait "$server"
+    done
+}
+
+# Bash is PID 1. Its exit tears down all helpers and disposable keys together.
+exec timeout -k 3 "$((SECS * 2 + 60))" unshare --net --mount --pid --fork \
+    --mount-proc --propagation private --kill-child=KILL \
+    bash -euo pipefail -c "$(declare -f lab); lab"
