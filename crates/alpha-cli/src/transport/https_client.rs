@@ -269,6 +269,17 @@ struct Signals {
     blocking_ready: OnceLock<SyncSender<()>>,
 }
 
+impl Signals {
+    fn wake_blocking(&self) -> bool {
+        let Some(tx) = self.blocking_ready.get() else {
+            return false;
+        };
+        // A full channel already guarantees a step that rechecks both states.
+        let _ = tx.try_send(());
+        true
+    }
+}
+
 /// Handle of the HTTPS transport client. The connection itself is run by a
 /// task spawned in [`start_client`]; that task ends when the handle is
 /// dropped.
@@ -338,12 +349,18 @@ impl HttpsClient {
     }
 
     /// Subscribe before enabling the client. The blocking supervisor gets
-    /// one pending wakeup at most and reads the current address on wake.
+    /// one pending wakeup at most and rechecks the connection and uplink.
     /// A second subscription returns `None`.
     pub fn ready_receiver(&self) -> Option<std::sync::mpsc::Receiver<()>> {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.signals.blocking_ready.set(tx).ok()?;
         Some(rx)
+    }
+
+    /// Wake the subscribed thread after an uplink change. Only the
+    /// supervisor decides if the connection needs replacing (§12.8).
+    pub fn wake_blocking_supervisor(&self) {
+        self.signals.wake_blocking();
     }
 
     /// Async counterpart of [`Self::ready_receiver`].
@@ -556,9 +573,7 @@ async fn manager(
                     l.framing = Some(framing);
                 }
                 // Publish the queue and address before waking the supervisor.
-                if let Some(tx) = signals.blocking_ready.get() {
-                    let _ = tx.try_send(());
-                } else {
+                if !signals.wake_blocking() {
                     signals.ready.notify_one();
                 }
                 let end = tokio::select! {
@@ -1543,6 +1558,25 @@ mod tests {
 
         c.client.reconnect();
         wait_for("new connection", || c.client.is_connected()).await;
+    }
+
+    #[tokio::test]
+    async fn network_changes_wake_only_a_subscribed_blocking_supervisor() {
+        use futures_util::FutureExt as _;
+
+        let server = start_server(Timeouts::default()).await;
+        let c = client_for(&server, &server.ws_path, trusting(&server.cert_der));
+        c.client.wake_blocking_supervisor();
+        assert!(c.client.ready().now_or_never().is_none());
+        let wake = c.client.ready_receiver().unwrap();
+        assert!(wake.try_recv().is_err());
+        // A move and a ready connection can arrive before the same step.
+        c.client.wake_blocking_supervisor();
+        c.client.wake_blocking_supervisor();
+        assert_eq!(wake.try_recv(), Ok(()));
+        assert!(wake.try_recv().is_err());
+        assert!(c.client.ready().now_or_never().is_none());
+        assert!(!c.client.is_connected());
     }
 
     #[tokio::test]

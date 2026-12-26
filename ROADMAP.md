@@ -39,6 +39,7 @@
 | T-29.9a | Распределение IP-потоков между каналами | T-14 | `alpha-cli/src/flow.rs`, `fuzz` | done (PR #266) |
 | T-15 | Клиент для macOS и общий клиентский цикл | T-13 | `crates/alpha-cli/src/{lib,config,keys,routing,client}*`, `crates/alpha-cli/src/platform/{mod,windows,macos,macos_net}.rs`, `docs/macos.md` | done (PR #64) |
 | T-16 | Клиент для Android: ядро и VpnService | T-13 | `crates/alpha-android/*`, `crates/alpha-cli/src/trace*`, `apps/{settings,build}.gradle.kts`, `apps/gradle/*`, `apps/tunnel-api/*`, `apps/tunnel/*`, `fuzz/*`, `docs/android.md` | done (PR #66) |
+| T-29.4b | Переподключение при смене адреса Linux | T-29.4 | `platform/dataplane`, `transport/https_client` | done (PR #274) |
 | T-17 | HTTPS-транспорт и автопереход на Windows | T-13 | `crates/alpha-cli/src/platform/{mod,windows}.rs`, `crates/alpha-cli/src/transport/select.rs` | done |
 | T-29.4 | Подключение HTTPS без ожидания секундного таймера | T-17 | `client`, `transport`, `platform/dataplane.rs` | done (PR #261) |
 | T-29.6 | Ожидание места в очереди HTTPS по сигналу | T-29.4 | `transport/{mod,https,https_client}.rs` | done (PR #265) |

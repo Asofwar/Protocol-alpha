@@ -353,6 +353,9 @@ impl Shared {
     /// `client::Control::network_changed` does in the portable loop.
     pub(super) fn network_changed(&self) {
         self.moved.store(true, Ordering::Relaxed);
+        if let Some(HttpsSide::Client(client)) = &self.https {
+            client.wake_blocking_supervisor();
+        }
         let Some(unix_now) = unix_now() else { return };
         let now = self.now();
         let actions = {
@@ -1297,7 +1300,7 @@ fn timer_loop(shared: &Shared) {
 }
 
 /// Drive the supervisor every second (§12.8). Explicit HTTPS also runs at
-/// startup and when a connection opens, without shifting the periodic check.
+/// startup, on a new connection or uplink, without shifting the periodic check.
 fn transport_supervisor(shared: &Shared, client: &HttpsClient, peer: PeerId, mut sup: Supervisor) {
     let mut gro = GROTable::default();
     let mut was_on_https = None;
