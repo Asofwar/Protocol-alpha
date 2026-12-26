@@ -151,39 +151,63 @@ export function iperfArgs(mode, seconds, streams, rateMbit = '0') {
     return args;
 }
 
-async function measure(socket, seconds, args) {
-    const pending = new Set();
-    const rtt = [];
-    let sent = 0;
-    socket.on('message', msg => {
-        if (msg.length !== 56) return;
-        const stamp = msg.readDoubleBE();
-        const elapsed = performance.now() - stamp;
-        if (pending.delete(stamp) && elapsed < 400) rtt.push(elapsed);
-    });
-    // Leave room for TCP setup and the one-second warm-up. Do not include
-    // the time spent fetching the remote JSON in loaded samples.
-    const start = performance.now();
-    const timer = setInterval(() => {
-        const now = performance.now();
-        if (now - start < 1500 || now - start >= (1 + Number(seconds)) * 1000) return;
+const echoDeadlineMs = 400;
+
+/** Track probes issued under load using monotonic times in milliseconds. */
+export class RttSampler {
+    pending = new Set();
+    replies = [];
+    sent = 0;
+
+    constructor(start, seconds) {
+        // Allow for TCP setup and warm-up. Exclude fetching the remote JSON.
+        this.first = start + 1500;
+        this.end = start + (1 + Number(seconds)) * 1000;
+    }
+
+    /** Return an echo request only inside the sampling window. */
+    probe(now) {
+        // Set iteration follows send order. Stop at the first live request.
+        for (const stamp of this.pending) {
+            if (now - stamp < echoDeadlineMs) break;
+            this.pending.delete(stamp);
+        }
+        if (now < this.first || now >= this.end) return;
         const msg = Buffer.alloc(56);
         msg.writeDoubleBE(now);
-        pending.add(now);
-        socket.send(msg);
-        sent++;
-    }, 50);
+        this.pending.add(now);
+        this.sent++;
+        return msg;
+    }
+
+    /** Accept a single reply per probe, including replies during the drain. */
+    echo(msg, now) {
+        if (msg.length !== 56) return;
+        const stamp = msg.readDoubleBE();
+        const elapsed = now - stamp;
+        if (this.pending.delete(stamp) && elapsed < echoDeadlineMs) this.replies.push(elapsed);
+    }
+}
+
+async function measure(socket, seconds, args) {
+    let timer;
     try {
         const [hz, pageSize] = readFileSync(0, 'ascii').trim().split(/\s+/).map(Number);
         const before = relayStats();
+        const rtt = new RttSampler(performance.now(), seconds);
+        socket.on('message', msg => rtt.echo(msg, performance.now()));
+        timer = setInterval(() => {
+            const msg = rtt.probe(performance.now());
+            if (msg) socket.send(msg);
+        }, 50);
         const { stdout } = await promisify(execFile)('iperf3', args, {
             timeout: (Number(seconds) + 12) * 1000, maxBuffer: 16 * 1024 * 1024,
         });
         const after = relayStats();
         clearInterval(timer);
-        await sleep(400);
-        if (!sent) throw new Error('No RTT samples scheduled');
-        const result = summarize(JSON.parse(stdout), sent, rtt, { before, after, hz, pageSize });
+        await sleep(echoDeadlineMs);
+        if (!rtt.sent) throw new Error('No RTT samples scheduled');
+        const result = summarize(JSON.parse(stdout), rtt.sent, rtt.replies, { before, after, hz, pageSize });
         if (result.relay.warmup_bytes === null) {
             console.error('Missing separate receiver warm-up interval. CPU seconds per GiB unavailable.');
         }
