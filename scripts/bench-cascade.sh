@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
-# Local two-hop HTTP/2 lab over IPv6. See docs/benchmarks.md (T-29.14).
+# Local two-hop lab over IPv6. See docs/benchmarks.md (T-29.14).
 set -euo pipefail
 umask 077
 SECS=${SECS:-30}
 STREAMS=${STREAMS:-4}
+export FIRST_HOP=${FIRST_HOP-h2}
+if [[ $FIRST_HOP != h2 && $FIRST_HOP != udp ]]; then
+    echo "FIRST_HOP must be h2 or udp" >&2
+    exit 2
+fi
 if [[ $EUID != 0 || $# != 1 || ! $SECS =~ ^[1-9][0-9]{0,2}$ || ! $STREAMS =~ ^[1-8]$ ]] ||
     (( SECS < 2 || SECS > 180 )); then
     echo "Usage: sudo SECS=2..180 STREAMS=1..8 bash $0 /path/to/alpha" >&2
@@ -44,7 +49,7 @@ lab() {
     }
 
     hop() {
-        local i=$1 left=$2 right=$3 delay=$4 n dev id
+        local i=$1 left=$2 right=$3 delay=$4 transport=$5 n dev id
         ip link add "l$i" type veth peer name "r$i"
         for n in "$left" "$right"; do
             if [[ $n == "$left" ]]; then dev=l$i; id=2; else dev=r$i; id=1; fi
@@ -59,10 +64,6 @@ lab() {
 private_key_file = "/run/r$i.key"
 listen_port = 51820
 address = ["fd77:$i::1/64"]
-[https]
-listen = "[2001:db8:$i::1]:8443"
-cert_file = "/run/link.pem"
-key_file = "/run/link.key"
 [[peer]]
 public_key = "$("$bin" pubkey <"l$i.key")"
 allowed_ips = ["fd77:1::2/128"]
@@ -74,27 +75,56 @@ address = ["fd77:$i::2/128"]
 [[peer]]
 public_key = "$("$bin" pubkey <"r$i.key")"
 allowed_ips = ["fd77:2::1/128"]
+EOF
+        if [[ $transport == udp ]]; then
+            cat >>"l$i.toml" <<EOF
+transport = "udp"
+endpoint = "[2001:db8:$i::1]:51820"
+EOF
+        else
+            cat >>"r$i.toml" <<EOF
+[https]
+listen = "[2001:db8:$i::1]:8443"
+cert_file = "/run/link.pem"
+key_file = "/run/link.key"
+EOF
+            cat >>"l$i.toml" <<EOF
 transport = "https"
 https_endpoint = "[2001:db8:$i::1]:8443"
 https_ca_file = "/run/ca.pem"
 https_framing = "h2"
 EOF
+        fi
         ip netns exec "$right" "$bin" up "/run/r$i.toml" --interface "srv$i" >&2 &
         if [[ $right == relay ]]; then relay_first=$!; fi
-        ready "$right" lt 8443
+        if [[ $transport == udp ]]; then
+            ready "$right" lu 51820
+        else
+            ready "$right" lt 8443
+        fi
         ip netns exec "$left" "$bin" up "/run/l$i.toml" --interface "cli$i" >&2 &
         if [[ $left == relay ]]; then relay_second=$!; fi
     }
-    hop 2 relay exit 11
+    hop 2 relay exit 11 h2
     # A listening server can still be setting up its TUN.
     timeout 5 ip netns exec exit bash -c '
         until ip -6 route replace fd77:1::2/128 dev srv2 2>/dev/null; do sleep 0.05; done'
-    hop 1 client relay 2
+    hop 1 client relay 2 "$FIRST_HOP"
     timeout 15 ip netns exec client bash -c '
         until ping -6 -n -c 1 -W 1 fd77:2::1 >/dev/null 2>&1; do sleep 0.1; done'
-    for n in client relay; do
-        ip netns exec "$n" ss -6Hnt state established 'dport = :8443' | grep -q .
-    done
+    ip netns exec relay ss -6Hnt state established 'dport = :8443' | grep -q .
+    if [[ $FIRST_HOP == udp ]]; then
+        local listeners connections
+        listeners=$(ip netns exec relay ss -Hnlt 'sport = :8443')
+        connections=$(ip netns exec client ss -Hnt 'dport = :8443')
+        if [[ -n $listeners || -n $connections ]]; then
+            echo "Unexpected TCP socket on UDP first hop" >&2
+            exit 1
+        fi
+    else
+        ip netns exec client ss -6Hnt state established 'dport = :8443' | grep -q .
+    fi
+    echo "FIRST_HOP=$FIRST_HOP" >&2
     ip netns exec exit node "$helper" echo &
     ready exit u 43129
     for direction in up down; do
