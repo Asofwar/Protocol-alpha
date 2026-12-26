@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -81,8 +82,12 @@ class ServiceConnection(
     private val callTimeoutMillis: Long = DEFAULT_CALL_TIMEOUT_MILLIS,
 ) : AutoCloseable {
     private val statusState = MutableStateFlow<ServiceStatus>(ServiceStatus.Connecting)
-    // The last state is replayed, so a listener that starts late still sees it.
-    private val eventFlow = MutableSharedFlow<JsonObject>(replay = 1, extraBufferCapacity = 64)
+    // A slow listener must not stall the reader or leave the replayed state stale.
+    private val eventFlow = MutableSharedFlow<JsonObject>(
+        replay = 1,
+        extraBufferCapacity = 64,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
     private val updateState = MutableStateFlow<JsonObject?>(null)
     private val autoState = MutableStateFlow<JsonObject?>(null)
     private val nextId = AtomicLong(1)
@@ -96,7 +101,7 @@ class ServiceConnection(
     /** Whether the service is reachable. */
     val status: StateFlow<ServiceStatus> = statusState.asStateFlow()
 
-    /** `state` events: the `state` object of each, as `{"state":"up",...}`; the last one is replayed. */
+    /** The latest `state` is replayed. Slow listeners can miss intermediate states when the buffer fills. */
     val events: SharedFlow<JsonObject> = eventFlow.asSharedFlow()
 
     /** What the service last said about new versions of the client; null when it does not look for them. */
@@ -190,7 +195,7 @@ class ServiceConnection(
     ): CompletableFuture<Answer> {
         val current = session ?: throw unavailable()
         val id = nextId.getAndIncrement()
-        val future = CompletableFuture<Answer>()
+        val future = PendingCall(method)
         current.pending[id] = future
         // An answer that arrives after the caller gave up is wiped, not kept.
         future.whenComplete { answer, _ ->
@@ -279,21 +284,15 @@ class ServiceConnection(
             current.end(ServiceUnavailableException(Unavailability.INCOMPATIBLE))
             return null
         }
-        if (subscribe) {
-            call("subscribe").use { answer ->
-                val result = answer.result!!
-                (result["state"] as? JsonObject)?.let { eventFlow.emit(it) }
-                // Otherwise the reader has set it, in order with the events.
-                if (result["update"] !is JsonObject) updateState.value = null
-                if (result["auto"] !is JsonObject) autoState.value = null
-            }
-        }
+        if (subscribe) call("subscribe").close()
         return version
     }
 
+    private class PendingCall(val method: String) : CompletableFuture<Answer>()
+
     /** One open connection. */
     private inner class Session(private val link: Link) {
-        val pending = ConcurrentHashMap<Long, CompletableFuture<Answer>>()
+        val pending = ConcurrentHashMap<Long, PendingCall>()
         private val writeLock = ReentrantLock()
 
         @Volatile
@@ -334,15 +333,21 @@ class ServiceConnection(
                 if (event == "update" || event == "auto") noteStatus(answer.json)
                 return
             }
-            answer.result?.let(::noteStatus)
             val id = answer.id
             val future = if (id != null) pending.remove(id) else null
+            // Apply the snapshot here: the next line may arrive before handshake resumes.
+            if (answer.error == null) {
+                answer.result?.let { noteStatus(it, snapshot = future?.method == "subscribe") }
+            }
             if (future == null || !future.complete(answer)) answer.close()
         }
 
-        private fun noteStatus(json: JsonObject) {
-            (json["update"] as? JsonObject)?.let { updateState.value = it }
-            (json["auto"] as? JsonObject)?.let { autoState.value = it }
+        private fun noteStatus(json: JsonObject, snapshot: Boolean = false) {
+            val update = json["update"] as? JsonObject
+            val auto = json["auto"] as? JsonObject
+            if (snapshot || update != null) updateState.value = update
+            if (snapshot || auto != null) autoState.value = auto
+            if (snapshot) (json["state"] as? JsonObject)?.let { eventFlow.tryEmit(it) }
         }
 
         /** Closes the link and fails every pending call with [cause]. */

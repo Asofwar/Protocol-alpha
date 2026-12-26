@@ -102,6 +102,7 @@
 | T-28.2d | Проверка поддержки автоправил при смене версии службы | T-28.2b, T-28.2c | `apps/desktop`, `docs/desktop-app.md` | done (PR #309) |
 | T-28.2e | Дождаться хранилища профилей при повторном подключении к службе | T-28.2d | `apps/desktop` | done (PR #310) |
 | T-28.2h | Проверить ручную остановку на Wi-Fi без имени и переход на кабель | T-28.2b | `service/server/tests.rs` | done (PR #319) |
+| T-28.5 | Сохранить порядок снимка и событий при подключении к службе | T-20 | `ServiceConnection.kt`, `ServiceConnectionTest.kt` | done (PR #335) |
 | T-26 | Автообновление клиентов | T-25 | `crates/alpha-cli/src/{update,service}*`, `crates/alpha-android/*`, `apps/*`, `.github/workflows/release.yml`, `docs/*` | done (PR #239, #240, #242, #244, #247, #248, #250, #251, #252) |
 | T-27 | Журнал подключений в приложениях | T-20, T-24 | `crates/alpha-cli/src/{journal,client,service}*`, `crates/alpha-android/*`, `apps/*`, `docs/*` | done (PR #241, #243, #246, #249) |
 | T-28.3 | Проверка пути XDG в тестах приложения на Windows и Unix | T-20 | `apps/desktop`, `StorageTest.kt` | done (PR #305) |
