@@ -34,7 +34,7 @@ use alpha_core::constants::{
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use bytes::{Buf as _, Bytes};
-use futures_util::{SinkExt as _, StreamExt as _};
+use futures_util::StreamExt as _;
 use http_body_util::{combinators::MapFrame, BodyExt as _, Either, Full};
 use hyper::body::{Frame, Incoming};
 use hyper::header::{self, HeaderMap, HeaderValue};
@@ -805,7 +805,8 @@ async fn run_websocket(
                 slot.admit();
                 // A send stalled this long means the client is gone.
                 let stall = shared.timeouts.reject_after;
-                match tokio::time::timeout(stall, ws.send(Message::Binary(msg))).await {
+                let send = tunnel.rx.send_websocket(&mut ws, msg);
+                match tokio::time::timeout(stall, send).await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
                         tracing::debug!(error = %e, "websocket send failed");
@@ -1175,6 +1176,7 @@ mod tests {
     use super::*;
     use crate::transport::records::{encode_record, MAX_RECORD};
     use bytes::BytesMut;
+    use futures_util::SinkExt as _;
     use hyper::client::conn::http2::SendRequest;
     use std::sync::mpsc::{sync_channel, Receiver};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

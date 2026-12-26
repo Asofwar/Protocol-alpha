@@ -29,7 +29,9 @@ use std::time::{Duration, Instant};
 
 use alpha_core::endpoint::PeerId;
 use bytes::Bytes;
+use futures_util::{FutureExt, Sink, SinkExt as _};
 use tokio::sync::mpsc::{self, error::TrySendError, Sender};
+use tokio_tungstenite::tungstenite::Message;
 
 const BURST_WAIT: Duration = Duration::from_millis(10);
 const SHARED_WAIT: Duration = Duration::from_micros(100);
@@ -75,6 +77,26 @@ impl QueueReceiver {
         let message = self.messages.recv().await?;
         self.space.notify();
         Some(message)
+    }
+
+    // WebSocket keeps one binary message per protocol message (SPEC §12.4.1).
+    async fn send_websocket<S: Sink<Message> + Unpin>(
+        &mut self,
+        ws: &mut S,
+        first: Bytes,
+    ) -> Result<(), S::Error> {
+        // Bound each turn so reads, shutdown and timers get another poll.
+        // Never wait for another packet or remove a whole burst before I/O.
+        const MAX_MESSAGES: usize = 8;
+        let extra = self.messages.len().min(MAX_MESSAGES - 1);
+        ws.feed(Message::Binary(first)).await?;
+        for _ in 0..extra {
+            let Some(Some(next)) = self.recv().now_or_never() else {
+                break;
+            };
+            ws.feed(Message::Binary(next)).await?;
+        }
+        ws.flush().await
     }
 
     // HTTP/2 drains several messages per frame. Wake the TUN readers once.
@@ -342,8 +364,97 @@ fn queue_burst<'a>(
 mod tests {
     use super::*;
     use bytes::{Buf as _, Bytes};
-    use futures_util::FutureExt;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
     use tokio::sync::mpsc;
+
+    #[derive(Default)]
+    struct WsSink {
+        sent: Vec<Message>,
+        flushed: Vec<usize>,
+        reject_at: Option<usize>,
+        fail_flush: bool,
+    }
+
+    impl Sink<Message> for WsSink {
+        type Error = &'static str;
+
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            if self.reject_at == Some(self.sent.len()) {
+                return Err("send");
+            }
+            self.sent.push(item);
+            Ok(())
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            let count = self.sent.len();
+            self.flushed.push(count);
+            Poll::Ready(if self.fail_flush {
+                Err("flush")
+            } else {
+                Ok(())
+            })
+        }
+
+        fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    #[test]
+    fn websocket_flushes_a_bounded_burst_and_the_single_tail_immediately() {
+        let (queue, mut rx) = SendQueue::channel("127.0.0.1:443".parse().unwrap(), 9);
+        let mut sink = WsSink::default();
+        let mut expected = Vec::new();
+        for n in 0..9 {
+            assert!(queue.send(&[n]));
+            expected.push(Message::Binary(Bytes::from(vec![n])));
+        }
+        while !rx.messages.is_empty() {
+            let first = rx.recv().now_or_never().flatten().unwrap();
+            assert_eq!(
+                rx.send_websocket(&mut sink, first).now_or_never(),
+                Some(Ok(()))
+            );
+        }
+        assert_eq!(sink.sent, expected);
+        assert_eq!(sink.flushed, [8, 9]);
+    }
+
+    #[test]
+    fn websocket_stops_on_send_error_and_reports_flush_error() {
+        let (queue, mut rx) = SendQueue::channel("127.0.0.1:443".parse().unwrap(), 2);
+        assert!(queue.send(b"second"));
+        assert!(queue.send(b"third"));
+        let mut sink = WsSink {
+            reject_at: Some(1),
+            ..WsSink::default()
+        };
+        let first = Bytes::from_static(b"first");
+        assert_eq!(
+            rx.send_websocket(&mut sink, first).now_or_never(),
+            Some(Err("send"))
+        );
+        assert!(sink.flushed.is_empty());
+        let tail = rx.recv().now_or_never().flatten().unwrap();
+        assert_eq!(tail, &b"third"[..]);
+        let mut sink = WsSink {
+            fail_flush: true,
+            ..WsSink::default()
+        };
+        assert_eq!(
+            rx.send_websocket(&mut sink, tail).now_or_never(),
+            Some(Err("flush"))
+        );
+    }
 
     #[test]
     fn space_and_close_wake_waiters_without_reserving_control_slots() {
