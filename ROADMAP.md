@@ -44,6 +44,7 @@
 | T-10 | Производительность и бенчмарки | T-09 | `crates/*/benches/*`, горячие пути | done (PR #15, #16, #17, #18) |
 | T-29.14 | Стенд проверки скорости и просадок на двух участках | T-10 | `scripts/bench-cascade*`, `docs/benchmarks.md` | done (PR #272) |
 | T-29.14a | Процессорное время и память обоих процессов на транзитном узле | T-29.14 | `scripts/bench-cascade*`, `docs/benchmarks.md` | done (PR #313) |
+| T-29.14b | UDP через IPv6 на первом участке стенда по выбору | T-29.14a | `scripts/bench-cascade*.sh`, `docs/benchmarks.md` | done (PR #314) |
 | T-11 | Укрепление, документация, релизы | T-07 | `.github/workflows/*`, `README.md`, `docs/*` | done (PR #19, #20) |
 | T-12 | Скорость выше `wireguard-go` | T-10 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*` | done |
 | T-29.17 | Проверка sendmmsg при перестановке датаграмм | T-12 | `platform/dataplane.rs` | done (PR #286) |
