@@ -71,6 +71,7 @@ async fn only_active_sessions_read_the_log_and_routine_requests_never_append() {
     let app = fixture_in(DOMAIN, &tmp.0);
     for (path, body) in [
         ("/audit", None),
+        ("/api", Some(r#"{"action":"speedtest_chain","hops":2}"#)),
         ("/sessions", Some("\"others\"")),
         ("/security", Some(r#"{"op":"begin","key":"private"}"#)),
         ("/logout", Some("{}")),

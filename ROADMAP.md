@@ -42,6 +42,7 @@
 | T-22 | Документация, вики, README и лицензия | T-11 | `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `LICENSE-*`, `docs/*` (кроме `android.md`, `benchmarks.md`, `macos.md`) | done (PR #72) |
 | T-23 | Исправления по итогам документации | T-22 | по подзадачам, см. раздел T-23 | done (PR #73, #75, #78, #81, #82, #85, #87, #88, #89, #90) |
 | T-29.10a | Сквозной замер скорости из командной строки | T-23 | `admin/{speed,measure,observer}`, `deploy` | done (PR #268) |
+| T-29.10b | Доступ к сквозному замеру из панели | T-29.10a | `admin`, `web/audit` | done (PR #271) |
 | T-24 | Подготовка к первому выпуску | T-23 | по подзадачам, см. раздел T-24 | done (PR #212, #214–#235); ручная проверка на устройствах по `docs/release-checklist.md` |
 | T-25 | Установка приложения без ручных шагов | T-20 | `apps/desktop/*`, `scripts/{msi-test.ps1,windows/*}`, `.github/workflows/desktop-packages.yml`, `docs/*` | done (PR #237) |
 | T-26 | Автообновление клиентов | T-25 | `crates/alpha-cli/src/{update,service}*`, `crates/alpha-android/*`, `apps/*`, `.github/workflows/release.yml`, `docs/*` | done (PR #239, #240, #242, #244, #247, #248, #250, #251, #252) |
