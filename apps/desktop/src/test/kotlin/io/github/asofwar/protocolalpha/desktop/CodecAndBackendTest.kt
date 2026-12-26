@@ -370,7 +370,7 @@ class CodecAndBackendTest {
         val platform = DesktopPlatformServices(
             client,
             ServiceUpdater(client.control, client.data, scope),
-            ServiceAutoTunnel(client.control, ServiceProfileCodec(client.data), scope),
+            ServiceAutoTunnel(client, ServiceProfileCodec(client.data), scope),
             scope,
         ) { null }
         val traits = platform.traits

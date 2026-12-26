@@ -37,12 +37,14 @@ import java.io.IOException
  * not switch off the rules of someone else.
  */
 class ServiceAutoTunnel(
-    private val control: ServiceConnection,
+    private val client: ServiceClient,
     private val codec: ServiceProfileCodec,
     scope: CoroutineScope,
     /** Lets a dragged slider or a few quick changes end before they are sent. */
     private val settleMillis: Long = 300,
 ) {
+    private val control = client.control
+
     /** The rules of this user are, or were a moment ago, those of the service. */
     private val ours = MutableStateFlow(false)
     private val problem = MutableStateFlow<String?>(null)
@@ -75,8 +77,9 @@ class ServiceAutoTunnel(
             settings.settings.map { it.autoTunnel }.distinctUntilChanged(),
             store.tunnels,
             profileChanges,
-            // Again after every connect: the service may be a new one.
-            control.status,
+            // A restarted service can accept control calls before the
+            // profile store reconnects. Sending the rules needs both.
+            client.status,
             supported,
         ) { prefs, tunnels, _, status, supported ->
             if (supported && status is ServiceStatus.Connected) prefs to tunnels else null

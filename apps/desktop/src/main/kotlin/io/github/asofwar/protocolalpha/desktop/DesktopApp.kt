@@ -38,7 +38,7 @@ class DesktopApp(
 
     private val codec = ServiceProfileCodec(client.data)
     private val updater = ServiceUpdater(client.control, client.data, ioScope)
-    private val autoTunnel = ServiceAutoTunnel(client.control, codec, ioScope)
+    private val autoTunnel = ServiceAutoTunnel(client, codec, ioScope)
     private val platform = DesktopPlatformServices(client, updater, autoTunnel, ioScope) { window }
     /** The profile shown as a QR code, if any, and the way to close it. */
     val qrCode: StateFlow<QrCode?> = platform.qrCode
