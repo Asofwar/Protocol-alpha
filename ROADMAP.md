@@ -35,6 +35,7 @@
 | T-12 | Скорость выше `wireguard-go` | T-10 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*` | done |
 | T-29.17 | Проверка sendmmsg при перестановке датаграмм | T-12 | `platform/dataplane.rs` | done (PR #286) |
 | T-13 | Второй транспорт: настоящий HTTPS | T-12 | `SPEC.md`, `crates/alpha-cli/src/transport/*`, `scripts/*` | done |
+| T-29.19 | Отдельный учёт раннего сброса и нехватки места | T-29.11c | `transport/mod.rs`, `docs/architecture.md` | done (PR #289) |
 | T-14 | Максимальная скорость | T-12 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*`, `crates/alpha-cli/src/client*`, `docs/benchmarks.md`, `scripts/bench-pair.sh` | done (PR #43, #46, #55, #56, #59, #63, #67, #70, #74, #76, #79, #84) |
 | T-29.9a | Распределение IP-потоков между каналами | T-14 | `alpha-cli/src/flow.rs`, `fuzz` | done (PR #266) |
 | T-15 | Клиент для macOS и общий клиентский цикл | T-13 | `crates/alpha-cli/src/{lib,config,keys,routing,client}*`, `crates/alpha-cli/src/platform/{mod,windows,macos,macos_net}.rs`, `docs/macos.md` | done (PR #64) |
