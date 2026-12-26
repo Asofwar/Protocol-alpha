@@ -183,6 +183,43 @@ fn picked_names_are_literal_and_do_not_override_exceptions() {
 }
 
 #[test]
+fn missing_identifiers_cannot_clear_trust_exceptions() {
+    let clear = Some("11:22:33:44:55:66");
+    for missing in [None, Some("")] {
+        let mut r = three();
+        r.use_wildcards = true;
+        r.trusted_wifi = strings(&["*", "!aa:bb:cc:*"]);
+        assert_eq!(decide(&r, at(Some("Cafe"), missing)), Ok("first"));
+        assert_eq!(decide(&r, at(missing, clear)), Ok("first"));
+        r.trusted_wifi = strings(&["!aa:bb:cc:*"]);
+        r.exact_wifi = strings(&["Cafe"]);
+        assert_eq!(decide(&r, at(Some("Cafe"), missing)), Ok("first"));
+        assert_eq!(decide(&r, at(Some("Cafe"), clear)), Err("trusted"));
+        r.trusted_wifi = strings(&[HOME_AP, "!Guest*"]);
+        assert_eq!(decide(&r, at(missing, Some(HOME_AP))), Ok("first"));
+        r.use_wildcards = false;
+        assert_eq!(decide(&r, at(missing, Some(HOME_AP))), Err("trusted"));
+    }
+}
+
+#[test]
+fn missing_identifiers_skip_only_the_mapping_with_an_unchecked_exception() {
+    let mut r = rules(&[
+        tunnel("fallback", &[]),
+        tunnel("cafe", &["Cafe", "!aa:bb:cc:*"]),
+        tunnel("ap", &[HOME_AP, "!Guest*"]),
+    ]);
+    r.use_wildcards = true;
+    for missing in [None, Some("")] {
+        assert_eq!(decide(&r, at(Some("Cafe"), missing)), Ok("fallback"));
+        assert_eq!(decide(&r, at(missing, Some(HOME_AP))), Ok("fallback"));
+    }
+    assert_eq!(decide(&r, at(Some("Cafe"), Some(HOME_AP))), Ok("ap"));
+    r.tunnels.push(tunnel("other", &["Ca*"]));
+    assert_eq!(decide(&r, wifi("Cafe")), Ok("other"));
+}
+
+#[test]
 fn every_kind_of_network_has_its_switch_and_tunnel() {
     let mut r = three();
     assert_eq!(decide(&r, None), Err("keep"));
