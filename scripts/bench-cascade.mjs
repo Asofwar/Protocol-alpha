@@ -2,6 +2,7 @@
 import { execFile } from 'node:child_process';
 import { createSocket } from 'node:dgram';
 import { once } from 'node:events';
+import { readFileSync, readSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
@@ -12,12 +13,80 @@ const exit = 'fd77:2::1';
 const round = n => Math.round(n * 100) / 100;
 const numeric = (a, b) => a - b;
 
-export function summarize(report, probes, replies) {
+// These descriptors belong to the two processes started by the namespace shell.
+function relayStats() {
+    return [3, 4].map(fd => {
+        const data = Buffer.alloc(4096);
+        const size = readSync(fd, data, 0, data.length, 0);
+        return data.toString('utf8', 0, size);
+    });
+}
+
+const count = n => Number.isSafeInteger(n) && n >= 0;
+const fullWindow = w => w.seconds >= 0.9 && w.seconds <= 1.1;
+
+function parseStat(line) {
+    // comm can have spaces and parentheses. The remaining fields start at 3.
+    const match = /^(\d+) \(.*\) ([^\n]+)$/s.exec(line?.trim() ?? '');
+    const f = match?.[2].split(/\s+/) ?? [];
+    const stats = [match?.[1], f[11], f[12], f[19], f[21]]; // pid, utime, stime, starttime, rss
+    if (stats.some(s => !/^\d+$/.test(s) || !count(Number(s))) || ['Z', 'X'].includes(f[0])) {
+        throw new Error('Invalid relay process counters');
+    }
+    const [pid, user, system, born, pages] = stats.map(Number);
+    return { pid, user, system, born, pages };
+}
+
+function relayCost(report, receiver, { before, after, hz, pageSize }) {
+    const { duration, omit } = report.start.test_start;
+    const received = receiver.end?.sum_received;
+    const intervals = receiver.intervals.map(i => i.sum);
+    const measured = intervals.filter(w => !w.omitted).reduce((sum, w) => sum + w.bytes, 0);
+    if (omit !== 1 || !count(duration) || duration < 2 || !count(measured) || !measured ||
+        measured !== received?.bytes || measured !== report.end.sum_received.bytes ||
+        !Number.isFinite(received.seconds) || Math.abs(received.seconds - duration) >= 1 ||
+        intervals.some(w => w.sender !== false || typeof w.omitted !== 'boolean' ||
+            !count(w.bytes) || !Number.isFinite(w.seconds) || w.seconds <= 0)) {
+        throw new Error('Inconsistent receiver byte counts or duration');
+    }
+    // iperf3 can merge the warm-up boundary into the first measured interval.
+    const warm = intervals.filter(w => w.omitted);
+    const warmup = warm.length === 1 && warm[0] === intervals[0] && fullWindow(warm[0]) ? warm[0].bytes : null;
+    if (!count(hz) || !hz || !count(pageSize) || !pageSize || pageSize % 1024 ||
+        before.length !== 2 || after.length !== 2) throw new Error('Invalid relay measurement');
+    function cost(ticks) {
+        const seconds = ticks / hz;
+        return {
+            cpu_seconds: seconds,
+            cpu_seconds_per_gib: warmup === null ? null : seconds * 2 ** 30 / (measured + warmup),
+        };
+    }
+    let total = 0;
+    const start = before.map(parseStat);
+    if (start[0].pid === start[1].pid) throw new Error('Expected distinct relay processes');
+    const hops = after.map(parseStat).map((end, i) => {
+        const a = start[i];
+        if (end.pid !== a.pid || end.born !== a.born || end.user < a.user || end.system < a.system) {
+            throw new Error('Relay process changed or CPU counters decreased');
+        }
+        const ticks = (end.user - a.user) + (end.system - a.system);
+        total += ticks;
+        const rss_kib = end.pages * (pageSize / 1024);
+        if (!count(total) || !count(rss_kib)) throw new Error('Invalid relay CPU or RSS');
+        return { ...cost(ticks), rss_kib };
+    });
+    return {
+        received_bytes: measured, warmup_bytes: warmup,
+        first_hop: hops[0], second_hop: hops[1], total: cost(total),
+    };
+}
+
+export function summarize(report, probes, replies, usage) {
     const { reverse, num_streams } = report.start.test_start;
     // An iperf3 client normally reports *sent* intervals. Ask the receiver.
     const receiver = reverse ? report : report.server_output_json;
     const windows = receiver?.intervals?.map(i => i.sum)
-        .filter(w => w.omitted === false && w.seconds >= 0.9 && w.seconds <= 1.1);
+        .filter(w => w.omitted === false && fullWindow(w));
     const rate = report.end?.sum_received?.bits_per_second;
     if (!windows?.length || !Number.isFinite(rate) ||
         windows.some(w => w.sender !== false || !Number.isFinite(w.start) || !Number.isFinite(w.bits_per_second))) {
@@ -30,6 +99,7 @@ export function summarize(report, probes, replies) {
     const rtt = replies.slice().sort(numeric);
     return {
         direction: reverse ? 'down' : 'up', streams: num_streams,
+        ...(usage && { relay: relayCost(report, receiver, usage) }),
         mbps: round(rate / 1e6),
         retransmits: report.end.sum_sent.retransmits ?? null,
         probes, replies: rtt.length,
@@ -65,13 +135,20 @@ async function measure(socket, mode, seconds, streams) {
         sent++;
     }, 50);
     try {
+        const [hz, pageSize] = readFileSync(0, 'ascii').trim().split(/\s+/).map(Number);
+        const before = relayStats();
         const { stdout } = await promisify(execFile)('iperf3', args, {
             timeout: (Number(seconds) + 12) * 1000, maxBuffer: 16 * 1024 * 1024,
         });
+        const after = relayStats();
         clearInterval(timer);
         await sleep(400);
         if (!sent) throw new Error('No RTT samples scheduled');
-        console.log(JSON.stringify(summarize(JSON.parse(stdout), sent, rtt)));
+        const result = summarize(JSON.parse(stdout), sent, rtt, { before, after, hz, pageSize });
+        if (result.relay.warmup_bytes === null) {
+            console.error('Missing separate receiver warm-up interval. CPU seconds per GiB unavailable.');
+        }
+        console.log(JSON.stringify(result));
     } finally {
         clearInterval(timer);
         socket.close();
