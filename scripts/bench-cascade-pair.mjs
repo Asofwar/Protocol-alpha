@@ -27,7 +27,27 @@ export function runPairs(count, run) {
         }
         rounds.push(pair);
     }
-    return { rounds, comparison: compare(files.base.join('\n'), files.candidate.join('\n')) };
+    function summarize(first) {
+        const select = side => files[side].filter((_, i) => !first || rounds[i].order[0] === first).join('\n');
+        // Always compare candidate against base, even when the candidate ran first.
+        return compare(select('base'), select('candidate'));
+    }
+    function slowest(offset) {
+        function minimum(side) {
+            let worst;
+            for (const [i, round] of rounds.entries()) {
+                const { mbps } = round[side][offset];
+                if (!worst || mbps < worst.mbps) worst = { pair: i + 1, mbps };
+            }
+            return worst;
+        }
+        return { base: minimum('base'), candidate: minimum('candidate') };
+    }
+    return {
+        rounds, comparison: summarize(),
+        by_order: { base_first: summarize('base'), candidate_first: summarize('candidate') },
+        slowest: { up: slowest(0), down: slowest(1) },
+    };
 }
 
 function digest(file) {
@@ -60,7 +80,7 @@ function main([base, candidate, ...rest]) {
     });
     check('base');
     check('candidate');
-    console.log(JSON.stringify({ sha256, ...result }));
+    console.log(JSON.stringify({ sha256, same_binary: sha256.base === sha256.candidate, ...result }));
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
