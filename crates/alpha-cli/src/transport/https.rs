@@ -52,7 +52,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
 use super::certificate::FileCertificate;
-use super::records::{encode_batch, send_pending, ChannelBody, RecordDecoder};
+use super::records::{send_pending, ChannelBody, RecordDecoder};
 use super::slots::{Slot, Slots};
 use crate::udp_family;
 
@@ -302,7 +302,7 @@ struct Registration<'a> {
     hub: &'a HttpsHub,
     remote: SocketAddr,
     id: u64,
-    rx: mpsc::Receiver<Bytes>,
+    rx: super::QueueReceiver,
     #[cfg(target_os = "linux")]
     // A replacement must still close the old receiver. The monitor never owns a sender.
     queue: std::sync::Weak<super::SendQueue>,
@@ -412,10 +412,9 @@ impl HttpsHub {
     /// Replaces an older connection from this address. Dropping the old
     /// registration must leave the new one intact.
     fn register(&self, remote: SocketAddr) -> Registration<'_> {
-        let (tx, rx) = mpsc::channel(WS_SEND_QUEUE);
+        let (tx, rx) = super::SendQueue::channel(remote, WS_SEND_QUEUE);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let last_valid = Arc::new(AtomicU64::new(NEVER_VALID));
-        let tx = super::SendQueue::new(remote, tx);
         #[cfg(target_os = "linux")]
         let queue = Arc::downgrade(&tx);
         self.lock().insert(
@@ -998,11 +997,10 @@ async fn run_h2_tunnel(
         tokio::select! {
             // A new batch only once the previous one was handed to hyper;
             // meanwhile messages wait in the bounded queue (SPEC §12.7).
-            msg = tunnel.rx.recv(), if pending.is_none() => {
-                let Some(first) = msg else { break };
+            msg = tunnel.rx.recv_batch(), if pending.is_none() => {
+                let Some(batch) = msg else { break };
                 // Only a client with a valid Init gets an answer (SPEC §6.6).
                 slot.admit();
-                let batch = encode_batch(&first, || tunnel.rx.try_recv().ok());
                 if batch.is_empty() {
                     continue;
                 }
@@ -1649,7 +1647,7 @@ mod tests {
         let mut first = hub.register(remote);
         assert_eq!(hub.send_tun_batch(remote, packets.into_iter()), 2);
         for packet in packets {
-            assert_eq!(first.rx.try_recv().unwrap(), packet);
+            assert_eq!(first.rx.recv().await.unwrap(), packet);
         }
         for _ in 0..WS_SEND_QUEUE {
             assert!(hub.send(remote, b"m"));

@@ -14,38 +14,106 @@ mod slots;
 
 use crate::AtomicU64;
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use alpha_core::endpoint::PeerId;
 use bytes::Bytes;
-use tokio::sync::mpsc::{error::TrySendError, Sender};
+use tokio::sync::mpsc::{self, error::TrySendError, Sender};
 
 const BURST_WAIT: Duration = Duration::from_millis(10);
-const QUEUE_POLL: Duration = Duration::from_micros(100);
+const SHARED_WAIT: Duration = Duration::from_micros(100);
+
+// SPEC §12.7: TUN readers must not hold permits while waiting for a burst.
+// A pending reserve_many would take partial capacity away from control messages.
+#[derive(Default)]
+struct QueueSpace {
+    armed: AtomicBool,
+    lock: Mutex<()>,
+    changed: Condvar,
+}
+
+impl QueueSpace {
+    fn wait_while(&self, budget: Duration, mut blocked: impl FnMut() -> bool) {
+        let until = Instant::now() + budget;
+        let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let remaining = until.saturating_duration_since(Instant::now());
+        let _wait = self.changed.wait_timeout_while(guard, remaining, |_| {
+            // Pair with notify before checking the channel to catch a racing drain.
+            self.armed.swap(true, Ordering::AcqRel);
+            blocked()
+        });
+    }
+
+    fn notify(&self) {
+        if self.armed.swap(false, Ordering::AcqRel) {
+            // A reader may still be between its capacity check and parking.
+            drop(self.lock.lock());
+            self.changed.notify_all();
+        }
+    }
+}
+
+// Keep only the notification alive so replacing a sender still closes its queue.
+struct QueueReceiver {
+    messages: mpsc::Receiver<Bytes>,
+    space: Arc<QueueSpace>,
+}
+
+impl QueueReceiver {
+    async fn recv(&mut self) -> Option<Bytes> {
+        let message = self.messages.recv().await?;
+        self.space.notify();
+        Some(message)
+    }
+
+    // HTTP/2 drains several messages per frame. Wake the TUN readers once.
+    async fn recv_batch(&mut self) -> Option<Bytes> {
+        let first = self.messages.recv().await?;
+        let batch = records::encode_batch(&first, || self.messages.try_recv().ok());
+        self.space.notify();
+        Some(batch)
+    }
+}
+
+impl Drop for QueueReceiver {
+    fn drop(&mut self) {
+        self.messages.close();
+        self.space.notify();
+    }
+}
 
 /// A connection owns its queue and counters. A late send to an old queue
 /// cannot affect stats for its replacement (SPEC §12.7).
 struct SendQueue {
     tx: Sender<Bytes>,
+    space: Arc<QueueSpace>,
     remote: SocketAddr,
     full: AtomicU64,
     closed: AtomicU64,
     #[cfg(target_os = "linux")]
     // One early drop for a full data burst. Only the HTTP/2 server sets it.
-    pressure: std::sync::atomic::AtomicBool,
+    pressure: AtomicBool,
 }
 
 impl SendQueue {
+    fn channel(remote: SocketAddr, capacity: usize) -> (Arc<Self>, QueueReceiver) {
+        let (tx, messages) = mpsc::channel(capacity);
+        let queue = Self::new(remote, tx);
+        let space = Arc::clone(&queue.space);
+        (queue, QueueReceiver { messages, space })
+    }
+
     fn new(remote: SocketAddr, tx: Sender<Bytes>) -> Arc<Self> {
         Arc::new(Self {
             tx,
+            space: Arc::default(),
             remote,
             full: AtomicU64::new(0),
             closed: AtomicU64::new(0),
             #[cfg(target_os = "linux")]
-            pressure: std::sync::atomic::AtomicBool::new(false),
+            pressure: AtomicBool::new(false),
         })
     }
 
@@ -79,7 +147,7 @@ impl SendQueue {
                 && self.pressure.swap(false, Ordering::Relaxed);
             packets.take(count - usize::from(signal))
         };
-        let sent = writer.send(&self.tx, packets);
+        let sent = writer.send(self, packets);
         if sent < count {
             self.record_drop(count - sent, self.tx.is_closed());
         }
@@ -125,7 +193,7 @@ impl TunWriter {
         }
         self.last = Some((first, now));
         self.wait = if now < self.shared_until {
-            QUEUE_POLL
+            SHARED_WAIT
         } else {
             BURST_WAIT
         };
@@ -140,14 +208,19 @@ impl TunWriter {
 
     fn send<'a>(
         &mut self,
-        tx: &Sender<Bytes>,
+        queue: &SendQueue,
         packets: impl ExactSizeIterator<Item = &'a [u8]>,
     ) -> usize {
-        queue_burst(tx, packets, |count| {
-            // No permits, endpoint locks or connection locks held here.
-            let until = Instant::now() + std::mem::take(&mut self.wait);
-            while tx.capacity() < count && !tx.is_closed() && Instant::now() < until {
-                std::thread::sleep(QUEUE_POLL);
+        queue_burst(&queue.tx, packets, |count| {
+            let budget = std::mem::take(&mut self.wait);
+            let blocked = || queue.tx.capacity() < count && !queue.tx.is_closed();
+            if budget == SHARED_WAIT {
+                // Exactly one short pause across all destinations (SPEC §12.7).
+                if blocked() {
+                    std::thread::sleep(budget);
+                }
+            } else if !budget.is_zero() {
+                queue.space.wait_while(budget, blocked);
             }
         })
     }
@@ -181,7 +254,69 @@ fn queue_burst<'a>(
 mod tests {
     use super::*;
     use bytes::Bytes;
+    use futures_util::FutureExt;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn space_and_close_wake_waiters_without_reserving_control_slots() {
+        enum Drain {
+            WebSocket,
+            H2,
+            Close,
+        }
+        for action in [Drain::WebSocket, Drain::H2, Drain::Close] {
+            let (queue, mut rx) = SendQueue::channel("127.0.0.1:443".parse().unwrap(), 2);
+            assert!(queue.send(b"old"));
+            let (armed, waiting) = std::sync::mpsc::channel();
+            let (done, finished) = std::sync::mpsc::channel();
+            let timeout = Duration::from_secs(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    queue.space.wait_while(timeout * 3, || {
+                        let blocked = !queue.tx.is_closed() && queue.tx.capacity() < 2;
+                        armed.send(()).unwrap();
+                        blocked
+                    });
+                    done.send(queue.tx.is_closed()).unwrap();
+                });
+                waiting.recv_timeout(timeout).unwrap();
+                assert!(queue.send(b"control"));
+                match action {
+                    Drain::WebSocket => {
+                        assert_eq!(rx.recv().now_or_never().flatten().unwrap(), &b"old"[..]);
+                        assert_eq!(rx.recv().now_or_never().flatten().unwrap(), &b"control"[..]);
+                    }
+                    Drain::H2 => {
+                        let batch = rx.recv_batch().now_or_never().flatten().unwrap();
+                        assert_eq!(batch, &b"\x00\x03old\x00\x07control"[..]);
+                    }
+                    Drain::Close => drop(rx),
+                }
+                assert_eq!(
+                    finished.recv_timeout(timeout).unwrap(),
+                    matches!(action, Drain::Close)
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn many_saturated_peers_share_one_read_budget() {
+        let mut writer = TunWriter::default();
+        let routed: Vec<_> = (0..64).map(|i| (PeerId(i), i)).collect();
+        writer.begin_read(Duration::ZERO, &routed);
+        assert_eq!(writer.wait, SHARED_WAIT);
+        for _ in routed {
+            let (queue, _rx) = SendQueue::channel("127.0.0.1:443".parse().unwrap(), 1);
+            assert!(queue.send(b"old"));
+            assert_eq!(
+                queue.send_batch(&mut writer, [b"x".as_slice()].into_iter()),
+                0
+            );
+            assert!(writer.wait.is_zero());
+            assert_eq!(queue.full.load(Ordering::Relaxed), 1);
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -218,7 +353,7 @@ mod tests {
         q.pressure.store(true, Ordering::Relaxed);
         let burst = [b"a".as_slice(), b"b", b"c"];
         let mut shared = TunWriter {
-            wait: QUEUE_POLL,
+            wait: SHARED_WAIT,
             ..TunWriter::default()
         };
         assert_eq!(q.send_batch(&mut shared, burst.into_iter()), 1);
@@ -260,18 +395,18 @@ mod tests {
         writer.begin_read(at(1), &[b, b]);
         assert_eq!(writer.wait, BURST_WAIT);
         writer.begin_read(at(2), &[a]);
-        assert_eq!(writer.wait, QUEUE_POLL);
+        assert_eq!(writer.wait, SHARED_WAIT);
         writer.begin_read(at(12), &[b, a]);
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = SendQueue::channel("127.0.0.1:443".parse().unwrap(), 1);
         let msg = [b"data".as_slice()];
         assert_eq!(writer.send(&tx, msg.into_iter()), 1);
-        assert_eq!(writer.wait, QUEUE_POLL);
+        assert_eq!(writer.wait, SHARED_WAIT);
         assert_eq!(writer.send(&tx, msg.into_iter()), 0);
         assert!(writer.wait.is_zero());
-        rx.try_recv().unwrap();
+        rx.messages.try_recv().unwrap();
         assert_eq!(writer.send(&tx, msg.into_iter()), 1);
         writer.begin_read(at(19), &[b]);
-        assert_eq!(writer.wait, QUEUE_POLL);
+        assert_eq!(writer.wait, SHARED_WAIT);
         writer.begin_read(at(23), &[b]);
         assert_eq!(writer.wait, BURST_WAIT);
         writer.begin_read(at(50), &[a]);
@@ -306,14 +441,14 @@ mod tests {
 
     #[test]
     fn stalled_tunnel_keeps_only_the_prefix_that_fits() {
-        let (tx, mut rx) = mpsc::channel(2);
-        tx.try_send(Bytes::from_static(b"old")).unwrap();
+        let (tx, mut rx) = SendQueue::channel("127.0.0.1:443".parse().unwrap(), 2);
+        assert!(tx.send(b"old"));
         assert_eq!(
             TunWriter::dedicated().send(&tx, [b"a".as_slice(), b"b"].into_iter()),
             1
         );
-        assert_eq!(rx.try_recv().unwrap(), &b"old"[..]);
-        assert_eq!(rx.try_recv().unwrap(), &b"a"[..]);
+        assert_eq!(rx.messages.try_recv().unwrap(), &b"old"[..]);
+        assert_eq!(rx.messages.try_recv().unwrap(), &b"a"[..]);
         drop(rx);
         assert_eq!(
             TunWriter::dedicated().send(&tx, [b"gone".as_slice()].into_iter()),
