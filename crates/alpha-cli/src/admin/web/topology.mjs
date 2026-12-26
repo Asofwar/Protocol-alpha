@@ -1,4 +1,4 @@
-import {escape as esc} from "./model.mjs";
+import {escape as esc, size} from "./model.mjs";
 
 const number = new Intl.NumberFormat("ru-RU",{maximumFractionDigits:2});
 const subnets = new Intl.PluralRules("ru");
@@ -10,7 +10,7 @@ export function bits(value) {
   while (value >= 1000 && unit < 4) {unit++; value /= 1000;}
   return number.format(value) + "\u00a0" + ["бит/с","Кбит/с","Мбит/с","Гбит/с","Тбит/с"][unit];
 }
-const delay = link => link.rtt_us == null ? "Нет замера" : number.format(link.rtt_us/1000) + "\u00a0мс";
+const latency = us => us == null ? "Нет замера" : number.format(us/1000) + "\u00a0мс";
 const loss = link => link.attempts ? number.format(100*link.missed/link.attempts) + "\u00a0%" : "—";
 
 export const exitNames = {auto:"Автоматический выбор",primary:"Основной маршрут",reserve:"Резервный выход"};
@@ -91,7 +91,8 @@ export function routeMap(state) {
       html += '<button class="fork standby" data-hop="9">'+esc(label(state,{index:9}))+' · '+status+symbol("right")+'</button>';
     }
     if (!link) continue;
-    const status = link.reached ? delay(link) : "Нет ответа";
+    const status = (link.reached ? latency(link.rtt_us) : "Нет ответа") +
+      (link.missed ? " · Потери ICMP "+loss(link) : "");
     html += `<div class="track hop-link${link.reached ? "" : " broken"}">
       <span><b>${link.tcp ? "TCP" : "UDP"}</b> · ${status}</span>
       <span class="flow"><span class="tx">${symbol("up")}<span class="sr">Отправка </span>${bits(link.tx_bps)}</span>
@@ -177,7 +178,86 @@ export function speedView(report,target) {
       '</div><p class="foot">Результат одного TCP-потока внутри туннеля. Повторить проверку можно через минуту.</p>';
 }
 
-export function hopDetails(state, index, values) {
+// Reports arrive independently at each hop. Never stitch two transports
+// together or retain a missing segment, even if its index is reused.
+export function sampleLinks(previous, route = []) {
+  return route.map(({index,at,next}) => {
+    if (!next) return [];
+    const history = previous[index] || [], last = history.at(-1);
+    const sample = {...next,at};
+    if (!last || at < last.at || last.tcp !== next.tcp) return [sample];
+    if (at === last.at) return history;
+    return [...history.filter(p => at-p.at <= 300).slice(-99),sample];
+  });
+}
+
+const clock = new Intl.DateTimeFormat("ru-RU",{hour:"2-digit",minute:"2-digit",second:"2-digit"});
+const stamp = seconds => clock.format(seconds*1000);
+
+function trend(points,key,format) {
+  const start = points[0].at, duration = points.at(-1).at-start;
+  const valid = points.filter(p => Number.isFinite(p[key]));
+  if (!valid.length) return "<small>Нет замеров</small>";
+  if (!duration) return "<small>Первый замер</small>";
+  const peak = Math.max(...valid.map(p => p[key]));
+  let path = "", previous;
+  for (const p of points) {
+    if (!Number.isFinite(p[key])) { previous = null; continue; }
+    const x = (200*(p.at-start)/duration).toFixed(1);
+    const y = (40-36*p[key]/(peak || 1)).toFixed(1);
+    // The observer samples every four seconds. Break the line on a gap.
+    path += previous && p.at-previous.at <= 12 ? `L${x} ${y}` : `M${x} ${y}h0`;
+    previous = p;
+  }
+  return `<div class="trend"><svg aria-hidden="true" viewBox="0 0 200 44" preserveAspectRatio="none">
+    <path class="gridline" d="M0 4h200M0 22h200M0 40h200"/><path d="${path}"/></svg>
+    <small>Пик ${format(peak)}</small></div>`;
+}
+
+function linkView(index,link,points) {
+  const row = (kind,title,key,format) => `<div class="line ${kind}">
+    <div class="rate"><span>${title}</span><strong>${format(link[key])}</strong></div>
+    ${trend(points,key,format)}</div>`;
+  return `<section class="group link-stats" aria-label="Участок до узла ${index+2}">
+    <div class="line"><strong>До узла ${index+2} · ${link.tcp ? "TCP" : "UDP"}</strong>
+    ${link.reached ? '<span class="live">На связи</span>' : '<span class="red">Нет ответа</span>'}</div>
+    ${row("rx",symbol("down")+"Приём","rx_bps",bits)}
+    ${row("tx",symbol("up")+"Отправка","tx_bps",bits)}
+    ${row("latency","Задержка","rtt_us",latency)}
+    <div class="line">Потери ICMP<span>${link.attempts ? `${loss(link)} · ${link.missed} из ${link.attempts}` : "Нет замеров"}</span></div>
+    ${link.reached && link.attempts && link.missed === link.attempts
+      ? '<div class="line">Узел передаёт отчёты, но не отвечает на запросы ICMP.</div>' : ""}
+    ${points.length < 2 ? "" : `<button class="line" id="link-readings">Все замеры
+      <small>${stamp(points[0].at)}–${stamp(points.at(-1).at)}</small>${symbol("right")}</button>`}
+    </section>`;
+}
+
+export function linkReadings(points,index) {
+  return `<button class="wide plain" data-hop="${index}">К узлу ${index+1}</button>
+    <dl class="group readings">${points.slice().reverse().map(p => `<div class="line">
+      <dt>${stamp(p.at)}<small>${latency(p.rtt_us)}</small><small>Потери ICMP ${loss(p)}</small></dt>
+      <dd><span class="rx">Приём ${bits(p.rx_bps)}</span>
+      <span class="tx">Отправка ${bits(p.tx_bps)}</span></dd></div>`).join("")}</dl>`;
+}
+
+const roles = new Map([["pa-users","Клиенты"],["pa-down","К следующему узлу"],
+  ["pa-up","К предыдущему узлу"],["pa-spare","Резервный выход"]]);
+
+function processes(hop) {
+  const rows = (hop.alpha || []).map(p => {
+    if (!roles.has(p.name)) return "";
+    const stats = [["CPU",p.cpu,n => n+" %"],["Память (RSS)",p.rss_bytes,size],
+      ["Повторы TCP",p.tcp_retrans,number.format],["Сбросы в очереди HTTPS",p.queue_drops,number.format]]
+      .filter(([,n]) => Number.isSafeInteger(n) && n >= 0);
+    if (!stats.length) return "";
+    return `<div class="process"><strong>${roles.get(p.name)}</strong><small>${stamp(p.at ?? hop.at)}</small>
+      <dl>${stats.map(([key,n,format]) => `<div><dt>${key}</dt><dd>${format(n)}</dd></div>`).join("")}</dl></div>`;
+  }).join("");
+  return rows ? `<h2>Процессы Alpha</h2><div class="group">${rows}</div>
+    <p class="foot">100 % CPU соответствует одному логическому ядру. Панель показывает повторы TCP и сбросы с запуска процесса.</p>` : "";
+}
+
+export function hopDetails(state, index, values, history = []) {
   const spare = index === 9 && state.reserve;
   const hop = spare ? {index:9,at:state.exits?.at,internet:state.exits?.reserve_exit} : state.network?.[index];
   if (!hop) return null;
@@ -191,20 +271,18 @@ export function hopDetails(state, index, values) {
   }
   if (!index) info.push(["Для клиентов",state.endpoint]);
   const link = hop.next;
-  if (link) {
-    info.push(["До узла "+(index+2),link.reached ? "На связи" : "Нет ответа",link.reached],
-      ["Транспорт",link.tcp ? "HTTP/2 · TLS · TCP" : "UDP"],
-      ["Задержка",delay(link)],["Потери ICMP",link.attempts ? `${loss(link)} · ${link.missed} из ${link.attempts}` : "Нет замеров"],
-      ["Отправка",bits(link.tx_bps)],["Приём",bits(link.rx_bps)]);
-  }
+  if (link) info.push(["Транспорт",link.tcp ? "HTTP/2 · TLS · TCP" : "UDP"]);
+  const chart = link ? linkView(index,link,history[index]?.length ? history[index] : [{...link,at:hop.at}]) : "";
   const ips = checks(hop.internet);
-  const html = values(info) + (ips.length ? "<h2>Внешний адрес узла</h2>"+values(ips) : "") +
+  const html = (link ? "<h2>Сервер</h2>" : "") + values(info) + processes(hop) +
+    (ips.length ? "<h2>Внешний адрес узла</h2>"+values(ips) : "") +
     '<p class="foot">Для диагностики на сервере выполните <code>sudo alphactl doctor</code>.</p>';
   const control = canSwitch(state,index)
     ? '<button class="wide soft" id="change-link" data-transport="'+(link.tcp ? "udp" : "tcp")+'">Перейти на '+(link.tcp ? "UDP" : "TCP")+'</button>' : "";
   const speed = speedTarget(state,index)
     ? '<button class="wide soft" id="speed-test">'+symbol("traffic")+'Измерить скорость</button>' : "";
-  return [label(state,hop),html+speed+control+'<button class="plain wide" id="name-node">Изменить название</button>'];
+  const body = link ? chart+speed+control+html : html+speed;
+  return [label(state,hop),body+'<button class="plain wide" id="name-node">Изменить название</button>'];
 }
 
 // One notification per sustained transition, including recovery. A
