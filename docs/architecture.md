@@ -23,7 +23,7 @@
 
 | Путь | Что там |
 |---|---|
-| `Cargo.toml` | Workspace: `alpha-core`, `alpha-cli`, `alpha-android`. Общие версия (`0.1.2`), редакция Rust и лицензия `MIT OR Apache-2.0`, общие предупреждения (`missing_docs`, все предупреждения clippy). |
+| `Cargo.toml` | Workspace: `alpha-core`, `alpha-cli`, `alpha-android`. Общие версия (`0.1.3`), редакция Rust и лицензия `MIT OR Apache-2.0`, общие предупреждения (`missing_docs`, все предупреждения clippy). |
 | `rust-toolchain.toml` | Закреплённая версия Rust (1.100.1) с `rustfmt` и `clippy`. |
 | `.cargo/config.toml` | Флаг сборки `--cfg poly1305_force_soft`: переносимая реализация Poly1305 быстрее для пакетов размером до MTU (см. [Производительность](benchmarks.md)). |
 | `crates/alpha-core/` | Ядро протокола: рукопожатие, сеансы, шифрование, обфускация, `Endpoint`. Библиотека без сети и TUN. |
