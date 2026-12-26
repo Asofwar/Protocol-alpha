@@ -208,6 +208,37 @@ async fn every_client_gets_an_instance_and_an_answer() {
 }
 
 #[tokio::test]
+async fn network_rules_are_available_on_the_windows_pipe() {
+    let name = pipe_name();
+    let (listener, server) = service_pipe(&name);
+    let dir = TempDir::new();
+    let store = ProfileStore::open(dir.path().join("store")).expect("store");
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let service = tokio::spawn(serve_until(
+        Service::new(NoTunnels, store),
+        listener,
+        server,
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let enabled = tokio::task::spawn_blocking(move || {
+        let pipe = open_client(&name, CLIENT_ACCESS)?;
+        (&pipe).write_all(b"{\"id\":1,\"method\":\"auto_status\"}\n")?;
+        let mut line = String::new();
+        BufReader::new(&pipe).read_line(&mut line)?;
+        let reply: serde_json::Value = serde_json::from_str(&line)?;
+        io::Result::Ok(reply["result"]["auto"]["enabled"].as_bool())
+    })
+    .await
+    .expect("no panic")
+    .expect("status");
+    stop.send(()).expect("running");
+    service.await.expect("stopped");
+    assert_eq!(enabled, Some(false));
+}
+
+#[tokio::test]
 async fn allowed_user_may_talk_but_never_serve() {
     let me = me();
     // The real entry of an allowed user, and no administrators entry, so
