@@ -129,8 +129,45 @@ EOF
             ip netns exec srv iperf3 -6 -s -1 -B fd77::1 >/dev/null &
             listener=$!
             wait_listen 5201 "$listener"
-            ip netns exec cli iperf3 -6 -c fd77::1 -B fd77::2 -P "$streams" \
-                -t "$secs" -O 1 "${flags[@]}"
+            # CPU covers the whole iperf3 call including warm-up. VmHWM spans the process lifetime.
+            python3 -I - "$client" "$server" "$mode" "$direction" \
+                ip netns exec cli iperf3 -6 -c fd77::1 -B fd77::2 -P "$streams" \
+                -t "$secs" -O 1 "${flags[@]}" <<'PY'
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+def ticks(proc):
+    # Skip pid and (comm), which can contain spaces or parentheses.
+    fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+    return fields[19], int(fields[11]) + int(fields[12])  # starttime, utime + stime
+
+
+client, server, mode, direction, *command = sys.argv[1:]
+procs = {"client": Path("/proc") / client, "server": Path("/proc") / server}
+hz = os.sysconf("SC_CLK_TCK")
+before = {role: ticks(proc) for role, proc in procs.items()}
+start = time.monotonic()
+if rc := subprocess.call(command):
+    sys.exit(rc)
+elapsed = time.monotonic() - start
+for role, proc in procs.items():
+    born, total = ticks(proc)
+    previous, base = before[role]
+    if previous != born or total < base:
+        sys.exit(f"invalid {role} CPU counters")
+    cpu = 100 * (total - base) / hz / elapsed
+    status = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines())
+    rss = int(status["VmRSS"].split()[0])
+    peak = int(status["VmHWM"].split()[0])
+    print(
+        f"  {mode} {direction} {role} wall_s={elapsed:.3f} "
+        f"cpu_pct={cpu:.2f} rss_kib={rss} vmhwm_kib={peak}"
+    )
+PY
             wait "$listener"
         done
     fi
