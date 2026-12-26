@@ -165,6 +165,56 @@ fn seal_batch(
 const C_ADDR: &str = "192.0.2.10:40000";
 const S_ADDR: &str = "203.0.113.1:51820";
 
+fn tx_datagrams(actions: Vec<(Action, usize)>) -> Vec<(Vec<u8>, usize)> {
+    actions
+        .into_iter()
+        .filter_map(|(action, ip_bytes)| match action {
+            Action::SendDatagram { bytes, .. } => Some((bytes, ip_bytes)),
+            _ => {
+                assert_eq!(ip_bytes, 0);
+                None
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn tx_lengths_follow_only_packets_actually_flushed_after_handshake() {
+    let (c, s) = (udp(C_ADDR), udp(S_ADDR));
+    let (mut client, mut server, mut rng) = make_pair(c, s, None);
+    let t = Duration::ZERO;
+    let peer = PeerId(0);
+    let init = tx_datagrams(client.send_ip_packet_with_tx(t, unix_at(t), peer, b"stale", &mut rng));
+    assert_eq!(init[0].1, 0);
+    let resp = tx_datagrams(server.handle_datagram_with_tx(t, unix_at(t), c, &init[0].0, &mut rng));
+    assert_eq!(resp[0].1, 0);
+    let dropped = server.send_ip_packet_with_tx(t, unix_at(t), peer, b"no session", &mut rng);
+    assert!(tx_datagrams(dropped).is_empty());
+
+    // Delay the response until only the first packet has expired (§12.7).
+    let later = Duration::from_secs(alpha_core::constants::PENDING_PACKET_TTL_SECS);
+    let packets: [&[u8]; 2] = [b"a", b"second"];
+    let Err(queued) = client.prepare_send_with_tx(later, unix_at(later), peer, &packets, &mut rng)
+    else {
+        panic!("no session yet");
+    };
+    assert!(tx_datagrams(queued).is_empty());
+    let flushed = tx_datagrams(client.handle_datagram_with_tx(
+        later,
+        unix_at(later),
+        s,
+        &resp[0].0,
+        &mut rng,
+    ));
+    assert_eq!(client.pending_drops(peer).unwrap().expired, 1);
+    assert_eq!(flushed.len(), packets.len());
+    for ((bytes, length), packet) in flushed.into_iter().zip(packets) {
+        let (_, delivered) = receive(&mut server, c, &bytes, later, &mut rng);
+        assert_eq!(length, packet.len());
+        assert_eq!(length, delivered[0].1.len());
+    }
+}
+
 /// Runs the handshake through the pipelined receive path. Returns endpoints
 /// with established sessions on both sides; the server's session is confirmed
 /// by the client's queued packets.
@@ -209,6 +259,19 @@ fn establish() -> (Endpoint, Endpoint, TestRng, Duration) {
             .collect::<Vec<_>>()
     );
     (client, server, rng, now)
+}
+
+#[test]
+fn tx_lengths_exclude_interleaved_rekey_init_and_keepalive() {
+    let (mut client, _, mut rng, now) = establish();
+    let at = now + Duration::from_secs(alpha_core::constants::REKEY_AFTER_SECS);
+    let packets: [&[u8]; 3] = [b"one", b"", b"four"];
+    let Err(actions) = client.prepare_send_with_tx(at, unix_at(at), PeerId(0), &packets, &mut rng)
+    else {
+        panic!("rekey requires the slow path");
+    };
+    let lengths: Vec<_> = tx_datagrams(actions).into_iter().map(|(_, n)| n).collect();
+    assert_eq!(lengths, [3, 0, 0, 4]);
 }
 
 #[test]
