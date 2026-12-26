@@ -64,6 +64,7 @@ use parallel::{Distribution, Routes};
 
 /// Batches that may wait in the receive FIFO before the UDP reader blocks.
 const FIFO_DEPTH: usize = 256;
+const _: () = assert!(FIFO_DEPTH >= 4 && super::HTTPS_INBOUND_DEPTH >= 4);
 
 /// Most datagrams one UDP read batch collects.
 const UDP_BATCH: usize = 128;
@@ -1926,7 +1927,7 @@ mod tests {
     }
 
     /// A client and a server endpoint after a completed handshake.
-    fn established_pair(now: Duration) -> (Endpoint, Endpoint) {
+    pub(super) fn established_pair(now: Duration) -> (Endpoint, Endpoint) {
         use alpha_core::endpoint::{EndpointConfig, EndpointRole, PeerConfig};
         use alpha_core::handshake::StaticKeyPair;
 
