@@ -38,6 +38,7 @@
 | T-17 | HTTPS-транспорт и автопереход на Windows | T-13 | `crates/alpha-cli/src/platform/{mod,windows}.rs`, `crates/alpha-cli/src/transport/select.rs` | done |
 | T-29.4 | Подключение HTTPS без ожидания секундного таймера | T-17 | `client`, `transport`, `platform/dataplane.rs` | done (PR #261) |
 | T-29.6 | Ожидание места в очереди HTTPS по сигналу | T-29.4 | `transport/{mod,https,https_client}.rs` | done (PR #265) |
+| T-29.8a | Чтение записей без лишней копии | T-29.6 | `transport/records.rs` | done (PR #275) |
 | T-18 | Постквантовая аутентификация (SPEC 0.2) | T-13 | `SPEC.md`, `crates/alpha-core/src/{handshake,handshake_v2,kem,assembly,obfs,constants}.rs`, `crates/alpha-core/src/endpoint/*`, `crates/alpha-cli/src/{keys,config,client,diagnose,main}.rs`, `crates/alpha-cli/src/platform/linux.rs`, `scripts/netns-test.sh`, `fuzz/*` | done |
 | T-20 | GUI-клиент в духе WG Tunnel (Android и компьютеры) | T-15, T-16 | `apps/{autotunnel,ui,app,desktop}/*`, `apps/settings.gradle.kts`, `apps/gradle/libs.versions.toml`, `crates/alpha-cli/src/service*`, `docs/{desktop-app,desktop-service,android}.md` | done (PR #51, #58, #77, #80, #83, #91–#101); до выпуска ручная проверка на устройствах, см. раздел T-20 |
 | T-21 | Общий профиль приложений и постквантовые ключи в нём | T-16, T-18 | `crates/alpha-cli/src/profile*`, `crates/alpha-android/*`, `apps/tunnel-api/*`, `apps/tunnel/*`, `fuzz/fuzz_targets/app_profile.rs`, `docs/android.md` | done |

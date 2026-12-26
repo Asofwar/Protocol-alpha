@@ -198,32 +198,38 @@ impl RecordDecoder {
     ) -> Result<Option<&'a [u8]>, RecordError> {
         while let Some(size) = self.record_size(chunk)? {
             // A prior push() or stop may have buffered several whole records.
-            let needed = size.saturating_sub(self.buf.len());
+            let buffered = self.buf.len();
+            let needed = size.saturating_sub(buffered);
             let Some((head, rest)) = chunk.split_at_checked(needed) else {
+                // The length is validated. Once payload bytes arrive, size
+                // scratch for this record even if it spans many tiny frames.
+                if self.buf.capacity() < size && buffered + chunk.len() > RECORD_HEADER_LEN {
+                    self.buf.reserve(needed);
+                }
                 break;
             };
-            let frame = if self.buf.is_empty() {
-                head
+            // The checked split supplies exactly the missing bytes. If only
+            // the header was split, the whole payload is in this DATA frame.
+            let payload = if buffered <= RECORD_HEADER_LEN {
+                &head[RECORD_HEADER_LEN - buffered..]
             } else {
                 self.buf.extend_from_slice(head);
-                &self.buf[..]
+                &self.buf[RECORD_HEADER_LEN..size]
             };
-            // size includes the header. The checked split supplies exactly
-            // the missing bytes if the buffer did not already hold them all.
-            let more = deliver(&frame[RECORD_HEADER_LEN..size]);
-            if !self.buf.is_empty() {
-                if self.buf.len() == size {
-                    self.buf.clear();
-                } else {
-                    self.buf.advance(size);
-                }
+            let more = deliver(payload);
+            if buffered > size {
+                self.buf.advance(size);
+            } else if buffered != 0 {
+                self.buf.clear();
             }
             if !more {
                 return Ok(Some(rest));
             }
             chunk = rest;
         }
-        self.buf.extend_from_slice(chunk);
+        if !chunk.is_empty() {
+            self.buf.extend_from_slice(chunk);
+        }
         Ok(None)
     }
 
@@ -372,6 +378,47 @@ mod tests {
         let mut dec = RecordDecoder::new();
         dec.push(&[0xff, 0xff]);
         assert_eq!(dec.next_record(), Err(RecordError::TooLong(0xffff)));
+    }
+
+    #[test]
+    fn split_length_does_not_copy_the_complete_payload_into_scratch() {
+        let wire = encode_all(&[&[5; MAX_RECORD]]);
+        for split in 1..=RECORD_HEADER_LEN {
+            let mut decoder = RecordDecoder::new();
+            assert_eq!(decoder.drain_chunk(&wire[..split], |_| false), Ok(None));
+            let mut received = false;
+            let result = decoder.drain_chunk(&wire[split..], |record| {
+                assert_eq!(record.as_ptr(), wire[RECORD_HEADER_LEN..].as_ptr());
+                received = true;
+                true
+            });
+            assert_eq!(result, Ok(None));
+            assert!(received);
+        }
+    }
+
+    #[test]
+    fn split_payload_reuses_one_bounded_buffer_across_fragments() {
+        let wire = encode_all(&[&[9; MAX_RECORD]]);
+        let mut decoder = RecordDecoder::new();
+        for _ in 0..2 {
+            assert_eq!(decoder.drain_chunk(&wire[..3], |_| false), Ok(None));
+            assert_eq!(decoder.buffered(), 3);
+            assert!(decoder.buf.capacity() >= wire.len());
+            let scratch = decoder.buf.as_ptr();
+            let mut received = false;
+            for fragment in wire[3..].chunks(7) {
+                let result = decoder.drain_chunk(fragment, |record| {
+                    assert_eq!(record, &wire[RECORD_HEADER_LEN..]);
+                    received = true;
+                    true
+                });
+                assert_eq!(result, Ok(None));
+                assert_eq!(decoder.buf.as_ptr(), scratch);
+            }
+            assert!(received);
+            assert_eq!(decoder.buffered(), 0);
+        }
     }
 
     #[test]
