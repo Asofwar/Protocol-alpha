@@ -25,6 +25,11 @@ test_mode() {
     ip -n cli link set lo up
     ip -n srv link set vs up
     ip -n cli link set vc up
+    # Keep the same RTT from the TCP handshake through both measurements.
+    if ((secs && delay)); then
+        ip netns exec srv tc qdisc add dev vs root netem delay "${delay}ms"
+        ip netns exec cli tc qdisc add dev vc root netem delay "${delay}ms"
+    fi
 
     openssl req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
         -subj /CN=test-ca -addext 'basicConstraints=critical,CA:TRUE' \
@@ -115,14 +120,24 @@ EOF
         sleep 0.05
     done
     if ((i == 100)); then echo "$mode: tunnel not ready" >&2; exit 1; fi
+    # Fail the benchmark if the tunnel came up before the emulated link was active.
+    if ((secs && delay)); then
+        local ns dev
+        for ns in srv cli; do
+            if [[ $ns == srv ]]; then dev=vs; else dev=vc; fi
+            if ! ip netns exec "$ns" env LC_ALL=C tc -s qdisc show dev "$dev" |
+                awk '$1 == "qdisc" { netem = ($2 == "netem") }
+                     netem && $1 == "Sent" && $4 > 0 { used = 1 }
+                     END { exit !used }'; then
+                echo "$mode: no traffic through netem on $dev during setup" >&2
+                exit 1
+            fi
+        done
+    fi
     verify_streams 1 1
     verify_streams 24 "$lanes"
 
     if ((secs)); then
-        if ((delay)); then
-            ip netns exec srv tc qdisc add dev vs root netem delay "${delay}ms"
-            ip netns exec cli tc qdisc add dev vc root netem delay "${delay}ms"
-        fi
         for direction in up down; do
             if [[ $direction == down ]]; then flags=(-R); fi
             echo "$mode $direction: $streams streams, ${secs}s, ${delay}ms each way"
