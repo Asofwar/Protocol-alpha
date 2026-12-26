@@ -254,6 +254,7 @@ async fn run_inner<T: BlockingTun>(
 
     let mut second = interval(SUPERVISOR_PERIOD);
     second.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let ready = https.as_ref().and_then(ClientHttps::explicit_client);
     let mut tracker = StatusTracker::new(server);
     if server.is_some() {
         control.emit(TunnelEvent::Connecting);
@@ -281,7 +282,7 @@ async fn run_inner<T: BlockingTun>(
                     shared.dispatch(actions);
                 }
             }
-            _ = second.tick() => {
+            () = super::supervisor_tick(&mut second, ready.as_deref()) => {
                 let now = shared.now();
                 let mut actions = Vec::new();
                 let mut seen = None;

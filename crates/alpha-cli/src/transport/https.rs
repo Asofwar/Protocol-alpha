@@ -33,10 +33,10 @@ use alpha_core::constants::{
 };
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
-use bytes::Bytes;
+use bytes::{Buf as _, Bytes};
 use futures_util::{SinkExt as _, StreamExt as _};
-use http_body_util::{BodyExt as _, Either, Full};
-use hyper::body::Incoming;
+use http_body_util::{combinators::MapFrame, BodyExt as _, Either, Full};
+use hyper::body::{Frame, Incoming};
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -52,7 +52,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
 use super::certificate::FileCertificate;
-use super::records::{encode_batch, send_pending, ChannelBody, RecordDecoder};
+use super::records::{
+    send_pending, unprefixed, BatchEncoder, BodyChunk, ChannelBody, RecordDecoder,
+};
 use super::slots::{Slot, Slots};
 use crate::udp_family;
 
@@ -302,7 +304,7 @@ struct Registration<'a> {
     hub: &'a HttpsHub,
     remote: SocketAddr,
     id: u64,
-    rx: mpsc::Receiver<Bytes>,
+    rx: super::QueueReceiver,
     #[cfg(target_os = "linux")]
     // A replacement must still close the old receiver. The monitor never owns a sender.
     queue: std::sync::Weak<super::SendQueue>,
@@ -412,10 +414,9 @@ impl HttpsHub {
     /// Replaces an older connection from this address. Dropping the old
     /// registration must leave the new one intact.
     fn register(&self, remote: SocketAddr) -> Registration<'_> {
-        let (tx, rx) = mpsc::channel(WS_SEND_QUEUE);
+        let (tx, rx) = super::SendQueue::channel(remote, WS_SEND_QUEUE);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let last_valid = Arc::new(AtomicU64::new(NEVER_VALID));
-        let tx = super::SendQueue::new(remote, tx);
         #[cfg(target_os = "linux")]
         let queue = Arc::downgrade(&tx);
         self.lock().insert(
@@ -570,6 +571,8 @@ async fn handle_connection(
 ) {
     // One limit covers TLS and the plain HTTP phase of either version.
     let deadline = Instant::now() + shared.timeouts.http_phase;
+    #[cfg(target_os = "linux")]
+    let tcp = super::Stream::new(tcp, Some(&slot));
     let tls = match tokio::time::timeout_at(deadline, shared.acceptor.accept(tcp)).await {
         Ok(Ok(tls)) => tls,
         Ok(Err(e)) => {
@@ -598,7 +601,7 @@ async fn handle_connection(
 /// HTTP/1.1 phase of one connection: the decoy site and the WebSocket
 /// Upgrade (`SPEC.md` §12.4.1).
 async fn serve_http1(
-    tls: TlsStream<TcpStream>,
+    tls: TlsStream<super::Stream>,
     remote: SocketAddr,
     shared: Arc<Shared>,
     slot: Arc<Slot>,
@@ -842,7 +845,7 @@ async fn run_websocket(
 }
 
 /// Response body over HTTP/2: a decoy page or the tunnel stream.
-type H2Body = Either<Full<Bytes>, ChannelBody>;
+type H2Body = Either<MapFrame<Full<Bytes>, fn(Frame<Bytes>) -> Frame<BodyChunk>>, ChannelBody>;
 
 /// The accepted tunnel stream, handed from the HTTP/2 service to the task
 /// of its connection.
@@ -850,7 +853,7 @@ struct TunnelStart {
     /// Request body: records from the client.
     body: Incoming,
     /// Response body: chunks of records to the client.
-    body_tx: mpsc::Sender<Bytes>,
+    body_tx: mpsc::Sender<BodyChunk>,
 }
 
 /// Where the first tunnel stream of an HTTP/2 connection is handed over.
@@ -865,7 +868,7 @@ type TunnelSlot = Arc<Mutex<Option<oneshot::Sender<TunnelStart>>>>;
 /// it lives exactly as long as the tunnel. Either way it is closed by
 /// dropping it: the TCP connection ends without GOAWAY.
 async fn serve_http2(
-    tls: TlsStream<TcpStream>,
+    tls: TlsStream<super::Stream>,
     remote: SocketAddr,
     shared: &Arc<Shared>,
     deadline: Instant,
@@ -945,15 +948,16 @@ async fn handle_h2_request(
             // The connection is closing; answer like any other request.
         }
     }
+    let page: fn(Frame<Bytes>) -> Frame<BodyChunk> = |frame| frame.map_data(unprefixed);
     decoy_response(path, shared.site_dir.as_deref())
         .await
-        .map(Either::Left)
+        .map(|body| Either::Left(body.map_frame(page)))
 }
 
 /// `200` with `content-type: application/octet-stream` and the streaming
 /// body of the tunnel (`SPEC.md` §12.4.2). hyper adds `date` as for every
 /// response and sends the headers at once.
-fn tunnel_response(body_rx: mpsc::Receiver<Bytes>) -> Response<H2Body> {
+fn tunnel_response(body_rx: mpsc::Receiver<BodyChunk>) -> Response<H2Body> {
     let mut resp = Response::new(Either::Right(ChannelBody::new(body_rx)));
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -990,7 +994,8 @@ async fn run_h2_tunnel(
     // `reject_after` means the client is gone.
     let stall = tokio::time::sleep_until(opened_at);
     tokio::pin!(stall);
-    let mut pending: Option<Bytes> = None;
+    let mut pending: Option<BodyChunk> = None;
+    let mut encoder = BatchEncoder::default();
     let mut decoder = RecordDecoder::new();
     let inbound = &shared.inbound;
 
@@ -998,12 +1003,11 @@ async fn run_h2_tunnel(
         tokio::select! {
             // A new batch only once the previous one was handed to hyper;
             // meanwhile messages wait in the bounded queue (SPEC §12.7).
-            msg = tunnel.rx.recv(), if pending.is_none() => {
-                let Some(first) = msg else { break };
+            msg = tunnel.rx.recv_batch(&mut encoder), if pending.is_none() => {
+                let Some(batch) = msg else { break };
                 // Only a client with a valid Init gets an answer (SPEC §6.6).
                 slot.admit();
-                let batch = encode_batch(&first, || tunnel.rx.try_recv().ok());
-                if batch.is_empty() {
+                if !batch.has_remaining() {
                     continue;
                 }
                 match body_tx.try_send(batch) {
@@ -1404,7 +1408,7 @@ mod tests {
 
     /// A raw HTTP/2 client on one TLS connection (hyper's connection API).
     struct H2Client {
-        requests: SendRequest<ChannelBody>,
+        requests: SendRequest<ChannelBody<Bytes>>,
         /// Finishes when the connection ends.
         driver: tokio::task::JoinHandle<()>,
         /// The client's TCP address, as the server sees it.
@@ -1419,7 +1423,7 @@ mod tests {
     async fn h2_over_tls(tls: TlsStream<TcpStream>, local: SocketAddr) -> H2Client {
         assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
         let (requests, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
-            .handshake::<_, ChannelBody>(TokioIo::new(tls))
+            .handshake::<_, ChannelBody<Bytes>>(TokioIo::new(tls))
             .await
             .unwrap();
         let driver = tokio::spawn(async move {
@@ -1649,7 +1653,7 @@ mod tests {
         let mut first = hub.register(remote);
         assert_eq!(hub.send_tun_batch(remote, packets.into_iter()), 2);
         for packet in packets {
-            assert_eq!(first.rx.try_recv().unwrap(), packet);
+            assert_eq!(first.rx.recv().await.unwrap(), packet);
         }
         for _ in 0..WS_SEND_QUEUE {
             assert!(hub.send(remote, b"m"));

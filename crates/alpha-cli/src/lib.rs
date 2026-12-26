@@ -7,6 +7,7 @@ pub mod client;
 pub mod clock;
 pub mod config;
 pub mod diagnose;
+pub mod flow;
 pub mod journal;
 pub mod keys;
 pub mod profile;

@@ -1579,25 +1579,25 @@ async fn client_runs_over_the_https_transport() {
     let client = spawn(setup, tun, Arc::clone(&control));
     assert_eq!(next_event(&mut events).await, TunnelEvent::Connecting);
 
-    // With `transport = "https"` the peer has no address until the
-    // connection is up, so wait for the session before sending.
-    assert_eq!(
-        next_event(&mut events).await,
-        TunnelEvent::Up {
-            transport: Transport::Https
-        }
-    );
+    // The queued packet should cross as soon as HTTPS opens (§12.7),
+    // before the next periodic supervisor check.
     let packet = ipv4_packet(
         Ipv4Addr::new(10, 77, 0, 2),
         Ipv4Addr::new(10, 77, 0, 1),
         b"over https",
     );
     ends.send.send(packet.clone()).await.unwrap();
-    let got = timeout(WAIT, server.delivered.recv())
+    let got = timeout(SUPERVISOR_PERIOD * 3 / 4, server.delivered.recv())
         .await
-        .expect("no packet over HTTPS")
+        .expect("HTTPS startup waited for the supervisor timer")
         .unwrap();
     assert_eq!(got, packet);
+    assert_eq!(
+        next_event(&mut events).await,
+        TunnelEvent::Up {
+            transport: Transport::Https
+        }
+    );
     let stats = control.stats();
     assert_eq!(stats.transport, Some(Transport::Https));
     assert!(stats

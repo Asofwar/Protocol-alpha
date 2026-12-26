@@ -180,14 +180,16 @@ impl Drop for TempDir {
     }
 }
 
+/// The accept loop needs FILE_CREATE_PIPE_INSTANCE on this test pipe.
+fn service_pipe(name: &str) -> (PipeListener, NamedPipeServer) {
+    let sddl = format!("{}(A;;GA;;;{})", access::pipe_sddl(&[]), me());
+    PipeListener::with_sddl(name, sddl).expect("bind")
+}
+
 #[tokio::test]
 async fn every_client_gets_an_instance_and_an_answer() {
-    let me = me();
-    // The test runs as a user, not as SYSTEM: give that user the rights
-    // SYSTEM has on the real pipe, so the loop can add instances.
-    let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{me})");
     let name = pipe_name();
-    let (listener, server) = PipeListener::with_sddl(&name, sddl).expect("bind");
+    let (listener, server) = service_pipe(&name);
     let dir = TempDir::new();
     let store = ProfileStore::open(dir.path().join("store")).expect("store");
     let accept = tokio::spawn(run(Service::new(NoTunnels, store), listener, server));
@@ -307,7 +309,7 @@ fn a_client_that_stays_leaves_the_name_to_the_next_service() {
     };
     let first = runtime();
     let client = first.block_on(async {
-        let (listener, server) = PipeListener::bind(&name, &[me()]).expect("bind");
+        let (listener, server) = service_pipe(&name);
         let store = ProfileStore::open(dir.path().join("store")).expect("store");
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let service = tokio::spawn(serve_until(
@@ -322,7 +324,9 @@ fn a_client_that_stays_leaves_the_name_to_the_next_service() {
         let client = tokio::task::spawn_blocking(move || {
             let client = open_client(&n, CLIENT_ACCESS)?;
             (&client).write_all(b"{\"id\":1,\"method\":\"hello\"}\n")?;
-            BufReader::new(&client).read_line(&mut String::new())?;
+            let mut line = String::new();
+            BufReader::new(&client).read_line(&mut line)?;
+            assert!(line.starts_with("{\"id\":1,\"result\""), "{line}");
             io::Result::Ok(client)
         })
         .await
@@ -354,22 +358,49 @@ fn negative_check_sid_refuses_bad_text() {
     }
 }
 
+/// The test account must be able to reopen directories and rename the
+/// temporary profile until secure_dirs applies the service's own DACL.
+fn create_test_store_dirs(base: &Path) -> PathBuf {
+    let me = me();
+    let sddl = format!("{}(A;OI;FA;;;{me})", access::STORE_DIR_SDDL);
+    let sd = SecurityDescriptor::from_sddl(&sddl).expect("store descriptor");
+    let trusted = |owner: &str| access::is_privileged_owner(owner) || owner == me.as_str();
+    let mut path = base.to_path_buf();
+    for part in defaults::WINDOWS_STORE_DIRS {
+        path.push(part);
+        secure_dir(&path, &sd, &trusted).expect("create store directory");
+    }
+    path
+}
+
 #[test]
 fn store_dirs_get_the_protected_dacl() {
     let tmp = TempDir::new();
+    create_test_store_dirs(tmp.path());
     let dir = secure_dirs(tmp.path(), &defaults::WINDOWS_STORE_DIRS).expect("secure");
     assert_eq!(dir, tmp.path().join("ProtocolAlpha").join("profiles"));
     let parent = dir.parent().expect("parent").to_path_buf();
     assert_store_dacl(&parent);
     assert_store_dacl(&dir);
 
-    // Again, on directories that exist: accepted and secured again.
+    // A normal account can read the DACL as the owner but cannot reopen
+    // a protected directory. Give it access again and verify that securing
+    // the same directories a second time removes the temporary grant.
+    let sid = me();
+    allow_me(&parent, sid.as_str());
+    allow_me(&dir, sid.as_str());
     secure_dirs(tmp.path(), &defaults::WINDOWS_STORE_DIRS).expect("again");
+    assert_store_dacl(&parent);
     assert_store_dacl(&dir);
+}
 
-    // A stored profile inherits the two entries and nothing else.
+#[test]
+fn stored_profile_inherits_only_system_and_administrators() {
+    let tmp = TempDir::new();
+    let dir = create_test_store_dirs(tmp.path());
     let store = ProfileStore::open(&dir).expect("store");
     store.put("p", b"test only").expect("put");
+    secure_dirs(tmp.path(), &defaults::WINDOWS_STORE_DIRS).expect("secure");
     let file = dacl_sddl(&dir.join("p.profile"));
     assert_eq!(file.matches("(A;").count(), 2, "{file}");
     assert!(file.contains(";;;SY)") && file.contains(";;;BA)"), "{file}");
