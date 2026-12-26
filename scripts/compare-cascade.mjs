@@ -7,20 +7,24 @@ import { pathToFileURL } from 'node:url';
 const count = n => Number.isSafeInteger(n) && n >= 0;
 const value = n => Number.isFinite(n) && n >= 0;
 
-function cpu(relay) {
-    if (relay === undefined) return null; // Earlier versions had no relay counters.
+function relayMetrics({ relay, seconds, target_bps: rate }) {
+    const missing = { cpu_seconds_per_gib: null, target_volume_pct: null };
+    if (relay === undefined) return missing; // Earlier versions had no relay counters.
     const { received_bytes: bytes, warmup_bytes: warm, total } = relay ?? {};
     assert(count(bytes) && bytes > 0 && value(total?.cpu_seconds), 'Invalid relay totals');
     const cost = total.cpu_seconds_per_gib;
     if (warm === null) {
         assert(cost === null, 'Unknown warm-up requires a null CPU cost');
-        return null;
+        return missing;
     }
     assert(count(warm) && count(bytes + warm), 'Invalid warm-up bytes');
     const expected = total.cpu_seconds * 2 ** 30 / (bytes + warm);
     assert(value(cost) && value(expected) &&
         Math.abs(cost - expected) <= 1e-12 * expected, 'Invalid CPU cost per GiB');
-    return cost;
+    // iperf3 omits one second. Bytes can move between the warm-up and the
+    // measured windows, so compare their sum with the full planned volume.
+    const volume = rate && seconds ? (bytes + warm) * 8 / (seconds + 1) / rate * 100 : null;
+    return { cpu_seconds_per_gib: cost, target_volume_pct: volume };
 }
 
 function parse(text, label) {
@@ -47,7 +51,7 @@ function parse(text, label) {
         const settings = { streams, per_stream_bps: per ?? null, target_bps: rate ?? null,
             first_hop: first_hop ?? null, seconds: seconds ?? null,
             ...(relay_cpu !== undefined && { relay_cpu }) };
-        return { settings, probes, replies, p95_ms, mbps: r.mbps, cpu_seconds_per_gib: cpu(r.relay) };
+        return { settings, probes, replies, p95_ms, mbps: r.mbps, ...relayMetrics(r) };
     });
 }
 
@@ -89,6 +93,9 @@ export function compare(base, candidate) {
             mbps: metric(pairs, 'mbps'), p95_ms: metric(pairs, 'p95_ms'),
             cpu_seconds_per_gib: metric(pairs, 'cpu_seconds_per_gib'),
         };
+        if (result.target_bps && result.seconds) {
+            result[direction].target_volume_pct = metric(pairs, 'target_volume_pct');
+        }
     }
     return result;
 }
