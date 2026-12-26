@@ -37,6 +37,7 @@
 | T-08 | Windows-клиент через wintun | T-07 | `crates/alpha-cli/src/platform/windows*` | done (PR #13) |
 | T-29.1 | Тесты службы Windows без прав администратора | T-08 | `service/windows/tests.rs` | done (PR #258) |
 | T-29.1a | Дождаться ручного подключения перед проверкой автоправил | T-29.1 | `service/server/tests.rs` | done (PR #300) |
+| T-28.2a | Отложить действие по правилам до подтверждения сети | T-20 | `service/server/{auto,tests}.rs` | done (PR #306) |
 | T-09 | Сквозные тесты и проверка обфускации в CI | T-07 | `tests/e2e/*`, `scripts/*`, `.github/workflows/*` | done (PR #14) |
 | T-29.18 | Точное время сеанса при коррекции часов | T-09 | `alpha-android`, `client/tests.rs` | done (PR #288) |
 | T-29.18a | Единый отсчёт времени в тестах диагностики | T-29.18 | `diagnose.rs` | done (PR #301) |
@@ -68,6 +69,7 @@
 | T-29.11d | Выдача метрик для наблюдателя | T-29.11c | `platform/linux`, `alpha-managed@.service` | done (PR #285) |
 | T-18 | Постквантовая аутентификация (SPEC 0.2) | T-13 | `SPEC.md`, `crates/alpha-core/src/{handshake,handshake_v2,kem,assembly,obfs,constants}.rs`, `crates/alpha-core/src/endpoint/*`, `crates/alpha-cli/src/{keys,config,client,diagnose,main}.rs`, `crates/alpha-cli/src/platform/linux.rs`, `scripts/netns-test.sh`, `fuzz/*` | done |
 | T-20 | GUI-клиент в духе WG Tunnel (Android и компьютеры) | T-15, T-16 | `apps/{autotunnel,ui,app,desktop}/*`, `apps/settings.gradle.kts`, `apps/gradle/libs.versions.toml`, `crates/alpha-cli/src/service*`, `docs/{desktop-app,desktop-service,android}.md` | done (PR #51, #58, #77, #80, #83, #91–#101); до выпуска ручная проверка на устройствах, см. раздел T-20 |
+| T-28.2c | Учитывать непроверенные исключения Wi-Fi в правилах доверия и выбора профиля | T-20 | `service/rules`, `apps/autotunnel`, `docs/android.md` | done (PR #308) |
 | T-29.12a | Графики скорости и задержки с показателями процессов Alpha | T-29.10a | `admin/web`, `deploy/tests` | done (PR #273) |
 | T-29.12b | Скорость каждого клиента в панели | T-29.12a | `admin/web`, `deploy/tests` | done (PR #279) |
 | T-29.12c | История просадок и сопутствующих событий | T-29.12b | `admin/web`, `deploy/tests` | done (PR #284) |
@@ -82,11 +84,13 @@
 | T-29.11a | Совместимый формат наблюдения за процессами | T-29.10a | `admin/{observer,observation}.rs` | done (PR #276) |
 | T-29.11b | Метрики участков и смена поколения счётчиков | T-29.11a | `admin/{metrics,observer}` | done (PR #281) |
 | T-25 | Установка приложения без ручных шагов | T-20 | `apps/desktop/*`, `scripts/{msi-test.ps1,windows/*}`, `.github/workflows/desktop-packages.yml`, `docs/*` | done (PR #237) |
-| T-28.2d | Проверка поддержки автоправил при смене версии службы | T-20 | `apps/desktop`, `docs/desktop-app.md` | done (PR #309) |
+| T-28.2d | Проверка поддержки автоправил при смене версии службы | T-28.2b, T-28.2c | `apps/desktop`, `docs/desktop-app.md` | done (PR #309) |
 | T-28.2e | Дождаться хранилища профилей при повторном подключении к службе | T-28.2d | `apps/desktop` | done (PR #310) |
 | T-26 | Автообновление клиентов | T-25 | `crates/alpha-cli/src/{update,service}*`, `crates/alpha-android/*`, `apps/*`, `.github/workflows/release.yml`, `docs/*` | done (PR #239, #240, #242, #244, #247, #248, #250, #251, #252) |
 | T-27 | Журнал подключений в приложениях | T-20, T-24 | `crates/alpha-cli/src/{journal,client,service}*`, `crates/alpha-android/*`, `apps/*`, `docs/*` | done (PR #241, #243, #246, #249) |
+| T-28.3 | Проверка пути XDG в тестах приложения на Windows и Unix | T-20 | `apps/desktop`, `StorageTest.kt` | done (PR #305) |
 | T-28 | Удобство настольного приложения | T-20, T-27 | `apps/{desktop,tunnel-api}/*`, `docs/*` | todo |
+| T-28.2b | Автовключение туннеля по сети в службе Windows | T-20 | `service/windows`, `docs/desktop-service.md` | done (PR #307), проверка Wi-Fi на устройстве впереди |
 | T-29 | Скорость и наблюдение каскада | T-24 | по подзадачам, см. раздел T-29 | по подзадачам, см. строки T-29.x |
 
 Для серверов Linux предусмотрены [мастер установки и панель клиентов](docs/console.md). Они используют действующий формат профилей приложений и запускают отдельные процессы для клиентских и межсерверных соединений. Команда `alphactl speedtest` измеряет скорость в обе стороны до соседнего узла через основной или резервный туннель. С входного сервера также можно проверить отдельный участок по номеру или запустить замер в карточке узла на схеме сети. Команда `alphactl doctor` проверяет участки каскада и внешний IP узлов. На схеме маршрута можно назвать узлы, посмотреть их нагрузку и включить уведомления об обрыве. Выход и промежуточные серверы можно подключать по одноразовым кодам. Сменить TCP на UDP и обратно можно в карточке узла и командой `alphactl transport`. На схеме можно подключить резервный выход, выбрать его вручную или включить автоматический переход при обрыве.
@@ -567,7 +571,7 @@ keepalive = 25
 Владелец 25.12.2026: «начни с настольного приложения». Берём то, чего на компьютере не хватает по сравнению с Android. Запуск приложения при входе в систему не делаем: включённый туннель после перезагрузки поднимает служба, а открытое приложение мешает ей ставить обновления без вопросов.
 
 - `[T-28.1]` Показ профиля QR-кодом, чтобы перенести его на телефон. Кодирование общее с Android (`QrCodes` в `:tunnel-api`).
-- `[T-28.2]` Автовключение по сетям Wi-Fi: имя сети на Windows, macOS и Linux и правила из `:autotunnel`. Правила работают в службе: закрытое приложение за сетью не следит. Linux готов: служба ([desktop-service.md](docs/desktop-service.md#автовключение-по-сети), PR #256) и экран в приложении ([desktop-app.md](docs/desktop-app.md#автовключение-по-сети)). Дальше Windows, если служба сможет узнать имя сети. macOS отложен: системной службе он имя сети не отдаёт.
+- `[T-28.2]` Автовключение по сетям Wi-Fi: имя сети на Windows, macOS и Linux и правила из `:autotunnel`. Правила работают в службе: закрытое приложение за сетью не следит. Linux готов: служба ([desktop-service.md](docs/desktop-service.md#автовключение-по-сети), PR #256) и экран в приложении ([desktop-app.md](docs/desktop-app.md#автовключение-по-сети)). В Windows служба получает имя сети через WinRT (PR #307). На устройстве с Wi-Fi нужно проверить доступ к имени от учётной записи службы. macOS отложен до появления способа читать имя сети из службы.
 
 ### T-29. Скорость и наблюдение каскада
 

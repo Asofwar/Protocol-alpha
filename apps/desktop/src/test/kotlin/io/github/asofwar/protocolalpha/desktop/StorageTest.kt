@@ -155,7 +155,9 @@ class StorageTest {
 
     @Test
     fun configDirPerOs() {
-        val env = mapOf("APPDATA" to "C:\\Users\\a\\AppData\\Roaming", "XDG_CONFIG_HOME" to "/xdg")
+        // A drive-relative path such as /xdg isn't absolute on Windows.
+        val xdg = Path.of("xdg").toAbsolutePath()
+        val env = mapOf("APPDATA" to "C:\\Users\\a\\AppData\\Roaming", "XDG_CONFIG_HOME" to xdg.toString())
         assertEquals(
             Path.of("C:\\Users\\a\\AppData\\Roaming", "ProtocolAlpha"),
             ConfigDir.forThisOs("Windows 11", env::get, "/home/a"),
@@ -164,7 +166,7 @@ class StorageTest {
             Path.of("/Users/a", "Library", "Application Support", "ProtocolAlpha"),
             ConfigDir.forThisOs("Mac OS X", env::get, "/Users/a"),
         )
-        assertEquals(Path.of("/xdg", "protocol-alpha"), ConfigDir.forThisOs("Linux", env::get, "/home/a"))
+        assertEquals(xdg.resolve("protocol-alpha"), ConfigDir.forThisOs("Linux", env::get, "/home/a"))
         // A relative XDG_CONFIG_HOME is ignored, as the XDG spec says.
         assertEquals(
             Path.of("/home/a", ".config", "protocol-alpha"),

@@ -156,17 +156,19 @@ class WifiPatternList(entries: List<String>, wildcards: Boolean) {
     /** True if some entry is a BSSID, so changing access points changes the network. */
     val usesBssid: Boolean get() = patterns.any { it.isBssid }
 
-    /** True if a blacklist (`!`) entry matches the network. */
-    fun blacklists(ssid: String?, bssid: String?): Boolean =
-        patterns.any { it.negated && it.matches(ssid, bssid) }
+    // Missing information neither establishes a match nor clears an exception.
+    private fun WifiPattern.applies(ssid: String?, bssid: String?): Boolean {
+        val subject = if (isBssid) bssid else ssid
+        return if (subject.isNullOrEmpty()) negated else matches(ssid, bssid)
+    }
 
-    /**
-     * True if the network is listed: some positive entry matches and no `!` entry
-     * does. A list of only `!` entries lists nothing; `*` plus `!` entries lists
-     * every network except the blacklisted ones.
-     */
+    /** True if a `!` entry matches the network or cannot be checked. */
+    fun blacklists(ssid: String?, bssid: String?): Boolean =
+        patterns.any { it.negated && it.applies(ssid, bssid) }
+
+    /** A positive entry must match and every exception must be ruled out. */
     fun contains(ssid: String?, bssid: String?): Boolean =
-        !blacklists(ssid, bssid) && patterns.any { !it.negated && it.matches(ssid, bssid) }
+        !blacklists(ssid, bssid) && patterns.any { !it.negated && it.applies(ssid, bssid) }
 
     /**
      * How specifically this list names the network, or null if it does not list it.
@@ -176,7 +178,7 @@ class WifiPatternList(entries: List<String>, wildcards: Boolean) {
     fun bestMatch(ssid: String?, bssid: String?): Match? {
         if (blacklists(ssid, bssid)) return null
         return patterns.asSequence()
-            .filter { !it.negated && it.matches(ssid, bssid) }
+            .filter { !it.negated && it.applies(ssid, bssid) }
             .map { p ->
                 val rank = when {
                     p.isBssid && !p.hasWildcards -> Match.EXACT_BSSID
