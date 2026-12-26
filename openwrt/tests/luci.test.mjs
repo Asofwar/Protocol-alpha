@@ -14,7 +14,7 @@ function protocol(overrides = {}) {
 		_: s => s,
 		widgets: {},
 		rpc: { declare: () => () => {} },
-		form: { Value: { extend: obj => obj } },
+		form: { Value: { extend: obj => obj }, Flag: { isFlag: true } },
 		uci: {
 			get() {},
 			sections: (conf, type, cb) => {
@@ -83,6 +83,15 @@ test('TCP BBR is opt-in and only visible for an HTTPS server', () => {
 	assert.deepEqual(fields.tcp_bbr.conditions, [ { role: 'server', tls: '1' } ]);
 });
 
+test('client BBR is opt-in for HTTPS and automatic fallback only', () => {
+	const { fields } = formFields(protocol().proto);
+	assert.equal(fields.https_tcp_bbr.isFlag, true);
+	assert.equal(fields.https_tcp_bbr.default, '0');
+	assert.deepEqual(fields.https_tcp_bbr.conditions, [
+		{ role: 'client', transport: 'https' }, { role: 'client', transport: 'auto' }
+	]);
+});
+
 test('the form infers HTTPS and automatic mode for interfaces saved without transport', () => {
 	for (const [endpoint, https_endpoint, mode] of [
 		['192.0.2.10:443', null, 'udp'], [null, 'vpn.test', 'https'], ['192.0.2.10:443', 'vpn.test', 'auto']
@@ -115,6 +124,7 @@ test('import replaces stale lists, clears secrets and leaves changes in the form
 	await submit.attrs.click();
 	assert.match(note.textContent, /Cannot import/);
 	assert.deepEqual(values, {});
+	values.https_tcp_bbr = values.tcp_bbr = '1';
 	input.value = 'valid';
 	await submit.attrs.click();
 	assert.equal(input.value, '');
@@ -124,6 +134,8 @@ test('import replaces stale lists, clears secrets and leaves changes in the form
 	assert.equal(values.pq_id, '');
 	assert.equal(values.endpoint, '');
 	assert.equal(values.https_endpoint, 'vpn.test');
+	assert.equal(values.https_tcp_bbr, '0');
+	assert.equal(values.tcp_bbr, '1');
 	assert.deepEqual(values.dns, []);
 	assert.deepEqual(values.allowed_ips, settings.allowed_ips);
 	assert.equal(drafts.dns.value, '');

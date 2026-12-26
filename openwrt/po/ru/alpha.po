@@ -115,6 +115,9 @@ msgstr "Импортировать профиль клиента"
 msgid "Interface action failed. Check the system log."
 msgstr "Не удалось изменить состояние интерфейса. Проверьте системный журнал."
 
+msgid "If BBR is unavailable, the client keeps the system TCP settings."
+msgstr "Если BBR недоступен, клиент сохранит системные настройки TCP."
+
 msgid "If BBR is unavailable, the server keeps the system TCP settings."
 msgstr "Если BBR недоступен, сервер сохранит системные настройки TCP."
 
