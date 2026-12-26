@@ -917,20 +917,20 @@ async fn client_runs_over_the_https_transport_on_threads() {
     let mut events = control.subscribe();
     let client = spawn(setup, tun, Arc::clone(&control));
     assert_eq!(next_event(&mut events).await, TunnelEvent::Connecting);
-    // The handshake answer comes back through the HTTPS reader thread.
+    // Delivery through the reader thread must not wait for a timer tick.
+    let packet = up_packet(b"over https");
+    ends.send.send(packet.clone()).unwrap();
+    let got = timeout(SUPERVISOR_PERIOD * 3 / 4, server.delivered.recv())
+        .await
+        .expect("HTTPS startup waited for the supervisor timer")
+        .unwrap();
+    assert_eq!(got, packet);
     assert_eq!(
         next_event(&mut events).await,
         TunnelEvent::Up {
             transport: Transport::Https
         }
     );
-    let packet = up_packet(b"over https");
-    ends.send.send(packet.clone()).unwrap();
-    let got = timeout(WAIT, server.delivered.recv())
-        .await
-        .expect("no packet over HTTPS")
-        .unwrap();
-    assert_eq!(got, packet);
     assert_eq!(control.stats().transport, Some(Transport::Https));
 
     control.stop();

@@ -311,6 +311,53 @@ ready() {
     fi
 }
 
+# Pick the same pair in both instances. Never widen a unit's own CPU mask.
+relay_affinity() {
+    local tree=/sys/fs/cgroup path group quota period allowed required=1 common=''
+    local range cpu topology package core first='' first_cpu=''
+    local -a ranges
+    command -v taskset >/dev/null || return 1
+    grep -qw cpu "$tree/cgroup.controllers" || return 1
+    IFS= read -r group </proc/self/cgroup || return 1
+    [[ $group == 0::/* && $group != *..* ]] || return 1
+    path=$tree${group#0::}
+    while [[ $path != "$tree" ]]; do
+        [[ -d $path ]] || return 1
+        if [[ -e $path/cpu.max ]]; then
+            read -r quota period <"$path/cpu.max" || return 1
+            [[ $period =~ ^[1-9][0-9]*$ ]] || return 1
+            [[ $quota == max || ( $quota =~ ^[0-9]+$ && $quota -ge $((required * period)) ) ]] || return 1
+        fi
+        # Both services share the parent slice's quota and CPU set.
+        required=2
+        path=${path%/*}
+        if [[ -z $common && -r $path/cpuset.cpus.effective ]]; then
+            read -r common <"$path/cpuset.cpus.effective" || return 1
+        fi
+    done
+    allowed=$(awk '$1 == "Cpus_allowed_list:" {print $2}' /proc/self/status) || return 1
+    [[ -n $allowed && $allowed == "$common" ]] || return 1
+    IFS=, read -ra ranges <<<"$allowed"
+    for range in "${ranges[@]}"; do
+        [[ $range =~ ^[0-9]+(-[0-9]+)?$ ]] || return 1
+        for ((cpu=${range%-*};cpu<=${range##*-};cpu++)); do
+            topology=/sys/devices/system/cpu/cpu$cpu/topology
+            read -r package <"$topology/physical_package_id" || return 1
+            read -r core <"$topology/core_id" || return 1
+            [[ $package =~ ^[0-9]+$ && $core =~ ^[0-9]+$ ]] || return 1
+            if [[ -z $first ]]; then
+                first=$package:$core
+                first_cpu=$cpu
+            elif [[ $first != "$package:$core" ]]; then
+                if [[ $1 == "$incoming" ]]; then cpu=$first_cpu; fi
+                taskset -pc "$cpu" "$$" >/dev/null
+                return
+            fi
+        done
+    done
+    return 1
+}
+
 case "$1" in
     echo)
         $chain || ((previous)) || exit 1
@@ -360,6 +407,10 @@ NFT
     start) start ;;
     stop) stop ;;
     run)
+        flag=$conf/relay-affinity
+        if $chain && [[ ( $2 == "$incoming" || $2 == pa-down ) && -f $flag && ! -L $flag && ! -s $flag ]]; then
+            relay_affinity "$2" || echo "Keeping inherited CPU affinity for $2." >&2
+        fi
         case "$2" in
             pa-users) exec /usr/local/lib/alpha-console/alpha managed-clients ;;
             pa-spare) exec /usr/local/lib/alpha-console/alpha up "$conf/reserve/pa-down.toml" --interface pa-spare ;;

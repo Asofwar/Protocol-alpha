@@ -361,6 +361,35 @@ case "${1:-status}" in
         fi
         echo "Транспорт до следующего узла — ${2^^}."
         ;;
+    affinity)
+        case "$role" in
+            entry) incoming=pa-users ;;
+            relay) incoming=pa-up ;;
+            *) fail 'Настройка доступна на входе и промежуточных узлах каскада.' ;;
+        esac
+        (( $# <= 2 )) || fail 'Укажите on, off или status.'
+        flag=$conf/relay-affinity
+        [[ ! -L $flag && ( ! -e $flag || ( -f $flag && ! -s $flag ) ) ]] || fail "Проверьте файл $flag."
+        case "${2-status}" in
+            on) touch "$flag" ;;
+            off) rm -f -- "$flag" ;;
+            status) ;;
+            *) fail 'Укажите on, off или status.' ;;
+        esac
+        if [[ -f $flag ]]; then
+            echo 'При следующем запуске службы попробуют занять разные ядра.'
+        else
+            echo 'При следующем запуске ядра выберет Linux.'
+        fi
+        for dev in "$incoming" pa-down; do
+            cpus=
+            pid=$(systemctl show -p MainPID --value "alpha-managed@$dev.service") || pid=
+            if [[ $pid =~ ^[1-9][0-9]*$ ]]; then
+                cpus=$(awk '$1 == "Cpus_allowed_list:" {print $2}' "/proc/$pid/status" 2>/dev/null) || cpus=
+            fi
+            echo "$dev · разрешённые CPU сейчас · ${cpus:-нет данных}"
+        done
+        ;;
     probe)
         exec 8>/run/lock/alpha-probe.lock
         flock -n 8 || fail "Проверку уже настраивают."
@@ -501,5 +530,5 @@ case "${1:-status}" in
         rm -f /usr/local/sbin/alphactl
         echo "Управляемые службы удалены."
         ;;
-    *) fail 'Команды — status, doctor, speedtest, exit, transport, probe, login, metrics-key, reset-tokens, reset-access, invite, forget-invite, routes, backup, verify, restore, https, update, update-caddy, rollback, backup-recipient, remove.' ;;
+    *) fail 'Команды — status, doctor, speedtest, exit, transport, affinity, probe, login, metrics-key, reset-tokens, reset-access, invite, forget-invite, routes, backup, verify, restore, https, update, update-caddy, rollback, backup-recipient, remove.' ;;
 esac
