@@ -105,7 +105,7 @@ function relayCost(report, receiver, { before, after, hz, pageSize }) {
 }
 
 export function summarize(report, probes, replies, usage) {
-    const { reverse, num_streams } = report.start.test_start;
+    const { reverse, num_streams, target_bitrate } = report.start.test_start;
     // An iperf3 client normally reports *sent* intervals. Ask the receiver.
     const receiver = reverse ? report : report.server_output_json;
     const windows = receiver?.intervals?.map(i => i.sum)
@@ -122,6 +122,7 @@ export function summarize(report, probes, replies, usage) {
     const rtt = replies.slice().sort(numeric);
     return {
         direction: reverse ? 'down' : 'up', streams: num_streams,
+        ...(target_bitrate ? { per_stream_bps: target_bitrate, target_bps: target_bitrate * num_streams } : {}),
         ...(usage && { relay: relayCost(report, receiver, usage) }),
         mbps: round(rate / 1e6),
         retransmits: report.end.sum_sent.retransmits ?? null,
@@ -132,10 +133,25 @@ export function summarize(report, probes, replies, usage) {
     };
 }
 
-async function measure(socket, mode, seconds, streams) {
+/** Build the iperf3 client invocation for the isolated cascade. */
+export function iperfArgs(mode, seconds, streams, rateMbit = '0') {
+    if (!['up', 'down'].includes(mode) || !/^[1-8]$/.test(streams) ||
+        !Number.isInteger(Number(seconds)) || seconds < 2 || seconds > 180) {
+        throw new Error('Use bench-cascade.sh to run the isolated benchmark');
+    }
+    const total = Number(rateMbit) * 1e6;
+    if (!/^(0|[1-9]\d*)$/.test(rateMbit) || !Number.isSafeInteger(total)) {
+        throw new Error('RATE_MBIT must be a nonnegative integer representable in bits/s');
+    }
     const args = ['-6', '-c', exit, '-B', client, '-J', '--get-server-output',
         '-t', seconds, '-P', streams, '-O', '1', '--connect-timeout', '3000'];
     if (mode === 'down') args.push('-R');
+    // iperf3 applies -b independently to every stream, including in reverse mode.
+    if (total) args.push('-b', String(Math.floor(total / streams)));
+    return args;
+}
+
+async function measure(socket, seconds, args) {
     const pending = new Set();
     const rtt = [];
     let sent = 0;
@@ -181,10 +197,7 @@ async function measure(socket, mode, seconds, streams) {
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
     const [mode, seconds, streams] = process.argv.slice(2);
     const echo = mode === 'echo';
-    if (!echo && (!['up', 'down'].includes(mode) || !/^[1-8]$/.test(streams) ||
-        !Number.isInteger(Number(seconds)) || seconds < 2 || seconds > 180)) {
-        throw new Error('Use bench-cascade.sh to run the isolated benchmark');
-    }
+    const args = echo ? null : iperfArgs(mode, seconds, streams, process.env.RATE_MBIT);
     const socket = createSocket('udp6');
     socket.bind(echo ? 43129 : 43130, echo ? exit : client);
     await once(socket, 'listening');
@@ -193,6 +206,6 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
     if (echo) {
         socket.on('message', msg => { if (msg.length === 56) socket.send(msg); });
     } else {
-        await measure(socket, mode, seconds, streams);
+        await measure(socket, seconds, args);
     }
 }

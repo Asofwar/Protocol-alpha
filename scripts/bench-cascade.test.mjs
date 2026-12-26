@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { summarize } from './bench-cascade.mjs';
+import { iperfArgs, summarize } from './bench-cascade.mjs';
 
 function fixture(reverse = false) {
     const intervals = [100, 0, 50, 49, 100, 100, 100].map((mbps, start) => ({
@@ -165,5 +165,59 @@ test('reject invalid relay snapshots and incomplete receiver totals', () => {
         const wrong = measured();
         wrong.end.sum_received.bytes = bytes;
         assert.throws(() => summarize(wrong, 4, [], usage()), /receiver/i);
+    }
+});
+
+test('report the configured aggregate in bits/s separately from measured throughput', () => {
+    for (const reverse of [false, true]) {
+        const report = fixture(reverse);
+        report.start.test_start.target_bitrate = 0;
+        assert.deepEqual(summarize(report, 1, []), summarize(fixture(reverse), 1, []));
+        Object.assign(report.start.test_start, { num_streams: 3, target_bitrate: 133333333 });
+        const summary = summarize(report, 1, []);
+        assert.equal(summary.per_stream_bps, 133333333);
+        assert.equal(summary.target_bps, 399999999);
+        assert.equal(summary.mbps, 71);
+    }
+});
+
+test('leave TCP unlimited by default and for RATE_MBIT=0', () => {
+    for (const mode of ['up', 'down']) {
+        const args = iperfArgs(mode, '30', '4');
+        assert.equal(args.includes('-b'), false);
+        assert.deepEqual(iperfArgs(mode, '30', '4', '0'), args);
+    }
+});
+
+test('divide one aggregate limit across streams in either direction, rounding down', () => {
+    for (const [rate, streams, bps] of [
+        ['400', '1', '400000000'], ['400', '4', '100000000'], ['400', '8', '50000000'],
+        ['400', '3', '133333333'], ['1', '6', '166666'],
+    ]) {
+        for (const mode of ['up', 'down']) {
+            const args = iperfArgs(mode, '30', streams, rate);
+            assert.ok(args.includes('-b'));
+            assert.equal(args[args.indexOf('-b') + 1], bps);
+            assert.equal(args[args.indexOf('-P') + 1], streams);
+            assert.equal(args.includes('-R'), mode === 'down');
+            assert.equal(args[args.indexOf('-c') + 1], 'fd77:2::1');
+            assert.equal(args[args.indexOf('-B') + 1], 'fd77:1::2');
+        }
+    }
+});
+
+test('reject ambiguous, fractional and unsafe RATE_MBIT values before starting a measurement', () => {
+    for (const rate of ['', '00', '01', '-1', '+1', '1.5', '1e3', '0x1', ' 1', '1\n', '1M',
+        'NaN', 'Infinity', '9007199255', '1 -c example.org']) {
+        assert.throws(() => iperfArgs('up', '30', '4', rate), /RATE_MBIT/, rate);
+    }
+});
+
+test('keep the existing direction, duration and stream bounds when a limit is set', () => {
+    for (const [mode, seconds, streams] of [
+        ['other', '30', '4'], ['up', '1', '4'], ['down', '181', '4'],
+        ['up', '30', '0'], ['down', '30', '9'],
+    ]) {
+        assert.throws(() => iperfArgs(mode, seconds, streams, '400'), /bench-cascade/);
     }
 });
