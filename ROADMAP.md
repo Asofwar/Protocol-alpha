@@ -46,6 +46,7 @@
 | T-29.14 | Стенд проверки скорости и просадок на двух участках | T-10 | `scripts/bench-cascade*`, `docs/benchmarks.md` | done (PR #272) |
 | T-29.14c | Задавать скорость всех потоков стенда вместе | T-29.14a | `scripts/bench-cascade*.mjs`, `docs/benchmarks.md` | done (PR #317) |
 | T-29.14g | Сохранять транспорт первого участка и длительность замера в JSON | T-29.14f | `scripts/bench-cascade*.mjs`, `docs/benchmarks.md` | done (PR #327) |
+| T-29.14h | Сравнивать парные замеры скорости, задержки и затрат CPU | T-29.14g | `scripts/compare-cascade*.mjs`, `docs/benchmarks.md` | done (PR #328) |
 | T-29.14d | Сверять объём приёма по потокам при расхождении счётчиков iperf3 | T-29.14a | `scripts/bench-cascade*.mjs`, `docs/benchmarks.md` | done (PR #315) |
 | T-29.14a | Процессорное время и память обоих процессов на транзитном узле | T-29.14 | `scripts/bench-cascade*`, `docs/benchmarks.md` | done (PR #313) |
 | T-29.14b | UDP через IPv6 на первом участке стенда по выбору | T-29.14a | `scripts/bench-cascade*.sh`, `docs/benchmarks.md` | done (PR #314) |

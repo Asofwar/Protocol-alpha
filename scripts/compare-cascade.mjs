@@ -1,0 +1,101 @@
+// Compare matching up/down runs in file order. For legacy files, the caller
+// must verify the transport and duration independently.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+
+const count = n => Number.isSafeInteger(n) && n >= 0;
+const value = n => Number.isFinite(n) && n >= 0;
+
+function cpu(relay) {
+    if (relay === undefined) return null; // Earlier versions had no relay counters.
+    const { received_bytes: bytes, warmup_bytes: warm, total } = relay ?? {};
+    assert(count(bytes) && bytes > 0 && value(total?.cpu_seconds), 'Invalid relay totals');
+    const cost = total.cpu_seconds_per_gib;
+    if (warm === null) {
+        assert(cost === null, 'Unknown warm-up requires a null CPU cost');
+        return null;
+    }
+    assert(count(warm) && count(bytes + warm), 'Invalid warm-up bytes');
+    const expected = total.cpu_seconds * 2 ** 30 / (bytes + warm);
+    assert(value(cost) && value(expected) &&
+        Math.abs(cost - expected) <= 1e-12 * expected, 'Invalid CPU cost per GiB');
+    return cost;
+}
+
+function parse(text, label) {
+    const lines = text.trim().split(/\r?\n/);
+    assert(lines.length % 2 === 0, 'Expected complete up/down runs in ' + label);
+    return lines.map((line, i) => {
+        let r;
+        const where = label + ' line ' + (i + 1);
+        try { r = JSON.parse(line); } catch { throw new Error('Invalid JSON in ' + where); }
+        assert(r?.direction === (i % 2 ? 'down' : 'up'), 'Unexpected direction in ' + where);
+        const { streams, per_stream_bps: per, target_bps: rate, probes, replies, p95_ms } = r;
+        const { first_hop, seconds } = r;
+        assert((first_hop === undefined && seconds === undefined) ||
+            (['udp', 'h2'].includes(first_hop) && count(seconds) && seconds >= 2 && seconds <= 180),
+            'Invalid transport or duration in ' + where);
+        assert(count(streams) && streams >= 1 && streams <= 8 &&
+            ((rate === undefined && per === undefined) ||
+                (count(rate) && rate > 0 && count(per) && rate === per * streams)), 'Invalid load in ' + where);
+        assert(value(r.mbps) && count(r.windows) && r.windows > 0, 'Invalid throughput in ' + where);
+        assert(count(probes) && count(replies) && replies <= probes &&
+            (replies ? value(p95_ms) && p95_ms <= 400 : p95_ms === null), 'Invalid RTT in ' + where);
+        const settings = { streams, per_stream_bps: per ?? null, target_bps: rate ?? null,
+            first_hop: first_hop ?? null, seconds: seconds ?? null };
+        return { settings, probes, replies, p95_ms, mbps: r.mbps, cpu_seconds_per_gib: cpu(r.relay) };
+    });
+}
+
+function median(values) {
+    if (!values.length) return null;
+    values.sort((a, b) => a - b);
+    const i = Math.floor(values.length / 2);
+    return values.length % 2 ? values[i] : values[i - 1] + (values[i] - values[i - 1]) / 2;
+}
+
+function metric(pairs, key) {
+    const valid = pairs.map(([a, b]) => [a[key], b[key]]).filter(([a, b]) => a !== null && b !== null);
+    const changes = valid.filter(([a]) => a > 0).map(([a, b]) => (b - a) / a * 100);
+    assert(changes.every(Number.isFinite), 'Percentage overflow for ' + key);
+    return {
+        valid_pairs: valid.length, change_pairs: changes.length,
+        base_median: median(valid.map(([a]) => a)), candidate_median: median(valid.map(([, b]) => b)),
+        median_change_pct: median(changes),
+    };
+}
+
+function echo(pairs, side) {
+    const sum = key => pairs.reduce((total, pair) => total + pair[side][key], 0);
+    const probes = sum('probes'), replies = sum('replies');
+    assert(count(probes) && count(replies), 'Echo counter overflow');
+    return { probes, replies };
+}
+
+/** Compare paired NDJSON reports. Missing values remove only the affected metric pair. */
+export function compare(base, candidate) {
+    const a = parse(base, 'base'), b = parse(candidate, 'candidate');
+    assert(a.length === b.length, 'Different run counts');
+    const result = { ...a[0].settings };
+    for (const r of a.concat(b)) assert.deepEqual(r.settings, result, 'Different benchmark settings');
+    for (const [offset, direction] of ['up', 'down'].entries()) {
+        const pairs = Array.from({ length: a.length / 2 }, (_, i) => [a[2 * i + offset], b[2 * i + offset]]);
+        result[direction] = {
+            pairs: pairs.length, echo: { base: echo(pairs, 0), candidate: echo(pairs, 1) },
+            mbps: metric(pairs, 'mbps'), p95_ms: metric(pairs, 'p95_ms'),
+            cpu_seconds_per_gib: metric(pairs, 'cpu_seconds_per_gib'),
+        };
+    }
+    return result;
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+    try {
+        assert(process.argv.length === 4, 'Usage: node scripts/compare-cascade.mjs base.ndjson candidate.ndjson');
+        console.log(JSON.stringify(compare(readFileSync(process.argv[2], 'utf8'), readFileSync(process.argv[3], 'utf8'))));
+    } catch (error) {
+        console.error(error.message);
+        process.exitCode = 1;
+    }
+}
