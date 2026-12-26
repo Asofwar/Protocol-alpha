@@ -586,8 +586,10 @@ fn run_link(
     if let Network::Managed(pool) = &network {
         pool.clone().listen(Arc::clone(&shared))?;
     }
-    let mut all = vec![Arc::clone(&shared)];
-    all.extend(additional.iter().map(|(lane, _)| Arc::clone(lane)));
+    let others: Vec<_> = additional
+        .iter()
+        .map(|(lane, _)| Arc::clone(lane))
+        .collect();
     let stopped = dataplane::spawn(
         Arc::clone(&shared),
         https_inbound,
@@ -604,7 +606,10 @@ fn run_link(
     };
     // Dropped before the routes, which it may be replacing.
     let _uplink = if follow_network {
-        let (stalled, moved) = (all.clone(), all.clone());
+        let mut stalled = Vec::with_capacity(1 + others.len());
+        stalled.push(Arc::clone(&shared));
+        stalled.extend(others.iter().cloned());
+        let moved = stalled.clone();
         Some(UplinkWatch::start(
             ServerRoutes {
                 ifname: ifname.to_owned(),
@@ -631,7 +636,8 @@ fn run_link(
     };
     info!(ifname, mtu, offload, pipelines, "tunnel interface is up");
     wait_for_shutdown(stopped)?;
-    for lane in all {
+    shared.log_pending_drops();
+    for lane in others {
         lane.log_pending_drops();
     }
 
