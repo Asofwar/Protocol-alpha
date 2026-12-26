@@ -116,6 +116,9 @@ fn peer(vault: &Vault<'_>, data: &Value, client: bool) -> Result<PeerFileConfig>
             p.https_framing = text(data, "https_framing")
                 .map(|s| serde_json::from_value(json!(s)))
                 .transpose()?;
+            if p.https_endpoint.is_some() && text(data, "https_tcp_bbr").is_some() {
+                p.https_tcp_bbr = Some(flag(data, "https_tcp_bbr", false)?);
+            }
         }
         if p.effective_transport() == TransportMode::Udp && p.endpoint.is_none() {
             return Err("missing UDP endpoint".into());
