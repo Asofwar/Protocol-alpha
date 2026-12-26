@@ -39,6 +39,7 @@
 | T-29.9d | Изолированная проверка многоканального участка | T-29.9c | `scripts/channels-test.sh`, `docs` | done (PR #282) |
 | T-29.9f | Загрузка процессора и память в тесте каналов | T-29.9d | `scripts/channels-test.sh`, `docs/channels.md` | done (PR #295) |
 | T-29.9g | Одинаковая задержка при установке соединения и замере | T-29.9f | `scripts/channels-test.sh`, `docs/channels.md` | done (PR #296) |
+| T-29.9h | Различать недоступные счётчики TCP и отсутствие трафика при проверке каналов | T-29.9g | `scripts/channels-test*.sh`, `docs/channels.md` | done |
 | T-15 | Клиент для macOS и общий клиентский цикл | T-13 | `crates/alpha-cli/src/{lib,config,keys,routing,client}*`, `crates/alpha-cli/src/platform/{mod,windows,macos,macos_net}.rs`, `docs/macos.md` | done (PR #64) |
 | T-16 | Клиент для Android: ядро и VpnService | T-13 | `crates/alpha-android/*`, `crates/alpha-cli/src/trace*`, `apps/{settings,build}.gradle.kts`, `apps/gradle/*`, `apps/tunnel-api/*`, `apps/tunnel/*`, `fuzz/*`, `docs/android.md` | done (PR #66) |
 | T-17 | HTTPS-транспорт и автопереход на Windows | T-13 | `crates/alpha-cli/src/platform/{mod,windows}.rs`, `crates/alpha-cli/src/transport/select.rs` | done |
