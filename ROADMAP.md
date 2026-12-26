@@ -43,6 +43,7 @@
 | T-29.18a | Единый отсчёт времени в тестах диагностики | T-29.18 | `diagnose.rs` | done (PR #301) |
 | T-10 | Производительность и бенчмарки | T-09 | `crates/*/benches/*`, горячие пути | done (PR #15, #16, #17, #18) |
 | T-29.14 | Стенд проверки скорости и просадок на двух участках | T-10 | `scripts/bench-cascade*`, `docs/benchmarks.md` | done (PR #272) |
+| T-29.14d | Сверять объём приёма по потокам при расхождении счётчиков iperf3 | T-29.14a | `scripts/bench-cascade*.mjs`, `docs/benchmarks.md` | done (PR #315) |
 | T-29.14a | Процессорное время и память обоих процессов на транзитном узле | T-29.14 | `scripts/bench-cascade*`, `docs/benchmarks.md` | done (PR #313) |
 | T-11 | Укрепление, документация, релизы | T-07 | `.github/workflows/*`, `README.md`, `docs/*` | done (PR #19, #20) |
 | T-12 | Скорость выше `wireguard-go` | T-10 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*` | done |

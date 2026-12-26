@@ -67,6 +67,44 @@ function measured(reverse = false) {
     return report;
 }
 
+function parallelReport(reverse) {
+    const report = measured(reverse);
+    const receiver = reverse ? report : report.server_output_json;
+    receiver.end.streams = [120, 112, 128, 88].map(mb => ({
+        receiver: { bytes: mb * MiB, sender: false },
+    }));
+    for (const { sum } of receiver.intervals) sum.end = sum.start + sum.seconds;
+    // iperf3 can account for several blocks between sampling and resetting
+    // the per-interval counters. Stream totals still cover the whole transfer.
+    receiver.intervals[1].sum.bytes -= 6 * 131072;
+    return { report, receiver };
+}
+
+test('use the receiver total despite an interval counter race in either direction', () => {
+    for (const reverse of [false, true]) {
+        const { report } = parallelReport(reverse);
+        const { relay } = summarize(report, 4, [], usage());
+        assert.equal(relay.received_bytes, 448 * MiB);
+        assert.equal(relay.total.cpu_seconds_per_gib, 1);
+    }
+});
+
+test('reject a missing interval or inconsistent per-stream totals', () => {
+    for (const change of [
+        r => r.intervals.pop(),
+        r => r.intervals.splice(1, 1),
+        r => r.intervals.splice(2, 1),
+        r => r.end.streams.pop(),
+        r => { r.end.streams[0].receiver.bytes++; },
+        r => { r.end.streams[0].receiver.sender = true; },
+        r => { delete r.end.streams; },
+    ]) {
+        const { report, receiver } = parallelReport(true);
+        change(receiver);
+        assert.throws(() => summarize(report, 4, [], usage()), /receiver/i);
+    }
+});
+
 function stat(pid, user, system, rss, born = 42) {
     // /proc/PID/stat fields 14, 15, 22, 24, with child CPU time as a decoy.
     return `${pid} (a ) relay) S 1 2 3 4 5 6 7 8 9 10 ${user} ${system} 901 902 0 0 0 0 ${born} 0 ${rss}\n`;
