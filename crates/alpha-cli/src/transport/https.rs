@@ -405,6 +405,14 @@ impl HttpsHub {
         self.local_addr
     }
 
+    /// The registered tunnel has carried a valid message (SPEC §12.6).
+    /// A newly opened connection at a reused address starts unverified.
+    pub fn has_verified_connection(&self, remote: SocketAddr) -> bool {
+        self.lock()
+            .get(&remote)
+            .is_some_and(|entry| entry.last_valid.load(Ordering::Relaxed) != NEVER_VALID)
+    }
+
     /// Number of live tunnels.
     #[cfg(test)]
     pub fn connection_count(&self) -> usize {
@@ -1892,18 +1900,25 @@ mod tests {
 
         let first = hub.register(remote);
         assert_eq!(hub.last_valid_at(&first.last_valid), None);
+        assert!(!hub.has_verified_connection(remote));
         hub.touch(other);
         assert_eq!(hub.last_valid_at(&first.last_valid), None);
         let before = Instant::now();
         hub.touch(remote);
         let at = hub.last_valid_at(&first.last_valid).expect("touched");
+        assert!(hub.has_verified_connection(remote));
         // Millisecond resolution: within a few ms of the call.
         assert!(at <= Instant::now() && at + Duration::from_millis(5) >= before);
 
         // A newer connection on the same address gets the touches.
         let second = hub.register(remote);
+        assert!(!hub.has_verified_connection(remote));
         hub.touch(remote);
         assert!(hub.last_valid_at(&second.last_valid).is_some());
+        drop(first);
+        assert!(hub.has_verified_connection(remote));
+        drop(second);
+        assert!(!hub.has_verified_connection(remote));
     }
 
     #[tokio::test]

@@ -126,6 +126,9 @@ enum Command {
         /// TUN interface name (defaults to `alpha0`).
         #[arg(short, long, default_value = DEFAULT_INTERFACE_NAME)]
         interface: String,
+        #[cfg(target_os = "linux")]
+        #[command(flatten)]
+        channels: platform::channels::Options,
     },
     /// Stop a running `alpha up` tunnel instance.
     Down {
@@ -251,8 +254,7 @@ fn run(cmd: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
             let cfg = load_and_check_config(&file)?;
             #[cfg(target_os = "linux")]
             {
-                channels.validate(&cfg)?;
-                if channels.count() > 1 {
+                if channels.validate(&cfg)?.is_some() {
                     outln!(
                         "config OK ({} HTTP/2 channels, mtu={}, padding={:?})",
                         channels.count(),
@@ -279,10 +281,22 @@ fn run(cmd: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
             init_logging();
             platform::managed::run()?;
         }
-        Command::Up { file, interface } => {
+        Command::Up {
+            file,
+            interface,
+            #[cfg(target_os = "linux")]
+            channels,
+        } => {
             init_logging();
             let cfg = load_and_check_config(&file)?;
-            platform::up(cfg, &interface)?;
+            #[cfg(target_os = "linux")]
+            let group = channels.validate(&cfg)?;
+            platform::up(
+                cfg,
+                &interface,
+                #[cfg(target_os = "linux")]
+                group,
+            )?;
         }
         Command::Down { interface } => {
             platform::down(&interface)?;
