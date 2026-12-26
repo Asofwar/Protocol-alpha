@@ -382,6 +382,92 @@ fn timer_deadline_matches_schedule_tick() {
     assert!(client.timer_deadline(now).is_some_and(|at| at >= now));
 }
 
+#[test]
+fn slow_batch_matches_single_sends_at_rekey_and_expiry() {
+    use alpha_core::constants::{REJECT_AFTER_SECS, REKEY_AFTER_SECS};
+
+    let peer = PeerId(0);
+    let packets: [&[u8]; 4] = [b"first", b"", b"second", b"last"];
+    for age in [REKEY_AFTER_SECS, REJECT_AFTER_SECS] {
+        let (client, server, mut rng, start) = establish();
+        let (single_client, single_server, mut single_rng, _) = establish();
+        let now = start + Duration::from_secs(age);
+        for (mut batch, mut single) in [(client, single_client), (server, single_server)] {
+            let Err(actions) = batch.prepare_send(now, unix_at(now), peer, &packets, &mut rng)
+            else {
+                panic!("slow path expected at age {age}");
+            };
+            let expected: Vec<_> = packets
+                .iter()
+                .flat_map(|p| single.send_ip_packet(now, unix_at(now), peer, p, &mut single_rng))
+                .collect();
+            assert!(
+                actions == expected,
+                "action order or bytes changed at age {age}"
+            );
+            assert_eq!(
+                batch.handshake_status(now, peer),
+                single.handshake_status(now, peer)
+            );
+            assert_eq!(batch.pending_drops(peer), single.pending_drops(peer));
+            assert_eq!(batch.timer_deadline(now), single.timer_deadline(now));
+        }
+    }
+}
+
+#[test]
+fn slow_batch_preserves_other_peers_deadlines_during_queue_eviction() {
+    use alpha_core::constants::PENDING_PACKET_TTL_SECS;
+
+    // Without an address, the queue owns the earliest deadline (SPEC §12.7).
+    let setup = || {
+        let mut rng = TestRng::new(42);
+        let mut cfg =
+            EndpointConfig::new(EndpointRole::Initiator, StaticKeyPair::generate(&mut rng));
+        cfg.max_pending_queue = 2;
+        let peers = (0..3)
+            .map(|_| PeerConfig {
+                public_key: StaticKeyPair::generate(&mut rng).public_bytes(),
+                psk: None,
+                endpoint: None,
+                keepalive_secs: None,
+            })
+            .collect();
+        let mut ep = Endpoint::new(cfg, peers);
+        for id in 0..3 {
+            let at = Duration::from_secs(id as u64);
+            ep.send_ip_packet(at, unix_at(at), PeerId(id), b"old", &mut rng);
+        }
+        (ep, rng)
+    };
+    let (mut batch, mut rng) = setup();
+    let (mut single, mut single_rng) = setup();
+    let now = Duration::from_secs(PENDING_PACKET_TTL_SECS);
+    let peer = PeerId(1);
+    let packets: [&[u8]; 32] = [b"new"; 32];
+    let Err(actions) = batch.prepare_send(now, unix_at(now), peer, &packets, &mut rng) else {
+        panic!("queue expected");
+    };
+    let expected: Vec<_> = packets
+        .iter()
+        .flat_map(|p| single.send_ip_packet(now, unix_at(now), peer, p, &mut single_rng))
+        .collect();
+    assert!(actions == expected);
+    // Peer 0 already expired. Evicting peer 1's old packet makes peer 2 due next.
+    assert_eq!(batch.pending_drops(PeerId(0)).unwrap().expired, 1);
+    assert_eq!(batch.pending_drops(peer).unwrap().full, 31);
+    let due = now + Duration::from_secs(2);
+    assert_eq!(actions.len(), packets.len());
+    assert!(
+        matches!(actions[0], Action::ScheduleTick { at } if at == now + Duration::from_secs(1))
+    );
+    assert!(actions[1..]
+        .iter()
+        .all(|a| *a == Action::ScheduleTick { at: due }));
+    batch.tick(due, unix_at(due), &mut rng);
+    assert_eq!(batch.pending_drops(PeerId(2)).unwrap().expired, 1);
+}
+
 /// `SPEC.md` §5: on the split data path, `prepare_send` starts the dead
 /// peer timer and `commit_data` starts the passive keepalive timer for data
 /// but not for keepalives, and stops the dead peer timer for both.
