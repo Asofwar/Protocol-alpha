@@ -121,6 +121,35 @@ test('run in balanced blocks and keep original measurements with the correct sid
     }
 });
 
+test('compare each launch order separately without changing the sign or re-pairing', () => {
+    // AB, BA, BA, AB. The candidate is faster only when it starts last.
+    const data = [100, 110, 80, 100, 60, 100, 200, 260].map(trial);
+    data[2][1].relay.warmup_bytes = data[2][1].relay.total.cpu_seconds_per_gib = null;
+    Object.assign(data[7][0], { replies: 0, p95_ms: null });
+    const { by_order: { base_first: ab, candidate_first: ba } } = runPairs(4, () => text(data.shift()));
+    assert.equal(ab.up.pairs, 2);
+    assert.equal(ab.up.mbps.median_change_pct, 20);
+    assert.equal(ba.up.mbps.median_change_pct, -30);
+    assert.equal(ba.down.cpu_seconds_per_gib.valid_pairs, 1);
+    assert.equal(ab.down.cpu_seconds_per_gib.valid_pairs, 2);
+    assert.equal(ab.up.p95_ms.valid_pairs, 1);
+    assert.equal(ba.up.p95_ms.valid_pairs, 2);
+    assert.equal(ab.up.echo.candidate.replies, 10);
+});
+
+test('locate a consistently slow run even when none of its own windows dip', () => {
+    const data = [1000, 900, 1050, 1000].map(trial);
+    for (const pair of data) for (const r of pair) r.dips = [];
+    data[2][1].mbps = 131.48;
+    data[3][1].mbps = 0;
+    const { slowest, by_order } = runPairs(2, () => text(data.shift()));
+    assert.deepEqual(slowest.up.base, { pair: 1, mbps: 1000 });
+    assert.deepEqual(slowest.up.candidate, { pair: 1, mbps: 900 });
+    assert.deepEqual(slowest.down.base, { pair: 2, mbps: 0 });
+    assert.deepEqual(slowest.down.candidate, { pair: 2, mbps: 131.48 });
+    assert.equal(by_order.candidate_first.down.mbps.change_pairs, 0);
+});
+
 test('reject invalid round counts before either side starts', () => {
     let calls = 0;
     for (const n of [0, 1, 3, 4.5, 18, NaN, Infinity, '2', null, undefined]) {
