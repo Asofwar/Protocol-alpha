@@ -28,6 +28,7 @@ test('no replies in a maximum run leave only outstanding probes', () => {
         assert.ok(rtt.pending.size <= 8);
     }
     assert.equal(rtt.sent, 3590);
+    assert.equal(rtt.maxConsecutiveMisses(), 3590);
     assert.equal(rtt.pending.size, 8);
     assert.equal(rtt.probe(182000), undefined);
     assert.equal(rtt.probe(182400), undefined);
@@ -35,6 +36,22 @@ test('no replies in a maximum run leave only outstanding probes', () => {
     const result = summarize(fixture(), rtt.sent, rtt.replies);
     assert.equal(result.replies, 0);
     assert.equal(result.p95_ms, null);
+});
+
+test('count missed probes in send order across gaps and delayed echoes', () => {
+    for (let mask = 0; mask < 256; mask++) {
+        const rtt = new RttSampler(0, '2');
+        const probes = Array.from({ length: 8 }, (_, i) => rtt.probe(2610 + i * 50));
+        // Deliver replies out of order, including duplicates, during the drain.
+        for (let i = 7; i >= 0; i--) {
+            if (mask & (1 << i)) {
+                rtt.echo(probes[i], 3000);
+                rtt.echo(probes[i], 3001);
+            }
+        }
+        const runs = mask.toString(2).padStart(8, '0').split('1');
+        assert.equal(rtt.maxConsecutiveMisses(), Math.max(...runs.map(r => r.length)));
+    }
 });
 
 test('only the first valid echo of a live probe counts', () => {
@@ -57,6 +74,7 @@ test('only the first valid echo of a live probe counts', () => {
     assert.equal(rtt.probe(4000), undefined);
     rtt.echo(last, 4299);
     assert.deepEqual(rtt.replies, [75, 399.5, 399]);
+    assert.equal(rtt.maxConsecutiveMisses(), 2);
 });
 
 test('report only receiver windows, excluding warm-up and partial results', () => {
