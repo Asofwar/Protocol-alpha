@@ -14,7 +14,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::mpsc::{SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use alpha_core::constants::{MAX_WS_MESSAGE, WS_SEND_QUEUE};
@@ -261,13 +261,21 @@ struct Live {
     framing: Option<HttpsFraming>,
 }
 
+/// One supervisor per client, either a Tokio task or a blocking thread.
+#[derive(Default)]
+struct Signals {
+    reconnect: Notify,
+    ready: Notify,
+    blocking_ready: OnceLock<SyncSender<()>>,
+}
+
 /// Handle of the HTTPS transport client. The connection itself is run by a
 /// task spawned in [`start_client`]; that task ends when the handle is
 /// dropped.
 pub struct HttpsClient {
     live: Arc<Mutex<Live>>,
     enabled: watch::Sender<bool>,
-    reconnect: Arc<Notify>,
+    signals: Arc<Signals>,
 }
 
 impl HttpsClient {
@@ -326,7 +334,21 @@ impl HttpsClient {
     /// a new connection attempt at once. For a connection known to be dead
     /// before TCP notices, as after a long sleep.
     pub fn reconnect(&self) {
-        self.reconnect.notify_one();
+        self.signals.reconnect.notify_one();
+    }
+
+    /// Subscribe before enabling the client. The blocking supervisor gets
+    /// one pending wakeup at most and reads the current address on wake.
+    /// A second subscription returns `None`.
+    pub fn ready_receiver(&self) -> Option<std::sync::mpsc::Receiver<()>> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.signals.blocking_ready.set(tx).ok()?;
+        Some(rx)
+    }
+
+    /// Async counterpart of [`Self::ready_receiver`].
+    pub(crate) async fn ready(&self) {
+        self.signals.ready.notified().await;
     }
 
     /// True while a connection to the server is up (HTTP/2 tunnel stream
@@ -400,20 +422,20 @@ fn spawn_client(
     settings.tls = Arc::new(tls);
     let (enabled, enabled_rx) = watch::channel(false);
     let live = Arc::new(Mutex::new(Live::default()));
-    let reconnect = Arc::new(Notify::new());
+    let signals = Arc::new(Signals::default());
     tokio::spawn(manager(
         settings,
         inbound,
         timing,
         Arc::clone(&live),
         enabled_rx,
-        Arc::clone(&reconnect),
+        Arc::clone(&signals),
         journal,
     ));
     Arc::new(HttpsClient {
         live,
         enabled,
-        reconnect,
+        signals,
     })
 }
 
@@ -470,7 +492,7 @@ async fn manager(
     timing: Timing,
     live: Arc<Mutex<Live>>,
     mut enabled: watch::Receiver<bool>,
-    reconnect: Arc<Notify>,
+    signals: Arc<Signals>,
     journal: Option<TunnelJournal>,
 ) {
     let note = |event: Event| {
@@ -506,7 +528,7 @@ async fn manager(
                 }
                 Stop::Shutdown => return,
             },
-            () = reconnect.notified() => {
+            () = signals.reconnect.notified() => {
                 backoff = timing.backoff_min;
                 continue;
             }
@@ -533,6 +555,12 @@ async fn manager(
                     l.remote = Some(remote);
                     l.framing = Some(framing);
                 }
+                // Publish the queue and address before waking the supervisor.
+                if let Some(tx) = signals.blocking_ready.get() {
+                    let _ = tx.try_send(());
+                } else {
+                    signals.ready.notify_one();
+                }
                 let end = tokio::select! {
                     end = run_session(conn, remote, rx, &inbound, &mut enabled) => end,
                     () = source_address_lost(local) => {
@@ -542,7 +570,7 @@ async fn manager(
                         SessionEnd::Lost
                     }
                     // Dropped without a goodbye: nobody is there to hear it.
-                    () = reconnect.notified() => SessionEnd::Replaced,
+                    () = signals.reconnect.notified() => SessionEnd::Replaced,
                 };
                 // Drops the queue: messages not yet sent are lost, like UDP.
                 *lock(&live) = Live::default();
@@ -580,7 +608,7 @@ async fn manager(
                 Stop::Disabled => backoff = timing.backoff_min,
                 Stop::Shutdown => return,
             },
-            () = reconnect.notified() => backoff = timing.backoff_min,
+            () = signals.reconnect.notified() => backoff = timing.backoff_min,
         }
     }
 }
@@ -1490,13 +1518,17 @@ mod tests {
     async fn reconnect_replaces_a_live_connection_at_once() {
         let server = start_server(Timeouts::default()).await;
         let c = client_with_long_backoff(&server);
+        let ready = c.client.ready_receiver().unwrap();
         c.client.set_enabled(true);
         wait_for("connection", || c.client.is_connected()).await;
+        ready.try_recv().expect("wake even before the thread waits");
         let first = client_addr_at_server(&server, &c).await;
 
         c.client.reconnect();
         wait_for("old connection closed", || !server.hub.send(first, b"x")).await;
         wait_for("new connection", || c.client.is_connected()).await;
+        ready.try_recv().expect("wake on reconnection");
+        assert!(ready.try_recv().is_err());
         assert_ne!(client_addr_at_server(&server, &c).await, first);
     }
 
@@ -1656,11 +1688,14 @@ mod tests {
             ("localhost", settings.port)
         );
         let client = start_client_with_timing(settings.clone(), tx, fast_timing());
+        let ready = client.ready_receiver().unwrap();
         client.set_enabled(true);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!client.is_connected());
+        assert!(ready.try_recv().is_err());
         late.found.send(vec![server.hub.local_addr()]).unwrap();
         wait_for("connection", || client.is_connected()).await;
+        ready.try_recv().expect("wake after a late DNS answer");
 
         settings.addrs = vec![server.hub.local_addr()];
         assert!(settings.wait_for_addrs().is_none(), "nothing to wait for");

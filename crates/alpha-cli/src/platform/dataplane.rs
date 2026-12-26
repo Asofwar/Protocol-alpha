@@ -35,13 +35,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alpha_cli::client::{handshake_after_move, udp_batch, STALLED_ATTEMPTS};
 use alpha_cli::clock::TunnelClock;
 use alpha_cli::transport::https::HttpsHub;
 use alpha_cli::transport::https_client::HttpsClient;
-use alpha_cli::transport::select::{Driven, Supervisor};
+use alpha_cli::transport::select::{Driven, Supervisor, TransportMode};
 use alpha_cli::transport::TunWriter;
 use alpha_cli::udp_family;
 use alpha_core::constants::{AEAD_TAG_LEN, DATA_PACKET_OVERHEAD};
@@ -1296,14 +1296,26 @@ fn timer_loop(shared: &Shared) {
     }
 }
 
-/// Runs the client transport [`Supervisor`] (`SPEC.md` §12.8) once every
-/// [`SUPERVISOR_PERIOD`]: drives it under the endpoint lock, then turns the
-/// HTTPS client on or off and sends the handshake messages.
+/// Drive the supervisor every second (§12.8). Explicit HTTPS also runs at
+/// startup and when a connection opens, without shifting the periodic check.
 fn transport_supervisor(shared: &Shared, client: &HttpsClient, peer: PeerId, mut sup: Supervisor) {
     let mut gro = GROTable::default();
     let mut was_on_https = None;
+    let ready = match sup.mode() {
+        TransportMode::Https => client.ready_receiver(),
+        _ => None,
+    };
+    let mut next = Instant::now();
     loop {
-        thread::sleep(SUPERVISOR_PERIOD);
+        if let Some(ready) = &ready {
+            let _ = ready.recv_timeout(next.saturating_duration_since(Instant::now()));
+            let now = Instant::now();
+            if now >= next {
+                next = now + SUPERVISOR_PERIOD;
+            }
+        } else {
+            thread::sleep(SUPERVISOR_PERIOD);
+        }
         let Some(unix_now) = unix_now() else {
             warn!("system clock unavailable");
             continue;
