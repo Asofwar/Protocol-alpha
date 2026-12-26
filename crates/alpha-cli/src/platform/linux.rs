@@ -701,7 +701,7 @@ fn start_https_client(
         .thread_name("alpha-https")
         .enable_all()
         .build()?;
-    let (tx, rx) = std::sync::mpsc::sync_channel(HTTPS_INBOUND_DEPTH / channels.count());
+    let (tx, rx) = std::sync::mpsc::sync_channel(channels.receive_depth(HTTPS_INBOUND_DEPTH));
     let client = {
         let _guard = rt.enter();
         start_client(settings, tx)

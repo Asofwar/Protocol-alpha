@@ -800,7 +800,7 @@ fn spawn_threads(
     let single = mode == Mode::Standard;
     // All clients share one receive budget. A server has a single HTTPS reader.
     let depth = match &shared.https {
-        Some(HttpsSide::Client(_)) => FIFO_DEPTH / mode.count(),
+        Some(HttpsSide::Client(_)) => mode.receive_depth(FIFO_DEPTH),
         _ => FIFO_DEPTH,
     };
     let mut https_inbound = https_inbound;
