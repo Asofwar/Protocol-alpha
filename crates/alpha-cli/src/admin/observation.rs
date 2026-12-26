@@ -9,6 +9,24 @@ pub const BLOCK: usize = 32 * 1024;
 /// Maximum payload in one direction, excluding the final marker.
 pub const LIMIT: usize = 64 * 1024 * 1024;
 
+/// A delegated relay may continue only to its configured neighbour. An exit
+/// (including one temporarily accepting tests) must match the requested length.
+pub fn chain_request(frame: &[u8], here: u8, relay: bool, managed: bool) -> Option<u8> {
+    let [b'C', hops @ 1..=MAX_HOP] = *frame else {
+        return None;
+    };
+    if here == 0 || (relay && (!managed || here >= hops)) || (!relay && here != hops) {
+        return None;
+    }
+    Some(hops)
+}
+
+/// A measurement may carry only zeros and a single final marker.
+pub fn sample_chunk(data: &[u8]) -> Option<&[u8]> {
+    let payload = data.strip_suffix(&[0xff]).unwrap_or(data);
+    (data.len() <= BLOCK && payload == &[0; BLOCK][..payload.len()]).then_some(payload)
+}
+
 /// Accept an EOF only after at least one complete block and its marker.
 pub fn complete(total: usize, last: u8) -> Option<usize> {
     let bytes = total.checked_sub(1)?;
