@@ -83,6 +83,7 @@
 | T-29.11b | Метрики участков и смена поколения счётчиков | T-29.11a | `admin/{metrics,observer}` | done (PR #281) |
 | T-25 | Установка приложения без ручных шагов | T-20 | `apps/desktop/*`, `scripts/{msi-test.ps1,windows/*}`, `.github/workflows/desktop-packages.yml`, `docs/*` | done (PR #237) |
 | T-28.2d | Проверка поддержки автоправил при смене версии службы | T-20 | `apps/desktop`, `docs/desktop-app.md` | done (PR #309) |
+| T-28.2e | Дождаться хранилища профилей при повторном подключении к службе | T-28.2d | `apps/desktop` | done (PR #310) |
 | T-26 | Автообновление клиентов | T-25 | `crates/alpha-cli/src/{update,service}*`, `crates/alpha-android/*`, `apps/*`, `.github/workflows/release.yml`, `docs/*` | done (PR #239, #240, #242, #244, #247, #248, #250, #251, #252) |
 | T-27 | Журнал подключений в приложениях | T-20, T-24 | `crates/alpha-cli/src/{journal,client,service}*`, `crates/alpha-android/*`, `apps/*`, `docs/*` | done (PR #241, #243, #246, #249) |
 | T-28 | Удобство настольного приложения | T-20, T-27 | `apps/{desktop,tunnel-api}/*`, `docs/*` | todo |
