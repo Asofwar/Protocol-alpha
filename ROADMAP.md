@@ -20,6 +20,7 @@
 | ID | Задача | Зависит от | Файлы | Статус |
 |---|---|---|---|---|
 | T-01 | Спецификация v0.1.1 | | `SPEC.md` | done |
+| T-29.15 | Размеры пакетов при внешнем IPv6 | T-01 | `SPEC.md`, `docs/{how-it-works,troubleshooting}.md` | done (PR #263) |
 | T-02 | Каркас `alpha-core` и пакеты данных | T-01 | `crates/alpha-core/*`, `fuzz/*` | done (PR #1) |
 | T-03 | Рукопожатие | T-02 | `crates/alpha-core/src/{kdf,handshake}.rs` | done (PR #5) |
 | T-04 | Обфускация | T-03 | `crates/alpha-core/src/{obfs,header,padding}.rs`, `fuzz/*` | done (PR #8) |
