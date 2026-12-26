@@ -259,7 +259,7 @@ flowchart LR
 | `TunnelSetup::from_config(&config, key, psks)`, `from_config_with_pq(&config, key, pq, psks)` | То же для ключей не из файлов (профиль Android). Первый вариант без своего ключа ML-KEM, второй с ним. Имя `https_endpoint` разрешается один раз при подготовке: позже DNS мог бы указать внутрь туннеля, который как раз не работает. |
 | `run_threaded(setup, tun, &control)`, `run(setup, &tun, &control)` | Запускают цикл (потоки пакетов и задачу на текущем рантайме `tokio`) до остановки или фатальной ошибки. Последним событием всегда идёт `Stopped`. |
 | `Control` | Общий блок управления (`Arc`): `stop()`, `is_stopping()`, `stats()`, `subscribe()`. |
-| `TunnelStats` | `rx_bytes`, `tx_bytes`, `last_handshake`, `transport`, `endpoint` (строкой вида `udp://ip:port`). |
+| `TunnelStats` | `rx_bytes`, `tx_bytes`, `last_handshake`, `transport`, `endpoint` (строкой вида `udp://ip:port`). Счётчик `tx_bytes` учитывает исходную длину только тех IP-пакетов, которые принял UDP-сокет или очередь действующего HTTPS-соединения. Статус доставки у получателя неизвестен. |
 | `TunnelEvent` | `Connecting`, `Up { transport }`, `TransportChanged { from, to }`, `HandshakeRetry { attempt }`, `Stopped { error }`. Подписчик, отставший больше чем на 64 события, пропускает старые. |
 
 События и счётчики нужны графическому клиенту (T-20) и мосту Android; ключей и содержимого пакетов в них нет.

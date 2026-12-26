@@ -178,6 +178,84 @@ async fn next_event(events: &mut broadcast::Receiver<TunnelEvent>) -> TunnelEven
 }
 
 #[tokio::test]
+async fn tx_excludes_packets_waiting_for_a_session() {
+    let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let setup = client_setup(listener.local_addr().unwrap().port(), false);
+    let (tun, ends) = channel_tun();
+    let control = Control::new();
+    let client = spawn(setup, tun, Arc::clone(&control));
+    let packet = ipv4_packet(
+        Ipv4Addr::new(10, 77, 0, 2),
+        Ipv4Addr::new(10, 77, 0, 1),
+        b"local-counter-control",
+    );
+    ends.send.send(packet).await.unwrap();
+    // The Init proves the TUN packet was read. No Resp means it stays queued.
+    timeout(
+        WAIT,
+        listener.recv_from(&mut [0; alpha_core::constants::MAX_HANDSHAKE_PAYLOAD]),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    control.stop();
+    timeout(WAIT, client).await.unwrap().unwrap().unwrap();
+    assert_eq!(control.stats().tx_bytes, 0);
+}
+
+pub(super) fn https_test_queue(
+    remote: SocketAddr,
+) -> (Arc<HttpsClient>, mpsc::Receiver<bytes::Bytes>) {
+    let peer = peer(&format!("https_endpoint = \"{remote}\""));
+    let settings = https_client_settings(&peer, &SERVER_PUB).unwrap().unwrap();
+    let (inbound, _) = std::sync::mpsc::sync_channel(1);
+    let client = start_client_with_journal(settings, inbound, None);
+    let (tx, rx) = mpsc::channel(1);
+    client.set_test_queue(remote, tx);
+    (client, rx)
+}
+
+#[tokio::test]
+async fn tx_excludes_rejected_messages_and_counts_a_retry_once() {
+    let remote = "127.0.0.1:443".parse().unwrap();
+    let (https, mut queue) = https_test_queue(remote);
+    let setup = client_setup(51820, false);
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (tun, _ends) = channel_tun();
+    let control = Control::new();
+    let out = Outputs {
+        udp: &udp,
+        udp_v6: false,
+        https: Some(&https),
+        tun: &*tun,
+        routing: &setup.routing,
+        control: &control,
+    };
+    let datagram = |addr, n| {
+        (
+            Action::SendDatagram {
+                addr,
+                bytes: vec![0; 128],
+            },
+            n,
+        )
+    };
+    let addr = PeerAddr::Https(remote);
+    let mut next = Instant::now();
+    let actions = vec![
+        datagram(addr, 31),
+        datagram(addr, 42),                                        // queue full
+        datagram(PeerAddr::Udp("[::1]:443".parse().unwrap()), 53), // IPv4 socket
+    ];
+    out.dispatch(actions, &setup.clock, &mut next).await;
+    assert_eq!(control.stats().tx_bytes, 31);
+    queue.try_recv().unwrap();
+    out.dispatch(vec![datagram(addr, 42)], &setup.clock, &mut next)
+        .await;
+    assert_eq!(control.stats().tx_bytes, 31 + 42);
+}
+
+#[tokio::test]
 async fn packets_cross_a_loopback_tunnel_both_ways() {
     for psk in [false, true] {
         let port = free_udp_port();
@@ -1599,6 +1677,7 @@ async fn client_runs_over_the_https_transport() {
         .unwrap();
     assert_eq!(got, packet);
     let stats = control.stats();
+    assert_eq!(stats.tx_bytes, packet.len() as u64);
     assert_eq!(stats.transport, Some(Transport::Https));
     assert!(stats
         .endpoint
@@ -1675,7 +1754,7 @@ fn wall_time(t: u64) -> Tai64n {
     Tai64n::from_unix(1_700_000_000 + t, 0).unwrap()
 }
 
-fn establish_https_session(client: &mut Endpoint, server: &mut Endpoint, t: u64) {
+pub(super) fn establish_https_session(client: &mut Endpoint, server: &mut Endpoint, t: u64) {
     let at = Duration::from_secs(t);
     let peer = PeerId(0);
     let address = PeerAddr::Https("192.0.2.1:443".parse().unwrap());

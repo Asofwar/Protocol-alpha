@@ -160,7 +160,8 @@ pub enum TunnelEvent {
 pub struct TunnelStats {
     /// Bytes of IP packets received from the tunnel and written to the TUN.
     pub rx_bytes: u64,
-    /// Bytes of IP packets read from the TUN and sent into the tunnel.
+    /// Original IP bytes accepted by the UDP socket or HTTPS send queue.
+    /// Excludes control messages, padding and packets awaiting a session.
     pub tx_bytes: u64,
     /// When the last handshake with the server completed (to the second).
     pub last_handshake: Option<SystemTime>,
@@ -236,6 +237,12 @@ impl Control {
     fn note(&self, event: Event) {
         if let Some(journal) = &self.journal {
             journal.note(event);
+        }
+    }
+
+    fn sent_ip(&self, bytes: usize) {
+        if bytes != 0 {
+            self.tx_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
         }
     }
 
@@ -849,7 +856,7 @@ async fn run_inner<T: TunIo>(
                 };
                 let Some(unix_now) = current_tai64n() else { continue };
                 let src = udp_family::canonical(src);
-                endpoint.handle_datagram(clock.now(), unix_now, PeerAddr::Udp(src), &udp_buf[..len], &mut OsRng)
+                endpoint.handle_datagram_with_tx(clock.now(), unix_now, PeerAddr::Udp(src), &udp_buf[..len], &mut OsRng)
             }
             res = tun.recv(&mut tun_buf) => {
                 let len = match res {
@@ -863,13 +870,12 @@ async fn run_inner<T: TunIo>(
                 let pkt = &tun_buf[..len];
                 let Some(peer_id) = routing.lookup_destination(pkt) else { continue };
                 let Some(unix_now) = current_tai64n() else { continue };
-                control.tx_bytes.fetch_add(len as u64, Ordering::Relaxed);
-                endpoint.send_ip_packet(clock.now(), unix_now, peer_id, pkt, &mut OsRng)
+                endpoint.send_ip_packet_with_tx(clock.now(), unix_now, peer_id, pkt, &mut OsRng)
             }
             Some((src, bytes)) = recv_https(&mut https) => {
                 let Some(unix_now) = current_tai64n() else { continue };
                 // SPEC §12.4: each message is parsed like a UDP datagram.
-                endpoint.handle_datagram(clock.now(), unix_now, PeerAddr::Https(src), &bytes, &mut OsRng)
+                endpoint.handle_datagram_with_tx(clock.now(), unix_now, PeerAddr::Https(src), &bytes, &mut OsRng)
             }
             () = control.network.notified() => {
                 if let Some(https) = https.as_mut() {
@@ -878,7 +884,7 @@ async fn run_inner<T: TunIo>(
                 }
                 tracker.network_changed(control);
                 let (Some(peer), Some(unix_now)) = (server, current_tai64n()) else { continue };
-                handshake_after_move(&mut endpoint, peer, clock.now(), unix_now)
+                control_actions(handshake_after_move(&mut endpoint, peer, clock.now(), unix_now))
             }
             _ = second.tick() => {
                 let now = clock.now();
@@ -897,16 +903,21 @@ async fn run_inner<T: TunIo>(
                 if let Some(https) = https.as_mut() {
                     https.switch(control);
                 }
-                actions
+                control_actions(actions)
             }
             () = sleep_until(next_tick_at) => {
                 next_tick_at = Instant::now() + Duration::from_secs(1);
                 let Some(unix_now) = current_tai64n() else { continue };
-                endpoint.tick(clock.now(), unix_now, &mut OsRng)
+                control_actions(endpoint.tick(clock.now(), unix_now, &mut OsRng))
             }
         };
         out.dispatch(actions, &clock, &mut next_tick_at).await;
     }
+}
+
+// Timer and transport changes emit only control messages (§5, §12.8).
+fn control_actions(actions: Vec<Action>) -> Vec<(Action, usize)> {
+    actions.into_iter().map(|action| (action, 0)).collect()
 }
 
 /// Where the actions of the endpoint go.
@@ -924,20 +935,24 @@ struct Outputs<'a, T> {
 impl<T: TunIo> Outputs<'_, T> {
     async fn dispatch(
         &self,
-        actions: Vec<Action>,
+        actions: Vec<(Action, usize)>,
         clock: &TunnelClock,
         next_tick_at: &mut Instant,
     ) {
-        for action in actions {
+        for (action, ip_bytes) in actions {
             match action {
                 Action::SendDatagram {
                     addr: PeerAddr::Udp(dst),
                     bytes,
                 } => {
                     let to = udp_family::for_socket(dst, self.udp_v6);
-                    if let Err(err) = self.udp.send_to(&bytes, to).await {
-                        warn!(addr = %dst, %err, "failed to send UDP datagram");
-                        self.control.send_failed(&err);
+                    match self.udp.send_to(&bytes, to).await {
+                        Ok(n) if n == bytes.len() => self.control.sent_ip(ip_bytes),
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(addr = %dst, %err, "failed to send UDP datagram");
+                            self.control.send_failed(&err);
+                        }
                     }
                 }
                 Action::SendDatagram {
@@ -951,7 +966,9 @@ impl<T: TunIo> Outputs<'_, T> {
                     let sent = self
                         .https
                         .is_some_and(|c| c.remote_addr() == Some(dst) && c.send(&bytes));
-                    if !sent {
+                    if sent {
+                        self.control.sent_ip(ip_bytes);
+                    } else {
                         debug!(addr = %dst, "HTTPS connection gone or queue full, dropping message");
                     }
                 }

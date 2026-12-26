@@ -271,6 +271,16 @@ pub struct HttpsClient {
 }
 
 impl HttpsClient {
+    /// Attach a queue with no connection task so tests can control its capacity.
+    #[cfg(test)]
+    pub(crate) fn set_test_queue(&self, remote: SocketAddr, tx: mpsc::Sender<Bytes>) {
+        *lock(&self.live) = Live {
+            tx: Some(super::SendQueue::new(remote, tx)),
+            remote: Some(remote),
+            framing: Some(HttpsFraming::H2),
+        };
+    }
+
     /// Queues one protocol message on the current connection.
     ///
     /// Never blocks, so it can be called from plain OS threads. Returns
@@ -1397,11 +1407,7 @@ mod tests {
 
         // Simulate a live connection whose queue nobody drains.
         let (qtx, mut qrx) = mpsc::channel(WS_SEND_QUEUE);
-        *lock(&client.live) = Live {
-            tx: Some(crate::transport::SendQueue::new(remote, qtx)),
-            remote: Some(remote),
-            framing: Some(HttpsFraming::H2),
-        };
+        client.set_test_queue(remote, qtx);
         assert!(client.is_connected());
         let other = "127.0.0.1:444".parse().unwrap();
         assert_eq!(client.send_tun_batch(other, packets.into_iter()), 0);
