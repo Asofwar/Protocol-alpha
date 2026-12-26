@@ -20,6 +20,7 @@
 | ID | Задача | Зависит от | Файлы | Статус |
 |---|---|---|---|---|
 | T-01 | Спецификация v0.1.1 | | `SPEC.md` | done |
+| T-29.15 | Размеры пакетов при внешнем IPv6 | T-01 | `SPEC.md`, `docs/{how-it-works,troubleshooting}.md` | done (PR #263) |
 | T-02 | Каркас `alpha-core` и пакеты данных | T-01 | `crates/alpha-core/*`, `fuzz/*` | done (PR #1) |
 | T-03 | Рукопожатие | T-02 | `crates/alpha-core/src/{kdf,handshake}.rs` | done (PR #5) |
 | T-04 | Обфускация | T-03 | `crates/alpha-core/src/{obfs,header,padding}.rs`, `fuzz/*` | done (PR #8) |
@@ -27,16 +28,29 @@
 | T-29.2 | Отброс одного пакета сверх MTU с сохранением сеанса | T-05 | `alpha-core`, `docs/architecture.md` | done (PR #259) |
 | T-06 | CLI: ключи и конфигурация | T-02 | `crates/alpha-cli/*` | done (PR #11) |
 | T-07 | Linux: UDP, TUN, клиент и сервер | T-05, T-06 | `crates/alpha-cli/*`, `scripts/*` | done (PR #12) |
+| T-29.13 | Настройка ядер CPU для промежуточного узла | T-07 | `deploy/*`, `docs/console.md` | done (PR #264) |
 | T-08 | Windows-клиент через wintun | T-07 | `crates/alpha-cli/src/platform/windows*` | done (PR #13) |
+| T-29.1 | Тесты службы Windows без прав администратора | T-08 | `service/windows/tests.rs` | done (PR #258) |
 | T-09 | Сквозные тесты и проверка обфускации в CI | T-07 | `tests/e2e/*`, `scripts/*`, `.github/workflows/*` | done (PR #14) |
 | T-10 | Производительность и бенчмарки | T-09 | `crates/*/benches/*`, горячие пути | done (PR #15, #16, #17, #18) |
+| T-29.14 | Стенд проверки скорости и просадок на двух участках | T-10 | `scripts/bench-cascade*`, `docs/benchmarks.md` | done (PR #272) |
 | T-11 | Укрепление, документация, релизы | T-07 | `.github/workflows/*`, `README.md`, `docs/*` | done (PR #19, #20) |
 | T-12 | Скорость выше `wireguard-go` | T-10 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*` | done |
+| T-29.17 | Проверка sendmmsg при перестановке датаграмм | T-12 | `platform/dataplane.rs` | done (PR #286) |
 | T-13 | Второй транспорт: настоящий HTTPS | T-12 | `SPEC.md`, `crates/alpha-cli/src/transport/*`, `scripts/*` | done |
 | T-14 | Максимальная скорость | T-12 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*`, `crates/alpha-cli/src/client*`, `docs/benchmarks.md`, `scripts/bench-pair.sh` | done (PR #43, #46, #55, #56, #59, #63, #67, #70, #74, #76, #79, #84) |
+| T-29.9a | Распределение IP-потоков между каналами | T-14 | `alpha-cli/src/flow.rs`, `fuzz` | done (PR #266) |
+| T-29.9b | Проверка профилей многоканального участка | T-29.9a | `alpha-cli`, `docs/cli.md` | done (PR #269) |
 | T-15 | Клиент для macOS и общий клиентский цикл | T-13 | `crates/alpha-cli/src/{lib,config,keys,routing,client}*`, `crates/alpha-cli/src/platform/{mod,windows,macos,macos_net}.rs`, `docs/macos.md` | done (PR #64) |
 | T-16 | Клиент для Android: ядро и VpnService | T-13 | `crates/alpha-android/*`, `crates/alpha-cli/src/trace*`, `apps/{settings,build}.gradle.kts`, `apps/gradle/*`, `apps/tunnel-api/*`, `apps/tunnel/*`, `fuzz/*`, `docs/android.md` | done (PR #66) |
+| T-29.4b | Переподключение при смене адреса Linux | T-29.4 | `platform/dataplane`, `transport/https_client` | done (PR #274) |
 | T-17 | HTTPS-транспорт и автопереход на Windows | T-13 | `crates/alpha-cli/src/platform/{mod,windows}.rs`, `crates/alpha-cli/src/transport/select.rs` | done |
+| T-29.4 | Подключение HTTPS без ожидания секундного таймера | T-17 | `client`, `transport`, `platform/dataplane.rs` | done (PR #261) |
+| T-29.6 | Ожидание места в очереди HTTPS по сигналу | T-29.4 | `transport/{mod,https,https_client}.rs` | done (PR #265) |
+| T-29.8a | Чтение записей без лишней копии | T-29.6 | `transport/records.rs` | done (PR #275) |
+| T-29.8b | Пакетная отправка через HTTP/2 | T-29.8a | `transport` | done (PR #278) |
+| T-29.11c | Счётчики процессов и соединений | T-29.8b | `transport`, `docs/architecture.md` | done (PR #283) |
+| T-29.11d | Выдача метрик для наблюдателя | T-29.11c | `platform/linux`, `alpha-managed@.service` | done (PR #285) |
 | T-18 | Постквантовая аутентификация (SPEC 0.2) | T-13 | `SPEC.md`, `crates/alpha-core/src/{handshake,handshake_v2,kem,assembly,obfs,constants}.rs`, `crates/alpha-core/src/endpoint/*`, `crates/alpha-cli/src/{keys,config,client,diagnose,main}.rs`, `crates/alpha-cli/src/platform/linux.rs`, `scripts/netns-test.sh`, `fuzz/*` | done |
 | T-20 | GUI-клиент в духе WG Tunnel (Android и компьютеры) | T-15, T-16 | `apps/{autotunnel,ui,app,desktop}/*`, `apps/settings.gradle.kts`, `apps/gradle/libs.versions.toml`, `crates/alpha-cli/src/service*`, `docs/{desktop-app,desktop-service,android}.md` | done (PR #51, #58, #77, #80, #83, #91–#101); до выпуска ручная проверка на устройствах, см. раздел T-20 |
 | T-21 | Общий профиль приложений и постквантовые ключи в нём | T-16, T-18 | `crates/alpha-cli/src/profile*`, `crates/alpha-android/*`, `apps/tunnel-api/*`, `apps/tunnel/*`, `fuzz/fuzz_targets/app_profile.rs`, `docs/android.md` | done |
@@ -47,6 +61,7 @@
 | T-26 | Автообновление клиентов | T-25 | `crates/alpha-cli/src/{update,service}*`, `crates/alpha-android/*`, `apps/*`, `.github/workflows/release.yml`, `docs/*` | done (PR #239, #240, #242, #244, #247, #248, #250, #251, #252) |
 | T-27 | Журнал подключений в приложениях | T-20, T-24 | `crates/alpha-cli/src/{journal,client,service}*`, `crates/alpha-android/*`, `apps/*`, `docs/*` | done (PR #241, #243, #246, #249) |
 | T-28 | Удобство настольного приложения | T-20, T-27 | `apps/{desktop,tunnel-api}/*`, `docs/*` | todo |
+| T-29 | Скорость и наблюдение каскада | T-24 | по подзадачам, см. раздел T-29 | по подзадачам, см. строки T-29.x |
 
 Для серверов Linux предусмотрены [мастер установки и панель клиентов](docs/console.md). Они используют действующий формат профилей приложений и запускают отдельные процессы для клиентских и межсерверных соединений. Команда `alphactl speedtest` измеряет скорость в обе стороны до соседнего узла через основной или резервный туннель. С входного сервера также можно проверить отдельный участок по номеру или запустить замер в карточке узла на схеме сети. Команда `alphactl doctor` проверяет участки каскада и внешний IP узлов. На схеме маршрута можно назвать узлы, посмотреть их нагрузку и включить уведомления об обрыве. Выход и промежуточные серверы можно подключать по одноразовым кодам. Сменить TCP на UDP и обратно можно в карточке узла и командой `alphactl transport`. На схеме можно подключить резервный выход, выбрать его вручную или включить автоматический переход при обрыве.
 
@@ -527,6 +542,16 @@ keepalive = 25
 
 - `[T-28.1]` Показ профиля QR-кодом, чтобы перенести его на телефон. Кодирование общее с Android (`QrCodes` в `:tunnel-api`).
 - `[T-28.2]` Автовключение по сетям Wi-Fi: имя сети на Windows, macOS и Linux и правила из `:autotunnel`. Правила работают в службе: закрытое приложение за сетью не следит. Linux готов: служба ([desktop-service.md](docs/desktop-service.md#автовключение-по-сети), PR #256) и экран в приложении ([desktop-app.md](docs/desktop-app.md#автовключение-по-сети)). Дальше Windows, если служба сможет узнать имя сети. macOS отложен: системной службе он имя сети не отдаёт.
+
+### T-29. Скорость и наблюдение каскада
+
+Цель: убрать лишние задержки и сбросы на пути через несколько серверов и показать администратору, на каком участке падает скорость. Формат пакетов, рукопожатие и модель угроз не меняются. Каждая подзадача это отдельный PR со своей строкой в таблице.
+
+- Исправления: `[T-29.1]` тесты службы Windows под обычной учётной записью, `[T-29.2]` пакет сверх MTU не сбивает сеанс, `[T-29.5]` счётчик отправки клиента, `[T-29.16]` приём датаграмм у границы таймаута Windows, `[T-29.17]` тест порядка отправки UDP.
+- Скорость: `[T-29.3]` поиск маршрута, `[T-29.4]` запуск и восстановление HTTPS без ожидания таймера, `[T-29.6]` очередь HTTPS, `[T-29.7]` сроки сеансов на пачку, `[T-29.8]` записи HTTP/2, `[T-29.13]` ядра процессора для промежуточного узла.
+- Несколько HTTPS-каналов на одном участке Linux: `[T-29.9]`. Режим экспериментальный и включается явно на обоих концах.
+- Измерения и панель: `[T-29.10]` замер по всей цепи, `[T-29.11]` метрики процессов на каждом узле, `[T-29.12]` графики, просадки и скорость клиентов.
+- Стенд и документация: `[T-29.14]` воспроизводимый каскад TCP через IPv6 в изолированных пространствах имён (`scripts/bench-cascade.sh`): скорость по окнам приёмника, просадки, задержка под нагрузкой. `[T-29.15]` размеры пакетов UDP для IPv4 и IPv6.
 
 ## После версии 0.1
 

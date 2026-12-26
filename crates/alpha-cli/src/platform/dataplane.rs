@@ -35,13 +35,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alpha_cli::client::{handshake_after_move, udp_batch, STALLED_ATTEMPTS};
 use alpha_cli::clock::TunnelClock;
 use alpha_cli::transport::https::HttpsHub;
 use alpha_cli::transport::https_client::HttpsClient;
-use alpha_cli::transport::select::{Driven, Supervisor};
+use alpha_cli::transport::select::{Driven, Supervisor, TransportMode};
 use alpha_cli::transport::TunWriter;
 use alpha_cli::udp_family;
 use alpha_core::constants::{AEAD_TAG_LEN, DATA_PACKET_OVERHEAD};
@@ -353,6 +353,9 @@ impl Shared {
     /// `client::Control::network_changed` does in the portable loop.
     pub(super) fn network_changed(&self) {
         self.moved.store(true, Ordering::Relaxed);
+        if let Some(HttpsSide::Client(client)) = &self.https {
+            client.wake_blocking_supervisor();
+        }
         let Some(unix_now) = unix_now() else { return };
         let now = self.now();
         let actions = {
@@ -1296,14 +1299,26 @@ fn timer_loop(shared: &Shared) {
     }
 }
 
-/// Runs the client transport [`Supervisor`] (`SPEC.md` §12.8) once every
-/// [`SUPERVISOR_PERIOD`]: drives it under the endpoint lock, then turns the
-/// HTTPS client on or off and sends the handshake messages.
+/// Drive the supervisor every second (§12.8). Explicit HTTPS also runs at
+/// startup, on a new connection or uplink, without shifting the periodic check.
 fn transport_supervisor(shared: &Shared, client: &HttpsClient, peer: PeerId, mut sup: Supervisor) {
     let mut gro = GROTable::default();
     let mut was_on_https = None;
+    let ready = match sup.mode() {
+        TransportMode::Https => client.ready_receiver(),
+        _ => None,
+    };
+    let mut next = Instant::now();
     loop {
-        thread::sleep(SUPERVISOR_PERIOD);
+        if let Some(ready) = &ready {
+            let _ = ready.recv_timeout(next.saturating_duration_since(Instant::now()));
+            let now = Instant::now();
+            if now >= next {
+                next = now + SUPERVISOR_PERIOD;
+            }
+        } else {
+            thread::sleep(SUPERVISOR_PERIOD);
+        }
         let Some(unix_now) = unix_now() else {
             warn!("system clock unavailable");
             continue;
@@ -1650,6 +1665,7 @@ mod tests {
             .map(|(i, &len)| (PeerAddr::Udp(dst), vec![i as u8; len]))
             .collect();
         let unsent = unsent_after_mmsg(tx, to, &queue);
+        assert_eq!(queue.len() - unsent.len(), accepted, "accepted prefix");
         assert_eq!(unsent, &queue[accepted..]);
         for (_, packet) in unsent {
             let result = tx.send_to(packet, to);
@@ -1665,13 +1681,20 @@ mod tests {
 
         rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let mut buf = [0u8; 1500];
-        for (_, packet) in queue
+        // UDP can reorder even on loopback. Match each complete datagram once.
+        let mut expected: Vec<_> = queue
             .iter()
-            .filter(|(_, packet)| packet.len() <= udp_batch::MAX_BYTES)
-        {
+            .map(|(_, packet)| packet.as_slice())
+            .filter(|packet| packet.len() <= udp_batch::MAX_BYTES)
+            .collect();
+        while !expected.is_empty() {
             let (n, src) = rx.recv_from(&mut buf).unwrap();
             assert_eq!(src, udp_family::canonical(tx.local_addr().unwrap()));
-            assert_eq!(&buf[..n], packet);
+            let index = expected
+                .iter()
+                .position(|&packet| packet == &buf[..n])
+                .expect("duplicate or unexpected datagram");
+            expected.swap_remove(index);
         }
         rx.set_nonblocking(true).unwrap();
         assert_eq!(
@@ -1691,6 +1714,19 @@ mod tests {
         mmsg_loopback(&tx, &rx, &[65536, 91], 0);
         let max = udp_batch::MAX_MESSAGES;
         mmsg_loopback(&tx, &rx, &[73; udp_batch::MAX_MESSAGES + 1], max);
+    }
+
+    #[test]
+    fn mmsg_submits_packets_in_queue_order() {
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // EMSGSIZE at position i must stop sendmmsg after exactly i packets,
+        // regardless of the order in which the receiver sees them.
+        for i in 0..udp_batch::MAX_MESSAGES {
+            let mut sizes = [73; udp_batch::MAX_MESSAGES + 1];
+            sizes[i] = 65_536;
+            mmsg_loopback(&tx, &rx, &sizes, i);
+        }
     }
 
     #[test]

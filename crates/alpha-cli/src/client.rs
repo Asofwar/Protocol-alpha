@@ -828,6 +828,7 @@ async fn run_inner<T: TunIo>(
     let mut tun_buf = vec![0u8; usize::from(mtu) + TUN_BUF_SLACK];
     let mut second = interval(SUPERVISOR_PERIOD);
     second.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let ready = https.as_ref().and_then(ClientHttps::explicit_client);
     let mut tracker = StatusTracker::new(server);
     if server.is_some() {
         control.emit(TunnelEvent::Connecting);
@@ -880,7 +881,7 @@ async fn run_inner<T: TunIo>(
                 let (Some(peer), Some(unix_now)) = (server, current_tai64n()) else { continue };
                 handshake_after_move(&mut endpoint, peer, clock.now(), unix_now)
             }
-            _ = second.tick() => {
+            () = supervisor_tick(&mut second, ready.as_deref()) => {
                 let now = clock.now();
                 let mut actions = Vec::new();
                 if let Some(https) = https.as_mut() {
@@ -999,6 +1000,11 @@ struct ClientHttps {
 }
 
 impl ClientHttps {
+    /// Keep `auto` on its original UDP-first schedule (§12.8).
+    fn explicit_client(&self) -> Option<Arc<HttpsClient>> {
+        (self.sup.mode() == TransportMode::Https).then(|| Arc::clone(&self.client))
+    }
+
     /// Starts the client on the current tokio runtime, initially disabled;
     /// the supervisor turns it on.
     fn start(peer: HttpsPeer, control: &Arc<Control>) -> io::Result<Self> {
@@ -1076,6 +1082,19 @@ impl ClientHttps {
         if std::mem::take(&mut self.reconnect) {
             self.client.reconnect();
         }
+    }
+}
+
+/// A connection may open before the next tick. Keep the periodic check
+/// independent of the notification so it still covers missed events.
+async fn supervisor_tick(second: &mut tokio::time::Interval, ready: Option<&HttpsClient>) {
+    if let Some(client) = ready {
+        tokio::select! {
+            _ = second.tick() => {}
+            () = client.ready() => {}
+        }
+    } else {
+        second.tick().await;
     }
 }
 
