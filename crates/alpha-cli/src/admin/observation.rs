@@ -83,6 +83,9 @@ pub struct Hop {
     pub available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<Resources>,
+    /// Fresh tunnel process samples, if supported and delegated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alpha: Vec<Process>,
     pub index: u8,
     pub at: u64,
     pub next: Option<Link>,
@@ -96,6 +99,47 @@ pub struct Resources {
     pub uptime: u64,
     pub cpu: Option<u8>,
     pub memory: u8,
+}
+
+/// One managed Alpha process. CPU is expressed in percent of one core.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Process {
+    pub name: String,
+    pub at: u64,
+    /// Opaque continuity marker, never a PID or kernel interface number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    pub cpu: Option<u16>,
+    pub rss_bytes: Option<u64>,
+    pub queue_drops: Option<u64>,
+    pub tcp_retrans: Option<u64>,
+}
+
+impl Process {
+    pub(super) fn fresh(&self, at: u64) -> bool {
+        at.checked_sub(self.at).is_some_and(|age| age <= 12)
+    }
+
+    // Bound labels and numbers before they reach the UI or metrics exporter.
+    pub(super) fn valid(&self, index: u8, next: bool, at: u64) -> bool {
+        let role = match self.name.as_str() {
+            "pa-users" | "pa-spare" => index == 0,
+            "pa-up" => index > 0,
+            "pa-down" => next,
+            _ => false,
+        };
+        role && self.fresh(at)
+            && [
+                self.generation,
+                self.rss_bytes,
+                self.queue_drops,
+                self.tcp_retrans,
+            ]
+            .into_iter()
+            .flatten()
+            .all(|n| n < 1 << 53)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -142,6 +186,12 @@ pub fn parse(bytes: &[u8], first: u8, now: u64) -> Option<Vec<Hop>> {
     }
     for (i, hop) in route.iter().enumerate() {
         if hop.index != first + i as u8
+            || (!hop.alpha.is_empty() && hop.index != 0 && !hop.managed)
+            || hop.alpha.len() > 3
+            || hop.alpha.iter().enumerate().any(|(n, p)| {
+                !p.valid(hop.index, hop.next.is_some(), hop.at)
+                    || hop.alpha.iter().take(n).any(|other| other.name == p.name)
+            })
             || hop.resources.as_ref().is_some_and(|r| {
                 (hop.index != 0 && !hop.managed)
                     || r.memory > 100
@@ -178,6 +228,7 @@ mod tests {
         vec![
             Hop {
                 resources: None,
+                alpha: Vec::new(),
                 managed: false,
                 available: false,
                 index: 1,
@@ -195,6 +246,7 @@ mod tests {
             },
             Hop {
                 resources: None,
+                alpha: Vec::new(),
                 managed: false,
                 available: false,
                 index: 2,
@@ -236,6 +288,43 @@ mod tests {
         exit.next = report().remove(0).next;
         assert!(parse(&serde_json::to_vec(&[exit]).unwrap(), RESERVE, 120).is_none());
     }
+    #[test]
+    fn reports_require_fresh_unique_transport_samples_and_delegation() {
+        let mut route = serde_json::to_value(report()).unwrap();
+        let valid =
+            |r: &serde_json::Value| parse(&serde_json::to_vec(r).unwrap(), 1, 110).is_some();
+        assert!(valid(&route));
+        let sample = serde_json::json!({
+            "name":"pa-down", "at":99, "cpu":135, "rss_bytes":10_485_760,
+            "queue_drops":3, "tcp_retrans":null, "generation":(1u64 << 53) - 1
+        });
+        route[0]["alpha"] = serde_json::json!([sample]);
+        assert!(!valid(&route));
+        route[0]["managed"] = true.into();
+        assert!(valid(&route));
+        for (key, invalid) in [
+            ("name", "pa-users".into()),
+            ("name", "../pa-down".into()),
+            ("at", 87.into()),
+            ("at", 101.into()),
+            ("rss_bytes", u64::MAX.into()),
+            ("generation", (1u64 << 53).into()),
+            ("ifindex", 1.into()),
+        ] {
+            let mut invalid_route = route.clone();
+            invalid_route[0]["alpha"][0][key] = invalid;
+            assert!(!valid(&invalid_route));
+        }
+        route[0]["alpha"] = serde_json::json!([sample, sample]);
+        assert!(!valid(&route));
+        route[0]["alpha"][1]["name"] = "pa-up".into();
+        assert!(valid(&route));
+        route[1]["managed"] = true.into();
+        route[1]["alpha"] = serde_json::json!([sample]);
+        route[1]["alpha"][0]["at"] = 98.into();
+        assert!(!valid(&route));
+    }
+
     #[test]
     fn machine_samples_require_delegation_and_bounded_percentages() {
         let mut route = report();
