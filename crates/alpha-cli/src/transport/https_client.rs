@@ -38,7 +38,7 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::WebSocketStream;
 
 use super::https::{ring_provider, HttpsError};
-use super::records::{encode_batch, send_pending, ChannelBody, RecordDecoder};
+use super::records::{send_pending, ChannelBody, RecordDecoder};
 use crate::journal::{Event, HttpsFailure, TunnelJournal};
 
 /// Time limit for one TCP connect attempt to one resolved address.
@@ -548,10 +548,10 @@ async fn manager(
                     framing: framing_name(framing).into(),
                 });
                 let started = Instant::now();
-                let (tx, rx) = mpsc::channel(WS_SEND_QUEUE);
+                let (tx, rx) = super::SendQueue::channel(remote, WS_SEND_QUEUE);
                 {
                     let mut l = lock(&live);
-                    l.tx = Some(super::SendQueue::new(remote, tx));
+                    l.tx = Some(tx);
                     l.remote = Some(remote);
                     l.framing = Some(framing);
                 }
@@ -965,7 +965,7 @@ enum SessionEnd {
 async fn run_session(
     conn: Conn,
     remote: SocketAddr,
-    outbound: mpsc::Receiver<Bytes>,
+    outbound: super::QueueReceiver,
     inbound: &SyncSender<(SocketAddr, Vec<u8>)>,
     enabled: &mut watch::Receiver<bool>,
 ) -> SessionEnd {
@@ -980,7 +980,7 @@ async fn run_session(
 async fn run_ws_session(
     mut ws: Ws,
     remote: SocketAddr,
-    mut outbound: mpsc::Receiver<Bytes>,
+    mut outbound: super::QueueReceiver,
     inbound: &SyncSender<(SocketAddr, Vec<u8>)>,
     enabled: &mut watch::Receiver<bool>,
 ) -> SessionEnd {
@@ -1035,7 +1035,7 @@ async fn run_ws_session(
 async fn run_h2_session(
     mut tunnel: H2Tunnel,
     remote: SocketAddr,
-    mut outbound: mpsc::Receiver<Bytes>,
+    mut outbound: super::QueueReceiver,
     inbound: &SyncSender<(SocketAddr, Vec<u8>)>,
     enabled: &mut watch::Receiver<bool>,
 ) -> SessionEnd {
@@ -1047,10 +1047,9 @@ async fn run_h2_session(
     tokio::pin!(stall);
     loop {
         tokio::select! {
-            msg = outbound.recv(), if pending.is_none() => {
+            msg = outbound.recv_batch(), if pending.is_none() => {
                 // The sender lives in `Live` until this session returns.
-                let Some(first) = msg else { return SessionEnd::Lost };
-                let batch = encode_batch(&first, || outbound.try_recv().ok());
+                let Some(batch) = msg else { return SessionEnd::Lost };
                 if batch.is_empty() {
                     continue;
                 }
