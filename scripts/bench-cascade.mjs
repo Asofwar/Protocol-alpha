@@ -180,6 +180,8 @@ export function summarize(report, probes, replies, usage) {
     const median = rates.length % 2 ? rates[mid] : (rates[mid - 1] + rates[mid]) / 2;
     const dips = windows.filter(w => w.bits_per_second === 0 || w.bits_per_second < median / 2);
     const rtt = replies.slice().sort(numeric);
+    // Misses rank after every reply but have no measured latency.
+    const allProbesRank = probes - Math.floor(probes / 20);
     const relay = usage && relayCost(report, receiver, usage);
     const { firstHop, relayCpu, secondDialer = 'relay' } = usage ?? {};
     if (relayCpu !== undefined && (firstHop === undefined || !count(relayCpu) || relayCpu > 999999)) {
@@ -205,6 +207,7 @@ export function summarize(report, probes, replies, usage) {
         retransmits: report.end.sum_sent.retransmits ?? null,
         probes, replies: rtt.length,
         p95_ms: rtt.length ? round(rtt[Math.ceil(0.95 * rtt.length) - 1]) : null,
+        p95_all_probes_ms: probes > 0 && rtt.length >= allProbesRank ? round(rtt[allProbesRank - 1]) : null,
         median_mbps: round(median / 1e6), windows: rates.length,
         dips: dips.map(w => ({ start_s: round(w.start), mbps: round(w.bits_per_second / 1e6) })),
     };

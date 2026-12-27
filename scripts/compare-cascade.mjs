@@ -48,6 +48,15 @@ function relayMetrics({ relay, seconds, target_bps: rate }) {
     return { ...cpuCosts(relay, payload), target_volume_pct: volume };
 }
 
+const p95Rank = n => n - Math.floor(n / 20);
+
+function validAllProbeRTT({ probes, replies, p95_ms, p95_all_probes_ms: all }) {
+    if (all === undefined) return true; // Legacy reports measured only replies.
+    const rank = p95Rank(probes);
+    if (!probes || replies < rank) return all === null;
+    return value(all) && all <= 400 && (rank === p95Rank(replies) ? all === p95_ms : all >= p95_ms);
+}
+
 function parse(text, label) {
     const lines = text.trim().split(/\r?\n/);
     assert(lines.length % 2 === 0, 'Expected complete up/down runs in ' + label);
@@ -71,6 +80,7 @@ function parse(text, label) {
         assert(value(r.mbps) && count(r.windows) && r.windows > 0, 'Invalid throughput in ' + where);
         assert(count(probes) && count(replies) && replies <= probes &&
             (replies ? value(p95_ms) && p95_ms <= 400 : p95_ms === null), 'Invalid RTT in ' + where);
+        assert(validAllProbeRTT(r), 'Invalid all-probe RTT in ' + where);
         const { max_consecutive_misses: gap } = r;
         const misses = probes - replies;
         // Replies split the misses into at most replies + 1 runs.
@@ -81,7 +91,8 @@ function parse(text, label) {
             // Earlier reports always dialed the second hop from the relay.
             ...(second_dialer === 'exit' && { second_dialer }),
             ...(relay_cpu !== undefined && { relay_cpu }) };
-        return { settings, probes, replies, gap, p95_ms, mbps: r.mbps, ...relayMetrics(r) };
+        return { settings, probes, replies, gap, p95_ms, p95_all_probes_ms: r.p95_all_probes_ms,
+            mbps: r.mbps, ...relayMetrics(r) };
     });
 }
 
@@ -130,6 +141,9 @@ export function compare(base, candidate) {
             mbps: metric(pairs, 'mbps'), p95_ms: metric(pairs, 'p95_ms'),
             cpu_seconds_per_gib: metric(pairs, 'cpu_seconds_per_gib'),
         };
+        if (pairs.some(pair => pair.some(row => row.p95_all_probes_ms !== undefined))) {
+            result[direction].p95_all_probes_ms = metric(pairs, 'p95_all_probes_ms');
+        }
         if (result.target_bps && result.seconds) {
             result[direction].target_volume_pct = metric(pairs, 'target_volume_pct');
         }

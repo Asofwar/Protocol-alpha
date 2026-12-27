@@ -36,6 +36,30 @@ test('no replies in a maximum run leave only outstanding probes', () => {
     const result = summarize(fixture(), rtt.sent, rtt.replies);
     assert.equal(result.replies, 0);
     assert.equal(result.p95_ms, null);
+    assert.equal(result.p95_all_probes_ms, null);
+});
+
+test('rank all probes including missed deadlines without assigning them an RTT', () => {
+    assert.equal(summarize(fixture(), 0, []).p95_all_probes_ms, null);
+    for (const [sent, received, replyP95, allP95] of [
+        [19, 19, 400, 400], [19, 18, 400, null],
+        [20, 19, 400, 400], [20, 18, 400, null], [21, 20, 19, 400],
+    ]) {
+        const rtt = new RttSampler(0, '2');
+        const delayed = [];
+        for (let i = 1; i <= sent; i++) {
+            const now = 1500 + (i - 1) * 50;
+            const msg = rtt.probe(now);
+            if (i < received) rtt.echo(msg, now + i);
+            else delayed.push(msg);
+        }
+        // Only the first reply beats the deadline, even though it rounds to 400 ms.
+        const delays = [399.999, 400, 401];
+        delayed.forEach((msg, i) => rtt.echo(msg, msg.readDoubleBE() + delays[i]));
+        const result = summarize(fixture(), rtt.sent, rtt.replies);
+        assert.deepEqual([result.probes, result.replies, result.p95_ms, result.p95_all_probes_ms],
+            [sent, received, replyP95, allP95]);
+    }
 });
 
 test('count missed probes in send order across gaps and delayed echoes', () => {
@@ -82,7 +106,7 @@ test('report only receiver windows, excluding warm-up and partial results', () =
         const samples = Array.from({ length: 20 }, (_, i) => 20 - i);
         assert.deepEqual(summarize(fixture(reverse), 21, samples), {
             direction: reverse ? 'down' : 'up', streams: 4, mbps: 71, retransmits: 12,
-            probes: 21, replies: 20, p95_ms: 19, median_mbps: 100,
+            probes: 21, replies: 20, p95_ms: 19, p95_all_probes_ms: 20, median_mbps: 100,
             windows: 7, dips: [{ start_s: 1, mbps: 0 }, { start_s: 3, mbps: 49 }],
         });
     }

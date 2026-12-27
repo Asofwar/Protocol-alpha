@@ -70,6 +70,7 @@
 | T-29.14q | Считать пропущенные подряд ответы UDP при тесте каскада | T-29.14m | `scripts/{bench,compare}-cascade*.mjs`, `docs/benchmarks.md` | done |
 | T-29.14s | Показывать время CPU при транзите отдельно в пользовательском режиме и в ядре | T-29.14a | `scripts/bench-cascade*.mjs`, `docs/benchmarks.md` | done |
 | T-29.14f | Считать прямой и обратный трафик на обоих участках стенда | T-29.14e | `scripts/bench-cascade*`, `docs/benchmarks.md` | done (PR #324) |
+| T-29.14u | Учитывать пропуски при расчёте задержки для 95% запросов | T-29.14q | `scripts/{bench,compare}-cascade*.mjs`, `docs/benchmarks.md` | done |
 | T-29.25a | Собирать профили четырёх процессов Alpha на стенде IPv6 | T-29.14f | `scripts/bench-cascade*.sh`, `docs/benchmarks.md` | done (PR #325) |
 | T-29.25b | Проверять и собирать Linux-бинарник по профилю каскада | T-29.25a | `scripts/build-pgo*.sh`, `docs/benchmarks.md` | done (PR #326) |
 | T-29.25c | Проверять неизменность профилей LLVM во время сборки | T-29.25b | `scripts/build-pgo*.sh`, `docs/benchmarks.md` | done |
