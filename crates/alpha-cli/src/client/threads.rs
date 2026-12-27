@@ -259,7 +259,7 @@ async fn run_inner<T: BlockingTun>(
     if server.is_some() {
         control.emit(TunnelEvent::Connecting);
     }
-    shared.timer.reset(shared.now() + Duration::from_secs(1));
+    shared.timer.start(shared.now());
 
     let result = loop {
         let tick_at = Instant::now() + shared.timer.deadline().saturating_sub(shared.now());
@@ -593,6 +593,13 @@ impl Timer {
 
     fn nanos(at: Duration) -> u64 {
         u64::try_from(at.as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    /// The packet threads are running already. Keep their earlier deadline
+    /// without waking the task before it starts waiting.
+    fn start(&self, now: Duration) {
+        self.deadline
+            .fetch_min(Self::nanos(now + Duration::from_secs(1)), Ordering::SeqCst);
     }
 
     /// Moves the next tick to `at` if that is earlier.
