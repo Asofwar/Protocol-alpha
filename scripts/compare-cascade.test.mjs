@@ -44,6 +44,74 @@ test('keep zero values, omit missing values in pairs, never divide by zero', () 
     assert.deepEqual(up.echo, { base: { probes: 20, replies: 12 }, candidate: { probes: 20, replies: 10 } });
 });
 
+function splitRelay(user, system, warm = 2 ** 26) {
+    // Half a GiB including warm-up.
+    const cost = n => warm === null ? null : n * 2;
+    const part = (u, s) => ({
+        cpu_seconds: u + s, user_cpu_seconds: u, system_cpu_seconds: s,
+        cpu_seconds_per_gib: cost(u + s), user_cpu_seconds_per_gib: cost(u), system_cpu_seconds_per_gib: cost(s),
+    });
+    return { received_bytes: 448 * 2 ** 20, warmup_bytes: warm,
+        first_hop: part(user / 4, system / 2), second_hop: part(user * 3 / 4, system / 2),
+        total: part(user, system) };
+}
+
+test('compare total user and system costs separately, keeping zero bases out of percentages', () => {
+    const a = [...session(), ...session()], b = [...session(), ...session()];
+    a[0].relay = splitRelay(1, 0);
+    b[0].relay = splitRelay(2, 1);
+    a[2].relay = splitRelay(2, 2);
+    b[2].relay = splitRelay(1, 1);
+    const { up, down } = compare(text(a), text(b));
+    assert.deepEqual(up.user_cpu_seconds_per_gib, { valid_pairs: 2, change_pairs: 2,
+        base_median: 3, candidate_median: 3, median_change_pct: 25 });
+    assert.deepEqual(up.system_cpu_seconds_per_gib, { valid_pairs: 2, change_pairs: 1,
+        base_median: 2, candidate_median: 2, median_change_pct: -50 });
+    assert.equal(up.cpu_seconds_per_gib.median_change_pct, 75);
+    assert.deepEqual(Object.keys(down), ['pairs', 'echo', 'mbps', 'p95_ms', 'cpu_seconds_per_gib']);
+});
+
+test('skip only unmatched CPU costs and allow rounding in process and relay sums', () => {
+    const rows = session();
+    rows[0].relay = splitRelay(0.1, 0.2);
+    Object.assign(rows[0].relay.total, { cpu_seconds: 0.3, cpu_seconds_per_gib: 0.6 });
+    rows[1].relay = splitRelay(1, 2, null);
+    const split = text(rows);
+    const { up, down } = compare(one + split, split + split);
+    assert.equal(up.user_cpu_seconds_per_gib.valid_pairs, 1);
+    assert.equal(up.system_cpu_seconds_per_gib.valid_pairs, 1);
+    assert.equal(up.cpu_seconds_per_gib.valid_pairs, 2);
+    assert.equal(down.user_cpu_seconds_per_gib.valid_pairs, 0);
+    assert.equal(down.system_cpu_seconds_per_gib.base_median, null);
+    assert.equal(down.mbps.valid_pairs, 2);
+    assert.equal(compare(split, one).up.system_cpu_seconds_per_gib.valid_pairs, 0);
+});
+
+test('reject partial or inconsistent CPU splits even with a legacy counterpart', () => {
+    for (const change of [
+        r => delete r.first_hop, r => delete r.second_hop.user_cpu_seconds,
+        r => delete r.total.system_cpu_seconds_per_gib, r => r.first_hop.cpu_seconds_per_gib++,
+        r => r.total.user_cpu_seconds_per_gib += 1e-9, r => r.second_hop.system_cpu_seconds = '1',
+        r => r.total = splitRelay(2, 1).total, r => r.first_hop = splitRelay(2, 2).first_hop,
+        r => Object.assign(r, splitRelay(-1, 2)),
+        r => Object.assign(r.total, { cpu_seconds: 4, cpu_seconds_per_gib: 8 }),
+    ]) {
+        const rows = session();
+        rows[1].relay = splitRelay(1, 2);
+        change(rows[1].relay);
+        assert.throws(() => compare(one, text(rows)), /CPU/, String(change));
+    }
+    const rows = session();
+    rows[0].relay.first_hop = { user_cpu_seconds_per_gib: 1 };
+    assert.throws(() => compare(one, text(rows)), /CPU/);
+    rows[0].relay = splitRelay(1, 2, null);
+    rows[0].relay.first_hop.user_cpu_seconds_per_gib = 0;
+    assert.throws(() => compare(text(rows), one), /CPU/);
+    rows[0].relay = splitRelay(1, 2, null);
+    rows[0].relay.second_hop.user_cpu_seconds++;
+    assert.throws(() => compare(text(rows), one), /CPU/);
+});
+
 test('keep the longest echo gap within a phase only for fully measured sides', () => {
     const base = [...session(), ...session()].map(r => ({ ...r, max_consecutive_misses: 0 }));
     Object.assign(base[0], { replies: 2, max_consecutive_misses: 3 });

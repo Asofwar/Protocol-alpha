@@ -52,6 +52,7 @@
 | T-29.14c | Задавать скорость всех потоков стенда вместе | T-29.14a | `scripts/bench-cascade*.mjs`, `docs/benchmarks.md` | done (PR #317) |
 | T-29.14g | Сохранять транспорт первого участка и длительность замера в JSON | T-29.14f | `scripts/bench-cascade*.mjs`, `docs/benchmarks.md` | done (PR #327) |
 | T-29.14h | Сравнивать парные замеры скорости, задержки и затрат CPU | T-29.14g | `scripts/compare-cascade*.mjs`, `docs/benchmarks.md` | done (PR #328) |
+| T-29.14t | Сравнивать затраты CPU в пользовательском режиме и в ядре по парам запусков | T-29.14h | `scripts/compare-cascade*.mjs`, `docs/benchmarks.md` | done |
 | T-29.14n | Сравнивать принятый объём с планом за весь запуск, включая прогрев | T-29.14h | `scripts/compare-cascade*.mjs`, `docs/benchmarks.md` | done |
 | T-29.14o | Сравнивать сборки на транзитном узле с неизменными клиентом и выходом | T-29.14i | `scripts/bench-cascade*`, `docs/benchmarks.md` | done |
 | T-29.14p | Выбирать, какой узел устанавливает соединение на втором участке стенда | T-29.14o | `scripts/{bench,compare}-cascade*`, `docs/benchmarks.md` | done |
