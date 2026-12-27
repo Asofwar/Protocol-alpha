@@ -161,7 +161,8 @@ impl fmt::Display for Version {
 /// One downloadable package of a release.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Package {
-    /// Where to download it: an `https://` URL.
+    /// Where to download it: an `https://` URL in printable ASCII without
+    /// spaces.
     pub url: String,
     /// Its exact length in bytes, from 1 to [`MAX_PACKAGE_LEN`].
     pub size: u64,
@@ -291,7 +292,10 @@ impl Manifest {
 
 impl RawPackage {
     fn check(self) -> Result<Package, ManifestError> {
+        // `parse_https_url` drops the fragment unchecked, and the whole URL is
+        // kept here.
         let valid = self.url.len() <= MAX_URL_LEN
+            && self.url.bytes().all(|b| b.is_ascii_graphic())
             && parse_https_url(&self.url).is_ok()
             && (1..=MAX_PACKAGE_LEN).contains(&self.size);
         match parse_sha256(&self.sha256) {

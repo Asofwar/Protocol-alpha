@@ -157,6 +157,10 @@ fn a_signed_file_with_wrong_fields_is_refused() {
         ("https://", "http://"),
         ("https://example.com", "https://user@example.com"),
         ("https://example.com/a.msi", long_url.as_str()),
+        // The fragment is never sent, but the whole URL is kept.
+        ("a.msi", "a.msi#a b"),
+        ("a.msi", r"a.msi#\n"),
+        ("a.msi", "a.msi#é"),
         ("15ad", "15AD"),
         ("15ad", "15a"),
         ("15ad", "15adad"),
