@@ -440,6 +440,8 @@ pub struct TunnelSetup {
     role: EndpointRole,
     mtu: u16,
     bind: SocketAddr,
+    #[cfg(test)]
+    bound_port: Option<tokio::sync::oneshot::Sender<u16>>,
     /// Time of the protocol timers.
     clock: TunnelClock,
 }
@@ -571,6 +573,8 @@ impl TunnelSetup {
             role,
             mtu,
             bind,
+            #[cfg(test)]
+            bound_port: None,
             clock: TunnelClock::new(),
         })
     }
@@ -808,6 +812,10 @@ async fn run_inner<T: TunIo>(
         ..
     } = setup;
     let udp = udp_family::bind_tunnel_udp(bind, role)?;
+    #[cfg(test)]
+    if let Some(bound) = setup.bound_port {
+        let _ = bound.send(udp.local_addr()?.port());
+    }
     let udp_v6 = udp_family::is_ipv6_socket(&udp);
     udp.set_nonblocking(true)?;
     let udp = UdpSocket::from_std(udp)?;

@@ -74,6 +74,7 @@
 | T-11 | Укрепление, документация, релизы | T-07 | `.github/workflows/*`, `README.md`, `docs/*` | done (PR #19, #20) |
 | T-12 | Скорость выше `wireguard-go` | T-10 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*` | done |
 | T-29.17 | Проверка sendmmsg при перестановке датаграмм | T-12 | `platform/dataplane.rs` | done (PR #286) |
+| T-29.17a | Тесты клиента узнают UDP-порт после запуска сервера | T-29.17 | `client.rs`, `client/` | done |
 | T-13 | Второй транспорт: настоящий HTTPS | T-12 | `SPEC.md`, `crates/alpha-cli/src/transport/*`, `scripts/*` | done |
 | T-29.19 | Отдельный учёт раннего сброса и нехватки места | T-29.11c | `transport/mod.rs`, `docs/architecture.md` | done (PR #289) |
 | T-29.20 | Причины потерь на приёме HTTP/2 и WebSocket | T-29.19 | `transport`, `docs/architecture.md` | done (PR #291) |
