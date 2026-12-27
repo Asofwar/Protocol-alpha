@@ -14,6 +14,7 @@ printf '[build]\nrustflags = ["--cfg", "poly1305_force_soft"]\n' >.cargo/config.
 export PATH="$PWD/bin:$PATH" LLVM_PROFDATA="$PWD/bin/prof data"
 export CARGO_ENCODED_RUSTFLAGS=bad CARGO_BUILD_RUSTFLAGS=bad RUSTFLAGS=bad
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=bad
+export CARGO_BUILD_BUILD_DIR="$PWD/shared"
 cat >bin/rustc <<'EOF'
 #!/usr/bin/env bash
 if [[ $1 == --print ]]; then pwd; exit; fi
@@ -25,6 +26,7 @@ set -eu
 [[ -z ${RUSTFLAGS-}${CARGO_ENCODED_RUSTFLAGS-}${CARGO_BUILD_RUSTFLAGS-}${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS-} ]]
 if [[ $1 == -V ]]; then echo 'cargo mock'; exit; fi
 [[ $2 == --frozen && $3 == --release && $4 == --target && $6 == --target-dir ]]
+[[ ${CARGO_BUILD_BUILD_DIR-} == "$7" ]] || { echo 'shared build cache' >&2; exit 1; }
 stage=${7##*-}
 case $stage in
     base) [[ $* != *profile-* ]] ;;
