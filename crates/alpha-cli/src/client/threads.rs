@@ -311,11 +311,8 @@ async fn run_inner<T: BlockingTun>(
             }
             () = sleep_until(tick_at) => {
                 let now = shared.now();
-                // Before the tick, so a nearer tick it or a packet thread
-                // asks for is kept.
-                shared.timer.reset(now + Duration::from_secs(1));
-                let Some(unix_now) = current_tai64n() else { continue };
-                let actions = shared.endpoint().tick(now, unix_now, &mut OsRng);
+                let wall = current_tai64n();
+                let actions = shared.timer.tick(&mut shared.endpoint(), now, wall);
                 shared.dispatch(actions);
             }
         }
@@ -527,9 +524,7 @@ impl<T: BlockingTun> Shared<T> {
             // silently (`SPEC.md` §5, §6.6).
             let committed = endpoint.commit_data(now, &target, counter, src, keepalive);
             if committed {
-                if let Some(at) = endpoint.timer_deadline(now) {
-                    self.timer.schedule(at);
-                }
+                self.timer.schedule_data(&endpoint, now, target.peer_id);
             }
             committed
         };
@@ -581,6 +576,8 @@ struct Timer {
     /// Next tick, in nanoseconds of [`Shared::now`].
     deadline: AtomicU64,
     changed: Notify,
+    /// Accessed only with the endpoint locked, together with the tick reset.
+    missed_tick: AtomicBool,
 }
 
 impl Timer {
@@ -588,6 +585,7 @@ impl Timer {
         Self {
             deadline: AtomicU64::new(u64::MAX),
             changed: Notify::new(),
+            missed_tick: AtomicBool::new(false),
         }
     }
 
@@ -600,6 +598,37 @@ impl Timer {
     fn start(&self, now: Duration) {
         self.deadline
             .fetch_min(Self::nanos(now + Duration::from_secs(1)), Ordering::SeqCst);
+    }
+
+    /// The same lock protects packet commits and the reset. A packet cannot
+    /// observe a new periodic deadline before learning that the sweep failed.
+    fn tick(
+        &self,
+        endpoint: &mut MutexGuard<'_, Endpoint>,
+        now: Duration,
+        wall: Option<alpha_core::Tai64n>,
+    ) -> Vec<Action> {
+        self.reset(now + Duration::from_secs(1));
+        self.missed_tick.store(wall.is_none(), Ordering::Relaxed);
+        match wall {
+            Some(wall) => endpoint.tick(now, wall, &mut OsRng),
+            None => Vec::new(),
+        }
+    }
+
+    /// A successful send or commit changes one peer. Keep other deadlines
+    /// via fetch_min, or recover them all if the clock prevented a full tick.
+    fn schedule_data(&self, endpoint: &MutexGuard<'_, Endpoint>, now: Duration, peer: PeerId) {
+        // Scanning one or two peers is already cheap and also covers any
+        // deadlines the timer task has not yet dispatched.
+        let at = if endpoint.peer_count() <= 2 || self.missed_tick.load(Ordering::Relaxed) {
+            endpoint.timer_deadline(now)
+        } else {
+            endpoint.data_timer_deadline(now, [peer])
+        };
+        if let Some(at) = at {
+            self.schedule(at);
+        }
     }
 
     /// Moves the next tick to `at` if that is earlier.
@@ -805,9 +834,7 @@ fn tun_reader<T: BlockingTun>(s: &Shared<T>) -> Result<(), ClientError> {
                 let planned =
                     endpoint.prepare_send_with_tx(now, unix_now, peer_id, packets, &mut OsRng);
                 if planned.is_ok() {
-                    if let Some(at) = endpoint.timer_deadline(now) {
-                        s.timer.schedule(at);
-                    }
+                    s.timer.schedule_data(&endpoint, now, peer_id);
                 }
                 planned
             };

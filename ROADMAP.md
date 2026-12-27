@@ -28,6 +28,7 @@
 | T-29.2 | Отброс одного пакета сверх MTU с сохранением сеанса | T-05 | `alpha-core`, `docs/architecture.md` | done (PR #259) |
 | T-29.7 | Общий расчёт сроков для пачки исходящих пакетов | T-29.2 | `alpha-core/src/endpoint`, `alpha-core/tests` | done (PR #262) |
 | T-29.7a | Сохранять ближайший срок таймера при запуске потоков клиента | T-14.7 | `client/threads.rs`, `client/threads/tests.rs` | done |
+| T-29.7b | Сократить расчёт таймера при передаче данных с тремя и более пирами | T-29.7, T-29.7a | `client/threads.rs`, `client/threads/tests.rs` | done |
 | T-29.23 | Обновлять окно принятых номеров без сдвига всей карты | T-02 | `alpha-core/src/replay.rs`, `alpha-core/benches/core.rs` | done (PR #321) |
 | T-29.5a | Размеры IP-пакетов для учёта отправки | T-29.7 | `alpha-core/src/endpoint`, `alpha-core/tests` | done (PR #267) |
 | T-29.5b | Учёт отправки клиента после принятия пакетов транспортом | T-29.5a | `client`, `transport/https_client.rs` | done (PR #270) |

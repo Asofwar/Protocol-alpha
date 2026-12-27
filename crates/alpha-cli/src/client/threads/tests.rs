@@ -1080,6 +1080,162 @@ fn timer_keeps_the_earliest_tick_until_reset() {
     assert_eq!(timer.deadline(), Duration::from_secs(9));
 }
 
+// Peer 0 has the first keepalive. Only peer 1 carries the test traffic.
+fn timer_peers(count: usize) -> (Shared<ChannelTun>, Endpoint) {
+    use alpha_core::{EndpointConfig, EndpointRole, PeerConfig};
+
+    let peer = |public_key, seconds| PeerConfig {
+        public_key,
+        psk: None,
+        endpoint: None,
+        keepalive_secs: Some(seconds),
+    };
+    let idle = StaticKeyPair::generate(&mut OsRng);
+    let active = StaticKeyPair::from_secret_bytes(CLIENT_KEY);
+    let server = StaticKeyPair::from_secret_bytes(SERVER_KEY);
+    let mut peers = vec![
+        peer(idle.public_bytes(), 1),
+        peer(active.public_bytes(), 25),
+    ];
+    for _ in 2..count {
+        peers.push(peer(StaticKeyPair::generate(&mut OsRng).public_bytes(), 25));
+    }
+    let mut idle = Endpoint::new(
+        EndpointConfig::new(EndpointRole::Initiator, idle),
+        vec![peer(server.public_bytes(), 25)],
+    );
+    let mut client = client_setup(51820, false).endpoint;
+    let mut setup = server_setup(51820, false);
+    setup.endpoint = Endpoint::new(EndpointConfig::new(EndpointRole::Responder, server), peers);
+    let mut routes = vec![Vec::new(); count];
+    routes[1].push("10.77.0.2/32".parse().unwrap());
+    setup.routing = RoutingTable::new(routes);
+    for sender in [&mut idle, &mut client] {
+        crate::client::tests::establish_https_session(sender, &mut setup.endpoint, 0);
+    }
+    assert_eq!(
+        setup.endpoint.timer_deadline(Duration::ZERO),
+        Some(Duration::from_secs(1))
+    );
+    (test_sender(setup, None), client)
+}
+
+fn send_tun_once(shared: &mut Shared<ChannelTun>, packet: Vec<u8>) {
+    let (tun, ends) = channel_tun();
+    shared.tun = tun;
+    ends.send.send(packet).unwrap();
+    drop(ends); // End the blocking reader after this batch.
+    let err = tun_reader(shared).unwrap_err();
+    assert!(err.to_string().contains("TUN device failed"));
+}
+
+#[test]
+fn timer_short_table_still_schedules_all_peers() {
+    let (shared, _) = timer_peers(2);
+    // No other thread has scheduled the idle peer's earlier deadline yet.
+    shared
+        .timer
+        .schedule_data(&shared.endpoint(), Duration::ZERO, PeerId(1));
+    assert_eq!(shared.timer.deadline(), Duration::from_secs(1));
+}
+
+#[test]
+fn timer_tx_preserves_the_earlier_tick_of_another_peer() {
+    let (mut shared, _) = timer_peers(3);
+    let first = Duration::from_secs(1);
+    send_tun_once(&mut shared, down_packet(b"tx"));
+    let own = shared
+        .endpoint()
+        .data_timer_deadline(Duration::ZERO, [PeerId(1)])
+        .unwrap();
+    assert!(own > first);
+    assert_eq!(shared.timer.deadline(), own);
+
+    shared.timer.schedule(first);
+    send_tun_once(&mut shared, down_packet(b"tx again"));
+    assert_eq!(shared.timer.deadline(), first);
+}
+
+#[test]
+fn timer_rx_keeps_the_pending_tick_and_ignores_replays() {
+    let (shared, mut client) = timer_peers(3);
+    let src = shared.endpoint().peer_addr(PeerId(1)).unwrap();
+    let wall = current_tai64n().unwrap();
+    let packet = up_packet(b"rx");
+    let actions = client.send_ip_packet(Duration::ZERO, wall, PeerId(0), &packet, &mut OsRng);
+    let mut wire = actions
+        .into_iter()
+        .find_map(|action| match action {
+            Action::SendDatagram { bytes, .. } => Some(bytes),
+            _ => None,
+        })
+        .unwrap();
+    let mut replay = wire.clone();
+
+    // A tick has scanned all peers, but its ScheduleTick is still in flight.
+    let tick = shared.endpoint().tick(Duration::ZERO, wall, &mut OsRng);
+    let (id, ip) = shared.open(src, &mut wire).unwrap();
+    assert_eq!(id, PeerId(1));
+    wire[ip].zeroize();
+    let own = shared
+        .endpoint()
+        .data_timer_deadline(Duration::ZERO, [id])
+        .unwrap();
+    assert_eq!(shared.timer.deadline(), own);
+    shared.dispatch(tick);
+    assert_eq!(shared.timer.deadline(), Duration::from_secs(1));
+
+    let sentinel = Duration::from_secs(60);
+    shared.timer.reset(sentinel);
+    assert!(shared.open(src, &mut replay).is_none());
+    assert_eq!(shared.timer.deadline(), sentinel);
+}
+
+#[test]
+fn timer_recovers_other_peers_after_a_skipped_tick_until_the_next_sweep() {
+    let (shared, _) = timer_peers(3);
+    let now = Duration::from_millis(500);
+    let periodic = now + Duration::from_secs(1);
+    let first = Duration::from_secs(1);
+    let timer = &shared.timer;
+
+    // A packet racing the reset must see that the sweep was skipped. The
+    // guard keeps the reset and flag update indivisible to packet threads.
+    let ready = std::sync::Barrier::new(2);
+    thread::scope(|scope| {
+        let mut endpoint = shared.endpoint();
+        timer.schedule_data(&endpoint, now, PeerId(1));
+        scope.spawn(|| {
+            ready.wait();
+            timer.schedule_data(&shared.endpoint(), now, PeerId(1));
+        });
+        ready.wait();
+        assert!(timer.tick(&mut endpoint, now, None).is_empty());
+        assert_eq!(timer.deadline(), periodic);
+    });
+    assert_eq!(timer.deadline(), first);
+
+    // The next successful sweep restores the per-peer path. Delay dispatch
+    // until a packet has run, as the task can release the lock before I/O.
+    let actions = timer.tick(&mut shared.endpoint(), now, current_tai64n());
+    timer.schedule_data(&shared.endpoint(), now, PeerId(1));
+    assert_eq!(timer.deadline(), periodic);
+    shared.dispatch(actions);
+    assert_eq!(timer.deadline(), first);
+}
+
+#[test]
+fn timer_slow_send_still_schedules_the_handshake_retry() {
+    let mut setup = client_setup(51820, false);
+    setup
+        .endpoint
+        .set_peer_addr(PeerId(0), PeerAddr::Https("192.0.2.1:443".parse().unwrap()));
+    let mut shared = test_sender(setup, None);
+    send_tun_once(&mut shared, up_packet(b"queued"));
+    let retry = shared.endpoint().timer_deadline(Duration::ZERO).unwrap();
+    assert_eq!(shared.timer.deadline(), retry);
+}
+
 #[test]
 fn packet_refs_keep_only_the_current_run_in_order() {
     let mut slots = [&[][..]; TUN_BATCH];
