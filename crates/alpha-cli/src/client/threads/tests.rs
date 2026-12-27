@@ -1055,6 +1055,20 @@ async fn client_runs_over_the_https_transport_on_threads() {
 }
 
 #[test]
+fn timer_start_preserves_the_deadline_of_an_already_running_packet_thread() {
+    // A worker scheduled a one-second keepalive before the task armed its
+    // first periodic tick. Starting the task must not postpone that packet.
+    let timer = Timer::new();
+    timer.schedule(Duration::from_secs(1));
+    timer.start(Duration::from_millis(20));
+    assert_eq!(timer.deadline(), Duration::from_secs(1));
+
+    let idle = Timer::new();
+    idle.start(Duration::from_millis(20));
+    assert_eq!(idle.deadline(), Duration::from_millis(1020));
+}
+
+#[test]
 fn timer_keeps_the_earliest_tick_until_reset() {
     let timer = Timer::new();
     timer.reset(Duration::from_secs(5));
