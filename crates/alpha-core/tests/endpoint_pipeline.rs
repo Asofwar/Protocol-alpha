@@ -281,6 +281,26 @@ fn send_plan_reserves_only_the_requested_slots() {
 }
 
 #[test]
+fn batch_padding_keeps_packet_order_across_the_stack_limit() {
+    let (mut client, mut server, mut rng, now) = establish();
+    let (mut reference, _, mut other_rng, time) = establish();
+    let input = [0x42; DEFAULT_TUN_MTU as usize];
+    for width in [63, 64, 65] {
+        let packets: Vec<_> = (1..=width).map(|i| &input[..i * 7]).collect();
+        let wires = seal_batch(&mut client, &packets, now, &mut rng, false);
+        assert_eq!(wires.len(), width);
+        for (wire, packet) in wires.iter().zip(&packets) {
+            let single = seal_batch(&mut reference, &[*packet], time, &mut other_rng, false);
+            assert_eq!(wire.len(), single[0].len());
+            let (out, delivered) = receive(&mut server, udp(C_ADDR), wire, now, &mut rng);
+            assert!(out.is_empty());
+            assert_eq!(delivered.len(), 1);
+            assert_eq!(delivered[0].1, *packet);
+        }
+    }
+}
+
+#[test]
 fn tx_lengths_exclude_interleaved_rekey_init_and_keepalive() {
     let (mut client, _, mut rng, now) = establish();
     let at = now + Duration::from_secs(alpha_core::constants::REKEY_AFTER_SECS);
