@@ -70,6 +70,49 @@ test('reject echo gaps inconsistent with the number of probes and replies', () =
     assert.equal(gap(0, 10).max_consecutive_misses, 10);
 });
 
+function latency(probes, replies, p95_ms, p95_all_probes_ms) {
+    return text(session().map(r => ({ ...r, probes, replies, p95_ms, p95_all_probes_ms })));
+}
+
+test('compare the all-probe rank only when both runs reached it', () => {
+    const exact = latency(20, 19, 20, 20); // Both ranks are 19.
+    const higher = latency(21, 20, 20, 40); // Reply rank 19, all-probe rank 20.
+    const short = latency(20, 18, 20, null);
+    const { up } = compare(exact + exact, higher + short);
+    assert.deepEqual(up.p95_all_probes_ms, { valid_pairs: 1, change_pairs: 1,
+        base_median: 20, candidate_median: 40, median_change_pct: 100 });
+    assert.equal(up.p95_ms.valid_pairs, 2);
+    assert.equal(up.p95_ms.median_change_pct, 0);
+    assert.equal(up.mbps.valid_pairs, 2);
+});
+
+test('keep measured zero distinct from legacy and missing all-probe values', () => {
+    const zero = latency(1, 1, 0, 0);
+    const measured = latency(21, 20, 20, 400);
+    const idle = latency(0, 0, null, null);
+    const lost = latency(20, 0, null, null);
+    const { down } = compare(one + measured + zero + idle, measured + one + measured + lost);
+    assert.deepEqual(down.p95_all_probes_ms, { valid_pairs: 1, change_pairs: 0,
+        base_median: 0, candidate_median: 400, median_change_pct: null });
+    assert.equal(down.p95_ms.valid_pairs, 3);
+    assert.equal('p95_all_probes_ms' in compare(one, one).up, false);
+    for (const { up } of [compare(one, measured), compare(measured, one), compare(lost, lost)]) {
+        assert.deepEqual(up.p95_all_probes_ms, { valid_pairs: 0, change_pairs: 0,
+            base_median: null, candidate_median: null, median_change_pct: null });
+    }
+});
+
+test('reject all-probe values inconsistent with loss, ranks or the deadline', () => {
+    for (const bad of [
+        latency(0, 0, null, 0), latency(20, 18, 20, 20), latency(20, 19, 20, null),
+        latency(20, 19, 20, 21), latency(21, 20, 20, 19), latency(21, 20, 20, 401),
+        latency(21, 20, 20, '40'), latency(1, 1, 0, false),
+    ]) {
+        assert.throws(() => compare(bad, one), /Invalid.*RTT/);
+        assert.throws(() => compare(one, bad), /Invalid.*RTT/);
+    }
+});
+
 test('unlimited runs cannot mix with a target, even in later matching pairs', () => {
     const rows = session();
     for (const r of rows) { delete r.per_stream_bps; delete r.target_bps; }
