@@ -417,6 +417,7 @@ impl Peer {
 
     /// A sustained incoming stream can be the only sign of life (SPEC §5).
     /// Passive keepalives must not hide a cut, or keep rearming an idle link.
+    #[inline]
     fn dead_peer_deadline(&self) -> Option<Duration> {
         let since = self.unanswered_sent_at.or_else(|| {
             let (first, last) = self.incoming_stream?;
@@ -1902,6 +1903,7 @@ impl Endpoint {
     }
 }
 
+#[inline]
 fn min_opt(current: Option<Duration>, candidate: Duration) -> Option<Duration> {
     Some(current.map_or(candidate, |c| c.min(candidate)))
 }
