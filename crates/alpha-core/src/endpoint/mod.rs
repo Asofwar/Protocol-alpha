@@ -1010,9 +1010,19 @@ impl Endpoint {
         }
         // Padding is chosen before reserving counters, so a padding error
         // leaves the counter untouched and the whole batch takes the slow path.
-        let mut paddings = Vec::with_capacity(packets.len());
-        for packet in packets {
-            paddings.push(compute_padding_len(packet.len(), padding_mode, tun_mtu, rng).ok()?);
+        // Avoid a temporary heap allocation for ordinary batches. The public
+        // API accepts larger batches as well, without splitting a reservation.
+        let mut local = [0; 64];
+        let mut large;
+        let paddings = match local.get_mut(..packets.len()) {
+            Some(lengths) => lengths,
+            None => {
+                large = vec![0; packets.len()];
+                &mut large[..]
+            }
+        };
+        for (length, packet) in paddings.iter_mut().zip(packets) {
+            *length = compute_padding_len(packet.len(), padding_mode, tun_mtu, rng).ok()?;
         }
         let reservation = slot.session.reserve_send_counters(packets.len()).ok()?;
         let cipher = slot.session.send_cipher();
@@ -1023,7 +1033,7 @@ impl Endpoint {
         // The reservation iterator has no lower size hint. Avoid growing the
         // vector under the endpoint lock when we already know the batch size.
         let mut slots = Vec::with_capacity(packets.len());
-        slots.extend(reservation.zip(paddings));
+        slots.extend(reservation.zip(paddings.iter().copied()));
         Some(PreparedSend {
             addr,
             cipher,
