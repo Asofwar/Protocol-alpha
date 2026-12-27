@@ -10,8 +10,9 @@ use tokio::sync::broadcast;
 use alpha_core::StaticKeyPair;
 
 use crate::client::tests::{
-    client_setup, free_udp_port, ipv4_packet, ipv6_loopback_available, noted, public_b64,
-    server_setup, start_https_server, with_journal, CLIENT_KEY, SERVER_KEY,
+    client_setup, ipv4_packet, ipv6_loopback_available, noted, public_b64, server_setup,
+    start_https_server, start_on_ephemeral_port, with_journal, CLIENT_KEY, SERVER_KEY,
+    TEST_LISTEN_PORT,
 };
 use crate::client::{Transport, TunnelStats};
 use crate::clock::tests::Sleeper;
@@ -112,6 +113,19 @@ fn spawn(setup: TunnelSetup, tun: Arc<ChannelTun>, control: Arc<Control>) -> Run
             .await
             .map_err(|e| e.to_string())
     })
+}
+
+// Stop-only tests have no client to tell the port to.
+fn unobserved_server() -> TunnelSetup {
+    server_setup(TEST_LISTEN_PORT, false).with_bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+}
+
+async fn spawn_server(
+    setup: TunnelSetup,
+    tun: Arc<ChannelTun>,
+    control: Arc<Control>,
+) -> (Running, u16) {
+    start_on_ephemeral_port(setup, |setup| spawn(setup, tun, control)).await
 }
 
 /// Next packet the tunnel delivered to the "system", waiting off the
@@ -300,13 +314,17 @@ async fn tx_counts_only_the_sealed_prefix_accepted_by_https() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn packets_cross_a_threaded_loopback_tunnel_both_ways() {
     for psk in [false, true] {
-        let port = free_udp_port();
         let (server_tun, mut server_ends) = channel_tun();
         let (client_tun, mut client_ends) = channel_tun();
         let server_ctl = Control::new();
         let client_ctl = Control::new();
         let mut events = client_ctl.subscribe();
-        let server = spawn(server_setup(port, psk), server_tun, Arc::clone(&server_ctl));
+        let (server, port) = spawn_server(
+            server_setup(TEST_LISTEN_PORT, psk),
+            server_tun,
+            Arc::clone(&server_ctl),
+        )
+        .await;
         let client = spawn(client_setup(port, psk), client_tun, Arc::clone(&client_ctl));
 
         assert_eq!(next_event(&mut events).await, TunnelEvent::Connecting);
@@ -349,17 +367,17 @@ async fn packets_cross_a_threaded_loopback_tunnel_both_ways() {
 /// (`ROADMAP.md` T-24.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn first_packet_after_a_long_sleep_arrives_at_once() {
-    let port = free_udp_port();
     let sleeper = Sleeper::default();
     let (server_tun, mut server_ends) = channel_tun();
     let (client_tun, client_ends) = channel_tun();
     let server_ctl = Control::new();
     let client_ctl = Control::new();
-    let server = spawn(
-        server_setup(port, false),
+    let (server, port) = spawn_server(
+        server_setup(TEST_LISTEN_PORT, false),
         server_tun,
         Arc::clone(&server_ctl),
-    );
+    )
+    .await;
     let mut setup = client_setup(port, false);
     setup.clock = sleeper.clock();
     let client = spawn(setup, client_tun, Arc::clone(&client_ctl));
@@ -398,16 +416,16 @@ async fn first_packet_after_a_long_sleep_arrives_at_once() {
 /// reach the old address.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn network_change_shakes_hands_again_at_once() {
-    let port = free_udp_port();
     let (server_tun, mut server_ends) = channel_tun();
     let (client_tun, client_ends) = channel_tun();
     let server_ctl = Control::new();
     let client_ctl = Control::new();
-    let server = spawn(
-        server_setup(port, false),
+    let (server, port) = spawn_server(
+        server_setup(TEST_LISTEN_PORT, false),
         server_tun,
         Arc::clone(&server_ctl),
-    );
+    )
+    .await;
     let client = spawn(
         client_setup(port, false),
         client_tun,
@@ -454,13 +472,11 @@ async fn packets_cross_a_tunnel_to_an_ipv6_server() {
     if !ipv6_loopback_available() {
         return;
     }
-    let port = StdUdpSocket::bind((Ipv6Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let server_setup =
-        server_setup(port, false).with_bind_addr(SocketAddr::from((Ipv6Addr::LOCALHOST, port)));
+    let (server_tun, mut server_ends) = channel_tun();
+    let server_ctl = Control::new();
+    let server_setup = server_setup(TEST_LISTEN_PORT, false)
+        .with_bind_addr(SocketAddr::from((Ipv6Addr::LOCALHOST, TEST_LISTEN_PORT)));
+    let (server, port) = spawn_server(server_setup, server_tun, Arc::clone(&server_ctl)).await;
     let config = parse_and_validate_config(&format!(
         "[interface]\nprivate_key_file = \"/unused\"\naddress = [\"10.77.0.2/32\"]\n\n\
          [[peer]]\npublic_key = \"{}\"\nendpoint = \"[::1]:{port}\"\n\
@@ -477,11 +493,8 @@ async fn packets_cross_a_tunnel_to_an_ipv6_server() {
     .unwrap();
     assert_eq!(client_setup.bind_addr(), "[::]:0".parse().unwrap());
 
-    let (server_tun, mut server_ends) = channel_tun();
     let (client_tun, mut client_ends) = channel_tun();
-    let server_ctl = Control::new();
     let client_ctl = Control::new();
-    let server = spawn(server_setup, server_tun, Arc::clone(&server_ctl));
     let client = spawn(client_setup, client_tun, Arc::clone(&client_ctl));
 
     // The first packet waits for the handshake.
@@ -517,16 +530,16 @@ async fn packets_cross_a_tunnel_to_an_ipv6_server() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_burst_arrives_whole_and_in_order() {
-    let port = free_udp_port();
     let (server_tun, mut server_ends) = channel_tun();
     let (client_tun, client_ends) = channel_tun();
     let server_ctl = Control::new();
     let client_ctl = Control::new();
-    let server = spawn(
-        server_setup(port, false),
+    let (server, port) = spawn_server(
+        server_setup(TEST_LISTEN_PORT, false),
         server_tun,
         Arc::clone(&server_ctl),
-    );
+    )
+    .await;
     let client = spawn(
         client_setup(port, false),
         client_tun,
@@ -578,17 +591,17 @@ async fn a_burst_arrives_whole_and_in_order() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn negative_replayed_tampered_and_foreign_datagrams_are_not_delivered() {
-    let port = free_udp_port();
-    let relay = relay(port);
     let (server_tun, mut server_ends) = channel_tun();
     let (client_tun, client_ends) = channel_tun();
     let server_ctl = Control::new();
     let client_ctl = Control::new();
-    let server = spawn(
-        server_setup(port, false),
+    let (server, port) = spawn_server(
+        server_setup(TEST_LISTEN_PORT, false),
         server_tun,
         Arc::clone(&server_ctl),
-    );
+    )
+    .await;
+    let relay = relay(port);
     let client = spawn(
         client_setup_via(relay.addr),
         client_tun,
@@ -647,7 +660,8 @@ async fn negative_replayed_tampered_and_foreign_datagrams_are_not_delivered() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn negative_a_broken_tun_device_ends_the_tunnel_with_an_error() {
-    let port = free_udp_port();
+    let silent = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
     let (client_tun, _client_ends) = channel_tun();
     let client_ctl = Control::new();
     let mut events = client_ctl.subscribe();
@@ -692,7 +706,7 @@ fn udp_idle_wait_leaves_the_socket_ready_for_the_next_packet() {
 async fn an_idle_tunnel_stops_promptly() {
     let (tun, _ends) = channel_tun();
     let ctl = Control::new();
-    let running = spawn(server_setup(free_udp_port(), false), tun, Arc::clone(&ctl));
+    let running = spawn(unobserved_server(), tun, Arc::clone(&ctl));
     tokio::time::sleep(Duration::from_millis(100)).await;
     let asked = std::time::Instant::now();
     ctl.stop();
@@ -791,7 +805,7 @@ fn negative_a_tun_read_that_stop_does_not_wake_keeps_no_one_waiting() {
             tokio::time::sleep(Duration::from_millis(100)).await;
             stopper.stop();
         });
-        run_threaded(server_setup(free_udp_port(), false), tun, &control).await
+        run_threaded(unobserved_server(), tun, &control).await
     });
     assert!(result.is_ok(), "{:?}", result.err().map(|e| e.to_string()));
     assert!(
