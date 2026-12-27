@@ -6,25 +6,46 @@ import { pathToFileURL } from 'node:url';
 
 const count = n => Number.isSafeInteger(n) && n >= 0;
 const value = n => Number.isFinite(n) && n >= 0;
+const close = (n, expected) => value(n) && value(expected) && Math.abs(n - expected) <= 1e-12 * expected;
+const splitSeconds = ['user_cpu_seconds', 'system_cpu_seconds'];
+
+function cpuCosts({ first_hop: first, second_hop: second, total }, bytes) {
+    const parts = [first, second, total];
+    // Legacy reports may contain only the relay total. Any split field requires the full breakdown.
+    const split = parts.some(p => splitSeconds.some(k => p?.[k] !== undefined || p?.[k + '_per_gib'] !== undefined));
+    const keys = split ? ['cpu_seconds', ...splitSeconds] : ['cpu_seconds'];
+    const costs = {};
+    for (const part of split ? parts : [total]) {
+        for (const key of keys) {
+            assert(value(part?.[key]), 'Invalid CPU seconds');
+            const field = key + '_per_gib', cost = part[field];
+            if (bytes === null) assert(cost === null, 'Unknown warm-up requires a null CPU cost');
+            else assert(close(cost, part[key] * 2 ** 30 / bytes), 'Invalid CPU cost per GiB');
+            if (part === total) costs[field] = cost;
+        }
+    }
+    if (split) {
+        // The collector adds ticks before converting to seconds. Allow floating-point roundoff.
+        for (const suffix of bytes === null ? [''] : ['', '_per_gib']) {
+            const [cpu, user, system] = keys.map(k => k + suffix);
+            for (const p of parts) assert(close(p[cpu], p[user] + p[system]), 'Inconsistent CPU split');
+            for (const k of [cpu, user, system]) assert(close(total[k], first[k] + second[k]), 'Invalid CPU sum');
+        }
+    }
+    return costs;
+}
 
 function relayMetrics({ relay, seconds, target_bps: rate }) {
     const missing = { cpu_seconds_per_gib: null, target_volume_pct: null };
     if (relay === undefined) return missing; // Earlier versions had no relay counters.
     const { received_bytes: bytes, warmup_bytes: warm, total } = relay ?? {};
     assert(count(bytes) && bytes > 0 && value(total?.cpu_seconds), 'Invalid relay totals');
-    const cost = total.cpu_seconds_per_gib;
-    if (warm === null) {
-        assert(cost === null, 'Unknown warm-up requires a null CPU cost');
-        return missing;
-    }
-    assert(count(warm) && count(bytes + warm), 'Invalid warm-up bytes');
-    const expected = total.cpu_seconds * 2 ** 30 / (bytes + warm);
-    assert(value(cost) && value(expected) &&
-        Math.abs(cost - expected) <= 1e-12 * expected, 'Invalid CPU cost per GiB');
+    assert(warm === null || (count(warm) && count(bytes + warm)), 'Invalid warm-up bytes');
+    const payload = warm === null ? null : bytes + warm;
     // iperf3 omits one second. Bytes can move between the warm-up and the
     // measured windows, so compare their sum with the full planned volume.
-    const volume = rate && seconds ? (bytes + warm) * 8 / (seconds + 1) / rate * 100 : null;
-    return { cpu_seconds_per_gib: cost, target_volume_pct: volume };
+    const volume = payload !== null && rate && seconds ? payload * 8 / (seconds + 1) / rate * 100 : null;
+    return { ...cpuCosts(relay, payload), target_volume_pct: volume };
 }
 
 function parse(text, label) {
@@ -72,7 +93,8 @@ function median(values) {
 }
 
 function metric(pairs, key) {
-    const valid = pairs.map(([a, b]) => [a[key], b[key]]).filter(([a, b]) => a !== null && b !== null);
+    const valid = pairs.map(([a, b]) => [a[key] ?? null, b[key] ?? null])
+        .filter(([a, b]) => a !== null && b !== null);
     const changes = valid.filter(([a]) => a > 0).map(([a, b]) => (b - a) / a * 100);
     assert(changes.every(Number.isFinite), 'Percentage overflow for ' + key);
     return {
@@ -110,6 +132,10 @@ export function compare(base, candidate) {
         };
         if (result.target_bps && result.seconds) {
             result[direction].target_volume_pct = metric(pairs, 'target_volume_pct');
+        }
+        for (const key of splitSeconds) {
+            const field = key + '_per_gib';
+            if (pairs.some(([a, b]) => field in a || field in b)) result[direction][field] = metric(pairs, field);
         }
     }
     return result;
