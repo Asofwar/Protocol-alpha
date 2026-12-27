@@ -49,6 +49,8 @@ build() {
     local name=$1 extra=${2:-} dir="$out/target-$1"
     local args=(--frozen --release --target "$host" --target-dir "$dir" -p alpha-cli --bin alpha)
     mkdir "$dir"
+    # Cargo can keep intermediate artifacts outside --target-dir.
+    local -x CARGO_BUILD_BUILD_DIR="$dir"
     # Cargo appends array entries. RUSTFLAGS would replace the repository flags.
     if [[ -n $extra ]]; then args+=(--config "build.rustflags=['$extra']"); fi
     cargo rustc "${args[@]}" -- --print cfg | sort >"$dir/cfg"
