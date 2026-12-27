@@ -126,32 +126,41 @@ function relayCost(report, receiver, { before, after, hz, pageSize }) {
     // iperf3 can merge the warm-up boundary into the first measured interval.
     const warm = intervals.filter(w => w.omitted);
     const warmup = warm.length === 1 && warm[0] === intervals[0] && fullWindow(warm[0]) ? warm[0].bytes : null;
+    const bytes = warmup === null ? null : measured + warmup;
     if (!count(hz) || !hz || !count(pageSize) || !pageSize || pageSize % 1024 ||
+        (bytes !== null && !count(bytes)) || !Array.isArray(before) || !Array.isArray(after) ||
         before.length !== 2 || after.length !== 2) throw new Error('Invalid relay measurement');
-    function cost(ticks) {
-        const seconds = ticks / hz;
+    const perGiB = seconds => bytes === null ? null : seconds * 2 ** 30 / bytes;
+    function cost(user, system) {
+        // Sum nonnegative ticks before converting to seconds, including across processes.
+        const ticks = user + system;
+        if (!count(ticks)) throw new Error('Invalid relay CPU total');
+        const seconds = ticks / hz, userSeconds = user / hz, systemSeconds = system / hz;
         return {
-            cpu_seconds: seconds,
-            cpu_seconds_per_gib: warmup === null ? null : seconds * 2 ** 30 / (measured + warmup),
+            cpu_seconds: seconds, cpu_seconds_per_gib: perGiB(seconds),
+            user_cpu_seconds: userSeconds, system_cpu_seconds: systemSeconds,
+            user_cpu_seconds_per_gib: perGiB(userSeconds),
+            system_cpu_seconds_per_gib: perGiB(systemSeconds),
         };
     }
-    let total = 0;
-    const start = before.map(parseStat);
+    let totalUser = 0, totalSystem = 0;
+    const start = Array.from(before, parseStat);
     if (start[0].pid === start[1].pid) throw new Error('Expected distinct relay processes');
-    const hops = after.map(parseStat).map((end, i) => {
+    const hops = Array.from(after, parseStat).map((end, i) => {
         const a = start[i];
         if (end.pid !== a.pid || end.born !== a.born || end.user < a.user || end.system < a.system) {
             throw new Error('Relay process changed or CPU counters decreased');
         }
-        const ticks = (end.user - a.user) + (end.system - a.system);
-        total += ticks;
+        const user = end.user - a.user, system = end.system - a.system;
+        totalUser += user;
+        totalSystem += system;
         const rss_kib = end.pages * (pageSize / 1024);
-        if (!count(total) || !count(rss_kib)) throw new Error('Invalid relay CPU or RSS');
-        return { ...cost(ticks), rss_kib };
+        if (!count(rss_kib)) throw new Error('Invalid relay RSS');
+        return { ...cost(user, system), rss_kib };
     });
     return {
         received_bytes: measured, warmup_bytes: warmup,
-        first_hop: hops[0], second_hop: hops[1], total: cost(total),
+        first_hop: hops[0], second_hop: hops[1], total: cost(totalUser, totalSystem),
     };
 }
 

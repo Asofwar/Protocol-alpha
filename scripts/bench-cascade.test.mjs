@@ -305,9 +305,21 @@ test('relay CPU includes system ticks, warm-up and the partial receiver interval
         const { relay } = summarize(measured(reverse), 1, [], usage());
         assert.deepEqual(relay, {
             received_bytes: 448 * MiB, warmup_bytes: 64 * MiB,
-            first_hop: { cpu_seconds: 0.2, cpu_seconds_per_gib: 0.4, rss_kib: 96 },
-            second_hop: { cpu_seconds: 0.3, cpu_seconds_per_gib: 0.6, rss_kib: 112 },
-            total: { cpu_seconds: 0.5, cpu_seconds_per_gib: 1 },
+            first_hop: {
+                cpu_seconds: 0.2, cpu_seconds_per_gib: 0.4, rss_kib: 96,
+                user_cpu_seconds: 0.096, system_cpu_seconds: 0.104,
+                user_cpu_seconds_per_gib: 0.192, system_cpu_seconds_per_gib: 0.208,
+            },
+            second_hop: {
+                cpu_seconds: 0.3, cpu_seconds_per_gib: 0.6, rss_kib: 112,
+                user_cpu_seconds: 0.26, system_cpu_seconds: 0.04,
+                user_cpu_seconds_per_gib: 0.52, system_cpu_seconds_per_gib: 0.08,
+            },
+            total: {
+                cpu_seconds: 0.5, cpu_seconds_per_gib: 1,
+                user_cpu_seconds: 0.356, system_cpu_seconds: 0.144,
+                user_cpu_seconds_per_gib: 0.712, system_cpu_seconds_per_gib: 0.288,
+            },
         });
     }
 });
@@ -324,7 +336,42 @@ test('a missing warm-up keeps measured speed and CPU but has no normalized cost'
     assert.equal(relay.total.cpu_seconds, 0.5);
     for (const role of ['first_hop', 'second_hop', 'total']) {
         assert.equal(relay[role].cpu_seconds_per_gib, null);
+        assert.equal(relay[role].user_cpu_seconds_per_gib, null);
+        assert.equal(relay[role].system_cpu_seconds_per_gib, null);
     }
+    assert.equal(relay.total.user_cpu_seconds, 0.356);
+    assert.equal(relay.total.system_cpu_seconds, 0.144);
+});
+
+test('add relay CPU ticks before converting to seconds and preserve zeroes', () => {
+    const snapshot = { ...usage(), hz: 10, after: [stat(11, 101, 12, 2), stat(13, 82, 30, 3)] };
+    const { first_hop, second_hop, total } = summarize(measured(), 1, [], snapshot).relay;
+    // Adding the converted seconds would give 0.1 + 0.2 instead of 3 / 10.
+    assert.equal(first_hop.cpu_seconds, 0.3);
+    assert.equal(total.user_cpu_seconds, 0.3);
+    assert.equal(second_hop.system_cpu_seconds, 0);
+    assert.equal(second_hop.system_cpu_seconds_per_gib, 0);
+});
+
+test('reject unsafe relay CPU counters and sums within or across processes', () => {
+    const max = Number.MAX_SAFE_INTEGER;
+    const before = [stat(11, 0, 0, 1), stat(13, 0, 0, 1)];
+    const first = stat(11, max, 0, 1);
+    for (const after of [
+        [stat(11, max, 1, 1), before[1]], [first, stat(13, 0, 1, 1)],
+        [first, stat(13, 1, 0, 1)], [before[0], stat(13, 0, max + 1, 1)],
+    ]) {
+        assert.throws(() => summarize(measured(), 1, [], { ...usage(), before, after }), /relay/i);
+    }
+});
+
+test('reject a missing CPU sample or overflow including warm-up bytes', () => {
+    const missing = usage();
+    delete missing.after[1];
+    assert.throws(() => summarize(measured(), 1, [], missing), /relay/i);
+    const report = measured(true);
+    report.intervals[0].sum.bytes = Number.MAX_SAFE_INTEGER;
+    assert.throws(() => summarize(report, 1, [], usage()), /relay/i);
 });
 
 test('reject invalid relay snapshots and incomplete receiver totals', () => {
