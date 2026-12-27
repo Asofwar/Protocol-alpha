@@ -262,6 +262,25 @@ fn establish() -> (Endpoint, Endpoint, TestRng, Duration) {
 }
 
 #[test]
+fn send_plan_reserves_only_the_requested_slots() {
+    let (mut client, _, mut rng, now) = establish();
+    let peer = PeerId(0);
+    for size in [0, 1, 2, 4, 5, 17, 32, 48, 128, 129] {
+        let packets = vec![&b"packet"[..]; size];
+        let plain = client
+            .prepare_send(now, unix_at(now), peer, &packets, &mut rng)
+            .unwrap_or_else(|_| panic!("expected fast path"));
+        let tracked = client
+            .prepare_send_with_tx(now, unix_at(now), peer, &packets, &mut rng)
+            .unwrap_or_else(|_| panic!("expected fast path with accounting"));
+        for plan in [plain, tracked] {
+            assert_eq!(plan.slots.len(), size);
+            assert_eq!(plan.slots.capacity(), size);
+        }
+    }
+}
+
+#[test]
 fn tx_lengths_exclude_interleaved_rekey_init_and_keepalive() {
     let (mut client, _, mut rng, now) = establish();
     let at = now + Duration::from_secs(alpha_core::constants::REKEY_AFTER_SECS);

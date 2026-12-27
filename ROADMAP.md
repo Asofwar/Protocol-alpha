@@ -34,6 +34,7 @@
 | T-06 | CLI: ключи и конфигурация | T-02 | `crates/alpha-cli/*` | done (PR #11) |
 | T-29.3 | Индекс точных адресов и подсетей | T-06 | `routing.rs` | done (PR #260) |
 | T-29.3a | Сверять префиксы IPv4 и IPv6 по маске сети | T-29.3 | `routing.rs` | done (PR #331) |
+| T-29.26 | Выделять место для всей пачки при подготовке отправки | T-14 | `endpoint/mod.rs` | done |
 | T-07 | Linux: UDP, TUN, клиент и сервер | T-05, T-06 | `crates/alpha-cli/*`, `scripts/*` | done (PR #12) |
 | T-29.13 | Настройка ядер CPU для промежуточного узла | T-07 | `deploy/*`, `docs/console.md` | done (PR #264) |
 | T-08 | Windows-клиент через wintun | T-07 | `crates/alpha-cli/src/platform/windows*` | done (PR #13) |
