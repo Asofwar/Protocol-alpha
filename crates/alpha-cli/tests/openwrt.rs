@@ -34,6 +34,7 @@ fn rpcd_can_discover_the_methods_and_parameter_types() {
     assert!(methods["store"]["kind"].is_string());
     assert!(methods["import"]["profile"].is_string());
     assert!(methods["status"].is_object());
+    assert_eq!(methods["profiles"], serde_json::json!({}));
     assert!(methods["public"]["id"].is_string());
 }
 
