@@ -8,6 +8,7 @@ use ipnet::{IpNet, Ipv4Net};
 
 use super::{enroll, json, linux, settings::prefixes, ubus, Result, Value, Vault};
 
+mod access;
 mod inventory;
 pub(super) use inventory::list;
 
@@ -78,6 +79,28 @@ impl Server {
             })
             .ok_or_else(|| "no free client address".into())
     }
+}
+
+fn next_id() -> String {
+    use rand_core::{OsRng, RngCore};
+    format!("ap{:016x}", OsRng.next_u64())
+}
+
+pub(super) fn check_access(name: &str, home: bool) -> Result<()> {
+    let server = Server::load(name)?;
+    let address = server.next_ip()?;
+    let rules = ubus("uci", "get", &json!({"config":"firewall"}))?;
+    let changes = access::plan(
+        &server.settings,
+        &rules["values"],
+        name,
+        &next_id(),
+        address,
+        home,
+        false,
+    )?;
+    println!("firewall OK ({address}, {} planned changes)", changes.len());
+    Ok(())
 }
 
 pub(super) fn prepare(vault: &Vault<'_>, name: &str, transport: &str) -> Result<()> {
