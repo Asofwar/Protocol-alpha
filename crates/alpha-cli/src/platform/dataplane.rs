@@ -54,7 +54,7 @@ use nix::sys::socket::{
 use rand_core::OsRng;
 use tracing::{debug, error, info, warn};
 use tun_rs::{GROTable, SyncDevice, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::routing::RoutingTable;
 
@@ -427,7 +427,7 @@ impl Shared {
             match action {
                 Action::SendDatagram { addr, bytes } => self.send_one(io, addr, &bytes),
                 Action::DeliverIpPacket { peer_id, bytes } => {
-                    self.queue_tun(peer_id, &bytes, &mut tun_out);
+                    self.queue_tun(peer_id, &Zeroizing::new(bytes), &mut tun_out);
                 }
                 Action::ScheduleTick { at } => self.timer.schedule(at),
             }
@@ -826,10 +826,8 @@ const TUN_READ_OFFSET: usize = SEAL_HEADROOM;
 /// the lock, seals each packet in place and sends the batch, all on this
 /// thread (no hand-off, see the module docs).
 ///
-/// The buffers stay with this thread: after the send they hold ciphertext
-/// only and take the next read. A packet that is not sealed (no route, or
-/// the slow path, which copies it) stays in its buffer until the next read
-/// overwrites it, like the TUN read buffer itself.
+/// The thread reuses sealed slots. Any IP bytes that were not sealed
+/// are wiped before the next read, including the original offload frame.
 fn tun_reader(shared: &Shared, q: usize) {
     let io = shared.io(q);
     let read_len = tun_read_len(shared.mtu);
@@ -855,26 +853,27 @@ fn tun_reader(shared: &Shared, q: usize) {
         {
             Ok(n) => n,
             Err(err) => {
+                wipe_tun_frame(&mut raw, &[]);
+                wipe_tun_slots(&mut bufs, 0..IDEAL_BATCH_SIZE);
                 warn!(%err, "TUN receive error");
                 thread::sleep(ERROR_BACKOFF);
                 continue;
             }
         };
+        let Some(frame) = sizes.get(..count) else {
+            wipe_tun_frame(&mut raw, &[]);
+            wipe_tun_slots(&mut bufs, 0..IDEAL_BATCH_SIZE);
+            warn!("invalid TUN read count");
+            continue;
+        };
         used = count;
+        wipe_tun_frame(&mut raw, frame);
         let Some(unix_now) = unix_now() else {
+            wipe_tun_slots(&mut bufs, 0..frame.len());
             warn!("system clock unavailable");
             continue;
         };
-
-        routed.clear();
-        for (i, &len) in sizes.iter().enumerate().take(count) {
-            let Some(pkt) = read_packet(&bufs, i, len) else {
-                continue;
-            };
-            if let Some(peer_id) = shared.routing.lookup_destination(pkt) {
-                routed.push((peer_id, i));
-            }
-        }
+        route_tun_read(&shared.routing, &mut bufs, frame, &mut routed);
 
         // Consecutive packets for the same peer form one run.
         if shared.https.is_some() {
@@ -888,6 +887,7 @@ fn tun_reader(shared: &Shared, q: usize) {
             let planned = {
                 let mut refs = [&[][..]; IDEAL_BATCH_SIZE];
                 let Some(packets) = refs.get_mut(..run.len()) else {
+                    wipe_tun_slots(&mut bufs, run.iter().map(|&(_, i)| i));
                     continue;
                 };
                 let complete = packets.iter_mut().zip(run).all(|(slot, &(_, i))| {
@@ -899,6 +899,7 @@ fn tun_reader(shared: &Shared, q: usize) {
                     true
                 });
                 if !complete {
+                    wipe_tun_slots(&mut bufs, run.iter().map(|&(_, i)| i));
                     continue;
                 }
                 let now = shared.now();
@@ -916,6 +917,7 @@ fn tun_reader(shared: &Shared, q: usize) {
                     seal_run(prepared, run, &mut bufs, &sizes, &mut out, &mut origin);
                 }
                 Err(actions) => {
+                    wipe_tun_slots(&mut bufs, run.iter().map(|&(_, i)| i));
                     // Keep the order of this batch: what is sealed goes first.
                     send_and_return(shared, io, &mut out, &mut origin, &mut bufs, &mut writer);
                     shared.dispatch(io, actions, &mut gro);
@@ -923,6 +925,49 @@ fn tun_reader(shared: &Shared, q: usize) {
             }
         }
         send_and_return(shared, io, &mut out, &mut origin, &mut bufs, &mut writer);
+    }
+}
+
+/// With offload, tun-rs splits a frame from raw into one or more TUN
+/// slots. The split packets include duplicate headers, so their total
+/// length bounds the original frame. A failed or empty split gives no
+/// such bound. Never use a stale size from a preceding read.
+fn wipe_tun_frame(raw: &mut [u8], sizes: &[usize]) {
+    let n = if sizes.is_empty() {
+        raw.len()
+    } else {
+        sizes
+            .iter()
+            .fold(VIRTIO_NET_HDR_LEN, |n, &len| n.saturating_add(len))
+            .min(raw.len())
+    };
+    raw[..n].zeroize();
+}
+
+/// A skipped packet was not sealed in place. Preserve its slot and length.
+fn wipe_tun_slots(bufs: &mut [Vec<u8>], indices: impl IntoIterator<Item = usize>) {
+    for i in indices {
+        if let Some(buf) = bufs.get_mut(i) {
+            buf.as_mut_slice().zeroize();
+        }
+    }
+}
+
+fn route_tun_read(
+    routing: &RoutingTable,
+    bufs: &mut [Vec<u8>],
+    sizes: &[usize],
+    routed: &mut Vec<(PeerId, usize)>,
+) {
+    routed.clear();
+    for (i, &len) in sizes.iter().enumerate() {
+        if let Some(peer_id) =
+            read_packet(bufs, i, len).and_then(|pkt| routing.lookup_destination(pkt))
+        {
+            routed.push((peer_id, i));
+        } else {
+            wipe_tun_slots(bufs, [i]);
+        }
     }
 }
 
@@ -969,10 +1014,12 @@ fn seal_run(
     // not all be read again (never expected) is dropped whole, so a
     // padding length never meets another packet.
     if slots.len() != run.len() {
+        wipe_tun_slots(bufs, run.iter().map(|&(_, i)| i));
         return;
     }
     for ((counter, pad), &(_, i)) in slots.into_iter().zip(run) {
         let (Some(buf), Some(&len)) = (bufs.get_mut(i), sizes.get(i)) else {
+            wipe_tun_slots(bufs, [i]);
             continue;
         };
         buf.truncate(TUN_READ_OFFSET.saturating_add(len));
@@ -1238,7 +1285,7 @@ fn tun_writer(shared: &Shared, q: usize, order: &Receiver<RxBatch>) {
                                 udp_out.push((addr, bytes));
                             }
                             Action::DeliverIpPacket { peer_id, bytes } => {
-                                shared.queue_tun(peer_id, &bytes, &mut tun_out);
+                                shared.queue_tun(peer_id, &Zeroizing::new(bytes), &mut tun_out);
                             }
                             Action::ScheduleTick { at } => {
                                 shared.timer.schedule(at);
@@ -2107,7 +2154,7 @@ mod tests {
         let (mut client, _server) = established_pair(now);
         let packets = packets_of_len(&[60, 70, 80]);
         let (mut bufs, sizes) = read_into(&packets);
-        let before = bufs.clone();
+        let lengths: Vec<_> = bufs.iter().map(Vec::len).collect();
         // Two slots planned for a run of three packets.
         let prepared = planned(client.prepare_send(
             now,
@@ -2122,7 +2169,36 @@ mod tests {
         seal_run(prepared, &run, &mut bufs, &sizes, &mut out, &mut origin);
 
         assert!(out.is_empty() && origin.is_empty());
-        assert_eq!(bufs, before);
+        assert!(bufs.iter().map(Vec::len).eq(lengths));
+        assert!(bufs.iter().flatten().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn tun_wipe_bounds_original_frame() {
+        for (sizes, end) in [
+            (&[128][..], VIRTIO_NET_HDR_LEN + 128),
+            (&[90, 42][..], VIRTIO_NET_HDR_LEN + 132),
+            (&[usize::MAX, 42][..], 512),
+            (&[][..], 512),
+        ] {
+            let mut raw = [0xa5; 512];
+            wipe_tun_frame(&mut raw, sizes);
+            assert!(raw[..end].iter().all(|&v| v == 0));
+            assert!(raw[end..].iter().all(|&v| v == 0xa5));
+        }
+    }
+
+    #[test]
+    fn tun_wipe_skips_only_unrouted_and_invalid_slots() {
+        let mut packets = packets_of_len(&[80, 60, 90]);
+        packets[1][16..20].copy_from_slice(&[10, 77, 0, 2]);
+        let (mut bufs, mut sizes) = read_into(&packets);
+        sizes[2] = usize::MAX;
+        let mut routed = vec![(PeerId(8), 1)];
+        route_tun_read(&routing(), &mut bufs, &sizes, &mut routed);
+        assert_eq!(routed, vec![(PeerId(0), 1)]);
+        assert!(read_packet(&bufs, 1, sizes[1]).unwrap() == packets[1]);
+        assert!(bufs[0].iter().chain(&bufs[2]).all(|&v| v == 0));
     }
 
     #[test]

@@ -100,6 +100,7 @@
 | T-29.8a | Чтение записей без лишней копии | T-29.6 | `transport/records.rs` | done (PR #275) |
 | T-29.8b | Пакетная отправка через HTTP/2 | T-29.8a | `transport` | done (PR #278) |
 | T-29.8c | Повторное использование буферов TUN при разных размерах пачки | T-29.8b | `platform/dataplane.rs` | done (PR #298) |
+| T-14.13a | Очищать исходный кадр и пропущенные пакеты TUN в Linux | T-14.13 | `platform/dataplane.rs` | done |
 | T-29.8d | Ограничить рост буфера при отправке записей HTTP/2 разного размера | T-29.8b | `transport/records.rs` | done (PR #323) |
 | T-29.11c | Счётчики процессов и соединений | T-29.8b | `transport`, `docs/architecture.md` | done (PR #283) |
 | T-29.11d | Выдача метрик для наблюдателя | T-29.11c | `platform/linux`, `alpha-managed@.service` | done (PR #285) |
