@@ -125,7 +125,7 @@ pub struct Config {
 }
 
 /// `[https]` section: the server side of the HTTPS transport (`SPEC.md` §12).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpsFileConfig {
     /// TCP address to listen on (defaults to `0.0.0.0:443`).
@@ -150,6 +150,17 @@ pub struct HttpsFileConfig {
     /// default when omitted or when the kernel does not support it.
     #[serde(default)]
     pub tcp_bbr: bool,
+}
+
+// The listener's tunnel path is secret (SPEC.md §12.3).
+impl fmt::Debug for HttpsFileConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpsFileConfig")
+            .field("listen", &self.listen)
+            .field("http2", &self.http2)
+            .field("tcp_bbr", &self.tcp_bbr)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HttpsFileConfig {
@@ -196,7 +207,7 @@ pub struct InterfaceConfig {
 }
 
 /// `[[peer]]` section of the configuration file.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeerFileConfig {
     /// Base64-encoded static X25519 public key of the peer.
@@ -238,6 +249,17 @@ pub struct PeerFileConfig {
     /// Request BBR for this client's HTTPS connections on Linux. Requires
     /// `https_endpoint`. Absent or false keeps the system TCP default.
     pub https_tcp_bbr: Option<bool>,
+}
+
+// Omit both the custom path and the key that determines its default.
+impl fmt::Debug for PeerFileConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerFileConfig")
+            .field("transport", &self.transport)
+            .field("https_framing", &self.https_framing)
+            .field("https_tcp_bbr", &self.https_tcp_bbr)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Default TCP port of the HTTPS transport (`SPEC.md` §12.2).
@@ -708,6 +730,21 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("with the HTTPS transport"), "{err}");
+    }
+
+    #[test]
+    fn debug_hides_https_path_in_server_config() {
+        let cfg = https_config(
+            "listen_port = 51820",
+            "cert_file = \"/c.pem\"\nkey_file = \"/k.pem\"\npath = \"/test-server-path\"",
+        )
+        .unwrap();
+        let https = cfg.https.as_ref().unwrap();
+        let path = https.path.as_deref().unwrap();
+        for value in [&cfg as &dyn fmt::Debug, https] {
+            assert!(!format!("{value:?}").contains(path));
+            assert!(!format!("{value:#?}").contains(path));
+        }
     }
 
     #[test]
