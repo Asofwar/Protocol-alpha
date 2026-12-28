@@ -71,14 +71,16 @@ fn prefix_contains(prefix: &IpNet, addr: IpAddr) -> bool {
 }
 
 // Short lists are cheaper to scan than to index.
-const HOST_INDEX_THRESHOLD: usize = 64;
+const ROUTE_INDEX_THRESHOLD: usize = 64;
 const SOURCE_INDEX_THRESHOLD: usize = 8;
+const MIN_ROUTES_PER_LENGTH: usize = 8;
 
 /// Cryptokey routing table mapping peers to their `allowed_ips` prefixes.
 pub struct RoutingTable {
     peer_allowed: Vec<Vec<IpNet>>,
     hosts: HashMap<IpAddr, PeerId>,
     routes: Vec<(IpNet, PeerId)>,
+    prefix_groups: Box<[usize]>,
 }
 
 impl RoutingTable {
@@ -88,7 +90,7 @@ impl RoutingTable {
     /// first owner in configuration order.
     #[must_use]
     pub fn new(mut peer_allowed: Vec<Vec<IpNet>>) -> Self {
-        let index_hosts = peer_allowed.iter().map(Vec::len).sum::<usize>() >= HOST_INDEX_THRESHOLD;
+        let index_hosts = peer_allowed.iter().map(Vec::len).sum::<usize>() >= ROUTE_INDEX_THRESHOLD;
         let mut hosts = HashMap::new();
         let mut routes = Vec::new();
         for (idx, prefixes) in peer_allowed.iter_mut().enumerate() {
@@ -108,11 +110,42 @@ impl RoutingTable {
             }
         }
         routes.sort_by_key(|(prefix, _)| Reverse(prefix.prefix_len()));
+        // A table with exact hosts keeps the original lookup for every packet.
+        let prefix_groups = if hosts.is_empty() && routes.len() >= ROUTE_INDEX_THRESHOLD {
+            Self::index_subnets(&mut routes)
+        } else {
+            Box::default()
+        };
         Self {
             peer_allowed,
             hosts,
             routes,
+            prefix_groups,
         }
+    }
+
+    fn index_subnets(routes: &mut Vec<(IpNet, PeerId)>) -> Box<[usize]> {
+        let same_length =
+            |a: &(IpNet, PeerId), b: &(IpNet, PeerId)| a.0.prefix_len() == b.0.prefix_len();
+        let lengths = routes.chunk_by(same_length).count();
+        if routes.len() / MIN_ROUTES_PER_LENGTH < lengths {
+            return Box::default();
+        }
+        for group in routes.chunk_by_mut(same_length) {
+            for (net, _) in group.iter_mut() {
+                *net = net.trunc();
+            }
+            // Peer IDs follow configuration order. The smallest ID therefore
+            // wins a tie even with an in-place unstable sort and nonzero host bits.
+            group.sort_unstable_by_key(|(net, peer)| (Reverse(net.addr()), peer.0));
+        }
+        routes.dedup_by_key(|(net, _)| *net);
+        if routes.len() / MIN_ROUTES_PER_LENGTH < lengths {
+            return Box::default();
+        }
+        let mut groups = Vec::with_capacity(lengths);
+        groups.extend(routes.chunk_by(same_length).map(<[_]>::len));
+        groups.into_boxed_slice()
     }
 
     /// Returns `true` if `packet` is a valid IPv4/IPv6 packet whose source
@@ -138,6 +171,9 @@ impl RoutingTable {
     /// longest-prefix match.
     #[must_use]
     pub fn lookup_destination(&self, packet: &[u8]) -> Option<PeerId> {
+        if !self.prefix_groups.is_empty() {
+            return self.lookup_indexed(packet);
+        }
         let (_, dst) = parse_ip_packet_addrs(packet)?;
         if let Some(&peer_id) = self.hosts.get(&dst) {
             return Some(peer_id);
@@ -146,6 +182,26 @@ impl RoutingTable {
             .iter()
             .find(|(prefix, _)| prefix_contains(prefix, dst))
             .map(|&(_, peer_id)| peer_id)
+    }
+
+    // Only subnet-only tables take this path. Keep the parsed address local
+    // so the common exact-host path does not have to pass it to another method.
+    #[inline(never)]
+    fn lookup_indexed(&self, packet: &[u8]) -> Option<PeerId> {
+        let (_, dst) = parse_ip_packet_addrs(packet)?;
+        let mut routes = self.routes.as_slice();
+        for &len in &self.prefix_groups {
+            let (group, rest) = routes.split_at(len);
+            // Within a length, distinct networks are disjoint.
+            let i = group.partition_point(|(net, _)| net.addr() > dst);
+            if let Some((prefix, peer)) = group.get(i) {
+                if prefix_contains(prefix, dst) {
+                    return Some(*peer);
+                }
+            }
+            routes = rest;
+        }
+        None
     }
 }
 
@@ -223,6 +279,96 @@ mod tests {
             ]);
             let table = RoutingTable::new(vec![prefixes]);
             assert_eq!(table.routes.len(), if size < 64 { size } else { 2 });
+        }
+    }
+
+    #[test]
+    fn dense_subnets_keep_first_owner_across_families_and_fall_back() {
+        let filler = (0..64)
+            .map(|i| IpNet::new(Ipv4Addr::new(10, 0, i, 231).into(), 24).unwrap())
+            .collect();
+        let table = RoutingTable::new(vec![
+            filler,
+            vec![
+                "fd01::fe/120".parse().unwrap(),
+                "0.0.0.0/0".parse().unwrap(),
+            ],
+            vec![
+                "10.0.2.1/24".parse().unwrap(),
+                "fd01::1/120".parse().unwrap(),
+            ],
+            vec!["10.0.2.9/28".parse().unwrap(), "::/0".parse().unwrap()],
+        ]);
+        assert_eq!(table.prefix_groups.as_ref(), &[1, 1, 64, 2]);
+        for (dst, owner) in [(9, 3), (15, 3), (16, 0), (255, 0)] {
+            let packet = ipv4_packet(Ipv4Addr::LOCALHOST, Ipv4Addr::new(10, 0, 2, dst));
+            assert_eq!(table.lookup_destination(&packet), Some(PeerId(owner)));
+        }
+        for (dst, owner) in [("fd01::ff", 1), ("fd01::100", 3)] {
+            let packet = ipv6_packet(Ipv6Addr::LOCALHOST, dst.parse().unwrap());
+            assert_eq!(table.lookup_destination(&packet), Some(PeerId(owner)));
+        }
+        let other = ipv4_packet(Ipv4Addr::BROADCAST, Ipv4Addr::BROADCAST);
+        assert_eq!(table.lookup_destination(&other), Some(PeerId(1)));
+    }
+
+    #[test]
+    fn exact_hosts_keep_mixed_tables_on_the_original_path() {
+        let subnets: Vec<_> = (0..128)
+            .map(|i| IpNet::new(Ipv4Addr::new(10, 0, i, 192).into(), 24).unwrap())
+            .collect();
+        for host in ["10.0.2.9/32", "fd01::9/128"] {
+            let net = host.parse::<IpNet>().unwrap();
+            let table = RoutingTable::new(vec![subnets.clone(), vec![net], vec![net]]);
+            assert!(table.prefix_groups.is_empty());
+            assert!(table.routes.iter().map(|(n, _)| n).eq(&subnets));
+            let packet = match net.addr() {
+                IpAddr::V4(a) => ipv4_packet(a, a).to_vec(),
+                IpAddr::V6(a) => ipv6_packet(a, a).to_vec(),
+            };
+            assert_eq!(table.lookup_destination(&packet), Some(PeerId(1)));
+            let ordinary = ipv4_packet(Ipv4Addr::LOCALHOST, Ipv4Addr::new(10, 0, 2, 42));
+            assert_eq!(table.lookup_destination(&ordinary), Some(PeerId(0)));
+        }
+    }
+
+    #[test]
+    fn sparse_lengths_and_duplicate_heavy_tables_stay_linear() {
+        let addr = IpAddr::V6(Ipv6Addr::from_bits(u128::MAX));
+        let rows = (0..128)
+            .map(|bits| vec![IpNet::new(addr, bits).unwrap()])
+            .collect();
+        let sparse = RoutingTable::new(rows);
+        assert!(sparse.prefix_groups.is_empty());
+        assert!(sparse.routes.iter().all(|(net, _)| net.addr() == addr));
+
+        let rows = (0..64)
+            .map(|i| vec![IpNet::new(Ipv4Addr::new(10, 0, i % 4, 255 - i).into(), 24).unwrap()])
+            .collect();
+        let duplicates = RoutingTable::new(rows);
+        assert!(duplicates.prefix_groups.is_empty());
+        for i in 0..4 {
+            let packet = ipv4_packet(Ipv4Addr::LOCALHOST, Ipv4Addr::new(10, 0, i, 1));
+            assert_eq!(
+                duplicates.lookup_destination(&packet),
+                Some(PeerId(i.into()))
+            );
+        }
+    }
+
+    #[test]
+    fn density_and_size_thresholds_include_the_boundary() {
+        for (lengths, sizes) in [(1, [63, 64, 65]), (16, [127, 128, 129])] {
+            for size in sizes {
+                let nets: Vec<_> = (0..size)
+                    .map(|i| {
+                        let addr = Ipv6Addr::new(0x2001, 0xdb8, i, 0, 0, 0, 0, 1);
+                        IpNet::new(addr.into(), 56 + (i % lengths) as u8).unwrap()
+                    })
+                    .collect();
+                let table = RoutingTable::new(vec![nets]);
+                assert_eq!(table.prefix_groups.is_empty(), size < sizes[1]);
+            }
         }
     }
 
