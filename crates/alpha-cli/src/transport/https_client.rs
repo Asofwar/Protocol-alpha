@@ -1513,6 +1513,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropping_last_handle_releases_the_session() {
+        use std::sync::mpsc::TryRecvError;
+
+        for framing in [HttpsFraming::WebSocket, HttpsFraming::H2] {
+            let server = start_server_with(Timeouts::default(), true).await;
+            let c = client_with(
+                &server,
+                &server.ws_path,
+                trusting(&server.cert_der),
+                framing,
+            );
+            c.client.set_enabled(true);
+            wait_for("connection", || c.client.is_connected()).await;
+            assert_eq!(c.client.framing(), Some(framing));
+            let remote = client_addr_at_server(&server, &c).await;
+
+            // Leave both ends idle and the inbound receiver open. Only dropping
+            // the final handle should tell the manager to stop.
+            let live = Arc::downgrade(&c.client.live);
+            let signals = Arc::downgrade(&c.client.signals);
+            let queue = Arc::downgrade(lock(&c.client.live).tx.as_ref().unwrap());
+            drop(c.client);
+            wait_for("client manager shutdown", || {
+                matches!(c.inbound.try_recv(), Err(TryRecvError::Disconnected))
+            })
+            .await;
+            assert!(live.upgrade().is_none());
+            assert!(signals.upgrade().is_none());
+            assert!(queue.upgrade().is_none());
+            wait_for("server drop", || server.hub.connection_count() == 0).await;
+            assert!(!server.hub.send(remote, b"closed"));
+        }
+    }
+
+    #[tokio::test]
     async fn starts_disabled_and_disable_closes() {
         let server = start_server(Timeouts::default()).await;
         let c = client_for(&server, &server.ws_path, trusting(&server.cert_der));
