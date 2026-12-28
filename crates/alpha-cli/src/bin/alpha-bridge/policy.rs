@@ -5,8 +5,8 @@ use std::net::{Ipv4Addr, SocketAddr};
 use alpha_cli::config::Config;
 use ipnet::{IpNet, Ipv4Net};
 
-/// Validated pair of disjoint Alpha links.
-pub struct Policy;
+mod packet;
+pub use packet::Policy;
 
 impl Policy {
     /// Check two validated responder configs. The UDP peer is one router,
@@ -41,7 +41,11 @@ impl Policy {
         {
             return Err("peer addresses must belong to separate links");
         }
-        Ok(Self)
+        Ok(Self {
+            router: router.addr(),
+            host,
+            mtu: usize::from(a.effective_mtu()),
+        })
     }
 }
 

@@ -181,3 +181,10 @@ path = "fuzz_targets/update_manifest.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "bridge_ipv4"
+path = "fuzz_targets/bridge_ipv4.rs"
+test = false
+doc = false
+bench = false
