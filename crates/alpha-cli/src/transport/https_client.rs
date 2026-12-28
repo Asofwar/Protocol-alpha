@@ -133,11 +133,9 @@ pub fn client_tls_config_with_ca_file(
     Ok(client_tls_config_with_roots(roots))
 }
 
-/// [`client_tls_config`] with explicit trust anchors (tests trust a
-/// self-signed certificate).
-pub(crate) fn client_tls_config_with_roots(
-    roots: rustls::RootCertStore,
-) -> Arc<rustls::ClientConfig> {
+/// [`client_tls_config`] trusting only the supplied anchors. The relay uses
+/// this for its private CA without adding public roots (SPEC §12.2).
+pub fn client_tls_config_with_roots(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
     // SPEC §12.2: the client offers only TLS 1.3.
     // The ring provider always supports TLS 1.3, so this cannot fail; the
     // input is a compile-time constant, not network data.

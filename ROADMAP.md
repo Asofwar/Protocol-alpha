@@ -105,6 +105,7 @@
 | T-29.4 | Подключение HTTPS без ожидания секундного таймера | T-17 | `client`, `transport`, `platform/dataplane.rs` | done (PR #261) |
 | T-29.24 | Сохранять одно ожидание отключения на весь сеанс HTTP/2 | T-29.4 | `transport/https_client.rs` | done (PR #322) |
 | T-29.24a | Проверять завершение сеанса после закрытия клиента HTTPS | T-29.24 | `transport/https_client.rs` | done |
+| T-29.27a | Передавать пакеты одного UDP-клиента через HTTP/2 по IPv6 без раскрытия трафика на промежуточном узле | T-29.24a | `bin/alpha-relay`, `transport/https_client.rs` | done |
 | T-29.6 | Ожидание места в очереди HTTPS по сигналу | T-29.4 | `transport/{mod,https,https_client}.rs` | done (PR #265) |
 | T-29.8a | Чтение записей без лишней копии | T-29.6 | `transport/records.rs` | done (PR #275) |
 | T-29.8b | Пакетная отправка через HTTP/2 | T-29.8a | `transport` | done (PR #278) |
