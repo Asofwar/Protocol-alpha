@@ -3,10 +3,10 @@ use crate::keys::{derive_public_key_b64, generate_private_key_b64, generate_psk_
 use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
 
-struct Lab(PathBuf);
+pub(super) struct Lab(pub(super) PathBuf);
 
 impl Lab {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         use rand_core::{OsRng, RngCore};
         Self(std::env::temp_dir().join(format!("alpha-openwrt-{:016x}", OsRng.next_u64())))
     }

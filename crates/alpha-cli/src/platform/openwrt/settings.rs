@@ -32,11 +32,11 @@ pub(super) fn load(name: &str, vault: &Vault<'_>) -> Result<(Config, Link)> {
     Ok((cfg, link))
 }
 
-fn text<'a>(data: &'a Value, key: &str) -> Option<&'a str> {
+pub(super) fn text<'a>(data: &'a Value, key: &str) -> Option<&'a str> {
     data[key].as_str().filter(|s| !s.is_empty())
 }
 
-fn flag(data: &Value, key: &str, default: bool) -> Result<bool> {
+pub(super) fn flag(data: &Value, key: &str, default: bool) -> Result<bool> {
     match text(data, key) {
         Some("1" | "true" | "yes" | "on") => Ok(true),
         Some("0" | "false" | "no" | "off") => Ok(false),
@@ -45,7 +45,7 @@ fn flag(data: &Value, key: &str, default: bool) -> Result<bool> {
     }
 }
 
-fn prefixes(data: &Value, key: &str) -> Result<Vec<IpNet>> {
+pub(super) fn prefixes(data: &Value, key: &str) -> Result<Vec<IpNet>> {
     let strings: Vec<String> = match &data[key] {
         Value::String(s) => vec![s.clone()],
         value => serde_json::from_value(value.clone()).map_err(|_| format!("missing {key}"))?,
@@ -60,7 +60,7 @@ fn prefixes(data: &Value, key: &str) -> Result<Vec<IpNet>> {
         .collect()
 }
 
-fn tls_file(name: &str) -> Result<PathBuf> {
+pub(super) fn tls_file(name: &str) -> Result<PathBuf> {
     if name.is_empty()
         || name.starts_with('.')
         || !name
@@ -72,7 +72,7 @@ fn tls_file(name: &str) -> Result<PathBuf> {
     Ok(Path::new("/etc/alpha/tls").join(name))
 }
 
-fn secret_path(vault: &Vault<'_>, data: &Value) -> Result<Option<String>> {
+pub(super) fn secret_path(vault: &Vault<'_>, data: &Value) -> Result<Option<String>> {
     text(data, "path_id")
         .map(|id| {
             let path = zeroize::Zeroizing::new(std::fs::read_to_string(vault.file("path", id)?)?);

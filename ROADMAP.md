@@ -118,6 +118,7 @@
 | T-29.12a | Графики скорости и задержки с показателями процессов Alpha | T-29.10a | `admin/web`, `deploy/tests` | done (PR #273) |
 | T-29.12b | Скорость каждого клиента в панели | T-29.12a | `admin/web`, `deploy/tests` | done (PR #279) |
 | T-29.12c | История просадок и сопутствующих событий | T-29.12b | `admin/web`, `deploy/tests` | done (PR #284) |
+| T-21.3 | Подготовить профиль приложения на OpenWrt | T-21 | `platform/openwrt`, `docs/openwrt.md` | done |
 | T-21 | Общий профиль приложений и постквантовые ключи в нём | T-16, T-18 | `crates/alpha-cli/src/profile*`, `crates/alpha-android/*`, `apps/tunnel-api/*`, `apps/tunnel/*`, `fuzz/fuzz_targets/app_profile.rs`, `docs/android.md` | done |
 | T-22 | Документация, вики, README и лицензия | T-11 | `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `LICENSE-*`, `docs/*` (кроме `android.md`, `benchmarks.md`, `macos.md`) | done (PR #72) |
 | T-23 | Исправления по итогам документации | T-22 | по подзадачам, см. раздел T-23 | done (PR #73, #75, #78, #81, #82, #85, #87, #88, #89, #90) |
@@ -527,6 +528,7 @@ keepalive = 25
   - `[T-21.1]` Импорт и редактор отклоняют профиль с выбранным UDP, если у сервера указан только адрес HTTPS. Готово.
 - `[T-21]` Импорт, редактор и экспорт профилей сохраняют отдельный корневой сертификат сервера для HTTPS. Старые профили остаются совместимыми. Готово.
 - `[T-21.2]` Ключи ML-KEM в профиле, JSON-виде и JNI (`generatePqPrivateKey`, `pqPublicKeyOf`, зерно в `parseProfile`, `toToml`, `startTunnel`), запуск через `TunnelSetup::from_config_with_pq`, поля в `:tunnel-api` и `:tunnel`, тесты и `docs/android.md`.
+- `[T-21.3]` Подготовка профиля приложения для сервера на OpenWrt. Адрес из пула не пересекается с адресами роутера, клиентов и их подсетей. Готово.
 
 **Проверка:** тесты профиля (круговой путь с ключами ML-KEM, ключ сервера без своего зерна, неверные длины), туннель на петле с рукопожатием v0.2, fuzz-цель профиля, тесты JVM модуля `:tunnel`.
 
