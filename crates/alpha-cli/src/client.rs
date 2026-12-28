@@ -29,6 +29,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, mpsc, Notify};
 use tokio::time::{interval, sleep_until, Instant, MissedTickBehavior};
 use tracing::{debug, info, warn};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::clock::TunnelClock;
 use crate::config::{peer_pq_public_keys, Config, HttpsEndpoint, PeerFileConfig};
@@ -792,6 +793,34 @@ pub async fn run<T: TunIo>(
     result
 }
 
+/// A TUN read may be cancelled while another select branch wins. Until
+/// the device returns a valid length, any part of its buffer may be dirty.
+struct TunRead<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl<'a> TunRead<'a> {
+    async fn recv(tun: &impl TunIo, buf: &'a mut [u8]) -> io::Result<Self> {
+        let mut packet = Self {
+            len: buf.len(),
+            buf,
+        };
+        let len = tun.recv(packet.buf).await?;
+        if len > packet.len {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        packet.len = len;
+        Ok(packet)
+    }
+}
+
+impl Drop for TunRead<'_> {
+    fn drop(&mut self) {
+        self.buf[..self.len].zeroize();
+    }
+}
+
 async fn run_inner<T: TunIo>(
     setup: TunnelSetup,
     tun: &T,
@@ -868,16 +897,16 @@ async fn run_inner<T: TunIo>(
                 let src = udp_family::canonical(src);
                 endpoint.handle_datagram_with_tx(clock.now(), unix_now, PeerAddr::Udp(src), &udp_buf[..len], &mut OsRng)
             }
-            res = tun.recv(&mut tun_buf) => {
-                let len = match res {
-                    Ok(n) => n,
+            res = TunRead::recv(tun, &mut tun_buf) => {
+                let packet = match res {
+                    Ok(packet) => packet,
                     Err(err) if matches!(err.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => continue,
                     // A device that failed once (closed fd, revoked VPN,
                     // removed adapter) keeps failing: end the loop instead of
                     // spinning on it.
                     Err(err) => return Err(format!("TUN device failed: {err}").into()),
                 };
-                let pkt = &tun_buf[..len];
+                let pkt = &packet.buf[..packet.len];
                 let Some(peer_id) = routing.lookup_destination(pkt) else { continue };
                 let Some(unix_now) = current_tai64n() else { continue };
                 endpoint.send_ip_packet_with_tx(clock.now(), unix_now, peer_id, pkt, &mut OsRng)
@@ -983,6 +1012,8 @@ impl<T: TunIo> Outputs<'_, T> {
                     }
                 }
                 Action::DeliverIpPacket { peer_id, bytes } => {
+                    // Wipe rejected packets too, including on cancellation during send.
+                    let bytes = Zeroizing::new(bytes);
                     // Cryptokey routing: a peer may only send from its own
                     // allowed_ips.
                     if self.routing.is_allowed_source(peer_id, &bytes) {

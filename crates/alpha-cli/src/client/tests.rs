@@ -46,6 +46,7 @@ pub(super) fn public_b64(secret: [u8; 32]) -> String {
 struct ChannelTun {
     from_system: AsyncMutex<mpsc::Receiver<Vec<u8>>>,
     to_system: mpsc::Sender<Vec<u8>>,
+    clean_on_disconnect: AtomicBool,
 }
 
 struct TunEnds {
@@ -59,19 +60,18 @@ fn channel_tun() -> (Arc<ChannelTun>, TunEnds) {
     let tun = ChannelTun {
         from_system: AsyncMutex::new(from_system),
         to_system,
+        clean_on_disconnect: AtomicBool::new(false),
     };
     (Arc::new(tun), TunEnds { send, recv })
 }
 
 impl TunIo for ChannelTun {
     async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-        let packet = self
-            .from_system
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        let packet = self.from_system.lock().await.recv().await.ok_or_else(|| {
+            self.clean_on_disconnect
+                .store(buf.iter().all(|&b| b == 0), Ordering::Relaxed);
+            io::Error::from(io::ErrorKind::BrokenPipe)
+        })?;
         let len = packet.len().min(buf.len());
         buf[..len].copy_from_slice(&packet[..len]);
         Ok(len)
@@ -817,6 +817,28 @@ async fn bind_failure_ends_with_an_error_event() {
 }
 
 #[tokio::test]
+async fn tun_read_wipes_unrouted_packet_before_reuse() {
+    let setup = server_setup(TEST_LISTEN_PORT, false)
+        .with_bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+    let packet = ipv4_packet(
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::new(192, 0, 2, 1),
+        &[0x5a; 300],
+    );
+    assert!(setup.routing.lookup_destination(&packet).is_none());
+    let (tun, ends) = channel_tun();
+    ends.send.send(packet).await.unwrap();
+    drop(ends);
+    let control = Control::new();
+    let err = timeout(WAIT, run(setup, &*tun, &control))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(err.to_string().contains("TUN device failed"));
+    assert!(tun.clean_on_disconnect.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
 async fn closed_tun_ends_the_loop_with_an_error() {
     let (tun, ends) = channel_tun();
     let control = Control::new();
@@ -834,6 +856,49 @@ async fn closed_tun_ends_the_loop_with_an_error() {
         next_event(&mut events).await,
         TunnelEvent::Stopped { error: Some(_) }
     ));
+}
+
+#[tokio::test]
+async fn tun_read_wipes_cancelled_and_failed_reads() {
+    enum Device {
+        Pending,
+        Interrupted,
+        TooLong,
+    }
+
+    impl TunIo for Device {
+        async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+            buf.fill(0x5a);
+            match self {
+                Self::Pending => std::future::pending().await,
+                Self::Interrupted => Err(io::ErrorKind::Interrupted.into()),
+                Self::TooLong => Ok(buf.len() + 1),
+            }
+        }
+
+        async fn send(&self, _: &[u8]) -> io::Result<usize> {
+            unreachable!()
+        }
+    }
+
+    let mut buf = [1; 64];
+    tokio::select! {
+        biased;
+        _ = TunRead::recv(&Device::Pending, &mut buf) => panic!("read finished"),
+        () = std::future::ready(()) => {}
+    }
+    assert!(buf.iter().all(|&b| b == 0));
+
+    for (device, expected) in [
+        (Device::Interrupted, io::ErrorKind::Interrupted),
+        (Device::TooLong, io::ErrorKind::InvalidData),
+    ] {
+        assert!(matches!(
+            TunRead::recv(&device, &mut buf).await,
+            Err(err) if err.kind() == expected
+        ));
+        assert!(buf.iter().all(|&b| b == 0));
+    }
 }
 
 #[test]
