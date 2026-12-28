@@ -8,6 +8,9 @@ use ipnet::{IpNet, Ipv4Net};
 
 use super::{enroll, json, linux, settings::prefixes, ubus, Result, Value, Vault};
 
+mod inventory;
+pub(super) use inventory::list;
+
 struct Server {
     settings: Value,
     interface: Value,

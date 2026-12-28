@@ -184,7 +184,7 @@ fn rpc(vault: &Vault<'_>, operation: &str, method: Option<&str>) -> Result<()> {
             "{}",
             json!({
                 "store":{"kind":"","value":""}, "public":{"id":""}, "import":{"profile":""},
-                "psk":{}, "status":{}
+                "psk":{}, "status":{}, "profiles":{}
             })
         );
         return Ok(());
@@ -221,6 +221,9 @@ fn rpc(vault: &Vault<'_>, operation: &str, method: Option<&str>) -> Result<()> {
             return Ok(());
         }
         (Some("status"), Some(_)) => json!({"interfaces":status::snapshots()}),
+        (Some("profiles"), Some(_)) => {
+            profiles::list().unwrap_or_else(|_| json!({"error":"NOT_CONFIGURED"}))
+        }
         _ => json!({"error":"BAD_REQUEST"}),
     };
     println!("{reply}");
