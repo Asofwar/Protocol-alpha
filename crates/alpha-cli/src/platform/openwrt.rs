@@ -208,6 +208,10 @@ pub(crate) fn run(action: Action) -> Result<()> {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Request {
+    interface: String,
+    name: String,
+    transport: String,
+    access: String,
     id: String,
     kind: String,
     value: Zeroizing<String>,
@@ -220,7 +224,9 @@ fn rpc(vault: &Vault<'_>, operation: &str, method: Option<&str>) -> Result<()> {
             "{}",
             json!({
                 "store":{"kind":"","value":""}, "public":{"id":""}, "import":{"profile":""},
-                "psk":{}, "status":{}, "profiles":{}
+                "psk":{}, "status":{}, "profiles":{},
+                "issue":{"interface":"","name":"","transport":"","access":""},
+                "revoke":{"interface":"","id":""}
             })
         );
         return Ok(());
@@ -260,6 +266,16 @@ fn rpc(vault: &Vault<'_>, operation: &str, method: Option<&str>) -> Result<()> {
         (Some("profiles"), Some(_)) => {
             profiles::list().unwrap_or_else(|_| json!({"error":"NOT_CONFIGURED"}))
         }
+        (Some("issue"), Some(r)) => {
+            match profiles::issue(vault, &r.interface, &r.name, &r.transport, &r.access) {
+                Ok(delivery) => return profiles::reply(delivery),
+                Err(error) => json!({"error":error}),
+            }
+        }
+        (Some("revoke"), Some(r)) => match profiles::revoke(vault, &r.interface, &r.id) {
+            Ok(()) => json!({"ok":true}),
+            Err(error) => json!({"error":error}),
+        },
         _ => json!({"error":"BAD_REQUEST"}),
     };
     println!("{reply}");

@@ -9,9 +9,12 @@
 		}
 	},
 	"luci-alpha-profiles": {
-		"description": "View app profiles issued on Alpha servers",
+		"description": "View, issue and revoke app profiles on Alpha servers",
 		"read": {
 			"ubus": { "luci.alpha": [ "profiles" ] }
+		},
+		"write": {
+			"ubus": { "luci.alpha": [ "issue", "revoke" ] }
 		}
 	}
 }
