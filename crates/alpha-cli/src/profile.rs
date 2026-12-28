@@ -146,6 +146,10 @@ pub struct PeerView {
     pub https_endpoint: Option<String>,
     /// Own secret WebSocket path.
     pub https_path: Option<String>,
+    /// Optional sole HTTPS trust anchor for this server, in base64 DER
+    /// format (§12.2 of `SPEC.md`). Omitted for the public trust store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https_ca_der: Option<String>,
     /// Transport mode: `udp`, `https` or `auto`.
     pub transport: Option<String>,
     /// Prefixes routed into the tunnel.
@@ -238,6 +242,8 @@ struct PeerSection {
     https_endpoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     https_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    https_ca_der: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     transport: Option<String>,
 }
@@ -287,6 +293,7 @@ impl Profile {
                 endpoint: peer.endpoint,
                 https_endpoint: peer.https_endpoint,
                 https_path: peer.https_path,
+                https_ca_der: peer.https_ca_der,
                 transport: peer.transport,
                 allowed_ips: peer.allowed_ips,
                 keepalive: peer.keepalive,
@@ -359,6 +366,7 @@ impl Profile {
                 keepalive: view.peer.keepalive,
                 https_endpoint: view.peer.https_endpoint.clone(),
                 https_path: view.peer.https_path.clone(),
+                https_ca_der: view.peer.https_ca_der.clone(),
                 transport: view.peer.transport.clone(),
             }],
         };
@@ -452,6 +460,7 @@ impl Profile {
                 https_endpoint,
                 https_path: view.peer.https_path.clone(),
                 https_ca_file: None,
+                https_ca_der: view.peer.https_ca_der.clone(),
                 // `auto`: HTTP/2 when the server picks ALPN h2 (SPEC.md §12.8).
                 https_framing: None,
                 https_tcp_bbr: None,

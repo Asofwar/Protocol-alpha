@@ -1999,6 +1999,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn https_ca_der_limits_trust_to_the_named_server() {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+
+        let server = start_server_with(Timeouts::default(), true).await;
+        let other = start_server_with(Timeouts::default(), true).await;
+        let addr = server.hub.local_addr();
+        let peer: crate::config::PeerFileConfig = toml::from_str(&format!(
+            "public_key = \"{}\"\nallowed_ips = [\"0.0.0.0/0\"]\n\
+             https_endpoint = \"localhost:{}\"\nhttps_ca_der = \"{}\"",
+            STANDARD.encode(TEST_SERVER_PUB),
+            addr.port(),
+            STANDARD.encode(server.cert_der.as_ref()),
+        ))
+        .unwrap();
+        let mut settings = crate::client::https_client_settings(&peer, &TEST_SERVER_PUB)
+            .unwrap()
+            .unwrap();
+        settings.addrs = vec![addr];
+        Arc::make_mut(&mut settings.tls).alpn_protocols = client_alpn(HttpsFraming::Auto);
+        let (conn, _, _) = connect(&settings, 0, CONNECT_TIMEOUT).await.unwrap();
+        assert!(matches!(conn, Conn::H2(_)));
+        drop(conn);
+
+        // Same DNS name with a different issuer; same issuer with a wrong name.
+        settings.addrs = vec![other.hub.local_addr()];
+        assert!(matches!(
+            connect(&settings, 0, CONNECT_TIMEOUT).await,
+            Err(ConnectError::Tls(_))
+        ));
+        settings.addrs = vec![addr];
+        settings.host = "wrong.invalid".into();
+        assert!(matches!(
+            connect(&settings, 0, CONNECT_TIMEOUT).await,
+            Err(ConnectError::Tls(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn ca_file_adds_a_trusted_root() {
         let server = start_server(Timeouts::default()).await;
         let dir = TempDir::new("ca");

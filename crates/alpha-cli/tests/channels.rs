@@ -139,6 +139,36 @@ fn up_rejects_unrelated_profiles_before_network_setup() {
 }
 
 #[test]
+fn requires_same_inline_https_ca_across_channels() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+
+    let link = Link::new("channel-ca");
+    let args = &["c1", "--channels", "balanced", "--channel", "c2"];
+    let anchor = || {
+        let cert = rcgen::generate_simple_self_signed(vec!["test.invalid".to_owned()]).unwrap();
+        STANDARD.encode(cert.cert.der().as_ref())
+    };
+    let ca = anchor();
+    let first = fs::read_to_string(link.0.join("c1")).unwrap();
+    let second = fs::read_to_string(link.0.join("c2")).unwrap();
+    fs::write(link.0.join("c1"), format!("{first}\nhttps_ca_der='{ca}'\n")).unwrap();
+    link.check(args, false);
+    fs::write(
+        link.0.join("c2"),
+        format!("{second}\nhttps_ca_der='{ca}'\n"),
+    )
+    .unwrap();
+    link.check(args, true);
+    fs::write(
+        link.0.join("c2"),
+        format!("{second}\nhttps_ca_der='{}'\n", anchor()),
+    )
+    .unwrap();
+    link.check(args, false);
+}
+
+#[test]
 fn rejects_different_links_or_weaker_channels() {
     let link = Link::new("channel-invalid");
     let client = fs::read_to_string(link.0.join("c2")).unwrap();

@@ -172,6 +172,17 @@ class CodecAndBackendTest {
     }
 
     @Test
+    fun httpsCaSurvivesServiceRoundTrip() {
+        val codecClient = ServiceProfileCodec(connected(fake()))
+        val original = profile()
+        val ca = "dGVzdENB"
+        val scoped = original.copy(peer = original.peer.copy(httpsCaDer = ca))
+        assertNull(ProfileViewJson.encode(original)["peer"]!!.jsonObject["https_ca_der"])
+        assertEquals(ca, ProfileViewJson.encode(scoped)["peer"]!!.jsonObject["https_ca_der"]!!.jsonPrimitive.content)
+        assertEquals(ca, codecClient.parseProfile("home", codecClient.toToml(scoped)).peer.httpsCaDer)
+    }
+
+    @Test
     fun negativeRejectedProfilesNameTheProblem() {
         val codecClient = ServiceProfileCodec(connected(fake()))
         val e = assertFailsWith<ProfileError> { codecClient.toToml(profile(addresses = listOf("bad"))) }
@@ -183,6 +194,9 @@ class CodecAndBackendTest {
     @Test
     fun negativeUnexpectedViewsAreRefused() {
         val view = ProfileViewJson.encode(profile())
+        val peer = JsonObject(view["peer"]!!.jsonObject + ("https_ca_der" to JsonObject(emptyMap())))
+        val badCa = JsonObject(view + ("peer" to peer))
+        assertFailsWith<ProfileError> { ProfileViewJson.decode("x", badCa, privateKey, null, null) }
         val odd = JsonObject(view + ("extra" to JsonNull))
         assertFailsWith<ProfileError> { ProfileViewJson.decode("x", odd, ByteArray(32), null, null) }
         val noPeer = JsonObject(view - "peer")

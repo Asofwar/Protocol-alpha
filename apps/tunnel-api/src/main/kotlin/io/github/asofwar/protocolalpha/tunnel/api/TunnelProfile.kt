@@ -127,6 +127,8 @@ public class PeerProfile(
      * `null` keeps the handshake v0.1. Needs [TunnelProfile.pqPrivateKey].
      */
     public val pqPublicKey: String? = null,
+    /** Sole HTTPS trust anchor for this peer, a base64 DER certificate (SPEC.md §12.2). */
+    public val httpsCaDer: String? = null,
 ) {
     /** Returns a copy with the given fields changed; the PSK is copied, not shared. */
     public fun copy(
@@ -139,9 +141,10 @@ public class PeerProfile(
         allowedIps: List<String> = this.allowedIps,
         keepalive: Int? = this.keepalive,
         pqPublicKey: String? = this.pqPublicKey,
+        httpsCaDer: String? = this.httpsCaDer,
     ): PeerProfile = PeerProfile(
         publicKey, psk?.copyOf(), endpoint, httpsEndpoint, httpsPath, transport, allowedIps,
-        keepalive, pqPublicKey,
+        keepalive, pqPublicKey, httpsCaDer,
     )
 
     /** Overwrites the pre-shared key with zeros. */
@@ -159,7 +162,8 @@ public class PeerProfile(
             transport == other.transport &&
             allowedIps == other.allowedIps &&
             keepalive == other.keepalive &&
-            pqPublicKey == other.pqPublicKey
+            pqPublicKey == other.pqPublicKey &&
+            httpsCaDer == other.httpsCaDer
 
     override fun hashCode(): Int {
         var result = publicKey.hashCode()
@@ -167,6 +171,7 @@ public class PeerProfile(
         result = 31 * result + (httpsEndpoint?.hashCode() ?: 0)
         result = 31 * result + allowedIps.hashCode()
         result = 31 * result + (pqPublicKey?.hashCode() ?: 0)
+        result = 31 * result + (httpsCaDer?.hashCode() ?: 0)
         return result
     }
 

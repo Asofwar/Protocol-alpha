@@ -64,7 +64,7 @@ final class VaultTests: XCTestCase {
         }
     }
 
-    private func source() throws -> ProfileBytes {
+    private func source(peerExtra: String = "") throws -> ProfileBytes {
         func key() -> String {
             Data((0..<32).map { _ in UInt8.random(in: 0...255) }).base64EncodedString()
         }
@@ -77,7 +77,38 @@ final class VaultTests: XCTestCase {
         public_key = "\(key())"
         endpoint = "192.0.2.1:51820"
         allowed_ips = ["0.0.0.0/0"]
+        \(peerExtra)
         """.utf8))
+    }
+
+    func testEditKeepsPrivateRootInTheProfileOnly() throws {
+        // Test vector: a public DER certificate for an ephemeral test CA. No signing key is stored.
+        let root =
+            "MIIBWzCCAQGgAwIBAgIJAJ2M3D0RbH5qMAoGCCqGSM49BAMCMB4xHDAaBgNVBAMTE0FscGhhIGlPUyBUZXN0IFJv" +
+            "b3QwIBcNMjAwMTAxMDAwMDAwWhgPMjA5OTAxMDEwMDAwMDBaMB4xHDAaBgNVBAMTE0FscGhhIGlPUyBUZXN0IFJv" +
+            "b3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQRhJCY+pMH78Le0Fd1fgknP5BnA7jEYP4LIi8vTZfTBHGi2J87" +
+            "DgYBYSb5C3VmTTQTqxMABY1n2LX8oIoUOL8yoyYwJDASBgNVHRMBAf8ECDAGAQH/AgEAMA4GA1UdDwEB/wQEAwIC" +
+            "BDAKBggqhkjOPQQDAgNIADBFAiEA4gad3U4xZLklMaC2xqDB5FhRsg6PWOk1GuKpgt5g4CYCIBQLwwR3g9932EL1" +
+            "HesjRFQYUiteQxjviRi5ZI3Msrxv"
+        let items = Items()
+        let bytes = try source(peerExtra: """
+        https_endpoint = "alpha.example.com:8443"
+        https_ca_der = "\(root)"
+        """)
+        defer { bytes.erase() }
+        let info = try CoreLink.inspect(bytes)
+        XCTAssertFalse(String(reflecting: info).contains(root))
+        let profile = try Profile(name: "Home", server: info.server(for: info.transport))
+        try Vault.add(profile, content: bytes, using: items.keychain)
+        var settings = info.settings
+        settings.transport = .https
+        try Vault.update(profile, settings: settings, using: items.keychain)
+        XCTAssertEqual(items.dataWrites, 1)
+        XCTAssertTrue(try Vault.list(using: items.keychain).first?.server == "alpha.example.com:8443")
+        let saved = try Vault.read(profile.id, using: items.keychain)
+        defer { saved.erase() }
+        XCTAssertNotNil(saved.data.range(of: Data(root.utf8)))
+        XCTAssertEqual(try CoreLink.inspect(saved).settings, settings)
     }
 
     func testDamagedMetadataCannotHideOtherProfiles() throws {

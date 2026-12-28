@@ -237,6 +237,9 @@ pub struct PeerFileConfig {
     /// `webpki-roots` anchors (`SPEC.md` §12.2); certificate and name checks
     /// stay as they are.
     pub https_ca_file: Option<PathBuf>,
+    /// A single base64 DER trust anchor for this server (SPEC §12.2).
+    /// Replaces the public roots and cannot be combined with a CA file.
+    pub https_ca_der: Option<String>,
     /// Transport mode `udp | https | auto` (`SPEC.md` §12.8). Defaults to
     /// `auto` when both `endpoint` and `https_endpoint` are set, to `https`
     /// when only `https_endpoint` is, and to `udp` otherwise.
@@ -341,7 +344,43 @@ impl InterfaceConfig {
     }
 }
 
+// Limit decoding before allocating for a certificate from an imported profile.
+// DER must contain one complete trust anchor, never a PEM bundle.
+fn profile_root(data: &str) -> Result<rustls::RootCertStore, &'static str> {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+
+    const MAX_CA_BASE64: usize = 16 * 1024;
+    const BAD: &str = "https_ca_der must contain one base64 DER certificate";
+    if data.len() > MAX_CA_BASE64 {
+        return Err(BAD);
+    }
+    let der = STANDARD.decode(data).map_err(|_| BAD)?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(der.into()).map_err(|_| BAD)?;
+    Ok(roots)
+}
+
 impl PeerFileConfig {
+    /// TLS policy shared by the tunnel and `alpha diagnose` (SPEC §12.2).
+    /// An invalid private anchor must never fall back to public trust.
+    pub fn tls_config(&self) -> Result<std::sync::Arc<rustls::ClientConfig>, ConfigError> {
+        use crate::transport::https_client::{
+            client_tls_config, client_tls_config_with_ca_file, client_tls_config_with_roots,
+        };
+        match (&self.https_ca_file, &self.https_ca_der) {
+            (None, None) => Ok(client_tls_config()),
+            (Some(path), None) => client_tls_config_with_ca_file(path)
+                .map_err(|e| ConfigError::Validation(format!("https_ca_file: {e}"))),
+            (None, Some(der)) => profile_root(der)
+                .map(client_tls_config_with_roots)
+                .map_err(|msg| ConfigError::Validation(msg.into())),
+            (Some(_), Some(_)) => Err(ConfigError::Validation(
+                "https_ca_file conflicts with https_ca_der".into(),
+            )),
+        }
+    }
+
     /// Returns the effective keepalive interval in seconds.
     #[must_use]
     pub fn effective_keepalive(&self) -> u64 {
@@ -554,12 +593,13 @@ fn validate_peer_transport(
     let uses_https = peer.https_endpoint.is_some()
         || peer.https_path.is_some()
         || peer.https_ca_file.is_some()
+        || peer.https_ca_der.is_some()
         || peer.https_framing.is_some()
         || peer.https_tcp_bbr.is_some()
         || peer.transport.is_some_and(|t| t != TransportMode::Udp);
     if is_server && uses_https {
         return err(
-            "https_endpoint, https_path, https_ca_file, https_framing, https_tcp_bbr and transport \
+            "https_endpoint, https_path, https_ca_file, https_ca_der, https_framing, https_tcp_bbr and transport \
              are client settings; the server uses [https]",
         );
     }
@@ -575,6 +615,17 @@ fn validate_peer_transport(
     if let Some(path) = &peer.https_path {
         if !valid_ws_path(path) {
             return err("https_path must start with '/' and use only letters, digits and -_.~/");
+        }
+    }
+    if let Some(der) = &peer.https_ca_der {
+        if peer.https_endpoint.is_none() {
+            return err("https_ca_der needs https_endpoint");
+        }
+        if peer.https_ca_file.is_some() {
+            return err("https_ca_file conflicts with https_ca_der");
+        }
+        if let Err(msg) = profile_root(der) {
+            return err(msg);
         }
     }
     if let Some(ca) = &peer.https_ca_file {
@@ -1019,6 +1070,31 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("https_framing needs https_endpoint"), "{err}");
+    }
+
+    #[test]
+    fn https_ca_der_is_a_single_client_anchor() {
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let der = ck.cert.der();
+        let ca = STANDARD.encode(der);
+        assert_eq!(profile_root(&ca).unwrap().len(), 1);
+        let peer = format!("https_endpoint = \"127.0.0.1:8443\"\nhttps_ca_der = \"{ca}\"");
+        let cfg = client_peer(&peer).unwrap();
+        assert!(!format!("{:?}", cfg.peers[0]).contains(&ca));
+        for invalid in [
+            format!("endpoint = \"127.0.0.1:80\"\nhttps_ca_der = \"{ca}\""),
+            format!("{peer}\nhttps_ca_file = \"/ca.pem\""),
+            "https_endpoint = \"127.0.0.1\"\nhttps_ca_der = \"\"".to_owned(),
+            "https_endpoint = \"127.0.0.1\"\nhttps_ca_der = \"!!\"".to_owned(),
+            "https_endpoint = \"127.0.0.1\"\nhttps_ca_der = \"QUJD\"".to_owned(),
+            peer.replace(&ca, &STANDARD.encode([der.as_ref(), der.as_ref()].concat())),
+            peer.replace(&ca, &STANDARD.encode([der.as_ref(), &[0xff]].concat())),
+            peer.replace(&ca, &"A".repeat(16 * 1024 + 1)),
+        ] {
+            let error = client_peer(&invalid).unwrap_err().to_string();
+            assert!(error.contains("https_ca_der"));
+            assert!(!error.contains(&ca));
+        }
     }
 
     #[test]
