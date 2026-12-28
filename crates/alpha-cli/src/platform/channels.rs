@@ -170,6 +170,7 @@ impl Options {
                 || !same_routes(first, peer)
                 || first.https_endpoint != peer.https_endpoint
                 || first.https_ca_file != peer.https_ca_file
+                || !same_value(first.https_ca_der.as_deref(), peer.https_ca_der.as_deref())
                 || !same_value(first.https_path.as_deref(), peer.https_path.as_deref())
                 || !same_value(Some(&first.public_key), Some(&peer.public_key))
                 || !same_value(

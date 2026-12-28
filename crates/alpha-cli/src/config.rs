@@ -1088,6 +1088,7 @@ mod tests {
             "https_endpoint = \"127.0.0.1\"\nhttps_ca_der = \"!!\"".to_owned(),
             "https_endpoint = \"127.0.0.1\"\nhttps_ca_der = \"QUJD\"".to_owned(),
             peer.replace(&ca, &STANDARD.encode([der.as_ref(), der.as_ref()].concat())),
+            peer.replace(&ca, &STANDARD.encode([der.as_ref(), &[0xff]].concat())),
             peer.replace(&ca, &"A".repeat(16 * 1024 + 1)),
         ] {
             let error = client_peer(&invalid).unwrap_err().to_string();
