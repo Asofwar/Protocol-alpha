@@ -88,6 +88,7 @@
 | T-29.22a | Выбор BBR для клиента HTTPS через UCI | T-29.22 | `platform/openwrt`, `netifd`, `docs/openwrt.md` | done (PR #303) |
 | T-29.22b | Настройка BBR для клиента HTTPS в LuCI | T-29.22a | `openwrt/files/www`, `openwrt/po`, `openwrt/tests` | done (PR #304) |
 | T-14 | Максимальная скорость | T-12 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*`, `crates/alpha-cli/src/client*`, `docs/benchmarks.md`, `scripts/bench-pair.sh` | done (PR #43, #46, #55, #56, #59, #63, #67, #70, #74, #76, #79, #84) |
+| T-14.7a | Очищать пропущенные пакеты в поточном клиенте | T-14.7 | `client/threads.rs`, `client/threads/tests.rs` | done |
 | T-29.9a | Распределение IP-потоков между каналами | T-14 | `alpha-cli/src/flow.rs`, `fuzz` | done (PR #266) |
 | T-29.9b | Проверка профилей многоканального участка | T-29.9a | `alpha-cli`, `docs/cli.md` | done (PR #269) |
 | T-15 | Клиент для macOS и общий клиентский цикл | T-13 | `crates/alpha-cli/src/{lib,config,keys,routing,client}*`, `crates/alpha-cli/src/platform/{mod,windows,macos,macos_net}.rs`, `docs/macos.md` | done (PR #64) |
