@@ -262,6 +262,10 @@ body:has(dialog[open]) { overflow:hidden; }
 #sheet-inner form[data-action="offer"] { margin-top:12px; }
 #sheet-inner .qr { display:block; background:#fff; width:min(100%,344px); height:auto; margin:0 auto; border-radius:14px; image-rendering:pixelated; }
 .profile { text-align:center; }
+.profile-downloads { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,155px),1fr)); gap:9px; }
+.profile-downloads button { min-height:46px; padding:8px; overflow-wrap:anywhere; }
+#add { min-height:44px; }
+header:has(#add:not([hidden])) { flex-wrap:wrap; }
 .profile .foot { margin-bottom:18px !important; }
 #toast { color:var(--panel); background:var(--ink); padding:12px 21px; border-radius:24px;
   position:fixed; bottom:32px; left:50%; translate:-50%; width:max-content; max-width:90vw; text-align:center;
@@ -344,6 +348,7 @@ body:has(dialog[open]) { overflow:hidden; }
   #sheet-inner .line { font-size:.95rem; }
 }
 @media (max-width:380px) {
+  #add { width:100%; }
   #content { padding-inline:12px; }
   h1 { font-size:1.75rem; }
   header button { font-size:.865rem; padding-inline:12px !important; gap:4px; }
