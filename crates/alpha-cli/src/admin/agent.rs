@@ -209,6 +209,7 @@ fn issue(node: &Node, slot: u8) -> Result<(Public, Zeroizing<String>)> {
                 endpoint: node.endpoint,
                 https_endpoint: https,
                 https_path: None,
+                https_ca_der: None,
                 transport: Some(transport.into()),
                 allowed_ips: vec!["0.0.0.0/0".parse()?, "::/0".parse()?],
                 keepalive: Some(25),

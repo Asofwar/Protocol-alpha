@@ -56,6 +56,7 @@ object Strings {
     const val SERVER_KEY = "Ключ сервера"
     const val UDP_ENDPOINT = "Адрес UDP"
     const val HTTPS_ENDPOINT = "Адрес HTTPS"
+    const val HTTPS_CA_ADDRESS = "сертификат привязан к адресу HTTPS. Для другого адреса импортируйте новый профиль."
     const val ALLOWED_IPS = "Маршруты в туннель"
     const val KEEPALIVE = "Keepalive, с"
     const val PSK = "Общий ключ (PSK)"

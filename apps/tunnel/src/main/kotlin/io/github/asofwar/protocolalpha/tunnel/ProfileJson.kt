@@ -21,7 +21,7 @@ internal object ProfileJson {
         setOf("addresses", "dns", "mtu", "padding", "included_apps", "excluded_apps", "peer")
     private val PEER_FIELDS = setOf(
         "public_key", "endpoint", "https_endpoint", "https_path", "transport", "allowed_ips",
-        "keepalive", "pq_public_key",
+        "keepalive", "pq_public_key", "https_ca_der",
     )
 
     /** Encodes [profile] without its name and private keys. */
@@ -38,6 +38,7 @@ internal object ProfileJson {
         // Only when set, so a profile without ML-KEM keys keeps the JSON it had
         // before; the core reads a missing field and `null` alike.
         peer.pqPublicKey?.let { peerJson.put("pq_public_key", it) }
+        peer.httpsCaDer?.let { peerJson.put("https_ca_der", it) }
         return JSONObject()
             .put("addresses", profile.addresses.toJsonArray())
             .put("dns", profile.dns.toJsonArray())
@@ -80,6 +81,7 @@ internal object ProfileJson {
                     endpoint = peer.fieldStringOrNull("endpoint", "peer.endpoint"),
                     httpsEndpoint = peer.fieldStringOrNull("https_endpoint", "peer.https_endpoint"),
                     httpsPath = peer.fieldStringOrNull("https_path", "peer.https_path"),
+                    httpsCaDer = peer.fieldStringOrNull("https_ca_der", "peer.https_ca_der"),
                     transport = peer.fieldStringOrNull("transport", "peer.transport")
                         ?.let { transportModeOf(it) ?: throw JsonShapeException("peer.transport") },
                     allowedIps = peer.fieldStringList(
