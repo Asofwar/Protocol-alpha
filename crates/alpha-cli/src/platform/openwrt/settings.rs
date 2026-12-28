@@ -96,6 +96,7 @@ fn peer(vault: &Vault<'_>, data: &Value, client: bool) -> Result<PeerFileConfig>
         https_endpoint: None,
         https_path: None,
         https_ca_file: None,
+        https_ca_der: None,
         transport: None,
         https_framing: None,
         https_tcp_bbr: None,
