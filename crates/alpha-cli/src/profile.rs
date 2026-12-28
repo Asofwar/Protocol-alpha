@@ -452,6 +452,7 @@ impl Profile {
                 https_endpoint,
                 https_path: view.peer.https_path.clone(),
                 https_ca_file: None,
+                https_ca_der: None,
                 // `auto`: HTTP/2 when the server picks ALPN h2 (SPEC.md §12.8).
                 https_framing: None,
                 https_tcp_bbr: None,

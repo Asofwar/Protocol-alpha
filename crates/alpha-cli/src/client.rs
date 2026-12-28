@@ -40,8 +40,7 @@ use crate::keys::{
 use crate::routing::RoutingTable;
 use crate::transport::https::ws_path;
 use crate::transport::https_client::{
-    client_tls_config, client_tls_config_with_ca_file, start_client_with_journal, HttpsClient,
-    HttpsClientSettings, LateAddrs,
+    start_client_with_journal, HttpsClient, HttpsClientSettings, LateAddrs,
 };
 use crate::transport::select::{Supervisor, TransportMode};
 use crate::udp_family;
@@ -697,10 +696,7 @@ pub fn https_client_settings(
             .https_path
             .clone()
             .unwrap_or_else(|| ws_path(server_public)),
-        tls: match &peer.https_ca_file {
-            Some(ca) => client_tls_config_with_ca_file(ca)?,
-            None => client_tls_config(),
-        },
+        tls: peer.tls_config()?,
         // SPEC §12.8: the client offers ALPN by this setting.
         framing: peer.effective_https_framing(),
         tcp_bbr: peer.https_tcp_bbr.unwrap_or(false),
