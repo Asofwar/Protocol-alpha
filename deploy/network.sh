@@ -284,7 +284,7 @@ start() {
 }
 
 ready() {
-    local dev=$1
+    local dev=$1 family owner=rule
     case "$dev" in pa-up|pa-down|pa-users|pa-spare) ;; *) exit 1 ;; esac
     for _ in {1..100}; do
         if ip -o link show up dev "$dev" 2>/dev/null | grep -q .; then break; fi
@@ -295,7 +295,18 @@ ready() {
         if [[ $dev == pa-spare ]]; then
             $spare || exit 1
             table=$spare_table
+            owner=spare
         fi
+        # A link can restart without alpha-network.service. Restore a missing
+        # fallback in our own table before making either family usable.
+        for family in -4 -6; do
+            [[ -e "$run/$owner$family" ]] || fail "Таблица $table не подготовлена для $dev."
+            if ! ip "$family" route show table "$table" 2>/dev/null |
+                grep -E '^unreachable default .*metric 32767([[:space:]]|$)' >/dev/null; then
+                # Never replace an unrelated route at the same metric.
+                ip "$family" route add unreachable default metric 32767 table "$table"
+            fi
+        done
         echo 2 >"/proc/sys/net/ipv4/conf/$dev/rp_filter"
         ip -4 route replace default dev "$dev" metric 100 table "$table"
         ip -6 route replace default dev "$dev" metric 100 table "$table"
