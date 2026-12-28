@@ -142,6 +142,68 @@ endpoint = "192.0.2.9:51820"
 }
 
 #[test]
+fn profile_ca_round_trips_through_uci() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    let lab = Lab::new();
+    let vault = Vault(&lab.0);
+    let cert = rcgen::generate_simple_self_signed(vec!["alpha.test".to_owned()]).unwrap();
+    let ca = STANDARD.encode(cert.cert.der());
+    let profile = format!(
+        r#"[interface]
+private_key = "{}"
+address = ["10.7.0.2/32"]
+[[peer]]
+public_key = "{}"
+allowed_ips = ["10.7.0.0/24"]
+https_endpoint = "alpha.test"
+endpoint = "192.0.2.9:51820"
+"#,
+        generate_private_key_b64().as_str(),
+        derive_public_key_b64(&generate_private_key_b64()).unwrap()
+    );
+    let mut data = vault
+        .import(&format!("{profile}https_ca_der = \"{ca}\"\n"))
+        .unwrap();
+    assert!(data["https_ca_der"].as_str() == Some(ca.as_str()));
+    for mode in ["auto", "https"] {
+        data["transport"] = json!(mode);
+        let (cfg, _) = settings::from_uci(&vault, &data, &[]).unwrap();
+        let peer = &cfg.peers[0];
+        assert!(peer.https_ca_der.as_deref() == Some(ca.as_str()));
+        assert!(peer.https_ca_file.is_none());
+    }
+    data["ca_file"] = json!("extra.pem");
+    assert!(settings::from_uci(&vault, &data, &[]).is_err());
+    let mut legacy = vault.import(&profile).unwrap();
+    assert!(legacy.get("https_ca_der").is_none());
+    legacy["ca_file"] = json!("extra.pem");
+    let (cfg, _) = settings::from_uci(&vault, &legacy, &[]).unwrap();
+    assert!(cfg.peers[0].https_ca_der.is_none());
+    assert_eq!(
+        cfg.peers[0].https_ca_file.as_deref(),
+        Some(Path::new("/etc/alpha/tls/extra.pem"))
+    );
+}
+
+#[test]
+fn profile_ca_rejects_invalid_uci_instead_of_using_public_roots() {
+    let lab = Lab::new();
+    let vault = Vault(&lab.0);
+    let mut data = json!({
+        "proto":"alpha", "role":"client", "addresses":["10.7.0.2/32"],
+        "key_id":vault.store("x25519", "").unwrap(),
+        "public_key":derive_public_key_b64(&generate_private_key_b64()).unwrap(),
+        "allowed_ips":["10.7.0.1/32"], "https_endpoint":"alpha.test"
+    });
+    assert!(settings::from_uci(&vault, &data, &[]).is_ok());
+    for bad in [json!(""), json!("QUJD"), json!(["QUJD"]), Value::Null] {
+        data["https_ca_der"] = bad;
+        assert!(settings::from_uci(&vault, &data, &[]).is_err());
+    }
+}
+
+#[test]
 fn client_bbr_applies_only_to_an_active_https_endpoint() {
     let lab = Lab::new();
     let vault = Vault(&lab.0);
@@ -194,6 +256,9 @@ fn server_uses_enabled_peers_and_rejects_unsafe_files() {
         peer("10.7.0.3/32"),
     ];
     let (cfg, link) = settings::from_uci(&vault, &iface, &peers).unwrap();
+    let mut misplaced = peer("10.7.0.4/32");
+    misplaced["https_ca_der"] = json!("QUJD");
+    assert!(settings::from_uci(&vault, &iface, &[misplaced]).is_err());
     assert!(
         settings::from_uci(&vault, &iface, &[peer("10.7.0.1/24"), peer("10.7.0.2/24")]).is_err()
     );

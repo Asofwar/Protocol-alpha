@@ -136,10 +136,33 @@ const Secret = form.Value.extend({
 	}
 });
 
+// Store the public DER in this section's form value. Show its effect on
+// trust, not a long base64 string or an editable copy of the certificate.
+const ProfileCA = form.Value.extend({
+	renderWidget(sid, index, current) {
+		const node = this.super('renderWidget', [ sid, index, current ]);
+		const input = node.querySelector('input');
+		node.hidden = true;
+		const status = E('span', { role: 'status' });
+		const detach = button(_('Use public CAs'), () => {
+			input.value = '';
+			input.dispatchEvent(new Event('change', { bubbles: true }));
+			this.map.checkDepends();
+		}, this.map.readonly);
+		const refresh = () => {
+			status.textContent = input.value ? _('Only the root certificate from this profile is trusted.') : _('Not set');
+			detach.hidden = !input.value;
+		};
+		input.addEventListener('change', refresh);
+		refresh();
+		return E('div', {}, [ node, status, detach ]);
+	}
+});
+
 function applyProfile(s, data) {
 	const fields = {
 		role: 'client', addresses: [], dns: [], mtu: '', padding: 'bucket', key_id: '', pq_id: '',
-		transport: 'udp', endpoint: '', https_endpoint: '', https_framing: 'auto', ca_file: '',
+		transport: 'udp', endpoint: '', https_endpoint: '', https_framing: 'auto', ca_file: '', https_ca_der: '',
 		public_key: '', pq_public_key: '', allowed_ips: [], keepalive: '', psk_id: '', path_id: ''
 	};
 	for (const [name, fallback] of Object.entries(fields)) {
@@ -152,7 +175,7 @@ function applyProfile(s, data) {
 			if (pending) pending.value = '';
 		}
 		elem.setValue(Array.isArray(value) ? value : String(value));
-		if (name.endsWith('_id'))
+		if (name.endsWith('_id') || name == 'https_ca_der')
 			elem.node.querySelector('input').dispatchEvent(new Event('change', { bubbles: true }));
 	}
 	// Each imported client starts with the router's default TCP settings.
@@ -354,8 +377,14 @@ return network.registerProtocol('alpha', {
 		o = advanced(form.Flag, 'https_tcp_bbr', _('Use BBR for HTTPS'), _('If BBR is unavailable, the client keeps the system TCP settings.'));
 		o.default = '0';
 		useTls(o);
+		// Keep the value across transport changes. Importing a UDP-only
+		// profile still needs to clear a previous client's certificate.
+		o = advanced(ProfileCA, 'https_ca_der', _('HTTPS root certificate from profile'));
+		o.depends('role', 'client');
+		o.retain = true;
 		o = advanced(form.Value, 'ca_file', _('Additional trusted CA'), _('PEM filename in /etc/alpha/tls.'));
-		o.validate = filename;
+		o.validate = (sid, value) => value && s.formvalue(sid, 'https_ca_der') ?
+			_('Detach the profile certificate before adding a CA file.') : filename(sid, value);
 		useTls(o);
 		o = keys(Secret, 'path_id', _('Custom HTTPS path'), _('Leave empty to derive the default path from the server key.'));
 		o.kind = 'path';
