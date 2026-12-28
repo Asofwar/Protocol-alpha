@@ -8,6 +8,8 @@ const count = n => Number.isSafeInteger(n) && n >= 0;
 const value = n => Number.isFinite(n) && n >= 0;
 const close = (n, expected) => value(n) && value(expected) && Math.abs(n - expected) <= 1e-12 * expected;
 const splitSeconds = ['user_cpu_seconds', 'system_cpu_seconds'];
+const optionalMetrics = [...splitSeconds.map(key => key + '_per_gib'),
+    'core_busy_pct', 'core_softirq_pct', 'core_steal_pct'];
 
 function cpuCosts({ first_hop: first, second_hop: second, total }, bytes) {
     const parts = [first, second, total];
@@ -46,6 +48,24 @@ function relayMetrics({ relay, seconds, target_bps: rate }) {
     // measured windows, so compare their sum with the full planned volume.
     const volume = payload !== null && rate && seconds ? payload * 8 / (seconds + 1) / rate * 100 : null;
     return { ...cpuCosts(relay, payload), target_volume_pct: volume };
+}
+
+function coreMetrics({ relay_cpu, relay_core: core }, where) {
+    if (core === undefined) return {}; // Older reports recorded only the CPU index.
+    const invalid = 'Invalid pinned CPU counters in ' + where;
+    assert(relay_cpu !== undefined, invalid);
+    if (core === null) return { core_busy_pct: null, core_softirq_pct: null, core_steal_pct: null };
+
+    const { cpu, elapsed_s, busy_s, user_s, nice_s, system_s, idle_s, iowait_s,
+        irq_s, softirq_s, steal_s, rx_events, tx_events } = core;
+    assert(cpu === relay_cpu && value(elapsed_s) && elapsed_s > 0 &&
+        [user_s, nice_s, system_s, idle_s, iowait_s, irq_s, softirq_s, steal_s].every(value) &&
+        close(busy_s, user_s + nice_s + system_s + irq_s + softirq_s) &&
+        close(elapsed_s, busy_s + idle_s + iowait_s + steal_s) &&
+        ((rx_events === null && tx_events === null) || (count(rx_events) && count(tx_events))), invalid);
+    // All tasks on this CPU share the same denominator, independent of the relay process counters.
+    return { core_busy_pct: busy_s / elapsed_s * 100, core_softirq_pct: softirq_s / elapsed_s * 100,
+        core_steal_pct: steal_s / elapsed_s * 100 };
 }
 
 const p95Rank = n => n - Math.floor(n / 20);
@@ -92,7 +112,7 @@ function parse(text, label) {
             ...(second_dialer === 'exit' && { second_dialer }),
             ...(relay_cpu !== undefined && { relay_cpu }) };
         return { settings, probes, replies, gap, p95_ms, p95_all_probes_ms: r.p95_all_probes_ms,
-            mbps: r.mbps, ...relayMetrics(r) };
+            mbps: r.mbps, ...relayMetrics(r), ...coreMetrics(r, where) };
     });
 }
 
@@ -147,8 +167,7 @@ export function compare(base, candidate) {
         if (result.target_bps && result.seconds) {
             result[direction].target_volume_pct = metric(pairs, 'target_volume_pct');
         }
-        for (const key of splitSeconds) {
-            const field = key + '_per_gib';
+        for (const field of optionalMetrics) {
             if (pairs.some(([a, b]) => field in a || field in b)) result[direction][field] = metric(pairs, field);
         }
     }

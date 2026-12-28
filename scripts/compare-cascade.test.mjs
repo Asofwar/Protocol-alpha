@@ -334,6 +334,53 @@ test('reject invalid relay CPU settings even when both files agree', () => {
     assert.throws(() => compare(legacy, legacy));
 });
 
+const core = {
+    cpu: 0, elapsed_s: 4, busy_s: 2, user_s: 1, nice_s: 0.125, system_s: 0.25, idle_s: 1.5,
+    iowait_s: 0.5, irq_s: 0.125, softirq_s: 0.5, steal_s: 0, rx_events: 5, tx_events: 0,
+};
+const pinned = relay_core => text(trial(100).map(r => ({ ...r, relay_cpu: 0, relay_core })));
+
+test('normalize each pinned CPU sample by its own accounted time before pairing', () => {
+    const next = { ...core, elapsed_s: 8, busy_s: 3, softirq_s: 1.5, steal_s: 1, idle_s: 3.5,
+        rx_events: null, tx_events: null };
+    const { up } = compare(pinned(core), pinned(next));
+    assert.deepEqual(up.core_busy_pct, { valid_pairs: 1, change_pairs: 1,
+        base_median: 50, candidate_median: 37.5, median_change_pct: -25 });
+    assert.deepEqual(up.core_softirq_pct, { valid_pairs: 1, change_pairs: 1,
+        base_median: 12.5, candidate_median: 18.75, median_change_pct: 50 });
+    assert.deepEqual(up.core_steal_pct, { valid_pairs: 1, change_pairs: 0,
+        base_median: 0, candidate_median: 12.5, median_change_pct: null });
+    assert.equal(up.cpu_seconds_per_gib.median_change_pct, 0);
+});
+
+test('skip only unmeasured core pairs, preserving legacy output and rounding tolerance', () => {
+    const old = pinned(), measured = pinned(core);
+    assert.ok(!('core_busy_pct' in compare(old, old).up));
+    const partial = trial(100).map(r => ({ ...r, relay_cpu: 0, relay_core: null }));
+    partial[1].relay_core = { ...core, user_s: 0.1, nice_s: 0, system_s: 0.2, irq_s: 0,
+        softirq_s: 0, busy_s: 0.3, elapsed_s: 2.3 };
+    const { up, down } = compare(old + measured, measured + text(partial));
+    assert.equal(up.core_busy_pct.valid_pairs, 0);
+    assert.equal(up.mbps.valid_pairs, 2);
+    assert.equal(down.core_softirq_pct.valid_pairs, 1);
+    assert.equal(down.core_steal_pct.valid_pairs, 1);
+    assert.equal(compare(pinned(null), old).down.core_busy_pct.base_median, null);
+});
+
+test('reject incomplete, unpinned or inconsistent core samples even without a matching sample', () => {
+    for (const relay_core of [null, core]) {
+        const free = text(trial(100).map(r => ({ ...r, relay_core })));
+        assert.throws(() => compare(free, free), /CPU/);
+    }
+    for (const bad of [
+        false, [], { ...core, cpu: 1 }, { ...core, user_s: undefined }, { ...core, system_s: '0.25' },
+        { ...core, idle_s: -1, iowait_s: 3 }, { ...core, elapsed_s: 4.0001 }, { ...core, elapsed_s: { toString: null } },
+        { ...core, busy_s: 2.01, idle_s: 1.49 }, { ...core, rx_events: null },
+        { ...core, tx_events: -1 }, { ...core, rx_events: 2 ** 53 }, { ...core, tx_events: undefined },
+        Object.fromEntries(Object.keys(core).map(k => [k, 0])),
+    ]) assert.throws(() => compare(pinned(), pinned(bad)), /CPU/);
+});
+
 test('run in balanced blocks and keep original measurements with the correct side', () => {
     const ab = ['base', 'candidate'], ba = ['candidate', 'base'];
     for (const count of [2, 4, 16]) {
