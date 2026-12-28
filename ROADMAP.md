@@ -117,6 +117,7 @@
 | T-29.10c | Сквозной замер в панели | T-29.10b, T-29.12c | `admin/web`, `deploy/tests` | done (PR #287) |
 | T-29.10d | Устойчивый к переводу часов срок разрешения на замер | T-29.10c | `admin/speed.rs`, `deploy/alphactl.sh` | done (PR #299) |
 | T-24 | Подготовка к первому выпуску | T-23 | по подзадачам, см. раздел T-24 | done (PR #212, #214–#235); ручная проверка на устройствах по `docs/release-checklist.md` |
+| T-24.10a | Восстанавливать резервный запрет маршрутизации при запуске участка каскада | T-24.10 | `deploy/{network,tests/network}.sh` | done |
 | T-29.11a | Совместимый формат наблюдения за процессами | T-29.10a | `admin/{observer,observation}.rs` | done (PR #276) |
 | T-29.11b | Метрики участков и смена поколения счётчиков | T-29.11a | `admin/{metrics,observer}` | done (PR #281) |
 | T-25 | Установка приложения без ручных шагов | T-20 | `apps/desktop/*`, `scripts/{msi-test.ps1,windows/*}`, `.github/workflows/desktop-packages.yml`, `docs/*` | done (PR #237) |
