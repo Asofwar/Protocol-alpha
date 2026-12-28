@@ -6,6 +6,7 @@ PartOf=alpha-network.service
 StartLimitIntervalSec=0
 
 [Service]
+Environment=ALPHA_OBSERVE=%i
 Type=simple
 ExecStartPre=/usr/local/lib/alpha-console/network.sh prepare %i
 ExecStart=/usr/local/lib/alpha-console/network.sh run %i

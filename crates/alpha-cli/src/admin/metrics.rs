@@ -630,6 +630,7 @@ impl Snapshot<'_> {
                 u8::from(up)
             );
         }
+        process_metrics(&mut text, &self.network);
         for (s, kind) in [
             ("upload_limit_bps", "gauge"),
             ("download_limit_bps", "gauge"),
@@ -659,6 +660,37 @@ impl Snapshot<'_> {
         text
     }
 }
+
+fn process_metrics(text: &mut String, network: &[super::observation::Hop]) {
+    for (name, kind) in [
+        ("sample_seconds", "gauge"),
+        ("cpu_percent", "gauge"),
+        ("rss_bytes", "gauge"),
+        ("queue_drops_total", "counter"),
+        ("tcp_retrans_total", "counter"),
+    ] {
+        let _ = writeln!(text, "# TYPE alpha_process_{name} {kind}");
+        for hop in network {
+            for process in &hop.alpha {
+                let value = match name {
+                    "cpu_percent" => process.cpu.map(u64::from),
+                    "rss_bytes" => process.rss_bytes,
+                    "queue_drops_total" => process.queue_drops,
+                    "tcp_retrans_total" => process.tcp_retrans,
+                    _ => Some(process.at),
+                };
+                if let Some(value) = value {
+                    let _ = writeln!(
+                        text,
+                        r#"alpha_process_{name}{{hop="{}",interface="{}"}} {value}"#,
+                        hop.index, process.name
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{
@@ -667,6 +699,30 @@ mod tests {
         tests::Temp,
     };
     use super::*;
+
+    #[test]
+    fn process_samples_distinguish_missing_metrics_from_zero_counters() {
+        let hops = super::super::observation::parse(
+            br#"[{"index":0,"at":100,"next":null,"internet":null,
+                "alpha":[{"name":"pa-users","at":98,"cpu":133,"rss_bytes":8192,"queue_drops":0}]}]"#,
+            0,
+            100,
+        )
+        .unwrap();
+        let mut scrape = String::new();
+        process_metrics(&mut scrape, &hops);
+        for (name, n) in [
+            ("cpu_percent", 133),
+            ("rss_bytes", 8192),
+            ("queue_drops_total", 0),
+            ("sample_seconds", 98),
+        ] {
+            assert!(scrape.contains(&format!(
+                r#"alpha_process_{name}{{hop="0",interface="pa-users"}} {n}"#
+            )));
+        }
+        assert!(!scrape.contains("alpha_process_tcp_retrans_total{"));
+    }
 
     #[test]
     fn restored_meter_distinguishes_a_service_restart_from_new_counters() {

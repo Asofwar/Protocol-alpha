@@ -29,6 +29,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, mpsc, Notify};
 use tokio::time::{interval, sleep_until, Instant, MissedTickBehavior};
 use tracing::{debug, info, warn};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::clock::TunnelClock;
 use crate::config::{peer_pq_public_keys, Config, HttpsEndpoint, PeerFileConfig};
@@ -160,7 +161,8 @@ pub enum TunnelEvent {
 pub struct TunnelStats {
     /// Bytes of IP packets received from the tunnel and written to the TUN.
     pub rx_bytes: u64,
-    /// Bytes of IP packets read from the TUN and sent into the tunnel.
+    /// Original IP bytes accepted by the UDP socket or HTTPS send queue.
+    /// Excludes control messages, padding and packets awaiting a session.
     pub tx_bytes: u64,
     /// When the last handshake with the server completed (to the second).
     pub last_handshake: Option<SystemTime>,
@@ -236,6 +238,12 @@ impl Control {
     fn note(&self, event: Event) {
         if let Some(journal) = &self.journal {
             journal.note(event);
+        }
+    }
+
+    fn sent_ip(&self, bytes: usize) {
+        if bytes != 0 {
+            self.tx_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
         }
     }
 
@@ -433,6 +441,8 @@ pub struct TunnelSetup {
     role: EndpointRole,
     mtu: u16,
     bind: SocketAddr,
+    #[cfg(test)]
+    bound_port: Option<tokio::sync::oneshot::Sender<u16>>,
     /// Time of the protocol timers.
     clock: TunnelClock,
 }
@@ -564,6 +574,8 @@ impl TunnelSetup {
             role,
             mtu,
             bind,
+            #[cfg(test)]
+            bound_port: None,
             clock: TunnelClock::new(),
         })
     }
@@ -691,6 +703,7 @@ pub fn https_client_settings(
         },
         // SPEC §12.8: the client offers ALPN by this setting.
         framing: peer.effective_https_framing(),
+        tcp_bbr: peer.https_tcp_bbr.unwrap_or(false),
     }))
 }
 
@@ -780,6 +793,34 @@ pub async fn run<T: TunIo>(
     result
 }
 
+/// A TUN read may be cancelled while another select branch wins. Until
+/// the device returns a valid length, any part of its buffer may be dirty.
+struct TunRead<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl<'a> TunRead<'a> {
+    async fn recv(tun: &impl TunIo, buf: &'a mut [u8]) -> io::Result<Self> {
+        let mut packet = Self {
+            len: buf.len(),
+            buf,
+        };
+        let len = tun.recv(packet.buf).await?;
+        if len > packet.len {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        packet.len = len;
+        Ok(packet)
+    }
+}
+
+impl Drop for TunRead<'_> {
+    fn drop(&mut self) {
+        self.buf[..self.len].zeroize();
+    }
+}
+
 async fn run_inner<T: TunIo>(
     setup: TunnelSetup,
     tun: &T,
@@ -800,6 +841,10 @@ async fn run_inner<T: TunIo>(
         ..
     } = setup;
     let udp = udp_family::bind_tunnel_udp(bind, role)?;
+    #[cfg(test)]
+    if let Some(bound) = setup.bound_port {
+        let _ = bound.send(udp.local_addr()?.port());
+    }
     let udp_v6 = udp_family::is_ipv6_socket(&udp);
     udp.set_nonblocking(true)?;
     let udp = UdpSocket::from_std(udp)?;
@@ -828,6 +873,7 @@ async fn run_inner<T: TunIo>(
     let mut tun_buf = vec![0u8; usize::from(mtu) + TUN_BUF_SLACK];
     let mut second = interval(SUPERVISOR_PERIOD);
     second.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let ready = https.as_ref().and_then(ClientHttps::explicit_client);
     let mut tracker = StatusTracker::new(server);
     if server.is_some() {
         control.emit(TunnelEvent::Connecting);
@@ -849,27 +895,26 @@ async fn run_inner<T: TunIo>(
                 };
                 let Some(unix_now) = current_tai64n() else { continue };
                 let src = udp_family::canonical(src);
-                endpoint.handle_datagram(clock.now(), unix_now, PeerAddr::Udp(src), &udp_buf[..len], &mut OsRng)
+                endpoint.handle_datagram_with_tx(clock.now(), unix_now, PeerAddr::Udp(src), &udp_buf[..len], &mut OsRng)
             }
-            res = tun.recv(&mut tun_buf) => {
-                let len = match res {
-                    Ok(n) => n,
+            res = TunRead::recv(tun, &mut tun_buf) => {
+                let packet = match res {
+                    Ok(packet) => packet,
                     Err(err) if matches!(err.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => continue,
                     // A device that failed once (closed fd, revoked VPN,
                     // removed adapter) keeps failing: end the loop instead of
                     // spinning on it.
                     Err(err) => return Err(format!("TUN device failed: {err}").into()),
                 };
-                let pkt = &tun_buf[..len];
+                let pkt = &packet.buf[..packet.len];
                 let Some(peer_id) = routing.lookup_destination(pkt) else { continue };
                 let Some(unix_now) = current_tai64n() else { continue };
-                control.tx_bytes.fetch_add(len as u64, Ordering::Relaxed);
-                endpoint.send_ip_packet(clock.now(), unix_now, peer_id, pkt, &mut OsRng)
+                endpoint.send_ip_packet_with_tx(clock.now(), unix_now, peer_id, pkt, &mut OsRng)
             }
             Some((src, bytes)) = recv_https(&mut https) => {
                 let Some(unix_now) = current_tai64n() else { continue };
                 // SPEC §12.4: each message is parsed like a UDP datagram.
-                endpoint.handle_datagram(clock.now(), unix_now, PeerAddr::Https(src), &bytes, &mut OsRng)
+                endpoint.handle_datagram_with_tx(clock.now(), unix_now, PeerAddr::Https(src), &bytes, &mut OsRng)
             }
             () = control.network.notified() => {
                 if let Some(https) = https.as_mut() {
@@ -878,9 +923,9 @@ async fn run_inner<T: TunIo>(
                 }
                 tracker.network_changed(control);
                 let (Some(peer), Some(unix_now)) = (server, current_tai64n()) else { continue };
-                handshake_after_move(&mut endpoint, peer, clock.now(), unix_now)
+                control_actions(handshake_after_move(&mut endpoint, peer, clock.now(), unix_now))
             }
-            _ = second.tick() => {
+            () = supervisor_tick(&mut second, ready.as_deref()) => {
                 let now = clock.now();
                 let mut actions = Vec::new();
                 if let Some(https) = https.as_mut() {
@@ -897,16 +942,21 @@ async fn run_inner<T: TunIo>(
                 if let Some(https) = https.as_mut() {
                     https.switch(control);
                 }
-                actions
+                control_actions(actions)
             }
             () = sleep_until(next_tick_at) => {
                 next_tick_at = Instant::now() + Duration::from_secs(1);
                 let Some(unix_now) = current_tai64n() else { continue };
-                endpoint.tick(clock.now(), unix_now, &mut OsRng)
+                control_actions(endpoint.tick(clock.now(), unix_now, &mut OsRng))
             }
         };
         out.dispatch(actions, &clock, &mut next_tick_at).await;
     }
+}
+
+// Timer and transport changes emit only control messages (§5, §12.8).
+fn control_actions(actions: Vec<Action>) -> Vec<(Action, usize)> {
+    actions.into_iter().map(|action| (action, 0)).collect()
 }
 
 /// Where the actions of the endpoint go.
@@ -924,20 +974,24 @@ struct Outputs<'a, T> {
 impl<T: TunIo> Outputs<'_, T> {
     async fn dispatch(
         &self,
-        actions: Vec<Action>,
+        actions: Vec<(Action, usize)>,
         clock: &TunnelClock,
         next_tick_at: &mut Instant,
     ) {
-        for action in actions {
+        for (action, ip_bytes) in actions {
             match action {
                 Action::SendDatagram {
                     addr: PeerAddr::Udp(dst),
                     bytes,
                 } => {
                     let to = udp_family::for_socket(dst, self.udp_v6);
-                    if let Err(err) = self.udp.send_to(&bytes, to).await {
-                        warn!(addr = %dst, %err, "failed to send UDP datagram");
-                        self.control.send_failed(&err);
+                    match self.udp.send_to(&bytes, to).await {
+                        Ok(n) if n == bytes.len() => self.control.sent_ip(ip_bytes),
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(addr = %dst, %err, "failed to send UDP datagram");
+                            self.control.send_failed(&err);
+                        }
                     }
                 }
                 Action::SendDatagram {
@@ -951,11 +1005,15 @@ impl<T: TunIo> Outputs<'_, T> {
                     let sent = self
                         .https
                         .is_some_and(|c| c.remote_addr() == Some(dst) && c.send(&bytes));
-                    if !sent {
+                    if sent {
+                        self.control.sent_ip(ip_bytes);
+                    } else {
                         debug!(addr = %dst, "HTTPS connection gone or queue full, dropping message");
                     }
                 }
                 Action::DeliverIpPacket { peer_id, bytes } => {
+                    // Wipe rejected packets too, including on cancellation during send.
+                    let bytes = Zeroizing::new(bytes);
                     // Cryptokey routing: a peer may only send from its own
                     // allowed_ips.
                     if self.routing.is_allowed_source(peer_id, &bytes) {
@@ -999,6 +1057,11 @@ struct ClientHttps {
 }
 
 impl ClientHttps {
+    /// Keep `auto` on its original UDP-first schedule (§12.8).
+    fn explicit_client(&self) -> Option<Arc<HttpsClient>> {
+        (self.sup.mode() == TransportMode::Https).then(|| Arc::clone(&self.client))
+    }
+
     /// Starts the client on the current tokio runtime, initially disabled;
     /// the supervisor turns it on.
     fn start(peer: HttpsPeer, control: &Arc<Control>) -> io::Result<Self> {
@@ -1076,6 +1139,19 @@ impl ClientHttps {
         if std::mem::take(&mut self.reconnect) {
             self.client.reconnect();
         }
+    }
+}
+
+/// A connection may open before the next tick. Keep the periodic check
+/// independent of the notification so it still covers missed events.
+async fn supervisor_tick(second: &mut tokio::time::Interval, ready: Option<&HttpsClient>) {
+    if let Some(client) = ready {
+        tokio::select! {
+            _ = second.tick() => {}
+            () = client.ready() => {}
+        }
+    } else {
+        second.tick().await;
     }
 }
 

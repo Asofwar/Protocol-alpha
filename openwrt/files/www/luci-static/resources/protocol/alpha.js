@@ -155,6 +155,8 @@ function applyProfile(s, data) {
 		if (name.endsWith('_id'))
 			elem.node.querySelector('input').dispatchEvent(new Event('change', { bubbles: true }));
 	}
+	// Each imported client starts with the router's default TCP settings.
+	s.getUIElement(s.section, 'https_tcp_bbr').setValue('0');
 	s.map.checkDepends();
 }
 
@@ -348,6 +350,9 @@ return network.registerProtocol('alpha', {
 		o.value('h2', 'HTTP/2');
 		o.value('websocket', 'WebSocket');
 		o.default = 'auto';
+		useTls(o);
+		o = advanced(form.Flag, 'https_tcp_bbr', _('Use BBR for HTTPS'), _('If BBR is unavailable, the client keeps the system TCP settings.'));
+		o.default = '0';
 		useTls(o);
 		o = advanced(form.Value, 'ca_file', _('Additional trusted CA'), _('PEM filename in /etc/alpha/tls.'));
 		o.validate = filename;

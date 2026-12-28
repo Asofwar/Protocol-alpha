@@ -197,6 +197,36 @@ class ScreenshotTest {
     }
 
     @Test
+    fun wifiRuleHintsOnWindows() {
+        val rig = Rig(FakePlatform.DESKTOP.copy(supportsBssid = false))
+        val home = rig.withThreeTunnels().first()
+        rig.platform.currentWifiName.value = "Office-5G"
+        rig.controller.selectTab(Screen.AutoTunnel)
+        shoot("windows-auto-wifi", rig, widthDp = 380, heightDp = 1350, fontScale = 1.2f)
+        rig.controller.open(Screen.TunnelDetail(home.id))
+        shoot("windows-profile-wifi", rig, widthDp = 900, heightDp = 2000)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun currentWifiCanBeSavedFromTheKeyboardOnWindows() = runComposeUiTest {
+        val windows = FakePlatform.DESKTOP.copy(supportsBssid = false)
+        val rig = Rig(windows)
+        val home = rig.withThreeTunnels().first()
+        rig.platform.currentWifiName.value = "Office-5G"
+        rig.controller.selectTab(Screen.AutoTunnel)
+        setContent { AlphaApp(rig.controller) }
+        onNodeWithText(Strings.trustedWifiHint(windows)).performScrollTo().assertIsDisplayed()
+        val button = onNodeWithTag("add-current").performScrollTo()
+        button.performSemanticsAction(SemanticsActions.RequestFocus).assertIsFocused()
+        button.performKeyInput { pressKey(Key.Enter) }
+        onNodeWithTag("add-current").assertDoesNotExist()
+        assertEquals(listOf("Office-5G"), rig.controller.settings.value.autoTunnel.exactWifi)
+        runOnIdle { rig.controller.open(Screen.TunnelDetail(home.id)) }
+        onNodeWithText(Strings.wifiForTunnelHint(windows)).performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
     fun autoTunnelOfTheDesktop() {
         val rig = Rig(traits = FakePlatform.DESKTOP)
         rig.withThreeTunnels()

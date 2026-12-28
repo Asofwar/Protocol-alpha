@@ -11,6 +11,7 @@ import io.github.asofwar.protocolalpha.tunnel.api.TunnelState
 import io.github.asofwar.protocolalpha.tunnel.api.TunnelStats
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -47,10 +48,12 @@ class ServiceTunnelBackend(
     override val state: StateFlow<TunnelState> = stateFlow.asStateFlow()
 
     init {
-        scope.launch {
+        // Consume both initial snapshots before the first command can report an
+        // error. An unavailable service takes precedence over its cached state.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
             control.events.collect { event -> stateOf(event)?.let { stateFlow.value = it } }
         }
-        scope.launch {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
             control.status.collect { status ->
                 // The tunnel may still run in the service, or may have died
                 // with it: say neither, say that the service is gone.

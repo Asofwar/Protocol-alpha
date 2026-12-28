@@ -24,6 +24,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlin.test.AfterTest
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -39,15 +40,24 @@ class ServiceAutoTunnelTest {
     }
 
     /** `AutoStatus` of the service. */
-    private fun status(enabled: Boolean, held: Boolean = false, ssid: String? = null) = buildJsonObject {
+    private fun status(
+        enabled: Boolean,
+        held: Boolean = false,
+        ssid: String? = null,
+        network: String? = if (ssid != null) "wifi" else null,
+    ) = buildJsonObject {
         put("enabled", enabled)
         put("held", held)
-        put("network", if (ssid != null) "wifi" else null)
+        put("network", network)
         put("ssid", ssid)
     }
 
     /** A service that takes the rules, unless [refusal] is set. */
-    private inner class Rig(first: JsonObject? = status(false), prefs: AutoTunnelPrefs = AutoTunnelPrefs()) {
+    private inner class Rig(
+        first: JsonObject? = status(false),
+        prefs: AutoTunnelPrefs = AutoTunnelPrefs(),
+        dataBackoff: Long = 10,
+    ) {
         @Volatile
         var refusal: String? = null
 
@@ -60,10 +70,12 @@ class ServiceAutoTunnelTest {
                 codec.handle(seen) ?: store.handle(seen) ?: Reply.Err("unknown method")
             }
         }).also { it.auto = first }
-        private val client = ServiceClient(fake, scope) { Backoff(10, 40) }
+        // The service client opens control first, then the profile store.
+        private val backoffs = ArrayDeque(listOf(Backoff(10, 40), Backoff(dataBackoff, maxOf(40, dataBackoff))))
+        val client = ServiceClient(fake, scope, backoffs::removeFirst)
         val settings = JsonSettingsStore(null)
         val tunnels: FileTunnelStore
-        val auto = ServiceAutoTunnel(client.control, ServiceProfileCodec(client.data), scope, settleMillis = 20)
+        val auto = ServiceAutoTunnel(client, ServiceProfileCodec(client.data), scope, settleMillis = 20)
 
         init {
             runBlocking {
@@ -137,6 +149,16 @@ class ServiceAutoTunnelTest {
         val rig = Rig(first = status(true))
         rig.add("home")
         rig.awaitNotice(DesktopStrings.AUTO_FOREIGN)
+
+        // Restart only the store connection, identified by a round trip.
+        val writes = rig.fake.clientLinks.associateWith { it.written.size }
+        rig.client.data.callBlocking("hello").close()
+        rig.fake.refuse = Unavailability.NOT_RUNNING
+        writes.entries.single { (link, count) -> link.written.size > count }.key.close()
+        eventually { rig.client.status.value is ServiceStatus.Unavailable }
+        rig.fake.refuse = null
+        eventually { rig.client.status.value is ServiceStatus.Connected }
+        assertEquals(1, rig.fake.seen.count { it.method == "subscribe" })
         rig.prefs { it.copy(onEthernet = true) }
         Thread.sleep(100)
         assertTrue(rig.sent.isEmpty())
@@ -159,6 +181,53 @@ class ServiceAutoTunnelTest {
         assertEquals(1, rig.sent.size, "another network is no reason to send them")
         rig.fake.dropAll()
         eventually { rig.sent.size == 2 }
+    }
+
+    @Test
+    fun supportComesFromTheSubscriptionAndNotTheCurrentWifiName() {
+        val prefs = AutoTunnelPrefs(enabled = true, exactWifi = listOf("Home"))
+        val rig = Rig(first = null, prefs = prefs)
+        rig.awaitNotice(DesktopStrings.AUTO_UNSUPPORTED)
+        assertTrue(rig.sent.isEmpty())
+
+        // The same version number can advertise different capabilities.
+        rig.fake.auto = status(false)
+        rig.fake.dropAll()
+        eventually { rig.client.control.auto.value?.get("enabled") == JsonPrimitive(true) }
+        assertEquals("""["Home"]""", rig.sent.single()["exact_wifi"].toString())
+        rig.fake.pushAuto(status(true, ssid = "Home"))
+        eventually { rig.auto.wifiName.value == "Home" }
+
+        // The service can report Wi-Fi even if Windows withholds the name.
+        rig.fake.pushAuto(status(true, network = "wifi"))
+        eventually { rig.auto.wifiName.value == null }
+        assertTrue(rig.auto.supported.value)
+        assertEquals(prefs, rig.settings.settings.value.autoTunnel)
+        assertEquals(1, rig.sent.size)
+
+        // A rollback to a service without auto rules must leave the settings intact.
+        rig.fake.auto = null
+        rig.fake.dropAll()
+        rig.awaitNotice(DesktopStrings.AUTO_UNSUPPORTED)
+        eventually { !rig.auto.supported.value }
+        assertEquals(prefs, rig.settings.settings.value.autoTunnel)
+        assertEquals(1, rig.sent.size)
+        assertContains(DesktopStrings.AUTO_UNSUPPORTED, "Windows")
+        assertContains(DesktopStrings.AUTO_UNSUPPORTED, "Linux")
+    }
+
+    @Test
+    fun restoredControlWaitsForTheProfileStoreToReconnect() {
+        val rig = Rig(dataBackoff = 600)
+        rig.add("home")
+        rig.prefs { it.copy(enabled = true) }
+        eventually { rig.sent.size == 1 }
+        rig.fake.dropAll()
+        eventually { rig.fake.seen.count { it.method == "subscribe" } == 2 }
+        eventually { rig.client.status.value is ServiceStatus.Connected }
+        eventually { rig.sent.size == 2 }
+        assertEquals(listOf("home"), rig.sent.last().names())
+        rig.awaitNotice(null)
     }
 
     @Test

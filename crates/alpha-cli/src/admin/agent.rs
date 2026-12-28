@@ -674,6 +674,9 @@ fn connection(
     if let Some(Request::Speedtest { hop }) = cmd {
         return job.start(dir, 0, hop, conn);
     }
+    if let Some(Request::SpeedtestChain { hops }) = cmd {
+        return job.start_chain(dir, hops, conn);
+    }
     let result = cmd
         .ok_or("invalid")
         .and_then(|cmd| handle(dir, node, state, meter, cmd));

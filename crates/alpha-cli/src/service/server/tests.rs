@@ -1068,8 +1068,69 @@ async fn the_rules_leave_a_manual_change_alone_until_another_network() {
     auto.join(wifi("Home"));
     auto.wait(|s| *s == State::Down).await;
     client.up("mine", "profile-mine").await;
+    auto.wait(|s| is_up(s, "mine")).await;
     auto.settle().await;
     assert!(is_up(&auto.rig.service.state(), "mine"));
+}
+
+#[tokio::test]
+async fn unnamed_wifi_keeps_a_manual_stop_until_ethernet_takes_over() {
+    use super::super::protocol::AutoNetwork;
+
+    // Down alone cannot tell us whether the service has seen a new network.
+    async fn check(auto: &AutoRig, network: Option<AutoNetwork>, ssid: Option<&str>, held: bool) {
+        let mut changes = auto.rig.service.auto.get().expect("auto").watch();
+        let status = tokio::time::timeout(
+            Duration::from_secs(5),
+            changes.wait_for(|s| s.network == network && s.ssid.as_deref() == ssid),
+        )
+        .await
+        .expect("network in time")
+        .expect("service alive");
+        assert_eq!(status.held, held);
+    }
+
+    let auto = AutoRig::of(Rig::new(), wifi("Home"));
+    let mut client = auto.rig.connect();
+    let mut rules = auto_rules(true);
+    rules["on_ethernet"] = json!(true);
+    rules["wifi_tunnel"] = json!("a");
+    rules["ethernet_tunnel"] = json!("b");
+    client.call("auto_set", rules).await;
+    check(&auto, Some(AutoNetwork::Wifi), Some("Home"), false).await;
+    assert_eq!(auto.rig.service.state(), State::Down);
+
+    // Without a name, Wi-Fi no longer inherits the trust of Home.
+    let unnamed = Some(Network::Wifi {
+        ssid: None,
+        bssid: None,
+    });
+    auto.join(unnamed.clone());
+    auto.wait(|s| is_up(s, "vpn")).await;
+    client.call("down", Value::Null).await;
+    drop(client);
+    check(&auto, Some(AutoNetwork::Wifi), None, true).await;
+
+    auto.join(None);
+    check(&auto, None, None, true).await;
+    auto.join(unnamed);
+    check(&auto, Some(AutoNetwork::Wifi), None, true).await;
+    assert_eq!(auto.rig.service.state(), State::Down);
+
+    auto.join(Some(Network::Ethernet));
+    check(&auto, Some(AutoNetwork::Ethernet), None, false).await;
+    auto.wait(|s| is_up(s, "work")).await;
+    auto.join(wifi("Home"));
+    auto.wait(|s| *s == State::Down).await;
+    assert_eq!(
+        auto.rig.log(),
+        [
+            "run profile-vpn",
+            "stop profile-vpn",
+            "run profile-work",
+            "stop profile-work"
+        ]
+    );
 }
 
 #[tokio::test]
@@ -1141,6 +1202,50 @@ async fn a_network_seen_once_does_not_count() {
     assert!(is_up(&service.state(), "vpn"));
     service.see(wifi("Home")).await;
     assert_eq!(service.state(), State::Down);
+}
+
+/// Drive readings by hand so that none arrive between a change and its confirmation.
+async fn on_cafe(rules: Value) -> Rig {
+    let mut rig = Rig::new();
+    rig.service = Arc::clone(&rig.service).with_networks(Box::new(|| unreachable!()));
+    rig.connect().call("auto_set", rules).await;
+    rig.service.see(wifi("Cafe")).await;
+    rig.service.see(wifi("Cafe")).await;
+    wait_for_state(&rig.service, |s| is_up(s, "vpn")).await;
+    rig
+}
+
+#[tokio::test]
+async fn pending_network_suspends_a_due_stop() {
+    let mut rules = auto_rules(true);
+    rules["wifi_stop_delay_secs"] = json!(1);
+    let rig = on_cafe(rules).await;
+    let service = &rig.service;
+    service.see(wifi("Home")).await;
+    service.see(wifi("Home")).await;
+    assert!(is_up(&service.state(), "vpn"));
+    // No background reader: the next reading is the first one after the deadline.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    service.see(wifi("Cafe")).await;
+    assert!(is_up(&service.state(), "vpn"));
+    service.see(wifi("Cafe")).await;
+    assert_eq!(rig.log(), ["run profile-vpn"]);
+}
+
+#[tokio::test]
+async fn pending_network_defers_rule_edits_until_the_previous_network_returns() {
+    let mut rules = auto_rules(true);
+    let rig = on_cafe(rules.clone()).await;
+    let mut client = rig.connect();
+    rig.service.see(wifi("Office")).await;
+    rules["trusted_wifi"] = json!(["Cafe"]);
+    for _ in 0..2 {
+        let answer = client.call("auto_set", rules.clone()).await;
+        assert_eq!(answer["result"]["auto"]["ssid"], "Cafe");
+        assert!(is_up(&rig.service.state(), "vpn"));
+    }
+    rig.service.see(wifi("Cafe")).await;
+    assert_eq!(rig.service.state(), State::Down);
 }
 
 #[tokio::test]

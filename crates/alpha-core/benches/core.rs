@@ -8,13 +8,14 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use alpha_core::constants::{HEADER_SAMPLE_LEN, KEY_LEN};
+use alpha_core::constants::{HEADER_SAMPLE_LEN, KEY_LEN, REPLAY_WINDOW_SIZE};
 use alpha_core::endpoint::{
     Action, Endpoint, EndpointConfig, EndpointRole, PeerAddr, PeerConfig, PeerId,
 };
 use alpha_core::{
     compute_header_mask, derive_obfs_key, respond, unwrap_handshake, wrap_handshake, Initiator,
-    PeerHandshakeState, Session, SessionKey, StaticKeyPair, Tai64n, MSG_TYPE_INIT, SEAL_HEADROOM,
+    PeerHandshakeState, ReplayWindow, Session, SessionKey, StaticKeyPair, Tai64n, MSG_TYPE_INIT,
+    SEAL_HEADROOM,
 };
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use rand_core::{OsRng, RngCore};
@@ -60,6 +61,22 @@ impl KeyMaterial {
             SessionKey::from_bytes(hp_tx),
         )
     }
+}
+
+fn bench_replay(c: &mut Criterion) {
+    let mut group = c.benchmark_group("replay");
+    for step in [1, 63, REPLAY_WINDOW_SIZE - 1] {
+        group.bench_function(BenchmarkId::new("step", step), |b| {
+            let mut window = ReplayWindow::new();
+            let mut counter = 0;
+            b.iter(|| {
+                counter += step;
+                window.update(black_box(counter)).unwrap();
+                black_box(&window);
+            });
+        });
+    }
+    group.finish();
 }
 
 fn bench_data(c: &mut Criterion) {
@@ -328,5 +345,11 @@ fn bench_endpoint(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_data, bench_handshake, bench_endpoint);
+criterion_group!(
+    benches,
+    bench_replay,
+    bench_data,
+    bench_handshake,
+    bench_endpoint
+);
 criterion_main!(benches);

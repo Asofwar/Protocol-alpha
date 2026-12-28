@@ -84,6 +84,14 @@ impl Probe {
 }
 
 fn info(socket: RawFd) -> Option<(u32, u32)> {
+    let (info, _) = tcp_info(socket)?;
+    Some((
+        info.tcpi_rtt,
+        info.tcpi_unacked.saturating_mul(info.tcpi_snd_mss),
+    ))
+}
+
+pub(super) fn tcp_info(socket: RawFd) -> Option<(libc::tcp_info, usize)> {
     let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
     let mut info = std::mem::MaybeUninit::<libc::tcp_info>::zeroed();
     // SAFETY: TCP_INFO writes at most len bytes to a correctly sized buffer.
@@ -99,11 +107,7 @@ fn info(socket: RawFd) -> Option<(u32, u32)> {
         {
             return None;
         }
-        let info = info.assume_init();
-        Some((
-            info.tcpi_rtt,
-            info.tcpi_unacked.saturating_mul(info.tcpi_snd_mss),
-        ))
+        Some((info.assume_init(), len as usize))
     }
 }
 

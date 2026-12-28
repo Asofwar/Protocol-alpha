@@ -157,9 +157,19 @@ logread | grep -F alpha0 | tail -n 30
 | `key_id`, `pq_id`, `psk_id`, `path_id` | Ссылки на локальный закрытый ключ, ключ ML-KEM, PSK и путь HTTPS |
 | `public_key`, `pq_public_key`, `allowed_ips`, `keepalive` | Открытые ключи узла, список разрешённых сетей, интервал в секундах |
 | `transport`, `endpoint`, `https_endpoint`, `https_framing`, `ca_file` | `udp` / `https` / `auto`, адреса сервера, `auto` / `h2` / `websocket` и дополнительный CA |
+| `https_tcp_bbr` | Включить BBR для исходящих HTTPS-соединений клиента (`1`). Действует при заданном `https_endpoint` в режимах `https` и `auto`. При `0` или без этой настройки клиент использует системный алгоритм TCP |
 | `listen_port`, `tls`, `https_listen`, `cert_file`, `key_file`, `http2` | Порты и настройки слушателей сервера |
 | `tcp_bbr` | Включить BBR для HTTPS-сервера (`1`). По умолчанию выключен (`0`). Если ядро не поддерживает BBR, сервер продолжит работу с системным алгоритмом TCP |
 | `tunlink`, `route_allowed_ips`, `defaultroute`, `dns`, `metric` | Внешняя сеть, управление маршрутами, DNS и метрика |
+
+Настройки BBR относятся только к TCP-сокетам соответствующего клиента или сервера Alpha. Если BBR недоступен, Alpha выводит предупреждение и использует системный алгоритм. Проверить активный алгоритм по умолчанию и список доступных можно без изменения настроек.
+
+```sh
+cat /proc/sys/net/ipv4/tcp_congestion_control
+cat /proc/sys/net/ipv4/tcp_available_congestion_control
+```
+
+Alpha не устанавливает `kmod-tcp-bbr`. В OpenWrt 25.12.5 этот пакет [добавляет системную настройку](https://github.com/openwrt/openwrt/blob/v25.12.5/package/kernel/linux/files/sysctl-tcp-bbr.conf), которая выбирает BBR по умолчанию и для других программ. Если BBR уже выбран в системе, выключенный флаг оставляет его в силе.
 
 Пример создания локального ключа и чтения его открытой части для ручной настройки
 

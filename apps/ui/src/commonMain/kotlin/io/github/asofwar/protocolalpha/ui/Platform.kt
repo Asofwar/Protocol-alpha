@@ -21,6 +21,8 @@ data class PlatformTraits(
     val hasSystemVpnSettings: Boolean,
     /** A profile can be shown as a QR code ([PlatformServices.showQrCode]). */
     val canShowQr: Boolean = false,
+    /** Wi-Fi rules can match an access point address as well as a network name. */
+    val supportsBssid: Boolean = true,
 )
 
 /** Whether Wi-Fi names can be read, which auto-tunneling needs. */

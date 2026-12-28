@@ -93,8 +93,8 @@ impl Rules {
             Some(Network::Ethernet) => off,
             Some(Network::Wifi { ssid, bssid }) => {
                 let place = Place {
-                    ssid: ssid.as_deref(),
-                    bssid: bssid.as_deref(),
+                    ssid: ssid.as_deref().filter(|s| !s.is_empty()),
+                    bssid: bssid.as_deref().filter(|s| !s.is_empty()),
                 };
                 if self.trusts(place) {
                     return Target::Off { trusted: true };
@@ -110,7 +110,7 @@ impl Rules {
         }
     }
 
-    /// A Wi-Fi without a known name is never trusted, so the tunnel stays.
+    /// A known address can establish trust without a name unless an exception needs it.
     fn trusts(&self, place: Place<'_>) -> bool {
         let list = self.patterns(&self.trusted_wifi);
         if excluded(&list, place) {
@@ -118,7 +118,7 @@ impl Rules {
         }
         let exact = place
             .ssid
-            .is_some_and(|ssid| !ssid.is_empty() && self.exact_wifi.iter().any(|e| e == ssid));
+            .is_some_and(|ssid| self.exact_wifi.iter().any(|e| e == ssid));
         exact || list.iter().any(|p| !p.negated && p.matches(place))
     }
 
@@ -177,7 +177,7 @@ impl Rules {
     }
 }
 
-/// True if a `!` entry matches.
+/// True if a `!` entry matches or cannot be checked.
 fn excluded(list: &[Pattern], place: Place<'_>) -> bool {
     list.iter().any(|p| p.negated && p.matches(place))
 }
@@ -238,7 +238,8 @@ impl Pattern {
         } else {
             place.ssid
         };
-        subject.is_some_and(|s| glob(&self.tokens, s))
+        // Missing information neither establishes a match nor clears an exception.
+        subject.map_or(self.negated, |s| glob(&self.tokens, s))
     }
 
     fn rank(&self) -> Rank {

@@ -1,4 +1,4 @@
-import {escape as esc} from "./model.mjs";
+import {escape as esc, size} from "./model.mjs";
 
 const number = new Intl.NumberFormat("ru-RU",{maximumFractionDigits:2});
 const subnets = new Intl.PluralRules("ru");
@@ -10,7 +10,7 @@ export function bits(value) {
   while (value >= 1000 && unit < 4) {unit++; value /= 1000;}
   return number.format(value) + "\u00a0" + ["бит/с","Кбит/с","Мбит/с","Гбит/с","Тбит/с"][unit];
 }
-const delay = link => link.rtt_us == null ? "Нет замера" : number.format(link.rtt_us/1000) + "\u00a0мс";
+const latency = us => us == null ? "Нет замера" : number.format(us/1000) + "\u00a0мс";
 const loss = link => link.attempts ? number.format(100*link.missed/link.attempts) + "\u00a0%" : "—";
 
 export const exitNames = {auto:"Автоматический выбор",primary:"Основной маршрут",reserve:"Резервный выход"};
@@ -91,7 +91,8 @@ export function routeMap(state) {
       html += '<button class="fork standby" data-hop="9">'+esc(label(state,{index:9}))+' · '+status+symbol("right")+'</button>';
     }
     if (!link) continue;
-    const status = link.reached ? delay(link) : "Нет ответа";
+    const status = (link.reached ? latency(link.rtt_us) : "Нет ответа") +
+      (link.missed ? " · Потери ICMP "+loss(link) : "");
     html += `<div class="track hop-link${link.reached ? "" : " broken"}">
       <span><b>${link.tcp ? "TCP" : "UDP"}</b> · ${status}</span>
       <span class="flow"><span class="tx">${symbol("up")}<span class="sr">Отправка </span>${bits(link.tx_bps)}</span>
@@ -151,10 +152,32 @@ export function switchResult(state, job, time) {
   return {done:false, message:segment+". Проверяем связь по "+mode+"…"};
 }
 
-// The request names a segment, never a hostname or a URL.
+// Only segment indexes or the primary hop count may leave the browser.
+export function speedCommand(target) {
+  return target.hops ? {action:"speedtest_chain",hops:target.hops} : {action:"speedtest",hop:target.hop};
+}
+
+// A partial report can end at a relay. Only an explicit exit confirms the
+// length of the primary route. The reserve, even if active, is a separate test.
+function chainTarget(state,route) {
+  if (state.role !== "entry" || !state.next || !state.ok || route.length < 2 || route.length > 9 ||
+      !Number.isSafeInteger(state.at) || route.at(-1)?.next !== null) return null;
+  const hops = route.length-1, modes = [];
+  for (let i = 0; i <= hops; i++) {
+    const hop = route[i];
+    // Match the observer's clock skew and report expiry.
+    if (hop?.index !== i || !Number.isSafeInteger(hop.at) || hop.at > state.at+5 || state.at-hop.at > 45) return null;
+    if (i === hops) break;
+    if (!hop.next?.reached || typeof hop.next.tcp !== "boolean" || (i && !hop.managed)) return null;
+    modes.push(hop.next.tcp ? "TCP" : "UDP");
+  }
+  return {hops,title:label(state,route[0])+" → "+label(state,route[hops]),
+    transport:modes.join(" → "),allow:!route[hops].managed};
+}
 export function speedTarget(state, index) {
   const route = state?.network;
   if (!route?.length) return null;
+  if (index === "chain") return chainTarget(state,route);
   if (index === 9 && state.reserve && state.exits?.reserve_connected)
     return {hop:index, title:label(state,route[0])+" → "+label(state,{index}), transport:"TCP", allow:true};
   if (!Number.isInteger(index) || index < 0 || index >= 8 || !route[index+1] ||
@@ -164,20 +187,169 @@ export function speedTarget(state, index) {
 }
 
 export function speedView(report,target) {
-  if (!target || report?.hop !== target.hop) return null;
+  if (!target || !report || typeof report !== "object") return null;
+  const chain = target.hops != null;
+  if (chain ? report.hops !== target.hops || "hop" in report :
+      report.hop !== target.hop || "hops" in report) return null;
   const samples = [report.up,report.down];
   if (samples.some(s => !Number.isInteger(s?.bytes) || s.bytes <= 0 || s.bytes > 64*1024**2 ||
       s.bytes%32768 || !Number.isInteger(s.us) || s.us < 1 || s.us > 15000000)) return null;
   const rate = s => s.bytes*8000000/s.us;
   return '<p>'+esc(target.title)+' · '+esc(target.transport)+'</p><div class="group speed-result">' +
     samples.map((s,i) => '<div class="line"><div class="rate">'+
-      '<span class="'+(i ? 'rx' : 'tx')+'">'+symbol(i ? "down" : "up")+(i ? "Обратно" : "К соседу")+
+      '<span class="'+(i ? 'rx' : 'tx')+'">'+symbol(i ? "down" : "up")+(i ? "Обратно" : chain ? "К выходу" : "К соседу")+
       '</span><strong>'+bits(rate(s))+'</strong></div><small>'+number.format(s.bytes/1024**2)+
       ' МиБ<br>за '+number.format(s.us/1000000)+' с</small></div>').join("") +
-      '</div><p class="foot">Результат одного TCP-потока внутри туннеля. Повторить проверку можно через минуту.</p>';
+      '</div><p class="foot">'+(chain ? "Скорость одного потока от входа до основного выхода." :
+        "Результат одного TCP-потока внутри туннеля.")+" Повторить проверку можно через минуту.</p>";
 }
 
-export function hopDetails(state, index, values) {
+// Three four-second observer intervals, also the lifetime of a process sample.
+const maxGap = 12;
+
+// Reports arrive independently at each hop. Never stitch two transports
+// together or retain a missing segment, even if its index is reused.
+export function sampleLinks(previous, route = []) {
+  return route.map(({index,at,next,alpha,resources}) => {
+    if (!next) return [];
+    const history = previous[index] || [], last = history.at(-1);
+    const {tcp,reached,rx_bps,tx_bps,rtt_us,missed,attempts} = next;
+    const sample = {at,tcp,reached,rx_bps,tx_bps,rtt_us,missed,attempts,uptime:resources?.uptime};
+    const proc = alpha?.find(p => p.name === "pa-down");
+    if (proc && proc.at <= at && at-proc.at <= maxGap) {
+      const {cpu,rss_bytes,generation,tcp_retrans,queue_drops} = proc;
+      sample.proc = {at:proc.at,cpu,rss_bytes,generation,tcp_retrans,queue_drops};
+    }
+    if (!last || at < last.at || last.tcp !== next.tcp) return [sample];
+    if (at === last.at) return history;
+    return [...history.filter(p => at-p.at <= 300).slice(-99),sample];
+  });
+}
+
+const clock = new Intl.DateTimeFormat("ru-RU",{hour:"2-digit",minute:"2-digit",second:"2-digit"});
+const stamp = seconds => clock.format(seconds*1000);
+
+function trend(points,key,format) {
+  const start = points[0].at, duration = points.at(-1).at-start;
+  const valid = points.filter(p => Number.isFinite(p[key]));
+  if (!valid.length) return "<small>Нет замеров</small>";
+  if (!duration) return "<small>Первый замер</small>";
+  const peak = Math.max(...valid.map(p => p[key]));
+  let path = "", previous;
+  for (const p of points) {
+    if (!Number.isFinite(p[key])) { previous = null; continue; }
+    const x = (200*(p.at-start)/duration).toFixed(1);
+    const y = (40-36*p[key]/(peak || 1)).toFixed(1);
+    path += previous && p.at-previous.at <= maxGap ? `L${x} ${y}` : `M${x} ${y}h0`;
+    previous = p;
+  }
+  return `<div class="trend"><svg aria-hidden="true" viewBox="0 0 200 44" preserveAspectRatio="none">
+    <path class="gridline" d="M0 4h200M0 22h200M0 40h200"/><path d="${path}"/></svg>
+    <small>Пик ${format(peak)}</small></div>`;
+}
+
+function linkView(index,link,points) {
+  const row = (kind,title,key,format) => `<div class="line ${kind}">
+    <div class="rate"><span>${title}</span><strong>${format(link[key])}</strong></div>
+    ${trend(points,key,format)}</div>`;
+  return `<section class="group link-stats" aria-label="Участок до узла ${index+2}">
+    <div class="line"><strong>До узла ${index+2} · ${link.tcp ? "TCP" : "UDP"}</strong>
+    ${link.reached ? '<span class="live">На связи</span>' : '<span class="red">Нет ответа</span>'}</div>
+    ${row("rx",symbol("down")+"Приём","rx_bps",bits)}
+    ${row("tx",symbol("up")+"Отправка","tx_bps",bits)}
+    ${row("latency","Задержка","rtt_us",latency)}
+    <div class="line">Потери ICMP<span>${link.attempts ? `${loss(link)} · ${link.missed} из ${link.attempts}` : "Нет замеров"}</span></div>
+    ${link.reached && link.attempts && link.missed === link.attempts
+      ? '<div class="line">Узел передаёт отчёты, но не отвечает на запросы ICMP.</div>' : ""}
+    ${points.length < 2 ? "" : `<button class="line" id="link-readings">Все замеры
+      <small>${stamp(points[0].at)}–${stamp(points.at(-1).at)}</small>${symbol("right")}</button>`}
+    </section>`;
+}
+
+const counters = [["queue_drops","Сбросы HTTPS"],["tcp_retrans","Повторы TCP"]];
+
+// A lower rate alone can be a finished transfer. Only correlate observations
+// on the same link. Counter samples have their own clock and restart marker.
+function diagnose(p,i,points) {
+  const prior = points[i-1];
+  const before = prior && p.at-prior.at <= maxGap ? prior : null;
+  const stats = [], signs = [], changes = [];
+  const now = p.proc, old = before?.proc;
+  let increased = false;
+  if (now) {
+    stats.push("Alpha в "+stamp(now.at));
+    if (now.cpu != null) stats.push(number.format(now.cpu)+" % CPU");
+    if (now.rss_bytes != null) stats.push(size(now.rss_bytes)+" RSS");
+    const identified = old?.generation != null && now.generation != null;
+    const restart = old && (p.uptime < before.uptime || (identified && old.generation !== now.generation) ||
+      counters.some(([key]) => old[key] != null && now[key] != null && now[key] < old[key]));
+    if (restart) stats.push("Новая серия счётчиков");
+    const same = identified && !restart && now.at > before.at && now.at-old.at <= maxGap;
+    for (const [key,name] of counters) {
+      if (now[key] == null) continue;
+      const delta = same && old[key] != null ? now[key]-old[key] : null;
+      if (delta > 0) increased = true;
+      stats.push(name+(delta == null ? " "+number.format(now[key]) : " +"+number.format(delta)));
+    }
+  }
+  if (before?.reached) {
+    if (!p.reached) changes.push("Узел не ответил");
+    if (before.attempts && p.attempts >= before.attempts && p.missed > before.missed)
+      signs.push(`Без ответа ICMP ${p.missed} из ${p.attempts}, раньше ${before.missed} из ${before.attempts}`);
+    if (before.rtt_us > 0 && p.rtt_us > 1.5*before.rtt_us && p.rtt_us-before.rtt_us > 10000)
+      signs.push("Задержка выросла с "+latency(before.rtt_us)+" до "+latency(p.rtt_us));
+    if (p.reached && (increased || signs.length)) {
+      for (const [key,label] of [["rx_bps","Приём снизился"],["tx_bps","Отправка снизилась"]])
+        if (p[key] > 0 && p[key] <= before[key]/2)
+          changes.push(label+" с "+bits(before[key])+" до "+bits(p[key]));
+    }
+  }
+  return {p,stats:stats.join(" · "),event:changes.length ? [...changes,...signs].join(". ") : ""};
+}
+
+export function linkReadings(points,index) {
+  const rows = points.map(diagnose).reverse();
+  const events = rows.filter(row => row.event).slice(0,3);
+  return `<button class="wide plain" data-hop="${index}">К узлу ${index+1}</button>
+    <h2>Просадки и сбои связи</h2>
+    ${events.length ? `<ul class="group episodes">${events.map(({p,event,stats}) =>
+      `<li><strong>${stamp(p.at)}</strong> ${event}${stats ? `<small>${stats}</small>` : ""}</li>`).join("")}</ul>` :
+      '<p class="foot">За время наблюдения таких эпизодов не было.</p>'}
+    <details class="criteria"><summary>Как панель выбирает эпизоды</summary>
+      Панель сравнивает соседние отчёты с интервалом до ${maxGap} с и показывает три последних эпизода.
+      Сюда попадают случаи, когда узел перестал отвечать. Для просадки скорость приёма или отправки
+      должна упасть минимум вдвое и остаться выше нуля. В то же время должно вырасти число пропусков ICMP,
+      сбросов HTTPS или повторов TCP. Подходит и рост задержки более чем на 50 % и 10 мс одновременно.
+      Совпадение по времени не доказывает причину.
+      Знак «+» показывает прирост счётчика с прошлого замера. Без него виден итог с запуска процесса.
+    </details>
+    <h2>Все замеры</h2>
+    <dl class="group readings">${rows.map(({p,stats,event}) => `<div class="line">
+      <dt>${stamp(p.at)}<small>${latency(p.rtt_us)}</small><small>Потери ICMP ${loss(p)}</small></dt>
+      <dd><span class="rx">Приём ${bits(p.rx_bps)}</span>
+      <span class="tx">Отправка ${bits(p.tx_bps)}</span></dd>
+      ${event || stats ? `<dd class="observation">${event}<small>${stats}</small></dd>` : ""}
+      </div>`).join("")}</dl>`;
+}
+
+const roles = new Map([["pa-users","Клиенты"],["pa-down","К следующему узлу"],
+  ["pa-up","К предыдущему узлу"],["pa-spare","Резервный выход"]]);
+
+function processes(hop) {
+  const rows = (hop.alpha || []).map(p => {
+    if (!roles.has(p.name)) return "";
+    const stats = [["CPU",p.cpu,n => n+" %"],["Память (RSS)",p.rss_bytes,size],
+      ["Повторы TCP",p.tcp_retrans,number.format],["Сбросы в очереди HTTPS",p.queue_drops,number.format]]
+      .filter(([,n]) => Number.isSafeInteger(n) && n >= 0);
+    if (!stats.length) return "";
+    return `<div class="process"><strong>${roles.get(p.name)}</strong><small>${stamp(p.at ?? hop.at)}</small>
+      <dl>${stats.map(([key,n,format]) => `<div><dt>${key}</dt><dd>${format(n)}</dd></div>`).join("")}</dl></div>`;
+  }).join("");
+  return rows ? `<h2>Процессы Alpha</h2><div class="group">${rows}</div>
+    <p class="foot">100 % CPU соответствует одному логическому ядру. Панель показывает повторы TCP и сбросы с запуска процесса.</p>` : "";
+}
+
+export function hopDetails(state, index, values, history = []) {
   const spare = index === 9 && state.reserve;
   const hop = spare ? {index:9,at:state.exits?.at,internet:state.exits?.reserve_exit} : state.network?.[index];
   if (!hop) return null;
@@ -191,20 +363,18 @@ export function hopDetails(state, index, values) {
   }
   if (!index) info.push(["Для клиентов",state.endpoint]);
   const link = hop.next;
-  if (link) {
-    info.push(["До узла "+(index+2),link.reached ? "На связи" : "Нет ответа",link.reached],
-      ["Транспорт",link.tcp ? "HTTP/2 · TLS · TCP" : "UDP"],
-      ["Задержка",delay(link)],["Потери ICMP",link.attempts ? `${loss(link)} · ${link.missed} из ${link.attempts}` : "Нет замеров"],
-      ["Отправка",bits(link.tx_bps)],["Приём",bits(link.rx_bps)]);
-  }
+  if (link) info.push(["Транспорт",link.tcp ? "HTTP/2 · TLS · TCP" : "UDP"]);
+  const chart = link ? linkView(index,link,history[index]?.length ? history[index] : [{...link,at:hop.at}]) : "";
   const ips = checks(hop.internet);
-  const html = values(info) + (ips.length ? "<h2>Внешний адрес узла</h2>"+values(ips) : "") +
+  const html = (link ? "<h2>Сервер</h2>" : "") + values(info) + processes(hop) +
+    (ips.length ? "<h2>Внешний адрес узла</h2>"+values(ips) : "") +
     '<p class="foot">Для диагностики на сервере выполните <code>sudo alphactl doctor</code>.</p>';
   const control = canSwitch(state,index)
     ? '<button class="wide soft" id="change-link" data-transport="'+(link.tcp ? "udp" : "tcp")+'">Перейти на '+(link.tcp ? "UDP" : "TCP")+'</button>' : "";
   const speed = speedTarget(state,index)
     ? '<button class="wide soft" id="speed-test">'+symbol("traffic")+'Измерить скорость</button>' : "";
-  return [label(state,hop),html+speed+control+'<button class="plain wide" id="name-node">Изменить название</button>'];
+  const body = link ? chart+speed+control+html : html+speed;
+  return [label(state,hop),body+'<button class="plain wide" id="name-node">Изменить название</button>'];
 }
 
 // One notification per sustained transition, including recovery. A

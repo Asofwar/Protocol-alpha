@@ -53,8 +53,8 @@ jobs:
         run: sudo bash scripts/service-test.sh
 
   # A server from the package: network rules, the switch of the panel's port
-  # on stand-ins, then a real installation with clients. The last test takes
-  # the network away for about two minutes and gives it back.
+  # on stand-ins, then a real installation with clients. The last test gives
+  # the server a network of its own and leaves the machine's alone.
   server:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

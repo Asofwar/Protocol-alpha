@@ -21,6 +21,10 @@ use super::{
 const LIMIT: usize = 200;
 const MAX_BYTES: usize = 64 * 1024;
 
+// Keep the existing event readable after rollback. Source indexes are 0–7
+// and the reserve is 9, so 8 cannot name an individual segment.
+const WHOLE_CASCADE: u8 = 8;
+
 #[derive(Serialize, Deserialize, Clone, Copy)]
 #[serde(
     rename_all = "snake_case",
@@ -106,6 +110,7 @@ impl Event {
             Action::Transport { hop, tcp: true } => Self::TransportTcp(hop),
             Action::Transport { hop, tcp: false } => Self::TransportUdp(hop),
             Action::Speedtest { hop } => Self::Speedtest(hop),
+            Action::SpeedtestChain { .. } => Self::Speedtest(WHOLE_CASCADE),
             Action::Create { .. } => Self::Create,
             Action::Rate { id, .. } => Self::Rate(id),
             Action::Quota { id, .. } => Self::Quota(id),

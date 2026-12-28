@@ -142,6 +142,41 @@ endpoint = "192.0.2.9:51820"
 }
 
 #[test]
+fn client_bbr_applies_only_to_an_active_https_endpoint() {
+    let lab = Lab::new();
+    let vault = Vault(&lab.0);
+    let mut data = json!({
+        "proto":"alpha", "role":"client", "addresses":["10.7.0.2/32"],
+        "key_id":vault.store("x25519", "").unwrap(),
+        "public_key":derive_public_key_b64(&generate_private_key_b64()).unwrap(),
+        "allowed_ips":["10.7.0.1/32"], "endpoint":"[2001:db8::1]:51820",
+        "https_endpoint":"[2001:db8::1]:443", "tcp_bbr":"1"
+    });
+    let load = |iface: &Value| {
+        settings::from_uci(&vault, iface, &[]).map(|(cfg, _)| cfg.peers[0].https_tcp_bbr)
+    };
+    assert_eq!(load(&data).unwrap(), None);
+    data["https_tcp_bbr"] = json!("1");
+    assert_eq!(load(&data).unwrap(), Some(true));
+    for mode in ["https", "auto"] {
+        data["transport"] = json!(mode);
+        for (value, expected) in [("1", true), ("0", false)] {
+            data["https_tcp_bbr"] = json!(value);
+            assert_eq!(load(&data).unwrap(), Some(expected));
+        }
+        data["https_tcp_bbr"] = json!("invalid");
+        assert!(load(&data).is_err());
+    }
+
+    // A role or transport change may leave inactive options in UCI.
+    data["transport"] = json!("udp");
+    assert_eq!(load(&data).unwrap(), None);
+    data["transport"] = Value::Null;
+    data["https_endpoint"] = Value::Null;
+    assert_eq!(load(&data).unwrap(), None);
+}
+
+#[test]
 fn server_uses_enabled_peers_and_rejects_unsafe_files() {
     let lab = Lab::new();
     let vault = Vault(&lab.0);
@@ -176,6 +211,7 @@ fn server_uses_enabled_peers_and_rejects_unsafe_files() {
     iface["key_file"] = json!("server.key");
     assert!(settings::from_uci(&vault, &iface, &peers).is_err());
     iface["cert_file"] = json!("server.crt");
+    iface["https_tcp_bbr"] = json!("invalid");
     let https = |data: &Value| {
         settings::from_uci(&vault, data, &peers)
             .unwrap()

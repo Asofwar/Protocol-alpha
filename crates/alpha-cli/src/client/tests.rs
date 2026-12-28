@@ -46,6 +46,7 @@ pub(super) fn public_b64(secret: [u8; 32]) -> String {
 struct ChannelTun {
     from_system: AsyncMutex<mpsc::Receiver<Vec<u8>>>,
     to_system: mpsc::Sender<Vec<u8>>,
+    clean_on_disconnect: AtomicBool,
 }
 
 struct TunEnds {
@@ -59,19 +60,18 @@ fn channel_tun() -> (Arc<ChannelTun>, TunEnds) {
     let tun = ChannelTun {
         from_system: AsyncMutex::new(from_system),
         to_system,
+        clean_on_disconnect: AtomicBool::new(false),
     };
     (Arc::new(tun), TunEnds { send, recv })
 }
 
 impl TunIo for ChannelTun {
     async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-        let packet = self
-            .from_system
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        let packet = self.from_system.lock().await.recv().await.ok_or_else(|| {
+            self.clean_on_disconnect
+                .store(buf.iter().all(|&b| b == 0), Ordering::Relaxed);
+            io::Error::from(io::ErrorKind::BrokenPipe)
+        })?;
         let len = packet.len().min(buf.len());
         buf[..len].copy_from_slice(&packet[..len]);
         Ok(len)
@@ -120,12 +120,54 @@ pub(super) fn ipv6_loopback_available() -> bool {
     }
 }
 
-pub(super) fn free_udp_port() -> u16 {
-    StdUdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// Valid for the config parser. The listening socket requests a port from
+/// the OS before a client is given its destination.
+pub(super) const TEST_LISTEN_PORT: u16 = 51820;
+
+/// A temporary socket would leave the port up for grabs between its drop
+/// and the server's bind. Wait for the actual server to own it instead.
+pub(super) async fn start_on_ephemeral_port<T>(
+    mut setup: TunnelSetup,
+    start: impl FnOnce(TunnelSetup) -> T,
+) -> (T, u16) {
+    let (bound, ready) = tokio::sync::oneshot::channel();
+    setup.bind.set_port(0);
+    setup.bound_port = Some(bound);
+    let server = start(setup);
+    let port = timeout(WAIT, ready)
+        .await
+        .expect("server did not bind in time")
+        .expect("server stopped before bind");
+    (server, port)
+}
+
+async fn spawn_server(
+    setup: TunnelSetup,
+    tun: Arc<ChannelTun>,
+    control: Arc<Control>,
+) -> (Running, u16) {
+    start_on_ephemeral_port(setup, |setup| spawn(setup, tun, control)).await
+}
+
+#[tokio::test]
+async fn concurrent_servers_report_their_own_bound_ports() {
+    let (tun_a, _ends_a) = channel_tun();
+    let (tun_b, _ends_b) = channel_tun();
+    let a = Control::new();
+    let b = Control::new();
+    let ((first, port_a), (second, port_b)) = tokio::join!(
+        spawn_server(server_setup(TEST_LISTEN_PORT, false), tun_a, Arc::clone(&a)),
+        spawn_server(server_setup(TEST_LISTEN_PORT, true), tun_b, Arc::clone(&b)),
+    );
+    assert_ne!(port_a, port_b);
+    for port in [port_a, port_b] {
+        assert_ne!(port, 0);
+        assert!(StdUdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_err());
+    }
+    a.stop();
+    b.stop();
+    assert_eq!(timeout(WAIT, first).await.unwrap().unwrap(), Ok(()));
+    assert_eq!(timeout(WAIT, second).await.unwrap().unwrap(), Ok(()));
 }
 
 pub(super) fn server_setup(port: u16, psk: bool) -> TunnelSetup {
@@ -178,15 +220,97 @@ async fn next_event(events: &mut broadcast::Receiver<TunnelEvent>) -> TunnelEven
 }
 
 #[tokio::test]
+async fn tx_excludes_packets_waiting_for_a_session() {
+    let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let setup = client_setup(listener.local_addr().unwrap().port(), false);
+    let (tun, ends) = channel_tun();
+    let control = Control::new();
+    let client = spawn(setup, tun, Arc::clone(&control));
+    let packet = ipv4_packet(
+        Ipv4Addr::new(10, 77, 0, 2),
+        Ipv4Addr::new(10, 77, 0, 1),
+        b"local-counter-control",
+    );
+    ends.send.send(packet).await.unwrap();
+    // The Init proves the TUN packet was read. No Resp means it stays queued.
+    timeout(
+        WAIT,
+        listener.recv_from(&mut [0; alpha_core::constants::MAX_HANDSHAKE_PAYLOAD]),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    control.stop();
+    timeout(WAIT, client).await.unwrap().unwrap().unwrap();
+    assert_eq!(control.stats().tx_bytes, 0);
+}
+
+pub(super) fn https_test_queue(
+    remote: SocketAddr,
+) -> (Arc<HttpsClient>, mpsc::Receiver<bytes::Bytes>) {
+    let peer = peer(&format!("https_endpoint = \"{remote}\""));
+    let settings = https_client_settings(&peer, &SERVER_PUB).unwrap().unwrap();
+    let (inbound, _) = std::sync::mpsc::sync_channel(1);
+    let client = start_client_with_journal(settings, inbound, None);
+    let (tx, rx) = mpsc::channel(1);
+    client.set_test_queue(remote, tx);
+    (client, rx)
+}
+
+#[tokio::test]
+async fn tx_excludes_rejected_messages_and_counts_a_retry_once() {
+    let remote = "127.0.0.1:443".parse().unwrap();
+    let (https, mut queue) = https_test_queue(remote);
+    let setup = client_setup(51820, false);
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (tun, _ends) = channel_tun();
+    let control = Control::new();
+    let out = Outputs {
+        udp: &udp,
+        udp_v6: false,
+        https: Some(&https),
+        tun: &*tun,
+        routing: &setup.routing,
+        control: &control,
+    };
+    let datagram = |addr, n| {
+        (
+            Action::SendDatagram {
+                addr,
+                bytes: vec![0; 128],
+            },
+            n,
+        )
+    };
+    let addr = PeerAddr::Https(remote);
+    let mut next = Instant::now();
+    let actions = vec![
+        datagram(addr, 31),
+        datagram(addr, 42),                                        // queue full
+        datagram(PeerAddr::Udp("[::1]:443".parse().unwrap()), 53), // IPv4 socket
+    ];
+    out.dispatch(actions, &setup.clock, &mut next).await;
+    assert_eq!(control.stats().tx_bytes, 31);
+    queue.try_recv().unwrap();
+    out.dispatch(vec![datagram(addr, 42)], &setup.clock, &mut next)
+        .await;
+    assert_eq!(control.stats().tx_bytes, 31 + 42);
+}
+
+#[tokio::test]
 async fn packets_cross_a_loopback_tunnel_both_ways() {
     for psk in [false, true] {
-        let port = free_udp_port();
         let (server_tun, mut server_ends) = channel_tun();
         let (client_tun, mut client_ends) = channel_tun();
         let server_ctl = Control::new();
         let client_ctl = Control::new();
         let mut events = client_ctl.subscribe();
-        let server = spawn(server_setup(port, psk), server_tun, Arc::clone(&server_ctl));
+        let (server, port) = spawn_server(
+            server_setup(TEST_LISTEN_PORT, psk),
+            server_tun,
+            Arc::clone(&server_ctl),
+        )
+        .await;
         let client = spawn(client_setup(port, psk), client_tun, Arc::clone(&client_ctl));
 
         assert_eq!(next_event(&mut events).await, TunnelEvent::Connecting);
@@ -236,17 +360,17 @@ async fn packets_cross_a_loopback_tunnel_both_ways() {
 /// (`threads::tests::first_packet_after_a_long_sleep_arrives_at_once`).
 #[tokio::test]
 async fn first_packet_after_a_long_sleep_arrives_at_once() {
-    let port = free_udp_port();
     let sleeper = Sleeper::default();
     let (server_tun, mut server_ends) = channel_tun();
     let (client_tun, client_ends) = channel_tun();
     let server_ctl = Control::new();
     let client_ctl = Control::new();
-    let server = spawn(
-        server_setup(port, false),
+    let (server, port) = spawn_server(
+        server_setup(TEST_LISTEN_PORT, false),
         server_tun,
         Arc::clone(&server_ctl),
-    );
+    )
+    .await;
     let mut setup = client_setup(port, false);
     setup.clock = sleeper.clock();
     let client = spawn(setup, client_tun, Arc::clone(&client_ctl));
@@ -289,16 +413,16 @@ async fn first_packet_after_a_long_sleep_arrives_at_once() {
 /// (`threads::tests::network_change_shakes_hands_again_at_once`).
 #[tokio::test]
 async fn network_change_shakes_hands_again_at_once() {
-    let port = free_udp_port();
     let (server_tun, mut server_ends) = channel_tun();
     let (client_tun, client_ends) = channel_tun();
     let server_ctl = Control::new();
     let client_ctl = Control::new();
-    let server = spawn(
-        server_setup(port, false),
+    let (server, port) = spawn_server(
+        server_setup(TEST_LISTEN_PORT, false),
         server_tun,
         Arc::clone(&server_ctl),
-    );
+    )
+    .await;
     let client = spawn(
         client_setup(port, false),
         client_tun,
@@ -381,7 +505,15 @@ fn a_tunnel_is_stalled_while_two_inits_have_no_answer() {
 /// resolve must not keep the tunnel down (`ROADMAP.md` T-24.7).
 #[tokio::test]
 async fn auto_starts_over_udp_without_an_address_of_the_https_server() {
-    let port = free_udp_port();
+    let (server_tun, mut server_ends) = channel_tun();
+    let (client_tun, client_ends) = channel_tun();
+    let (server_ctl, (client_ctl, journal)) = (Control::new(), with_journal());
+    let (server, port) = spawn_server(
+        server_setup(TEST_LISTEN_PORT, false),
+        server_tun,
+        Arc::clone(&server_ctl),
+    )
+    .await;
     // Longer than a DNS label may be: the lookup fails without a question
     // to the network.
     let host = format!("{}.invalid", "x".repeat(64));
@@ -406,14 +538,6 @@ async fn auto_starts_over_udp_without_an_address_of_the_https_server() {
     let late = client_setup.late_https_addrs().expect("the name is open");
     assert_eq!(late.host, host);
 
-    let (server_tun, mut server_ends) = channel_tun();
-    let (client_tun, client_ends) = channel_tun();
-    let (server_ctl, (client_ctl, journal)) = (Control::new(), with_journal());
-    let server = spawn(
-        server_setup(port, false),
-        server_tun,
-        Arc::clone(&server_ctl),
-    );
     let client = spawn(client_setup, client_tun, Arc::clone(&client_ctl));
     let packet = ipv4_packet(
         Ipv4Addr::new(10, 77, 0, 2),
@@ -495,22 +619,21 @@ fn pq_client_setup(port: u16) -> TunnelSetup {
 
 #[tokio::test]
 async fn packets_cross_a_post_quantum_loopback_tunnel() {
-    let port = free_udp_port();
     let (server_tun, mut server_ends) = channel_tun();
     let (client_tun, mut client_ends) = channel_tun();
     let server_ctl = Control::new();
     let client_ctl = Control::new();
-    let server_setup = pq_server_setup(port, true);
+    let server_setup = pq_server_setup(TEST_LISTEN_PORT, true);
+    assert_eq!(
+        server_setup.endpoint.peer_is_post_quantum(PeerId(0)),
+        Some(true)
+    );
+    let (server, port) = spawn_server(server_setup, server_tun, Arc::clone(&server_ctl)).await;
     let client_setup = pq_client_setup(port);
     assert_eq!(
         client_setup.endpoint.peer_is_post_quantum(PeerId(0)),
         Some(true)
     );
-    assert_eq!(
-        server_setup.endpoint.peer_is_post_quantum(PeerId(0)),
-        Some(true)
-    );
-    let server = spawn(server_setup, server_tun, Arc::clone(&server_ctl));
     let client = spawn(client_setup, client_tun, Arc::clone(&client_ctl));
 
     let up = ipv4_packet(
@@ -538,16 +661,16 @@ async fn packets_cross_a_post_quantum_loopback_tunnel() {
 async fn negative_server_without_client_pq_key_never_comes_up() {
     // The client insists on v0.2; the server does not know its ML-KEM key,
     // so it drops the Init2 and the tunnel never comes up (`SPEC.md` §4.7.4).
-    let port = free_udp_port();
     let (server_tun, mut server_ends) = channel_tun();
     let (client_tun, client_ends) = channel_tun();
     let server_ctl = Control::new();
     let client_ctl = Control::new();
-    let server = spawn(
-        pq_server_setup(port, false),
+    let (server, port) = spawn_server(
+        pq_server_setup(TEST_LISTEN_PORT, false),
         server_tun,
         Arc::clone(&server_ctl),
-    );
+    )
+    .await;
     let client = spawn(pq_client_setup(port), client_tun, Arc::clone(&client_ctl));
 
     let up = ipv4_packet(
@@ -584,16 +707,16 @@ fn negative_pq_peer_needs_a_local_pq_key() {
 
 #[tokio::test]
 async fn negative_packets_outside_allowed_ips_are_dropped() {
-    let port = free_udp_port();
     let (server_tun, mut server_ends) = channel_tun();
     let (client_tun, client_ends) = channel_tun();
     let server_ctl = Control::new();
     let client_ctl = Control::new();
-    let server = spawn(
-        server_setup(port, false),
+    let (server, port) = spawn_server(
+        server_setup(TEST_LISTEN_PORT, false),
         server_tun,
         Arc::clone(&server_ctl),
-    );
+    )
+    .await;
     let client = spawn(
         client_setup(port, false),
         client_tun,
@@ -635,7 +758,6 @@ async fn negative_packets_outside_allowed_ips_are_dropped() {
 
 #[tokio::test]
 async fn negative_wrong_server_key_never_comes_up() {
-    let port = free_udp_port();
     let (server_tun, _server_ends) = channel_tun();
     let (client_tun, client_ends) = channel_tun();
     let server_ctl = Control::new();
@@ -643,11 +765,12 @@ async fn negative_wrong_server_key_never_comes_up() {
     let mut events = client_ctl.subscribe();
     // The server expects a PSK the client does not have: every Init fails
     // silently (`SPEC.md` §6.6) and the client keeps retrying.
-    let server = spawn(
-        server_setup(port, true),
+    let (server, port) = spawn_server(
+        server_setup(TEST_LISTEN_PORT, true),
         server_tun,
         Arc::clone(&server_ctl),
-    );
+    )
+    .await;
     let client = spawn(
         client_setup(port, false),
         client_tun,
@@ -694,24 +817,88 @@ async fn bind_failure_ends_with_an_error_event() {
 }
 
 #[tokio::test]
+async fn tun_read_wipes_unrouted_packet_before_reuse() {
+    let setup = server_setup(TEST_LISTEN_PORT, false)
+        .with_bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+    let packet = ipv4_packet(
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::new(192, 0, 2, 1),
+        &[0x5a; 300],
+    );
+    assert!(setup.routing.lookup_destination(&packet).is_none());
+    let (tun, ends) = channel_tun();
+    ends.send.send(packet).await.unwrap();
+    drop(ends);
+    let control = Control::new();
+    let err = timeout(WAIT, run(setup, &*tun, &control))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(err.to_string().contains("TUN device failed"));
+    assert!(tun.clean_on_disconnect.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
 async fn closed_tun_ends_the_loop_with_an_error() {
     let (tun, ends) = channel_tun();
     let control = Control::new();
     let mut events = control.subscribe();
     drop(ends);
-    let err = timeout(
-        WAIT,
-        run(client_setup(free_udp_port(), false), &*tun, &control),
-    )
-    .await
-    .expect("the loop must not spin on a dead TUN")
-    .unwrap_err();
+    let silent = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+    let setup = client_setup(silent.local_addr().unwrap().port(), false);
+    let err = timeout(WAIT, run(setup, &*tun, &control))
+        .await
+        .expect("the loop must not spin on a dead TUN")
+        .unwrap_err();
     assert!(err.to_string().contains("TUN device failed"), "{err}");
     assert_eq!(next_event(&mut events).await, TunnelEvent::Connecting);
     assert!(matches!(
         next_event(&mut events).await,
         TunnelEvent::Stopped { error: Some(_) }
     ));
+}
+
+#[tokio::test]
+async fn tun_read_wipes_cancelled_and_failed_reads() {
+    enum Device {
+        Pending,
+        Interrupted,
+        TooLong,
+    }
+
+    impl TunIo for Device {
+        async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+            buf.fill(0x5a);
+            match self {
+                Self::Pending => std::future::pending().await,
+                Self::Interrupted => Err(io::ErrorKind::Interrupted.into()),
+                Self::TooLong => Ok(buf.len() + 1),
+            }
+        }
+
+        async fn send(&self, _: &[u8]) -> io::Result<usize> {
+            unreachable!()
+        }
+    }
+
+    let mut buf = [1; 64];
+    tokio::select! {
+        biased;
+        _ = TunRead::recv(&Device::Pending, &mut buf) => panic!("read finished"),
+        () = std::future::ready(()) => {}
+    }
+    assert!(buf.iter().all(|&b| b == 0));
+
+    for (device, expected) in [
+        (Device::Interrupted, io::ErrorKind::Interrupted),
+        (Device::TooLong, io::ErrorKind::InvalidData),
+    ] {
+        assert!(matches!(
+            TunRead::recv(&device, &mut buf).await,
+            Err(err) if err.kind() == expected
+        ));
+        assert!(buf.iter().all(|&b| b == 0));
+    }
 }
 
 #[test]
@@ -725,7 +912,8 @@ fn stop_before_start_is_remembered() {
     control.stop();
     assert!(control.is_stopping());
     let (tun, _ends) = channel_tun();
-    let setup = client_setup(free_udp_port(), false);
+    let silent = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+    let setup = client_setup(silent.local_addr().unwrap().port(), false);
     rt.block_on(async {
         timeout(WAIT, run(setup, &*tun, &control))
             .await
@@ -745,6 +933,32 @@ fn status(started: Option<u64>, pending_attempts: u32) -> Option<HandshakeStatus
 
 fn drain(events: &mut broadcast::Receiver<TunnelEvent>) -> Vec<TunnelEvent> {
     std::iter::from_fn(|| events.try_recv().ok()).collect()
+}
+
+#[test]
+fn handshake_time_uses_the_session_age_at_first_observation() {
+    let control = Control::new();
+    let mut tracker = StatusTracker::new(Some(PeerId(0)));
+    let addr = Some(PeerAddr::Udp(UDP.parse().unwrap()));
+    let mut observe = |elapsed_ms, wall_ms| {
+        tracker.observe(
+            status(Some(7), 0),
+            addr,
+            Duration::from_millis(elapsed_ms),
+            UNIX_EPOCH + Duration::from_millis(wall_ms),
+            &control,
+        );
+    };
+
+    // The handshake started 875 ms before the first poll.
+    observe(7_875, 1_766_188_800_998);
+    let expected = UNIX_EPOCH + Duration::from_millis(1_766_188_800_123);
+    assert_eq!(control.stats().last_handshake, Some(expected));
+    // Neither a backward nor a forward clock adjustment moves that handshake.
+    observe(8_000, 1_766_188_798_123);
+    assert_eq!(control.stats().last_handshake, Some(expected));
+    observe(9_000, 1_766_188_805_123);
+    assert_eq!(control.stats().last_handshake, Some(expected));
 }
 
 #[test]
@@ -1234,17 +1448,17 @@ fn send_errors_are_noted_once_a_second() {
 
 #[tokio::test]
 async fn journal_of_a_loopback_tunnel() {
-    let port = free_udp_port();
     let (server_tun, mut server_ends) = channel_tun();
     let (client_tun, client_ends) = channel_tun();
     let server_ctl = Control::new();
     let (client_ctl, journal) = with_journal();
     let mut events = client_ctl.subscribe();
-    let server = spawn(
-        server_setup(port, true),
+    let (server, port) = spawn_server(
+        server_setup(TEST_LISTEN_PORT, true),
         server_tun,
         Arc::clone(&server_ctl),
-    );
+    )
+    .await;
     let client = spawn(
         client_setup(port, true),
         client_tun,
@@ -1404,6 +1618,23 @@ fn https_settings_for_auto_and_https_peers() {
     let settings = https_client_settings(&https, &SERVER_PUB).unwrap().unwrap();
     assert_eq!(settings.addrs, vec!["[2001:db8::1]:8443".parse().unwrap()]);
     assert_eq!(settings.ws_path, "/own");
+}
+
+#[test]
+fn https_tcp_bbr_is_opt_in_per_client_peer() {
+    for (extra, enabled) in [
+        ("", false),
+        ("\nhttps_tcp_bbr = false", false),
+        ("\nhttps_tcp_bbr = true", true),
+        (
+            "\nendpoint = \"203.0.113.1:51820\"\nhttps_tcp_bbr = true",
+            true,
+        ),
+    ] {
+        let p = peer(&format!("https_endpoint = \"[2001:db8::1]:443\"{extra}"));
+        let settings = https_client_settings(&p, &SERVER_PUB).unwrap().unwrap();
+        assert_eq!(settings.tcp_bbr, enabled);
+    }
 }
 
 #[test]
@@ -1579,26 +1810,27 @@ async fn client_runs_over_the_https_transport() {
     let client = spawn(setup, tun, Arc::clone(&control));
     assert_eq!(next_event(&mut events).await, TunnelEvent::Connecting);
 
-    // With `transport = "https"` the peer has no address until the
-    // connection is up, so wait for the session before sending.
-    assert_eq!(
-        next_event(&mut events).await,
-        TunnelEvent::Up {
-            transport: Transport::Https
-        }
-    );
+    // The queued packet should cross as soon as HTTPS opens (§12.7),
+    // before the next periodic supervisor check.
     let packet = ipv4_packet(
         Ipv4Addr::new(10, 77, 0, 2),
         Ipv4Addr::new(10, 77, 0, 1),
         b"over https",
     );
     ends.send.send(packet.clone()).await.unwrap();
-    let got = timeout(WAIT, server.delivered.recv())
+    let got = timeout(SUPERVISOR_PERIOD * 3 / 4, server.delivered.recv())
         .await
-        .expect("no packet over HTTPS")
+        .expect("HTTPS startup waited for the supervisor timer")
         .unwrap();
     assert_eq!(got, packet);
+    assert_eq!(
+        next_event(&mut events).await,
+        TunnelEvent::Up {
+            transport: Transport::Https
+        }
+    );
     let stats = control.stats();
+    assert_eq!(stats.tx_bytes, packet.len() as u64);
     assert_eq!(stats.transport, Some(Transport::Https));
     assert!(stats
         .endpoint
@@ -1675,7 +1907,7 @@ fn wall_time(t: u64) -> Tai64n {
     Tai64n::from_unix(1_700_000_000 + t, 0).unwrap()
 }
 
-fn establish_https_session(client: &mut Endpoint, server: &mut Endpoint, t: u64) {
+pub(super) fn establish_https_session(client: &mut Endpoint, server: &mut Endpoint, t: u64) {
     let at = Duration::from_secs(t);
     let peer = PeerId(0);
     let address = PeerAddr::Https("192.0.2.1:443".parse().unwrap());

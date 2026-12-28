@@ -129,7 +129,7 @@ pub struct ProfileView {
 }
 
 /// The `[[peer]]` part of a [`ProfileView`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeerView {
     /// Server's public key in base64.
@@ -152,6 +152,18 @@ pub struct PeerView {
     pub allowed_ips: Vec<IpNet>,
     /// Keepalive interval in seconds.
     pub keepalive: Option<u64>,
+}
+
+// A view can be logged before validation. Omit raw strings, including
+// the path and the server key that determines its default (SPEC.md §12.3).
+impl fmt::Debug for PeerView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerView")
+            .field("udp", &self.endpoint.is_some())
+            .field("https", &self.https_endpoint.is_some())
+            .field("keepalive", &self.keepalive)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProfileView {
@@ -442,6 +454,7 @@ impl Profile {
                 https_ca_file: None,
                 // `auto`: HTTP/2 when the server picks ALPN h2 (SPEC.md §12.8).
                 https_framing: None,
+                https_tcp_bbr: None,
                 transport,
             }],
             https: None,

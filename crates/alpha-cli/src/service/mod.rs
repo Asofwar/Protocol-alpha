@@ -16,8 +16,8 @@
 //! It also looks for new versions of the client and, where it came with the
 //! Windows installer, installs them ([`updates`], `ROADMAP.md` T-26.2).
 //!
-//! On Linux it can switch the tunnel by the network the computer is on
-//! (`network`, [`rules`], `ROADMAP.md` T-28.2).
+//! On Linux and Windows it can switch the tunnel as the network changes
+//! ([`rules`], `ROADMAP.md` T-28.2).
 //!
 //! The protocol is one JSON object per line ([`protocol`]). Key material
 //! travels base64-encoded, so the JSON parser can borrow it from the line

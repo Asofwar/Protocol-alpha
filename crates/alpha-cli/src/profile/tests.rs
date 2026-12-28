@@ -202,6 +202,26 @@ fn debug_hides_keys() {
 }
 
 #[test]
+fn debug_hides_https_path_and_peer_keys() {
+    let profile = Profile::from_toml(&pq_toml()).unwrap();
+    let view = profile.view();
+    let cfg = profile.to_config().unwrap();
+    let path = view.peer.https_path.as_deref().unwrap();
+    let pq = view.peer.pq_public_key.as_deref().unwrap();
+    let values: [&dyn fmt::Debug; 5] = [&profile, view, &view.peer, &cfg, &cfg.peers[0]];
+    for value in values {
+        for text in [format!("{value:?}"), format!("{value:#?}")] {
+            assert!(!text.contains(path));
+            assert!(!text.contains(&view.peer.public_key));
+            assert!(!text.contains(pq));
+        }
+    }
+    // Explicit export must still preserve the path.
+    assert!(profile.to_toml().unwrap().contains(path));
+    assert!(view.to_json().unwrap().contains(path));
+}
+
+#[test]
 fn rejects_bad_keys() {
     let good = b64(&DEVICE_KEY);
     for bad in [

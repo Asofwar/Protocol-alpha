@@ -32,6 +32,8 @@ use alpha_cli::transport::https::{
 use alpha_cli::transport::https_client::{start_client, HttpsClient, HttpsClientSettings};
 use alpha_cli::transport::select::{Supervisor, TransportMode};
 
+mod observer;
+
 /// Requested UDP socket buffer size. With the kernel default (~208 KiB) the
 /// server's receive queue overflowed under one bulk TCP flow (7% of
 /// datagrams dropped in `scripts/bench-netns.sh`) and throughput fell.
@@ -511,6 +513,7 @@ fn run_link(
     // HTTPS listener or client and their connections. Config validation
     // rules out both at once (`[https]` is server-only, `https_endpoint`
     // client-only).
+    let observer = observer::Observer::new(ifname, config.https.is_some() || https_peer.is_some());
     let mut supervisor = None;
     let mut clients = Vec::new();
     let mut runtimes = Vec::new();
@@ -635,7 +638,7 @@ fn run_link(
         None
     };
     info!(ifname, mtu, offload, pipelines, "tunnel interface is up");
-    wait_for_shutdown(stopped)?;
+    wait_for_shutdown(stopped, observer)?;
     shared.log_pending_drops();
     for lane in others {
         lane.log_pending_drops();
@@ -812,12 +815,16 @@ fn plan_client_routes(
 /// of leaving a full-tunnel host routed into a dead interface.
 fn wait_for_shutdown(
     stopped: std::sync::mpsc::Receiver<&'static str>,
+    observer: Option<observer::Observer>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let result = rt.block_on(async {
         let mut sigterm = signal(SignalKind::terminate())?;
+        if let Some(observer) = observer {
+            tokio::spawn(observer.run());
+        }
         let dead = tokio::task::spawn_blocking(move || stopped.recv().ok());
         tokio::select! {
             res = tokio::signal::ctrl_c() => {

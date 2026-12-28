@@ -61,7 +61,24 @@ for family in -4 -6; do
 done
 ip link add pa-down type dummy
 ip link set pa-down up
+# If another service purges a fallback route while a link is down,
+# bringing that link back must also restore its fail-closed route.
+check_guard() {
+    local family
+    for family in -4 -6; do
+        ip "$family" route show table "$1" | grep '^unreachable default .*metric 32767\( \|$\)' >/dev/null || {
+            echo "Missing $family fallback route in table $1" >&2
+            exit 1
+        }
+    done
+}
+for family in -4 -6; do
+    ip "$family" route del unreachable default metric 32767 table 41084
+done
 bash network.sh ready pa-down
+check_guard 41084
+bash network.sh ready pa-down
+check_guard 41084
 ip -4 route get 203.0.113.8 from 10.84.0.2 iif pa-users mark 0x20000000 | grep 'dev pa-down' >/dev/null
 ip -6 route get 2001:db8:12::8 from fd61:6c70:6861:a54::2 iif pa-users mark 0x20000000 | grep 'dev pa-down' >/dev/null
 ip -4 route get 198.51.100.8 from 10.84.0.2 iif pa-users | grep 'dev wan' >/dev/null
@@ -96,7 +113,15 @@ ip link set pa-users up
 nft list chain inet pa_console input | grep 'iifname "pa-spare".*10.253.9.2.*10.253.9.1.*tcp sport .*41087.*ct state established' >/dev/null
 ip link add pa-spare type dummy
 ip link set pa-spare up
+# Never replace an unrelated route with the same metric.
+ip -4 route del unreachable default metric 32767 table 41085
+ip -4 route add default dev wan metric 32767 table 41085
+if bash network.sh ready pa-spare > /dev/null 2>&1; then exit 1; fi
+ip -4 route show table 41085 | grep '^default dev wan .*metric 32767' >/dev/null
+ip -4 route del default dev wan metric 32767 table 41085
+ip -6 route del unreachable default metric 32767 table 41085
 bash network.sh ready pa-spare
+check_guard 41085
 bash network.sh select reserve
 nft list chain inet pa_console route_exit | grep '0x40000000' >/dev/null
 if bash network.sh select invalid >/dev/null 2>&1; then exit 1; fi

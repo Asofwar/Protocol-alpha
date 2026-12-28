@@ -6,9 +6,10 @@ import {sessionsView, confirmRevoke} from "./access.mjs";
 import {installPanel, instructions} from "./install.mjs";
 import {clientLink} from "./invite.mjs";
 import {fieldsFor, limitSummary, limitView} from "./limits.mjs";
-import {active, activity, exhausted, matching, groups, termNote, escape as esc, initials, size, total, date, csv} from "./model.mjs";
+import {active, activity, exhausted, matching, groups, termNote, escape as esc, initials, size, total, transfer, date, csv} from "./model.mjs";
 
-import {speedTarget, speedView, exitNames, selectAllowed, exitRows, pathChange, canSwitch, switchResult, commandFor, pendingLink, checkRoute, routeMap, exits, hopDetails, changes} from "./topology.mjs";
+import {speedTarget, speedCommand, speedView, exitNames, selectAllowed, exitRows, pathChange, canSwitch, switchResult, commandFor,
+  pendingLink, checkRoute, routeMap, exits, hopDetails, changes, sampleLinks, linkReadings} from "./topology.mjs";
 
 import {summarize, dailyCsv, historyView} from "./history.mjs";
 
@@ -18,6 +19,7 @@ const icon = (name, css = "") => `<svg aria-hidden="true" class="${css}"><use hr
 const pages = {clients:"Клиенты",path:"Сеть",usage:"Трафик",host:"Сервер"};
 const messages = {
   speedtest:"Не удалось измерить скорость. Проверьте доступ к соседу и версию Alpha на обоих узлах. Между замерами должна пройти минута.",
+  chain:"Замер не завершён. Проверьте связь с выходом и версию Alpha на всех узлах. Повторите через минуту.",
   speed_busy:"Уже идёт замер. Дождитесь его окончания.",
   expired:"Срок доступа истёк. Продлите его в карточке клиента.",
   label:"Название уже изменилось или его не удалось сохранить. Откройте карточку заново.",
@@ -47,6 +49,7 @@ const messages = {
   unknown:"Не удалось выполнить запрос. Проверьте состояние сервера."
 };
 let state = null;
+let linkHistory = [];
 let page = "clients";
 let filter = "all";
 let pending = false;
@@ -124,6 +127,7 @@ function locked(reason = "") {
   alerts = false;
   transition = changes();
   state = null;
+  linkHistory = [];
   if (sheet.open) sheet.close();
   clearSheet();
   for (const id of ["rows","breakdown","chart","rates","details","stations","egress","path-status"]) $(id).replaceChildren();
@@ -183,6 +187,7 @@ async function refresh() {
     const notice = pathChange(state?.exits,next.exits);
     if (notice) announce(notice,"alpha-path");
     state = next;
+    linkHistory = sampleLinks(linkHistory,next.network);
     verified = true;
     $("boot").hidden = $("gate").hidden = true;
     $("shell").hidden = false;
@@ -342,44 +347,56 @@ function announce(note,tag) {
 }
 
 function refreshLinkButtons() {
+  const chain = $("chain-test");
+  chain.hidden = state?.role !== "entry" || !state.next;
+  const ready = verified && speedTarget(state,"chain");
+  chain.disabled = !ready || !!transportJob || !!measuring;
+  const note = $("chain-note");
+  note.hidden = chain.hidden || !!ready;
+  if (!note.hidden) note.textContent = "Для замера нужны свежие отчёты всех узлов и управление на промежуточных серверах.";
   for (const id of ["speed-test","change-link"]) {
     if ($(id)) $(id).disabled = !!transportJob || !!measuring || !verified;
   }
 }
 
-function testLink() {
-  const hop = Number(sheet.dataset.hop);
+function testLink(hop) {
+  const chain = hop === "chain";
   const target = speedTarget(state,hop);
   if (!target || !verified || transportJob || measuring) return;
   delete sheet.dataset.hop;
-  openSheet("Измерить скорость",`
-    <p>${esc(target.title)} · ${target.transport}</p>
+  openSheet(chain ? "Проверить весь каскад" : "Измерить скорость",`
+    <p>${esc(target.title)} · ${esc(target.transport)}</p>
+    ${chain ? "<p>Проверим основной маршрут от входа до выхода. Подключение клиентов не изменится.</p>" : ""}
     <p>Проверка нагрузит канал на несколько секунд. Через туннель пройдёт до 64 МиБ в каждую сторону.</p>
-    ${target.allow ? '<p>Если на соседнем узле выключено управление, сначала выполните на нём <code>sudo alphactl speedtest allow</code>.</p>' : ""}
+    ${target.allow ? '<p>Перед замером выполните на '+(chain ? "выходе" : "соседнем узле")+
+      ' <code>sudo alphactl speedtest allow</code>. Разрешение действует две минуты.</p>' : ""}
     <button class="wide primary" id="run-speed">Начать замер</button>
     <button class="wide plain" id="cancel">Отмена</button>`);
   const run = $("run-speed");
   run.onclick = async () => {
     if (measuring || transportJob) return;
-    if (!verified || speedTarget(state,hop)?.transport !== target.transport) {
-      message($("sheet-error"),"Связь или транспорт изменились. Откройте участок заново.");
+    const current = speedTarget(state,hop);
+    if (!verified || !current || current.transport !== target.transport || current.hops !== target.hops ||
+        current.title !== target.title || current.allow !== target.allow) {
+      message($("sheet-error"),"Маршрут изменился или связь прервалась. Начните проверку заново.");
       return;
     }
     measuring = target;
+    refreshLinkButtons();
     run.disabled = true;
     run.textContent = "Измеряем скорость…";
     run.setAttribute("aria-busy","true");
     message($("sheet-error"),"");
     $("cancel").textContent = "Закрыть";
     try {
-      const report = await request("/api",{action:"speedtest",hop});
+      const report = await request("/api",speedCommand(target));
       if (measuring !== target || !sheet.open || !run.isConnected) return;
       const html = speedView(report,target);
-      if (!html) throw new Error(messages.speedtest);
-      openSheet("Скорость участка",html+'<button class="wide primary" id="cancel">Готово</button>');
+      if (!html) throw new Error(chain ? messages.chain : messages.speedtest);
+      openSheet(chain ? "Скорость каскада" : "Скорость участка",html+'<button class="wide primary" id="cancel">Готово</button>');
     } catch (e) {
       if (measuring !== target || !sheet.open || !run.isConnected) return;
-      message($("sheet-error"),e.message);
+      message($("sheet-error"),chain && e.code === "speedtest" ? messages.chain : e.message);
       run.disabled = false;
       run.removeAttribute("aria-busy");
       run.textContent = "Повторить";
@@ -502,14 +519,14 @@ function network() {
   });
   while (target.children.length > items.length) target.lastElementChild.remove();
   if (sheet.open && sheet.dataset.hop != null) {
-    const [title, html] = hopDetails(state,Number(sheet.dataset.hop),values) ||
+    const [title, html] = hopDetails(state,Number(sheet.dataset.hop),values,linkHistory) ||
       ["Узел недоступен",'<p>Нет свежего отчёта об этом узле.</p>'];
-    const restore = ["change-link","name-node","speed-test"].find(id => document.activeElement?.id === id);
+    const restore = ["change-link","name-node","speed-test","link-readings"].find(id => document.activeElement?.id === id);
     $("sheet-title").textContent = title;
     $("sheet-inner").innerHTML = html;
-    refreshLinkButtons();
     if (restore) ($(restore) || $("close-sheet")).focus({preventScroll:true});
   }
+  refreshLinkButtons();
   $("path-choice").hidden = !state.reserve;
   if (state.reserve) {
     for (const button of document.querySelectorAll("[data-route]")) {
@@ -571,6 +588,8 @@ function render() {
   if (page === "path") network();
   if (page === "usage") usage();
   if (page === "host") host();
+  const stats = $("client-stats");
+  if (stats) stats.innerHTML = clientStats(state.clients.find(c => c.id === selected?.id));
 }
 function graph(points) {
   const chart = $("chart");
@@ -616,9 +635,10 @@ function usage() {
     "Скорость всех клиентов за последние пять минут. Обновление каждые 3 секунды.";
   const sorted = state.clients.slice().sort((a,b) => total(b)-total(a));
   const focusId = $("breakdown").contains(document.activeElement) && document.activeElement.dataset.view;
+  const cell = ({name,kind,volume,rate}) => `<span class="bytes ${kind}">${icon(kind === "rx" ? "down" : "up")}
+    <span><span class="sr">${name} </span>${volume}${rate ? `<small>${rate}</small>` : ""}</span></span>`;
   $("breakdown").innerHTML = sorted.map(c => `<button class="line" data-view="${c.id}">
-    ${person(c)}<span class="bytes rx">${icon("down")}<span class="sr">Принято </span>${size(c.traffic?.received || 0)}</span>
-    <span class="bytes tx">${icon("up")}<span class="sr">Отправлено </span>${size(c.traffic?.sent || 0)}</span></button>`).join("") ||
+    ${person(c)}${transfer(c,state.ok && verified).map(cell).join("")}</button>`).join("") ||
       '<p class="empty">Здесь появится трафик клиентов.</p>';
   if (focusId) $("breakdown").querySelector('[data-view="'+focusId+'"]')?.focus({preventScroll:true});
   $("period").textContent = "Данные с " + date(state.since) + ". График показывает последние 100 замеров.";
@@ -639,6 +659,13 @@ function button(action,label,symbol,danger = false) {
   return `<button class="line${danger ? " red" : ""}" data-edit="${action}">${icon(symbol)}${label}${icon("right","chev")}</button>`;
 }
 
+function clientStats(c) {
+  if (!c) return '<div class="line">Профиль удалён.</div>';
+  const rates = transfer(c,state.ok && verified);
+  return values([["Активность",c.traffic?.last ? date(c.traffic.last) : "Нет данных"],
+    ...rates.map(({name,volume,rate}) => [name,rate ? volume+" · "+rate : volume])]);
+}
+
 function details(c) {
   selected = {...c, revision:state.revision};
   const rows = [
@@ -646,12 +673,9 @@ function details(c) {
     ["Срок",c.expires_at ? date(c.expires_at) : "Бессрочно"],
     ["Группа",c.group || "Без группы"],
     ["IPv4",c.ip], ["IPv6",c.ipv6],
-    ["Профиль выдан",date(c.issued)],
-    ["Активность",c.traffic?.last ? date(c.traffic.last) : "Нет данных"],
-    ["Получено",size(c.traffic?.received || 0)],
-    ["Отправлено",size(c.traffic?.sent || 0)]
+    ["Профиль выдан",date(c.issued)]
   ];
-  openSheet(c.name,values(rows) + '<div class="group">' +
+  openSheet(c.name,values(rows) + `<h2>Трафик</h2><div id="client-stats">${clientStats(c)}</div><div class="group">` +
     button("limits",state.role === "entry" ? "Маршрут и лимиты" : "Лимиты","network") +
     button("history","История трафика","traffic") +
     (state.domain && c.enabled ? button("offer",c.offered_until ? "Управлять ссылкой" : "Пригласить по ссылке","key") : "") +
@@ -1221,7 +1245,14 @@ document.addEventListener("click",event => {
   if (key.end) { sessions(key.end); return; }
   if (key.copy) { copy(key.copy,button); return; }
   if (!state) return;
-  if (button.id === "speed-test") { testLink(); return; }
+  if (button.id === "chain-test") { testLink("chain"); return; }
+  if (button.id === "speed-test") { testLink(Number(sheet.dataset.hop)); return; }
+  if (button.id === "link-readings") {
+    const index = Number(sheet.dataset.hop);
+    delete sheet.dataset.hop;
+    openSheet("Замеры на участке",linkReadings(linkHistory[index],index));
+    return;
+  }
   if (button.id === "name-node") { editNode(); return; }
   if (button.id === "daily-back") {
     const latest = state.clients.find(item => item.id === selected?.id);
@@ -1233,12 +1264,12 @@ document.addEventListener("click",event => {
   if (key.route) { chooseExit(key.route); return; }
   if (key.transport) { chooseLink(key.transport); return; }
   if (key.hop != null) {
-    const info = hopDetails(state,Number(key.hop),values);
+    const info = hopDetails(state,Number(key.hop),values,linkHistory);
     if (info) {
       sheet.dataset.hop = key.hop;
       openSheet(...info);
       refreshLinkButtons();
-    }
+    } else if (sheet.open) sheet.close();
     return;
   }
   if (key.page) navigate(key.page);

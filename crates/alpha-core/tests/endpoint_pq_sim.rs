@@ -675,6 +675,12 @@ fn assembly_entries_expire_on_tick() {
         Some(secs(HANDSHAKE_PART_TIMEOUT_SECS))
     );
     let t = secs(HANDSHAKE_PART_TIMEOUT_SECS);
+    // A slow send must still schedule the endpoint-wide assembly timeout.
+    let Err(actions) = server.prepare_send(t0, unix_at(t0), PeerId(0), &[b"a", b"b"], &mut rng)
+    else {
+        panic!("no confirmed session");
+    };
+    assert_eq!(actions, vec![Action::ScheduleTick { at: t }; 2]);
     assert!(sent_bytes(&server.tick(t, unix_at(t), &mut rng)).is_empty());
     assert_eq!(server.timer_deadline(t), None, "the entry is gone");
 }

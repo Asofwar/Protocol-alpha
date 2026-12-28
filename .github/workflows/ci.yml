@@ -31,6 +31,18 @@ jobs:
       - name: Test
         if: steps.cargo.outputs.present == 'true'
         run: cargo test --workspace
+      - name: Check cascade benchmark scripts
+        if: steps.cargo.outputs.present == 'true'
+        run: |
+          shellcheck scripts/bench-cascade{,.test,-pair.test}.sh scripts/build-pgo{,.test}.sh
+          bash -n scripts/build-pgo.sh
+          bash scripts/build-pgo.test.sh
+          bash -n scripts/bench-cascade.sh
+          bash scripts/bench-cascade.test.sh
+          bash scripts/bench-cascade-pair.test.sh
+          node --check scripts/bench-cascade.mjs
+          node --check scripts/compare-cascade.mjs
+          node --test scripts/bench-cascade.test.mjs scripts/compare-cascade.test.mjs
       - name: Check installer and client administration
         if: steps.cargo.outputs.present == 'true'
         run: |
@@ -60,7 +72,7 @@ jobs:
         if: steps.cargo.outputs.present == 'true'
         run: |
           rustup target add armv5te-unknown-linux-musleabi
-          CC_armv5te_unknown_linux_musleabi=clang cargo check --locked -p alpha-cli --features openwrt --bin alpha --target armv5te-unknown-linux-musleabi
+          CC_armv5te_unknown_linux_musleabi=clang cargo check --locked -p alpha-cli --features openwrt --bin alpha --tests --target armv5te-unknown-linux-musleabi
       - name: Check OpenWrt and LuCI integration
         if: steps.cargo.outputs.present == 'true'
         run: |

@@ -284,7 +284,7 @@ start() {
 }
 
 ready() {
-    local dev=$1
+    local dev=$1 family owner=rule
     case "$dev" in pa-up|pa-down|pa-users|pa-spare) ;; *) exit 1 ;; esac
     for _ in {1..100}; do
         if ip -o link show up dev "$dev" 2>/dev/null | grep -q .; then break; fi
@@ -295,7 +295,18 @@ ready() {
         if [[ $dev == pa-spare ]]; then
             $spare || exit 1
             table=$spare_table
+            owner=spare
         fi
+        # A link can restart without alpha-network.service. Restore a missing
+        # fallback in our own table before making either family usable.
+        for family in -4 -6; do
+            [[ -e "$run/$owner$family" ]] || fail "Таблица $table не подготовлена для $dev."
+            if ! ip "$family" route show table "$table" 2>/dev/null |
+                grep -E '^unreachable default .*metric 32767([[:space:]]|$)' >/dev/null; then
+                # Never replace an unrelated route at the same metric.
+                ip "$family" route add unreachable default metric 32767 table "$table"
+            fi
+        done
         echo 2 >"/proc/sys/net/ipv4/conf/$dev/rp_filter"
         ip -4 route replace default dev "$dev" metric 100 table "$table"
         ip -6 route replace default dev "$dev" metric 100 table "$table"
@@ -309,6 +320,53 @@ ready() {
         # Trigger a handshake even before the first forwarded packet.
         ping -c 1 -W 1 -I "$dev" "10.253.$previous.1" >/dev/null || :
     fi
+}
+
+# Pick the same pair in both instances. Never widen a unit's own CPU mask.
+relay_affinity() {
+    local tree=/sys/fs/cgroup path group quota period allowed required=1 common=''
+    local range cpu topology package core first='' first_cpu=''
+    local -a ranges
+    command -v taskset >/dev/null || return 1
+    grep -qw cpu "$tree/cgroup.controllers" || return 1
+    IFS= read -r group </proc/self/cgroup || return 1
+    [[ $group == 0::/* && $group != *..* ]] || return 1
+    path=$tree${group#0::}
+    while [[ $path != "$tree" ]]; do
+        [[ -d $path ]] || return 1
+        if [[ -e $path/cpu.max ]]; then
+            read -r quota period <"$path/cpu.max" || return 1
+            [[ $period =~ ^[1-9][0-9]*$ ]] || return 1
+            [[ $quota == max || ( $quota =~ ^[0-9]+$ && $quota -ge $((required * period)) ) ]] || return 1
+        fi
+        # Both services share the parent slice's quota and CPU set.
+        required=2
+        path=${path%/*}
+        if [[ -z $common && -r $path/cpuset.cpus.effective ]]; then
+            read -r common <"$path/cpuset.cpus.effective" || return 1
+        fi
+    done
+    allowed=$(awk '$1 == "Cpus_allowed_list:" {print $2}' /proc/self/status) || return 1
+    [[ -n $allowed && $allowed == "$common" ]] || return 1
+    IFS=, read -ra ranges <<<"$allowed"
+    for range in "${ranges[@]}"; do
+        [[ $range =~ ^[0-9]+(-[0-9]+)?$ ]] || return 1
+        for ((cpu=${range%-*};cpu<=${range##*-};cpu++)); do
+            topology=/sys/devices/system/cpu/cpu$cpu/topology
+            read -r package <"$topology/physical_package_id" || return 1
+            read -r core <"$topology/core_id" || return 1
+            [[ $package =~ ^[0-9]+$ && $core =~ ^[0-9]+$ ]] || return 1
+            if [[ -z $first ]]; then
+                first=$package:$core
+                first_cpu=$cpu
+            elif [[ $first != "$package:$core" ]]; then
+                if [[ $1 == "$incoming" ]]; then cpu=$first_cpu; fi
+                taskset -pc "$cpu" "$$" >/dev/null
+                return
+            fi
+        done
+    done
+    return 1
 }
 
 case "$1" in
@@ -360,6 +418,10 @@ NFT
     start) start ;;
     stop) stop ;;
     run)
+        flag=$conf/relay-affinity
+        if $chain && [[ ( $2 == "$incoming" || $2 == pa-down ) && -f $flag && ! -L $flag && ! -s $flag ]]; then
+            relay_affinity "$2" || echo "Keeping inherited CPU affinity for $2." >&2
+        fi
         case "$2" in
             pa-users) exec /usr/local/lib/alpha-console/alpha managed-clients ;;
             pa-spare) exec /usr/local/lib/alpha-console/alpha up "$conf/reserve/pa-down.toml" --interface pa-spare ;;

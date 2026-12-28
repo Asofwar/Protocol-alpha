@@ -1,7 +1,7 @@
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
-import { activity, active, matching, groups, termNote, escape, initials, size, total, csv } from "../../crates/alpha-cli/src/admin/web/model.mjs";
+import { activity, active, matching, groups, termNote, escape, initials, size, total, transfer, csv } from "../../crates/alpha-cli/src/admin/web/model.mjs";
 
 test("each panel control has a unique target, distinct from SVG symbols", () => {
   const html = readFileSync(new URL("../../crates/alpha-cli/src/admin/web/index.html",import.meta.url),"utf8");
@@ -33,6 +33,18 @@ test("access is independent from activity and missing statistics", () => {
   assert.equal(total(data.clients[2]),0);
   assert.equal(total(client),3200);
   assert.match(size(total(client),true),/^3,2\sКБ\/с$/u);
+});
+
+test("per-client traffic pairs totals with the matching live byte rates", () => {
+  const profile = {...client,traffic:{...client.traffic,rx:3250000,tx:0}};
+  assert.deepEqual(transfer(profile,true),[
+    {name:"Получено",kind:"rx",volume:"2,7\u00a0КБ",rate:"3,3\u00a0МБ/с"},
+    {name:"Отправлено",kind:"tx",volume:"500\u00a0Б",rate:"0\u00a0Б/с"}
+  ]);
+  assert.equal(transfer(profile,false)[0].volume,"2,7\u00a0КБ");
+  assert.equal(transfer(profile,false)[0].rate,null);
+  assert.equal(transfer(client,true)[1].rate,null);
+  assert.equal(transfer(data.clients[2],true)[0].volume,"Нет данных");
 });
 
 test("search, filters and unicode initials", () => {
