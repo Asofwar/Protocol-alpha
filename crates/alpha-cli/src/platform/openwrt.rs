@@ -30,6 +30,12 @@ pub(crate) enum Action {
     Check { interface: String },
     /// Run a tunnel as the supervised netifd process.
     Run { interface: String },
+    /// Check the firewall policy for the next profile without changing it.
+    CheckAccess {
+        interface: String,
+        #[arg(long)]
+        home: bool,
+    },
     /// Prepare an unregistered app profile and its public keys on stdout (private JSON).
     Prepare {
         interface: String,
@@ -134,6 +140,7 @@ pub(crate) fn run(action: Action) -> Result<()> {
     let vault = Vault(Path::new("/etc/alpha/keys"));
     let name = match &action {
         Action::Check { interface } | Action::Run { interface } => interface,
+        Action::CheckAccess { interface, home } => return profiles::check_access(interface, *home),
         Action::Prepare {
             interface,
             transport,

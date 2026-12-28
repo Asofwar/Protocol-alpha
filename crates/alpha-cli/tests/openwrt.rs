@@ -64,6 +64,19 @@ fn profile_preparation_rejects_bad_interfaces_before_calling_ubus() {
 }
 
 #[test]
+fn checking_the_firewall_requires_an_interface_name() {
+    for args in [
+        vec!["check-access", "../lan"],
+        vec!["check-access", "../lan", "--home"],
+    ] {
+        let out = alpha(&args, "");
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("invalid interface name"));
+    }
+}
+
+#[test]
 fn rejects_bad_names_before_calling_ubus() {
     for name in ["../lan", "alpha;true", "0123456789abcdef", ""] {
         let out = alpha(&["run", name], "");
