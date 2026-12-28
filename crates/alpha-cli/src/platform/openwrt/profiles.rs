@@ -11,10 +11,33 @@ use super::{enroll, json, linux, settings::prefixes, ubus, Result, Value, Vault}
 mod access;
 mod inventory;
 mod manage;
+mod qr;
 mod reload;
 mod stage;
 pub(super) use inventory::list;
 pub(super) use manage::{issue, revoke};
+
+// Stream both representations directly to rpcd. The caller receives
+// exactly one response even when qrencode is unavailable or the TOML
+// exceeds the QR capacity.
+pub(super) fn reply(delivery: manage::Delivery) -> Result<()> {
+    #[derive(serde::Serialize)]
+    struct Response {
+        #[serde(flatten)]
+        delivery: manage::Delivery,
+        qr: Option<zeroize::Zeroizing<String>>,
+        size: usize,
+    }
+
+    let (qr, size) = match qr::encode(&delivery.profile) {
+        Some((data, size)) => (Some(data), size),
+        None => (None, 0),
+    };
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, &Response { delivery, qr, size })?;
+    writeln!(out)?;
+    Ok(())
+}
 
 struct Server {
     settings: Value,

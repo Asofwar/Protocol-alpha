@@ -36,6 +36,16 @@ fn rpcd_can_discover_the_methods_and_parameter_types() {
     assert!(methods["status"].is_object());
     assert_eq!(methods["profiles"], serde_json::json!({}));
     assert!(methods["public"]["id"].is_string());
+    assert_eq!(
+        methods["issue"],
+        serde_json::json!({
+            "interface":"", "name":"", "transport":"", "access":""
+        })
+    );
+    assert_eq!(
+        methods["revoke"],
+        serde_json::json!({"interface":"", "id":""})
+    );
 }
 
 #[test]
@@ -43,6 +53,11 @@ fn rpc_errors_never_echo_a_profile_or_a_secret() {
     for (method, input) in [
         ("store", r#"{"kind":"x25519","value":"DO_NOT_PRINT"}"#),
         ("import", r#"{"profile":"private_key = 'DO_NOT_PRINT'"}"#),
+        (
+            "issue",
+            r#"{"name":"DO_NOT_PRINT","transport":"https","access":"admin"}"#,
+        ),
+        ("revoke", r#"{"interface":"../lan","id":"DO_NOT_PRINT"}"#),
         ("public", r#"{"id":"../DO_NOT_PRINT"}"#),
         ("store", r#"{"kind":"../../DO_NOT_PRINT","value":"test"}"#),
     ] {
