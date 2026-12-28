@@ -1,4 +1,10 @@
 {
+	"admin/network/alpha-profiles": {
+		"title": "Alpha profiles",
+		"order": 65,
+		"action": { "type": "view", "path": "network/alpha-profiles" },
+		"depends": { "acl": [ "luci-alpha-profiles" ] }
+	},
 	"admin/status/alpha": {
 		"title": "Protocol Alpha",
 		"order": 65,
