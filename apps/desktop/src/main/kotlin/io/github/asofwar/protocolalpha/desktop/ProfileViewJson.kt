@@ -25,7 +25,7 @@ internal object ProfileViewJson {
         setOf("addresses", "dns", "mtu", "padding", "included_apps", "excluded_apps", "peer")
     private val PEER_FIELDS = setOf(
         "public_key", "endpoint", "https_endpoint", "https_path", "transport", "allowed_ips",
-        "keepalive", "pq_public_key",
+        "keepalive", "pq_public_key", "https_ca_der",
     )
 
     /** Encodes [profile] without its name and secret keys. */
@@ -51,6 +51,7 @@ internal object ProfileViewJson {
                     // Only when set, as on Android; the core reads a missing
                     // field and `null` alike.
                     peer.pqPublicKey?.let { put("pq_public_key", it) }
+                    peer.httpsCaDer?.let { put("https_ca_der", it) }
                 },
             )
         }
@@ -84,6 +85,7 @@ internal object ProfileViewJson {
                 endpoint = peer.optString("endpoint", "peer.endpoint"),
                 httpsEndpoint = peer.optString("https_endpoint", "peer.https_endpoint"),
                 httpsPath = peer.optString("https_path", "peer.https_path"),
+                httpsCaDer = peer.optString("https_ca_der", "peer.https_ca_der"),
                 transport = peer.optString("transport", "peer.transport")
                     ?.let { transportModeOf(it) ?: throw shape("peer.transport") },
                 allowedIps = peer.stringList("allowed_ips", "peer.allowed_ips", required = true),

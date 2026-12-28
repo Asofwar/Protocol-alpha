@@ -173,6 +173,41 @@ class AppControllerTest {
     }
 
     @Test
+    fun importedHttpsCaStaysWithTheOriginalEndpoint() = runTest {
+        val rig = Rig(this)
+        val ca = "dGVzdENB"
+        val address = "gate.example.org:8443"
+        val text = rig.codec.sampleText(https = address, pq = true) + "https_ca_der = $ca\n"
+        val entry = assertNotNull(rig.controller.importProfile(text, "Дом"))
+        val session = assertNotNull(rig.controller.openEditor(entry.id))
+        for (target in listOf("", "other.example.org:8443", "gate.example.org:443")) {
+            assertFalse(rig.controller.saveEditor(session, session.initial.copy(httpsEndpoint = target)))
+            advanceUntilIdle()
+            assertEquals("${Strings.MSG_BAD_PROFILE}: ${Strings.HTTPS_CA_ADDRESS}", rig.messages.last())
+        }
+        assertTrue(rig.controller.saveEditor(session, session.initial.copy(name = "Дача", httpsEndpoint = " $address ")))
+        session.close()
+        val saved = rig.store.load(entry.id)
+        assertEquals(address, saved.peer.httpsEndpoint)
+        assertEquals(ca, saved.peer.httpsCaDer)
+        saved.wipe()
+    }
+
+    @Test
+    fun publicHttpsEndpointCanStillBeChanged() = runTest {
+        val rig = Rig(this)
+        val text = rig.codec.sampleText(https = "gate.example.org")
+        val entry = assertNotNull(rig.controller.importProfile(text, "Дом"))
+        val session = assertNotNull(rig.controller.openEditor(entry.id))
+        assertTrue(rig.controller.saveEditor(session, session.initial.copy(httpsEndpoint = "other.example.org")))
+        session.close()
+        val saved = rig.store.load(entry.id)
+        assertEquals("other.example.org", saved.peer.httpsEndpoint)
+        assertNull(saved.peer.httpsCaDer)
+        saved.wipe()
+    }
+
+    @Test
     fun editingKeepsPostQuantumKeys() = runTest {
         val rig = Rig(this)
         val own = rig.codec.generatePqKeyPair()

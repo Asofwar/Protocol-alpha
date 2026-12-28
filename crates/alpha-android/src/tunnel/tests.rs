@@ -33,6 +33,7 @@ fn client_view(port: u16, server_secret: [u8; 32]) -> ProfileView {
             endpoint: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port))),
             https_endpoint: None,
             https_path: None,
+            https_ca_der: None,
             transport: None,
             allowed_ips: vec!["10.77.0.0/24".parse().unwrap()],
             keepalive: None,

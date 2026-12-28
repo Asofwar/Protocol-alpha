@@ -49,6 +49,18 @@ class TunnelProfileTest {
     }
 
     @Test
+    fun httpsCaIsPartOfThePeerButNeverPrinted() {
+        val plain = profile().peer.copy(httpsEndpoint = "gate.example.org:8443")
+        val ca = "dGVzdENB"
+        val peer = plain.copy(httpsCaDer = ca)
+        assertNull(plain.httpsCaDer)
+        assertNotEquals(plain, peer)
+        assertEquals(peer, peer.copy())
+        assertFalse(ca in peer.toString())
+        assertFalse(ca in profile().copy(peer = peer).toString())
+    }
+
+    @Test
     fun toStringShortensThePqPublicKey() {
         val text = profile().peer.toString()
         assertFalse(serverPqKey in text)
