@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rand_core::CryptoRngCore;
+use zeroize::Zeroizing;
 
 pub use crate::addr::PeerAddr;
 use crate::assembly::{InitAssembler, Resp2Collector};
@@ -309,7 +310,7 @@ struct Peer {
     pending_handshake: Option<PendingHandshake>,
     pending_drops: PendingDrops,
     /// Expiry and payload, oldest first. Only initiators buffer before connecting.
-    pending_queue: VecDeque<(Duration, Vec<u8>)>,
+    pending_queue: VecDeque<(Duration, Zeroizing<Vec<u8>>)>,
     /// Start and latest packet of an incoming data stream without outgoing IP traffic.
     incoming_stream: Option<(Duration, Duration)>,
     /// Time of the first data packet (not keepalive) sent since the last
@@ -933,7 +934,8 @@ impl Endpoint {
             }
             if self.max_pending_queue > 0 {
                 let expires = now.saturating_add(Duration::from_secs(PENDING_PACKET_TTL_SECS));
-                peer.pending_queue.push_back((expires, ip_packet.to_vec()));
+                peer.pending_queue
+                    .push_back((expires, Zeroizing::new(ip_packet.to_vec())));
             }
             self.maybe_start_handshake(peer_id, now, unix_now, rng, actions);
         }
@@ -1965,6 +1967,18 @@ mod tests {
     }
 
     #[test]
+    fn pending_packet_owns_a_wiping_buffer() {
+        fn clears_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+
+        let mut ep = endpoint(EndpointRole::Initiator, 1);
+        let wall = Tai64n::from_unix(1_700_000_000, 0).unwrap();
+        ep.send_ip_packet(Duration::ZERO, wall, PeerId(0), b"queued", &mut OsRng);
+        let (_, payload) = ep.peers[0].pending_queue.front().unwrap();
+        clears_on_drop(payload);
+        assert!(payload.as_slice() == b"queued");
+    }
+
+    #[test]
     fn oversized_packet_does_not_displace_a_pending_packet() {
         let now = Duration::ZERO;
         let wall = Tai64n::from_unix(1_700_000_000, 0).unwrap();
@@ -1975,7 +1989,7 @@ mod tests {
         ep.send_ip_packet(now, wall, id, &oversized, &mut OsRng);
         assert_eq!(ep.pending_drops(id), Some(PendingDrops::default()));
         assert_eq!(ep.peers[0].pending_queue.len(), 1);
-        assert!(ep.peers[0].pending_queue[0].1 == b"pending");
+        assert!(ep.peers[0].pending_queue[0].1.as_slice() == b"pending");
     }
 
     #[test]

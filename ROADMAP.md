@@ -26,6 +26,7 @@
 | T-04 | Обфускация | T-03 | `crates/alpha-core/src/{obfs,header,padding}.rs`, `fuzz/*` | done (PR #8) |
 | T-05 | Endpoint: сеансы, таймеры, разбор входящих пакетов | T-04 | `crates/alpha-core/src/endpoint/*` | done (PR #10) |
 | T-29.2 | Отброс одного пакета сверх MTU с сохранением сеанса | T-05 | `alpha-core`, `docs/architecture.md` | done (PR #259) |
+| T-05.2 | Очищать IP-пакеты при удалении из очереди подключения | T-05 | `alpha-core/src/endpoint/mod.rs` | done |
 | T-29.7 | Общий расчёт сроков для пачки исходящих пакетов | T-29.2 | `alpha-core/src/endpoint`, `alpha-core/tests` | done (PR #262) |
 | T-29.7a | Сохранять ближайший срок таймера при запуске потоков клиента | T-14.7 | `client/threads.rs`, `client/threads/tests.rs` | done |
 | T-29.7b | Сократить расчёт таймера при передаче данных с тремя и более пирами | T-29.7, T-29.7a | `client/threads.rs`, `client/threads/tests.rs` | done |
