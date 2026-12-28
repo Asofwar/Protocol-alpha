@@ -4,9 +4,18 @@
 use super::{json, prefixes, ubus, IpNet, Ipv4Net, Result, Server, Value};
 use crate::platform::openwrt::settings::{flag, text};
 
-const OWNER: &str = "alpha_profiles_v1";
+pub(super) const OWNER: &str = "alpha_profiles_v1";
 
-fn managed(peer: &Value) -> Result<Option<Value>> {
+#[derive(serde::Serialize)]
+pub(super) struct Client<'a> {
+    id: &'a str,
+    name: &'a str,
+    transport: &'a str,
+    pub(super) address: std::net::Ipv4Addr,
+    pub(super) access: &'a str,
+}
+
+pub(super) fn managed(peer: &Value) -> Result<Option<Client<'_>>> {
     if peer["managed_by"] != OWNER {
         return Ok(None);
     }
@@ -34,9 +43,13 @@ fn managed(peer: &Value) -> Result<Option<Value>> {
     if net.prefix_len() != 32 || peer[".anonymous"] != false {
         return Err("expected a named client with a single host route".into());
     }
-    Ok(Some(json!({
-        "id":id, "name":name, "transport":transport, "address":net.addr(), "access":access
-    })))
+    Ok(Some(Client {
+        id,
+        name,
+        transport,
+        address: net.addr(),
+        access,
+    }))
 }
 
 impl Server {

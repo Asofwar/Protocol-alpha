@@ -10,6 +10,8 @@ use zeroize::Zeroizing;
 
 use super::next_id;
 
+mod commit;
+
 pub(super) type Change<T> = std::result::Result<T, &'static str>;
 pub(super) type Edit = (&'static str, String);
 const PACKAGES: [&str; 3] = ["network", "firewall", "alpha_profiles"];
@@ -21,11 +23,17 @@ impl PrivateDir {
         fs::DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self(path))
     }
+
+    fn keep(mut self) {
+        self.0.clear();
+    }
 }
 
 impl Drop for PrivateDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 }
 

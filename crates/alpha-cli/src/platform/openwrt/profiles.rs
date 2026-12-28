@@ -10,8 +10,11 @@ use super::{enroll, json, linux, settings::prefixes, ubus, Result, Value, Vault}
 
 mod access;
 mod inventory;
+mod manage;
+mod reload;
 mod stage;
 pub(super) use inventory::list;
+pub(super) use manage::{issue, revoke};
 
 struct Server {
     settings: Value,
@@ -52,6 +55,11 @@ impl Server {
     }
 
     fn next_ip(&self) -> Result<Ipv4Addr> {
+        self.available()?
+            .ok_or_else(|| "no free client address".into())
+    }
+
+    fn available(&self) -> Result<Option<Ipv4Addr>> {
         let pool = self.settings["pool"]
             .as_str()
             .ok_or("missing pool")?
@@ -69,16 +77,16 @@ impl Server {
         if self.settings.get("reserve").is_some() {
             busy.extend(prefixes(&self.settings, "reserve")?);
         }
+        if self.interface.get("profile_retired").is_some() {
+            busy.extend(prefixes(&self.interface, "profile_retired")?);
+        }
         for peer in &self.peers {
             busy.extend(prefixes(peer, "allowed_ips")?);
         }
-        pool.hosts()
-            .find(|a| {
-                let ip = IpAddr::V4(*a);
-                !local.iter().any(|net| net.addr() == ip)
-                    && !busy.iter().any(|net| net.contains(&ip))
-            })
-            .ok_or_else(|| "no free client address".into())
+        Ok(pool.hosts().find(|a| {
+            let ip = IpAddr::V4(*a);
+            !local.iter().any(|net| net.addr() == ip) && !busy.iter().any(|net| net.contains(&ip))
+        }))
     }
 }
 
@@ -148,6 +156,8 @@ mod tests {
         assert_eq!(server.next_ip().unwrap().to_string(), "10.7.0.6");
         server.peers.push(json!({"allowed_ips":["10.7.0.6/32"]}));
         assert_eq!(server.next_ip().unwrap().to_string(), "10.7.0.8");
+        server.interface["profile_retired"] = json!(["10.7.0.8"]);
+        assert_eq!(server.next_ip().unwrap().to_string(), "10.7.0.9");
         server.settings["pool"] = json!("10.7.0.0/29");
         assert!(server.next_ip().is_err());
     }
