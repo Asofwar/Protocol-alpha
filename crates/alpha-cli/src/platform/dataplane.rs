@@ -606,7 +606,7 @@ impl TunQueue {
     }
 }
 
-/// A UDP -> TUN batch: the buffers its messages were received in, and the
+/// A UDP or HTTPS batch: the buffers its messages were received in, and the
 /// messages, opened in place by the reader.
 #[derive(Default)]
 struct RxBatch {
@@ -702,10 +702,17 @@ impl RxBatch {
             .unwrap_or_default()
     }
 
-    /// Wipes the plaintext of every opened message (`CLAUDE.md` §6.4) and
-    /// hands the buffers back: read buffers to `read_bufs`, at full length,
-    /// the rest to `spare`.
+    /// Only UDP readers take buffers from these pools. One reader owns a
+    /// batch, so its first item identifies the transport of the whole batch.
     fn recycle(mut self, read_bufs: &ReadBufs, spare: &mut LocalBufs) {
+        if self
+            .items
+            .first()
+            .is_some_and(|item| matches!(item.src, PeerAddr::Https(_)))
+        {
+            // Drop wipes the opened records before releasing their storage.
+            return;
+        }
         self.wipe_plaintext();
         for buf in std::mem::take(&mut self.bufs) {
             if buf.len() == UDP_READ_BUF {
@@ -729,9 +736,8 @@ impl RxBatch {
     }
 }
 
-/// A batch dropped without [`RxBatch::recycle`] (the TUN writer stopped,
-/// or the pipeline is shutting down) still wipes its plaintext
-/// (`CLAUDE.md` §6.4).
+/// Wipe opened records on drop, including HTTPS batches and unfinished
+/// writes during shutdown (`CLAUDE.md` §6.4).
 impl Drop for RxBatch {
     fn drop(&mut self) {
         self.wipe_plaintext();
@@ -2281,6 +2287,40 @@ mod tests {
             .map(|(i, _)| batch.packet(&batch.items[*i]).len())
             .collect();
         assert_eq!(delivered, [500, 501, 505, 503, 504, 502, 507, 506]);
+    }
+
+    #[test]
+    fn recycle_https_leaves_udp_caches_empty() {
+        let pool = Arc::new(BufPool::new());
+        let mut spare = LocalBufs::new(&pool, MTU);
+        let reads = ReadBufs::new();
+        let mut batch = RxBatch::default();
+        for _ in 0..2 * BUF_CHUNK {
+            batch.push_owned(PeerAddr::Https(CLIENT.parse().unwrap()), vec![0x5a; 512]);
+        }
+        batch.recycle(&reads, &mut spare);
+        assert!(pool.get.is_empty());
+        assert!(spare.cache.is_empty());
+        assert!(reads.get.is_empty());
+    }
+
+    #[test]
+    fn recycle_https_preserves_an_existing_udp_buffer() {
+        let pool = Arc::new(BufPool::new());
+        let mut spare = LocalBufs::new(&pool, MTU);
+        let reads = ReadBufs::new();
+        let mut udp_batch = RxBatch::default();
+        let packet = vec![0x5a; 120];
+        let ptr = packet.as_ptr();
+        udp_batch.push_owned(udp(CLIENT), packet);
+        udp_batch.recycle(&reads, &mut spare);
+
+        let mut https_batch = RxBatch::default();
+        https_batch.push_owned(PeerAddr::Https(CLIENT.parse().unwrap()), vec![0xa5; 120]);
+        https_batch.recycle(&reads, &mut spare);
+        let recycled = spare.take();
+        assert_eq!(recycled.as_ptr(), ptr);
+        assert!(spare.cache.is_empty());
     }
 
     #[test]
