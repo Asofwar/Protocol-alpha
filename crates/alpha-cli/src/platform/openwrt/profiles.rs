@@ -10,6 +10,7 @@ use super::{enroll, json, linux, settings::prefixes, ubus, Result, Value, Vault}
 
 mod access;
 mod inventory;
+mod stage;
 pub(super) use inventory::list;
 
 struct Server {
@@ -87,6 +88,8 @@ fn next_id() -> String {
 }
 
 pub(super) fn check_access(name: &str, home: bool) -> Result<()> {
+    linux::validate_ifname(name)?;
+    let stage = stage::Stage::begin()?;
     let server = Server::load(name)?;
     let address = server.next_ip()?;
     let rules = ubus("uci", "get", &json!({"config":"firewall"}))?;
@@ -99,6 +102,7 @@ pub(super) fn check_access(name: &str, home: bool) -> Result<()> {
         home,
         false,
     )?;
+    stage.prepare(&changes)?;
     println!("firewall OK ({address}, {} planned changes)", changes.len());
     Ok(())
 }
