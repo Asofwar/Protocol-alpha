@@ -33,6 +33,7 @@ struct ChannelTun {
     closed: AtomicBool,
     /// `recv` fails with this once the test sets it: a device that broke.
     broken: AtomicBool,
+    clean_on_disconnect: AtomicBool,
 }
 
 struct TunEnds {
@@ -48,6 +49,7 @@ fn channel_tun() -> (Arc<ChannelTun>, TunEnds) {
         to_system: Mutex::new(to_system),
         closed: AtomicBool::new(false),
         broken: AtomicBool::new(false),
+        clean_on_disconnect: AtomicBool::new(false),
     };
     (Arc::new(tun), TunEnds { send, recv })
 }
@@ -78,7 +80,9 @@ impl BlockingTun for ChannelTun {
                 Ok(packet) => return Ok(self.take(packet, buf)),
                 Err(std_mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std_mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(ErrorKind::BrokenPipe.into())
+                    self.clean_on_disconnect
+                        .store(buf.iter().all(|&b| b == 0), Ordering::Relaxed);
+                    return Err(ErrorKind::BrokenPipe.into());
                 }
             }
         }
@@ -1144,6 +1148,47 @@ fn send_tun_once(shared: &mut Shared<ChannelTun>, packet: Vec<u8>) {
 }
 
 #[test]
+fn tun_read_wipes_unrouted_packet_before_reuse() {
+    let mut shared = test_sender(unobserved_server(), None);
+    let packet = ipv4_packet(
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::new(192, 0, 2, 1),
+        &[0x5a; 300],
+    );
+    assert!(shared.routing.lookup_destination(&packet).is_none());
+    send_tun_once(&mut shared, packet);
+    assert!(shared.tun.clean_on_disconnect.load(Ordering::Relaxed));
+}
+
+#[test]
+fn tun_read_wipes_partial_batch_on_stop_or_error() {
+    let mut shared = test_sender(unobserved_server(), None);
+    let (tun, ends) = channel_tun();
+    shared.tun = tun;
+    let read_len = SEAL_HEADROOM + 100;
+    let mut bufs = vec![vec![0xa5; read_len]; 3];
+    let mut sizes = [0; TUN_BATCH];
+
+    // First packet read, stop observed when polling the next slot.
+    ends.send.send(down_packet(b"pending")).unwrap();
+    shared.stopping.store(true, Ordering::SeqCst);
+    assert_eq!(
+        read_tun_batch(&shared, &mut bufs, &mut sizes, read_len).unwrap(),
+        0
+    );
+    assert!(sizes[0] > 0);
+    assert!(bufs[..2].iter().flatten().all(|&b| b == 0));
+    assert_eq!(bufs[2], vec![0xa5; read_len]);
+
+    // A device error ends the reader without returning a packet.
+    shared.stopping.store(false, Ordering::SeqCst);
+    shared.tun.broken.store(true, Ordering::SeqCst);
+    bufs[0].fill(0x5a);
+    assert!(read_tun_batch(&shared, &mut bufs, &mut sizes, read_len).is_err());
+    assert!(bufs[0].iter().all(|&b| b == 0));
+}
+
+#[test]
 fn timer_short_table_still_schedules_all_peers() {
     let (shared, _) = timer_peers(2);
     // No other thread has scheduled the idle peer's earlier deadline yet.
@@ -1246,6 +1291,7 @@ fn timer_slow_send_still_schedules_the_handshake_retry() {
         .set_peer_addr(PeerId(0), PeerAddr::Https("192.0.2.1:443".parse().unwrap()));
     let mut shared = test_sender(setup, None);
     send_tun_once(&mut shared, up_packet(b"queued"));
+    assert!(shared.tun.clean_on_disconnect.load(Ordering::Relaxed));
     let retry = shared.endpoint().timer_deadline(Duration::ZERO).unwrap();
     assert_eq!(shared.timer.deadline(), retry);
 }

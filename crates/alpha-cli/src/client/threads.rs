@@ -37,7 +37,7 @@ use rand_core::OsRng;
 use tokio::sync::{mpsc, Notify};
 use tokio::time::{interval, sleep_until, timeout, Instant, MissedTickBehavior};
 use tracing::{debug, info, warn};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{
     current_tai64n, handshake_after_move, ClientError, ClientHttps, Control, HttpsInbound,
@@ -384,7 +384,9 @@ impl<T: BlockingTun> Shared<T> {
                         self.control.sent_ip(ip_bytes);
                     }
                 }
-                Action::DeliverIpPacket { peer_id, bytes } => self.deliver(peer_id, &bytes),
+                Action::DeliverIpPacket { peer_id, bytes } => {
+                    self.deliver(peer_id, &Zeroizing::new(bytes));
+                }
                 Action::ScheduleTick { at } => self.timer.schedule(at),
             }
         }
@@ -785,9 +787,8 @@ fn tun_buf_capacity(mtu: u16) -> usize {
 /// headroom, plans them under the endpoint lock, seals each in place and
 /// sends it, all on this thread.
 ///
-/// The buffers stay with this thread. A packet that is not sealed (no route,
-/// or the slow path, which copies it) stays in its buffer until the next
-/// read overwrites it, like a TUN read buffer.
+/// Sealing replaces the packet in place or wipes it on failure. Clear
+/// only the slots that did not reach the sealer before the next read.
 fn tun_reader<T: BlockingTun>(s: &Shared<T>) -> Result<(), ClientError> {
     let read_len = tun_buf_capacity(s.mtu) - AEAD_TAG_LEN;
     let mut bufs: Vec<Vec<u8>> = (0..TUN_BATCH)
@@ -803,15 +804,17 @@ fn tun_reader<T: BlockingTun>(s: &Shared<T>) -> Result<(), ClientError> {
             return Ok(());
         }
         let Some(unix_now) = current_tai64n() else {
+            wipe_tun_slots(&mut bufs, 0..count);
             continue;
         };
         routed.clear();
         for (i, &len) in sizes.iter().enumerate().take(count) {
-            let Some(packet) = packet_at(&bufs, i, len) else {
-                continue;
-            };
-            if let Some(peer_id) = s.routing.lookup_destination(packet) {
+            if let Some(peer_id) =
+                packet_at(&bufs, i, len).and_then(|packet| s.routing.lookup_destination(packet))
+            {
                 routed.push((peer_id, i));
+            } else {
+                wipe_tun_slots(&mut bufs, [i]);
             }
         }
         // Consecutive packets for the same peer are planned together.
@@ -831,6 +834,7 @@ fn tun_reader<T: BlockingTun>(s: &Shared<T>) -> Result<(), ClientError> {
                         .filter_map(|&(_, i)| packet_at(&bufs, i, *sizes.get(i)?)),
                 );
                 if packets.len() != run.len() {
+                    wipe_tun_slots(&mut bufs, run.iter().map(|&(_, i)| i));
                     continue;
                 }
                 let now = s.now();
@@ -844,8 +848,22 @@ fn tun_reader<T: BlockingTun>(s: &Shared<T>) -> Result<(), ClientError> {
             };
             match planned {
                 Ok(prepared) => seal_and_send(s, prepared, run, &mut bufs, &sizes, &mut writer),
-                Err(actions) => s.dispatch_with_tx(actions),
+                Err(actions) => {
+                    // The slow path has already copied any queued packets.
+                    wipe_tun_slots(&mut bufs, run.iter().map(|&(_, i)| i));
+                    s.dispatch_with_tx(actions);
+                }
             }
+        }
+    }
+}
+
+/// A skipped slot can still contain a plaintext suffix after a shorter read.
+fn wipe_tun_slots(bufs: &mut [Vec<u8>], indices: impl IntoIterator<Item = usize>) {
+    for i in indices {
+        if let Some(buf) = bufs.get_mut(i) {
+            // Keep the slot sized for the next read.
+            buf.as_mut_slice().zeroize();
         }
     }
 }
@@ -876,13 +894,19 @@ fn read_tun_batch<T: BlockingTun>(
                     count += 1;
                     break;
                 }
-                Err(_) if s.is_stopping() => return Ok(0),
+                Err(_) if s.is_stopping() => {
+                    wipe_tun_slots(bufs, 0..=count);
+                    return Ok(0);
+                }
                 Err(err) if err.kind() == ErrorKind::WouldBlock && count > 0 => return Ok(count),
                 Err(err)
                     if matches!(err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
                 // A device that failed once (closed, revoked, removed) keeps
                 // failing: end the tunnel instead of spinning on it.
-                Err(err) => return Err(format!("TUN device failed: {err}").into()),
+                Err(err) => {
+                    wipe_tun_slots(bufs, 0..=count);
+                    return Err(format!("TUN device failed: {err}").into());
+                }
             }
         }
     }
@@ -928,6 +952,7 @@ fn seal_and_send<T: BlockingTun>(
     // not all be read again (never expected) is dropped whole, so a padding
     // length never meets another packet.
     if slots.len() != run.len() || run.len() > TUN_BATCH {
+        wipe_tun_slots(bufs, run.iter().map(|&(_, i)| i));
         return;
     }
     // Compact both arrays together so a failed seal cannot shift the IP
@@ -937,6 +962,7 @@ fn seal_and_send<T: BlockingTun>(
     let mut count = 0;
     for ((counter, pad), &(_, i)) in slots.into_iter().zip(run) {
         let (Some(buf), Some(&len)) = (bufs.get_mut(i), sizes.get(i)) else {
+            wipe_tun_slots(bufs, [i]);
             continue;
         };
         buf.truncate(SEAL_HEADROOM.saturating_add(len));
