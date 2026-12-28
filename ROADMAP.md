@@ -95,6 +95,7 @@
 | T-29.28a | Проверять настройки двух независимых сторон транзитного узла до запуска | T-29.22 | `bin/alpha-bridge/{main,setup,policy}.rs` | done |
 | T-29.28b | Проверять направление и адреса пакета до пересылки между двумя сеансами | T-29.28a | `alpha-bridge/policy`, `fuzz` | done |
 | T-29.28c | Передавать проверенные пакеты между независимыми сеансами Alpha в памяти | T-29.28b | `alpha-bridge/bridge.rs`, `bridge/tests.rs` | done |
+| T-29.28d | Запускать транзит UDP и HTTP/2 в одном процессе Linux без промежуточных TUN | T-29.28c | `alpha-bridge/{main,runtime}.rs` | done |
 | T-29.22b | Настройка BBR для клиента HTTPS в LuCI | T-29.22a | `openwrt/files/www`, `openwrt/po`, `openwrt/tests` | done (PR #304) |
 | T-14 | Максимальная скорость | T-12 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*`, `crates/alpha-cli/src/client*`, `docs/benchmarks.md`, `scripts/bench-pair.sh` | done (PR #43, #46, #55, #56, #59, #63, #67, #70, #74, #76, #79, #84) |
 | T-14.7a | Очищать пропущенные пакеты в поточном клиенте | T-14.7 | `client/threads.rs`, `client/threads/tests.rs` | done |
