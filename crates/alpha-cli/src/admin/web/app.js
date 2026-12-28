@@ -6,7 +6,7 @@ import {sessionsView, confirmRevoke} from "./access.mjs";
 import {installPanel, instructions} from "./install.mjs";
 import {clientLink} from "./invite.mjs";
 import {fieldsFor, limitSummary, limitView} from "./limits.mjs";
-import {active, activity, exhausted, matching, groups, termNote, escape as esc, initials, size, total, transfer, date, csv} from "./model.mjs";
+import {active, activity, exhausted, matching, groups, termNote, escape as esc, initials, size, total, transfer, date, csv, profileFiles, shareProfile} from "./model.mjs";
 
 import {speedTarget, speedCommand, speedView, exitNames, selectAllowed, exitRows, pathChange, canSwitch, switchResult, commandFor,
   pendingLink, checkRoute, routeMap, exits, hopDetails, changes, sampleLinks, linkReadings} from "./topology.mjs";
@@ -83,16 +83,39 @@ async function copy(text, button) {
     button.disabled = true;
     setTimeout(() => { button.innerHTML = original; button.disabled = false; },1800);
   } catch {
-    if (sheet.open) message($("sheet-error"),"Браузер не разрешил копирование. Скопируйте текст вручную.");
+    if (!button.isConnected) return;
+    if (sheet.open) message($("sheet-error"),button.id === "copy-profile" ? "Не удалось скопировать настройки. Скачайте TOML." :
+      "Браузер не разрешил копирование. Скопируйте текст вручную.");
     else toast("Выделите команду и скопируйте вручную.");
   }
 }
-function save(name, text, type) {
+const profileDownloads = new Set();
+function releaseDownload(url) {
+  profileDownloads.delete(url);
+  URL.revokeObjectURL(url);
+}
+
+function save(name, data, type) {
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([text],{type}));
-  a.download = name;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href),3000);
+  const url = URL.createObjectURL(new Blob([data],{type}));
+  try {
+    a.href = url;
+    a.download = name;
+    document.body.append(a);
+    a.click();
+    return url;
+  } finally {
+    a.remove();
+    setTimeout(releaseDownload,3000,url);
+  }
+}
+
+function clearProfile() {
+  if (!issued) return;
+  $("sheet-inner").querySelector(".profile .qr")?.removeAttribute("src");
+  issued.png?.data.fill(0);
+  issued = null;
+  for (const url of profileDownloads) releaseDownload(url);
 }
 
 let enrollmentTimer;
@@ -113,7 +136,8 @@ function clearSheet() {
   clearTimeout(codeTimer);
   delete sheet.dataset.hop;
   dailyReport = null;
-  issued = selected = null;
+  clearProfile();
+  selected = null;
   $("sheet-inner").replaceChildren();
   $("sheet-title").textContent = "";
   message($("sheet-error"),"");
@@ -286,8 +310,8 @@ function list() {
   if (!items.length) {
     const empty = !all.length;
     $("empty").querySelector("h2").textContent = empty ? "Пока нет клиентов" : "Нет совпадений";
-    $("empty").querySelector("p").textContent = empty ? "Добавьте клиента и передайте ему профиль файлом или через QR-код." : "Измените запрос или сбросьте фильтр.";
-    $("empty-action").textContent = empty ? "Добавить клиента" : "Показать всех";
+    $("empty").querySelector("p").textContent = empty ? "Создайте профиль и передайте его владельцу устройства файлом или через QR-код." : "Измените запрос или сбросьте фильтр.";
+    $("empty-action").textContent = empty ? "Создать профиль" : "Показать всех";
   }
   const enabled = all.filter(c => c.enabled && !exhausted(c)).length;
   const live = all.filter(c => active(c,state.at)).length;
@@ -645,6 +669,7 @@ function usage() {
 }
 
 function openSheet(title,html) {
+  clearProfile();
   $("sheet-title").textContent = title;
   $("sheet-inner").innerHTML = html;
   message($("sheet-error"),"");
@@ -764,7 +789,7 @@ function offered(reply) {
 const policy = {rate:"Скорость",quota:"Лимит трафика",client_path:"Маршрут"};
 function edit(action) {
   const c = selected;
-  if (action === "offer") { issued = null; offer(c); return; }
+  if (action === "offer") { offer(c); return; }
   if (action === "limits") { openSheet(c.name, limitSummary(c,state)); return; }
   if (Object.hasOwn(policy,action)) { openSheet(policy[action],limitView(action,c,state)); return; }
   if (action === "history") { historyPage(c); return; }
@@ -807,14 +832,19 @@ function edit(action) {
 }
 
 function newProfile(reply, name) {
-  issued = reply;
-  const image = reply.qr ? '<img class="qr" width="340" height="340" alt="QR-код профиля" src="data:image/png;base64,'+reply.qr+'">' : "";
-  const text = reply.qr ? "Отсканируйте код в приложении Alpha или скачайте файл." : "QR-код недоступен. Скачайте файл.";
+  const files = profileFiles(name,reply);
+  const image = files.png ? `<img class="qr" width="340" height="340" alt="QR-код профиля" src="data:image/png;base64,${esc(reply.qr)}">` : "";
+  const text = files.png ? "Отсканируйте код в Alpha или сохраните файл." : "QR-код недоступен. Сохраните файл.";
   openSheet("Профиль готов",`<div class="profile"><p>${esc(name)}</p>${image}
-    <p class="foot">${text} После закрытия окна получить ключ повторно нельзя.</p>
-    <button class="wide primary" id="download">${icon("save")}Скачать профиль</button>
+    <p class="foot">${text} Передавайте ключ только владельцу устройства. После закрытия окна восстановить ключ нельзя.</p>
+    <div class="profile-downloads">
+      <button class="primary" id="download">${icon("save")}Скачать TOML</button>
+      ${files.png ? `<button class="soft" id="download-qr" aria-label="Скачать QR-код в PNG">${icon("save")}QR-код (PNG)</button>` : ""}
+    </div>
+    ${files.file ? `<button class="wide plain" id="share-profile">${icon("share")}Поделиться файлом</button>` : ""}
     <button class="wide plain" id="copy-profile">${icon("copy")}Скопировать настройки</button>
     ${state.domain && selected?.enabled !== false ? '<button class="wide plain" data-edit="offer">Пригласить по ссылке</button>' : ""}</div>`);
+  issued = files;
   selected={id:reply.id,revision:reply.revision,name};
 }
 
@@ -844,7 +874,7 @@ async function submit(form) {
   for (const control of sheet.querySelectorAll("input,button,select")) control.disabled = true;
   try {
     const result = await request("/api",data);
-    if (!result) return;
+    if (!result || !sheet.open || !form.isConnected) return;
     if (action === "offer") {
       if (data.enable) offered(result);
       else {sheet.close();toast("Ссылка отозвана");}
@@ -1286,10 +1316,25 @@ document.addEventListener("click",event => {
   if (key.edit) edit(key.edit);
   if (button.id === "cancel") sheet.close();
   if (button.id === "copy-url") copy($("client-url").value,button);
-  if (button.id === "copy-profile" && issued) copy(issued.profile,button);
-  if (button.id === "download" && issued) {
-    save("alpha-"+issued.id+".toml",issued.profile,"application/toml");
-    button.innerHTML = icon("check") + "Скачать ещё раз";
+  if (!issued || !sheet.open || button.disabled) return;
+  if (button.id === "copy-profile") copy(issued.toml.data,button);
+  if (button.id === "share-profile" && issued.file) {
+    button.disabled = true;
+    message($("sheet-error"),"");
+    shareProfile(issued.file,event).then(problem => {
+      if (!button.isConnected) return;
+      button.disabled = false;
+      if (problem) message($("sheet-error"),problem);
+    });
+  }
+  const file = button.id === "download" ? issued.toml : button.id === "download-qr" ? issued.png : null;
+  if (file) {
+    message($("sheet-error"),"");
+    try {
+      profileDownloads.add(save(file.name,file.data,file.type));
+    } catch {
+      message($("sheet-error"),"Не удалось скачать файл. Скопируйте настройки или повторите попытку.");
+    }
   }
 });
 
@@ -1298,7 +1343,11 @@ window.addEventListener("resize",() => {
 });
 window.addEventListener("pagehide",() => {
   devicePrompt?.abort();
-  if (issued || auditReport || currentKeys || sheet.dataset.nodeCode || sheet.querySelector("[data-security]")) {sheet.close();clearSheet();}
+  const issuing = pending && sheet.querySelector('form[data-action="create"],form[data-action="reissue"]');
+  if (issued || issuing || auditReport || currentKeys || sheet.dataset.nodeCode || sheet.querySelector("[data-security]")) {
+    sheet.close();
+    clearSheet();
+  }
   showLoginCode(needsCode);
   $("token").value = "";
 });
