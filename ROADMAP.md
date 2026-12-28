@@ -40,6 +40,7 @@
 | T-06.1 | Скрыть путь HTTPS и ключи пира при отладочном выводе профиля | T-06 | `alpha-cli/src/{config,profile}.rs`, `profile/tests.rs` | done |
 | T-29.3 | Индекс точных адресов и подсетей | T-06 | `routing.rs` | done (PR #260) |
 | T-29.3a | Сверять префиксы IPv4 и IPv6 по маске сети | T-29.3 | `routing.rs` | done (PR #331) |
+| T-29.3b | Ускорить поиск в плотных таблицах подсетей | T-29.3a | `routing.rs` | done |
 | T-29.26 | Выделять место для всей пачки при подготовке отправки | T-14 | `endpoint/mod.rs` | done |
 | T-29.26a | Хранить длины дополнений для коротких пачек на стеке | T-29.26 | `endpoint/mod.rs` | done |
 | T-07 | Linux: UDP, TUN, клиент и сервер | T-05, T-06 | `crates/alpha-cli/*`, `scripts/*` | done (PR #12) |
