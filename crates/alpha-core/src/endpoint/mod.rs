@@ -125,7 +125,7 @@ pub struct ResponderPeer {
 }
 
 /// Output action produced by [`Endpoint`] event handlers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Action {
     /// Send a datagram to `addr` over the transport `addr` names
     /// (`SPEC.md` §12.5).
@@ -147,6 +147,23 @@ pub enum Action {
         /// Monotonic deadline.
         at: Duration,
     },
+}
+
+impl std::fmt::Debug for Action {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Diagnostics may describe the action, never the packet contents.
+        match self {
+            Self::SendDatagram { addr, .. } => f
+                .debug_struct("SendDatagram")
+                .field("addr", addr)
+                .finish_non_exhaustive(),
+            Self::DeliverIpPacket { peer_id, .. } => f
+                .debug_struct("DeliverIpPacket")
+                .field("peer_id", peer_id)
+                .finish_non_exhaustive(),
+            Self::ScheduleTick { at } => f.debug_struct("ScheduleTick").field("at", at).finish(),
+        }
+    }
 }
 
 // Padding hides the IP length (§6.4), so callers that count accepted sends

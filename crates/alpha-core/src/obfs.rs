@@ -94,7 +94,7 @@ const fn min_len(a: usize, b: usize) -> usize {
 }
 
 /// Decrypted handshake message extracted from an obfuscation wrapper.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum UnwrappedHandshake {
     /// Decrypted `Init` message (`1296` bytes).
     Init(Box<[u8; INIT_LEN]>),
@@ -125,6 +125,24 @@ pub enum UnwrappedHandshake {
         /// The `1116` bytes of `Resp2` carried by this part.
         chunk: Box<[u8; RESP2_CHUNK_LEN]>,
     },
+}
+
+impl std::fmt::Debug for UnwrappedHandshake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Keep unwrapped messages and fragments out of logs and test failures.
+        match self {
+            Self::Init(_) => f.write_str("Init(..)"),
+            Self::Resp(_) => f.write_str("Resp(..)"),
+            Self::Init2Part { second, .. } => f
+                .debug_struct("Init2Part")
+                .field("second", second)
+                .finish_non_exhaustive(),
+            Self::Resp2Part { second, .. } => f
+                .debug_struct("Resp2Part")
+                .field("second", second)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 /// Wraps an `Init` or `Resp` message with XChaCha20-Poly1305 and uniform random
