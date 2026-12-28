@@ -1,5 +1,7 @@
 //! Linux adapter for OpenWrt netifd and rpcd. The protocol itself is unchanged.
 
+mod enroll;
+mod profiles;
 mod settings;
 mod status;
 #[cfg(test)]
@@ -28,6 +30,11 @@ pub(crate) enum Action {
     Check { interface: String },
     /// Run a tunnel as the supervised netifd process.
     Run { interface: String },
+    /// Prepare an unregistered app profile and its public keys on stdout (private JSON).
+    Prepare {
+        interface: String,
+        transport: String,
+    },
     /// rpcd executable plug-in entry point.
     Rpc {
         operation: String,
@@ -127,6 +134,10 @@ pub(crate) fn run(action: Action) -> Result<()> {
     let vault = Vault(Path::new("/etc/alpha/keys"));
     let name = match &action {
         Action::Check { interface } | Action::Run { interface } => interface,
+        Action::Prepare {
+            interface,
+            transport,
+        } => return profiles::prepare(&vault, interface, transport),
         Action::Rpc { operation, method } => return rpc(&vault, operation, method.as_deref()),
     };
     linux::validate_ifname(name)?;
