@@ -41,6 +41,16 @@ pub(crate) enum Action {
         interface: String,
         transport: String,
     },
+    /// Register a client and write its one-time TOML profile to a private file.
+    Issue {
+        interface: String,
+        name: String,
+        transport: String,
+        #[arg(long)]
+        home: bool,
+    },
+    /// Revoke a previously issued profile, leaving manual peers untouched.
+    Revoke { interface: String, id: String },
     /// rpcd executable plug-in entry point.
     Rpc {
         operation: String,
@@ -145,6 +155,25 @@ pub(crate) fn run(action: Action) -> Result<()> {
             interface,
             transport,
         } => return profiles::prepare(&vault, interface, transport),
+        Action::Issue {
+            interface,
+            name,
+            transport,
+            home,
+        } => {
+            use std::io::{IsTerminal, Write};
+            if io::stdout().is_terminal() {
+                return Err("redirect the private profile to a protected file".into());
+            }
+            let access = if *home { "home" } else { "internet" };
+            let delivery = profiles::issue(&vault, interface, name, transport, access)?;
+            io::stdout().lock().write_all(delivery.profile.as_bytes())?;
+            return Ok(());
+        }
+        Action::Revoke { interface, id } => {
+            profiles::revoke(&vault, interface, id)?;
+            return Ok(());
+        }
         Action::Rpc { operation, method } => return rpc(&vault, operation, method.as_deref()),
     };
     linux::validate_ifname(name)?;

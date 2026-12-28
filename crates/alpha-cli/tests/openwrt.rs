@@ -77,6 +77,23 @@ fn checking_the_firewall_requires_an_interface_name() {
 }
 
 #[test]
+fn registration_rejects_bad_arguments_without_producing_a_profile() {
+    for args in [
+        vec!["issue", "../lan", "Name", "https"],
+        vec!["issue", "alpha_srv", "Name", "invalid"],
+        vec!["revoke", "../lan", "ap0123456789abcdef"],
+    ] {
+        let out = alpha(&args, "");
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).trim(),
+            "error: BAD_REQUEST"
+        );
+    }
+}
+
+#[test]
 fn rejects_bad_names_before_calling_ubus() {
     for name in ["../lan", "alpha;true", "0123456789abcdef", ""] {
         let out = alpha(&["run", name], "");
