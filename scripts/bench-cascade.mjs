@@ -25,6 +25,55 @@ function relayStats() {
 const count = n => Number.isSafeInteger(n) && n >= 0;
 const fullWindow = w => w.seconds >= 0.9 && w.seconds <= 1.1;
 
+// Per-CPU counters include other tasks and interrupt handling on this CPU.
+// They overlap process accounting; never add the two sets of seconds.
+export function readCoreStats(cpu, read = readFileSync) {
+    if (!count(cpu)) return null;
+    function rows(path) {
+        try {
+            const text = read(path, 'utf8');
+            if (text.endsWith('\n')) return text.trim().split('\n').map(row => row.trim().split(/\s+/));
+        } catch { /* optional proc file */ }
+        return [];
+    }
+    function counters(table, name) {
+        const matches = table.filter(row => row[0] === name);
+        if (matches.length !== 1) return null;
+        const fields = matches[0].slice(1);
+        return fields.every(s => /^\d+$/.test(s) && count(Number(s))) ? fields.map(Number) : null;
+    }
+    const ticks = counters(rows('/proc/stat'), 'cpu' + cpu);
+    if (!ticks || ticks.length < 8 || ticks.length > 10) return null;
+    // Offline CPUs can leave gaps in the column numbers.
+    const [header = [], ...table] = rows('/proc/softirqs');
+    const col = header.indexOf('CPU' + cpu);
+    let events = null;
+    if (col >= 0 && header.every(s => /^CPU(0|[1-9]\d*)$/.test(s)) && new Set(header).size === header.length) {
+        const rx = counters(table, 'NET_RX:'), tx = counters(table, 'NET_TX:');
+        if (rx?.length === header.length && tx?.length === header.length) events = [rx[col], tx[col]];
+    }
+    // guest and guest_nice are included in user and nice.
+    return { cpu, ticks: ticks.slice(0, 8), events };
+}
+
+function coreCost({ relayCpu, coreBefore: a, coreAfter: b, hz }) {
+    if (a?.cpu !== relayCpu || b?.cpu !== relayCpu) return null;
+    const ticks = a.ticks.map((n, i) => b.ticks[i] - n);
+    const elapsed = ticks.reduce((sum, n) => sum + n, 0);
+    if (!ticks.every(count) || !count(elapsed) || !elapsed) return null;
+    const [user, nice, system, idle, iowait, irq, softirq, steal] = ticks;
+    const rx = b.events?.[0] - a.events?.[0], tx = b.events?.[1] - a.events?.[1];
+    const complete = count(rx) && count(tx);
+    return {
+        cpu: relayCpu, elapsed_s: elapsed / hz,
+        user_s: user / hz, nice_s: nice / hz, system_s: system / hz,
+        idle_s: idle / hz, iowait_s: iowait / hz, irq_s: irq / hz,
+        softirq_s: softirq / hz, steal_s: steal / hz,
+        busy_s: (user + nice + system + irq + softirq) / hz,
+        rx_events: complete ? rx : null, tx_events: complete ? tx : null,
+    };
+}
+
 /** Read /proc/<relay pid>/net/dev from the beginning on every sample. */
 export function readLinkStats(fd = 5) {
     const data = Buffer.alloc(8192);
@@ -200,7 +249,7 @@ export function summarize(report, probes, replies, usage) {
         direction: reverse ? 'down' : 'up', streams: num_streams,
         ...(firstHop && { first_hop: firstHop, seconds: report.start.test_start.duration }),
         ...(secondDialer === 'exit' && { second_dialer: secondDialer }),
-        ...(relayCpu !== undefined && { relay_cpu: relayCpu }),
+        ...(relayCpu !== undefined && { relay_cpu: relayCpu, relay_core: coreCost(usage) }),
         ...(target_bitrate ? { per_stream_bps: target_bitrate, target_bps: target_bitrate * num_streams } : {}),
         ...(usage && { relay, links: linkCost(reverse, relay, usage) }),
         mbps: round(rate / 1e6),
@@ -289,6 +338,8 @@ async function measure(socket, seconds, args) {
     let timer;
     try {
         const [hz, pageSize] = readFileSync(0, 'ascii').trim().split(/\s+/).map(Number);
+        const relayCpu = process.env.RELAY_CPU === undefined ? undefined : Number(process.env.RELAY_CPU);
+        const coreBefore = readCoreStats(relayCpu);
         const before = relayStats(), netBefore = readLinkStats();
         const rtt = new RttSampler(performance.now(), seconds);
         socket.on('message', msg => rtt.echo(msg, performance.now()));
@@ -301,12 +352,13 @@ async function measure(socket, seconds, args) {
         });
         const netAfter = readLinkStats(), after = relayStats();
         clearInterval(timer);
+        const coreAfter = readCoreStats(relayCpu);
         await sleep(echoDeadlineMs);
         if (!rtt.sent) throw new Error('No RTT samples scheduled');
         const result = summarize(JSON.parse(stdout), rtt.sent, rtt.replies, {
             before, after, hz, pageSize, netBefore, netAfter, firstHop: process.env.FIRST_HOP,
             secondDialer: process.env.SECOND_DIALER,
-            relayCpu: process.env.RELAY_CPU === undefined ? undefined : Number(process.env.RELAY_CPU),
+            relayCpu, coreBefore, coreAfter,
         });
         if (result.relay.warmup_bytes === null) {
             console.error('Missing separate receiver warm-up interval. CPU seconds per GiB unavailable.');

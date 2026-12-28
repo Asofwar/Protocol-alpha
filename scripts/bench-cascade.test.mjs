@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { closeSync, mkdtempSync, openSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { iperfArgs, readLinkStats, RttSampler, summarize } from './bench-cascade.mjs';
+import { iperfArgs, readCoreStats, readLinkStats, RttSampler, summarize } from './bench-cascade.mjs';
 
 function fixture(reverse = false) {
     const intervals = [100, 0, 50, 49, 100, 100, 100].map((mbps, start) => ({
@@ -188,6 +188,65 @@ test('reject invalid second dialers and exit-initiated runs without hop metadata
     const report = measured();
     delete report.start.test_start.duration;
     assert.throws(() => summarize(report, 1, [], { ...usage(), firstHop: 'udp', secondDialer: 'exit' }));
+});
+
+test('pinned CPU includes other work, without double counting guest time', () => {
+    const sample = (ticks, events) => readCoreStats(1, path => path === '/proc/stat' ?
+        'cpu 90 80 70 60 50 40 30 20\ncpu10 1 2 3 4 5 6 7 8\ncpu1  ' + ticks + '\n' : events);
+    const coreBefore = sample('100 20 30 90 10 2 6 1 60 4',
+        '  CPU0 CPU10 CPU1\n NET_RX: 60 500 100\n NET_TX: 90 7 50\n');
+    const coreAfter = sample('113 22 47 130 13 3 15 16 71 5',
+        '  CPU1 CPU10 CPU0\n NET_TX: 54 90 7\n NET_RX: 121 300 144\n');
+    for (const [reverse, firstHop] of [[true, 'h2'], [false, 'udp']]) {
+        const settings = { ...usage(), hz: 100, firstHop, coreBefore, coreAfter };
+        const unpinned = summarize(measured(reverse), 1, [5], settings);
+        assert.ok(!('relay_core' in unpinned));
+        const result = summarize(measured(reverse), 1, [5], { ...settings, relayCpu: 1 });
+        assert.deepEqual(result.relay_core, {
+            cpu: 1, elapsed_s: 1, user_s: 0.13, nice_s: 0.02, system_s: 0.17,
+            idle_s: 0.4, iowait_s: 0.03, irq_s: 0.01, softirq_s: 0.09, steal_s: 0.15,
+            busy_s: 0.42, rx_events: 21, tx_events: 4,
+        });
+        assert.deepEqual(result.relay, unpinned.relay);
+    }
+});
+
+test('missing or reset softirq events preserve tick counters, including CPU zero', () => {
+    const good = '   CPU1 CPU0\n NET_RX: 2 10\n NET_TX: 3 20\n';
+    const snapshot = (idle, irq) => readCoreStats(0, path => {
+        if (path === '/proc/stat') return 'cpu0 0 0 0 ' + idle + ' 0 0 0 0\n';
+        if (!irq) throw new Error('unavailable');
+        return irq;
+    });
+    for (const irq of [good, undefined, good.replace('CPU0', 'CPU1'), good.replace('CPU0', 'CPU2'),
+        good.replace('3 20', '3'), good.replace('2 10', '2 9'), good.replace('20', '2e3'),
+        good + ' NET_RX: 2 10\n']) {
+        const result = summarize(measured(), 1, [], { ...usage(), firstHop: 'udp', relayCpu: 0,
+            coreBefore: snapshot(10, good), coreAfter: snapshot(135, irq) });
+        assert.equal(result.relay_core.elapsed_s, 0.5);
+        assert.equal(result.relay_core.busy_s, 0);
+        assert.equal(result.relay_core.rx_events, irq === good ? 0 : null);
+        assert.equal(result.relay_core.tx_events, irq === good ? 0 : null);
+    }
+});
+
+test('invalid CPU snapshots never turn into a zero load or discard throughput', () => {
+    const start = 'cpu3 0 0 0 1 2 0 0 0\n';
+    const snap = data => readCoreStats(3, () => data);
+    const coreBefore = snap(start);
+    let reads = 0;
+    assert.equal(readCoreStats(undefined, () => { reads++; }), null);
+    assert.equal(reads, 0);
+    assert.equal(readCoreStats(3, () => { throw new Error('missing'); }), null);
+    for (const coreAfter of [undefined, null, coreBefore, { ...coreBefore, cpu: 2 },
+        snap(start + start), snap('cpu3 5 0 0 3 2 0 0 0'), snap('cpu3 1 2 3 4 5 6 7\n'), snap('cpu3 5 0 0 3 1 0 0 0\n'),
+        snap('cpu3 9007199254740991 5 0 1 2 0 0 0\n'), snap('cpu3 9007199254740992 0 0 1 2 0 0 0\n')]) {
+        const result = summarize(measured(), 1, [], { ...usage(), firstHop: 'udp', relayCpu: 3,
+            coreBefore, coreAfter });
+        assert.equal(result.relay_core, null);
+        assert.equal(result.relay.total.cpu_seconds, 0.5);
+        assert.ok(result.mbps > 0);
+    }
 });
 
 test('record the optional relay CPU index, including zero, for either direction', () => {
