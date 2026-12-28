@@ -104,7 +104,8 @@ test('the form infers HTTPS and automatic mode for interfaces saved without tran
 test('import replaces stale lists, clears secrets and leaves changes in the form', async () => {
 	const values = {}, changed = [], drafts = {};
 	const settings = { key_id: 'x25519-1234567890abcdef', addresses: [ '10.7.0.2/32' ],
-		allowed_ips: [ '10.0.0.0/8' ], transport: 'https', https_endpoint: 'vpn.test', keepalive: 0 };
+		allowed_ips: [ '10.0.0.0/8' ], transport: 'https', https_endpoint: 'vpn.test', keepalive: 0,
+		https_ca_der: 'first-anchor' };
 	const { proto } = protocol({
 		E: (tag, attrs, children) => ({ tag, attrs, children }),
 		ui: { createHandlerFn: (ctx, action) => action },
@@ -124,6 +125,7 @@ test('import replaces stale lists, clears secrets and leaves changes in the form
 	await submit.attrs.click();
 	assert.match(note.textContent, /Cannot import/);
 	assert.deepEqual(values, {});
+	values.ca_file = 'old.pem';
 	values.https_tcp_bbr = values.tcp_bbr = '1';
 	input.value = 'valid';
 	await submit.attrs.click();
@@ -139,7 +141,54 @@ test('import replaces stale lists, clears secrets and leaves changes in the form
 	assert.deepEqual(values.dns, []);
 	assert.deepEqual(values.allowed_ips, settings.allowed_ips);
 	assert.equal(drafts.dns.value, '');
-	assert.deepEqual(changed.sort(), [ 'key_id', 'path_id', 'pq_id', 'psk_id' ]);
+	assert.equal(values.ca_file, '');
+	assert.equal(values.https_ca_der, 'first-anchor');
+	assert.deepEqual(changed.sort(), [ 'https_ca_der', 'key_id', 'path_id', 'pq_id', 'psk_id' ]);
+
+	input.value = 'broken';
+	await submit.attrs.click();
+	assert.equal(values.https_ca_der, 'first-anchor');
+	settings.https_ca_der = 'replacement';
+	input.value = 'valid';
+	await submit.attrs.click();
+	assert.equal(values.https_ca_der, 'replacement');
+	delete settings.https_ca_der;
+	delete settings.https_endpoint;
+	settings.transport = 'udp';
+	input.value = 'valid';
+	await submit.attrs.click();
+	assert.equal(values.https_ca_der, '');
+	assert.equal(values.https_endpoint, '');
+	assert.equal(values.tcp_bbr, '1');
+});
+
+test('the imported HTTPS root is kept in the form until explicitly detached', () => {
+	const { proto } = protocol({
+		E: (tag, attrs, children) => ({ tag, attrs, children }),
+		ui: { createHandlerFn: (ctx, action) => action }
+	});
+	const input = Object.assign(new EventTarget(), { value: 'test-anchor' });
+	const { fields } = formFields(proto, {
+		formvalue: (sid, name) => name == 'https_ca_der' ? input.value : null
+	});
+	const root = fields.https_ca_der;
+	root.map = { checkDepends() {} };
+	root.super = () => ({ querySelector: () => input });
+	const [node, status, detach] = root.renderWidget('test', 0, input.value).children;
+	assert.equal(node.hidden, true);
+	assert.equal(input.value, 'test-anchor');
+	assert.ok(status.textContent && !status.textContent.includes(input.value));
+	assert.notEqual(fields.ca_file.validate('test', 'extra.pem'), true);
+	assert.equal(fields.ca_file.validate('test', ''), true);
+	detach.attrs.click();
+	assert.equal(input.value, '');
+	assert.equal(detach.hidden, true);
+	assert.equal(fields.ca_file.validate('test', 'extra.pem'), true);
+	assert.notEqual(fields.ca_file.validate('test', '../etc/shadow'), true);
+	input.value = 'other-anchor';
+	input.dispatchEvent(new Event('change'));
+	assert.equal(detach.hidden, false);
+	assert.notEqual(fields.ca_file.validate('test', 'extra.pem'), true);
 });
 
 test('editing and removing a server peer updates only the owning interface revision', () => {

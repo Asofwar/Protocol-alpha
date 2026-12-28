@@ -114,6 +114,11 @@ fn peer(vault: &Vault<'_>, data: &Value, client: bool) -> Result<PeerFileConfig>
                 .transpose()?;
             p.https_path = secret_path(vault, data)?;
             p.https_ca_file = text(data, "ca_file").map(tls_file).transpose()?;
+            // Only an absent option may select the default trust roots.
+            // validate_config checks the DER and rejects a simultaneous ca_file.
+            if let Some(ca) = data.get("https_ca_der") {
+                p.https_ca_der = Some(ca.as_str().ok_or("invalid https_ca_der")?.to_owned());
+            }
             p.https_framing = text(data, "https_framing")
                 .map(|s| serde_json::from_value(json!(s)))
                 .transpose()?;
@@ -124,6 +129,8 @@ fn peer(vault: &Vault<'_>, data: &Value, client: bool) -> Result<PeerFileConfig>
         if p.effective_transport() == TransportMode::Udp && p.endpoint.is_none() {
             return Err("missing UDP endpoint".into());
         }
+    } else if data.get("https_ca_der").is_some() {
+        return Err("https_ca_der is a client option".into());
     }
     Ok(p)
 }

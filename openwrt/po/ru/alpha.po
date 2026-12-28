@@ -73,6 +73,9 @@ msgstr "Свой путь HTTPS"
 msgid "Detach"
 msgstr "Отвязать"
 
+msgid "Detach the profile certificate before adding a CA file."
+msgstr "Чтобы добавить файл, сначала нажмите «Доверять публичным УЦ»."
+
 msgid "Disable to manage routes separately, for example with policy-based routing."
 msgstr "Отключите для самостоятельной настройки маршрутов, например по правилам PBR."
 
@@ -105,6 +108,9 @@ msgstr "Адрес прослушивания HTTPS"
 
 msgid "HTTPS requires an MTU of 2018 or less."
 msgstr "Для HTTPS укажите MTU не больше 2018."
+
+msgid "HTTPS root certificate from profile"
+msgstr "Корневой сертификат HTTPS из профиля"
 
 msgid "Handshake"
 msgstr "Рукопожатие"
@@ -162,6 +168,9 @@ msgstr "Не задан"
 
 msgid "PEM filename in /etc/alpha/tls."
 msgstr "Имя файла PEM в каталоге /etc/alpha/tls."
+
+msgid "Only the root certificate from this profile is trusted."
+msgstr "Для этого сервера Alpha доверяет только сертификату из профиля."
 
 msgid "Packet padding"
 msgstr "Дополнение пакетов"
@@ -267,6 +276,9 @@ msgstr "Для всего трафика IPv4 укажите 0.0.0.0/0, для I
 
 msgid "Use BBR for HTTPS"
 msgstr "Использовать BBR для HTTPS"
+
+msgid "Use public CAs"
+msgstr "Доверять публичным УЦ"
 
 msgid "Use both ML-KEM keys to enable handshake v0.2."
 msgstr "Для рукопожатия v0.2 задайте оба ключа ML-KEM."
