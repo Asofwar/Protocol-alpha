@@ -5,10 +5,11 @@ use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::mpsc::{sync_channel, Receiver};
 
-use alpha_cli::client::{ClientError, HTTPS_INBOUND_DEPTH};
+use alpha_cli::client::{udp_batch, ClientError, HTTPS_INBOUND_DEPTH};
 use alpha_cli::transport::https_client::{start_client, HttpsClient, HttpsClientSettings};
 use alpha_core::constants::{AEAD_TAG_LEN, MAX_WS_MESSAGE};
 use alpha_core::data::SEAL_HEADROOM;
+use tokio::io::Interest;
 
 pub(super) async fn forward(
     udp: UdpSocket,
@@ -25,6 +26,11 @@ pub(super) async fn forward(
     let _ = socket.set_recv_buffer_size(4 << 20);
     let _ = socket.set_send_buffer_size(4 << 20);
     let reader = tokio::net::UdpSocket::from_std(udp.try_clone()?)?;
+    // The descriptors share a receive queue. Tokio handles readiness while
+    // recv_coalesced reads the kernel's UDP_GRO control message.
+    let gro = udp_batch::enable_gro(&udp)
+        .then(|| udp.try_clone())
+        .transpose()?;
     let (tx, rx) = sync_channel(HTTPS_INBOUND_DEPTH);
     let client = start_client(settings, tx);
     client.set_enabled(true);
@@ -32,7 +38,7 @@ pub(super) async fn forward(
     // consumer must never block the thread driving TLS and HTTP/2.
     let writer = tokio::task::spawn_blocking(move || download(udp, exit, rx));
     tokio::select! {
-        end = upload(reader, peer, &client) => end?,
+        end = upload(reader, gro, peer, &client) => end?,
         end = writer => end??,
     }
     Err("relay stopped".into())
@@ -45,21 +51,42 @@ fn valid_size(len: usize) -> bool {
 
 async fn upload(
     udp: tokio::net::UdpSocket,
+    gro: Option<UdpSocket>,
     peer: SocketAddr,
     client: &HttpsClient,
 ) -> io::Result<()> {
-    // Extra byte distinguishes a full record from a truncated datagram.
-    let mut buf = [0; MAX_WS_MESSAGE + 1];
+    // One kernel read can hold multiple complete Alpha messages.
+    let mut buf = vec![0; 64 * 1024];
     loop {
-        match udp.recv_from(&mut buf).await {
+        let read = match &gro {
+            Some(raw) => {
+                udp.async_io(Interest::READABLE, || {
+                    udp_batch::recv_coalesced(raw, &mut buf)
+                })
+                .await
+            }
+            None => udp
+                .recv_from(&mut buf)
+                .await
+                .map(|(n, from)| (n, from, None)),
+        };
+        match read {
             // Also check datagrams the kernel queued between bind and connect.
-            Ok((n, from)) if from == peer && valid_size(n) => {
-                if let Some(packet) = buf.get(..n) {
-                    client.send(packet);
+            Ok((n, from, segment)) if from == peer => {
+                for range in udp_batch::segments(n, segment) {
+                    // Preserve one cooperative scheduling unit per packet.
+                    // The first already counted in async_io.
+                    if range.start != 0 {
+                        tokio::task::consume_budget().await;
+                    }
+                    if let Some(packet) = buf.get(range).filter(|p| valid_size(p.len())) {
+                        client.send(packet);
+                    }
                 }
             }
             Ok(_) => {}
-            Err(e) if transient(&e) => {}
+            // Drop truncated reads whole, including truncated control data.
+            Err(e) if e.kind() == io::ErrorKind::InvalidData || transient(&e) => {}
             Err(e) => return Err(e),
         }
     }
