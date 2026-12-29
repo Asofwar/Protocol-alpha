@@ -83,6 +83,7 @@
 | T-29.25c | Проверять неизменность профилей LLVM во время сборки | T-29.25b | `scripts/build-pgo*.sh`, `docs/benchmarks.md` | done |
 | T-29.25d | Разделить промежуточные файлы Cargo по этапам сборки с PGO | T-29.25c | `scripts/build-pgo*.sh`, `docs/benchmarks.md` | done |
 | T-29.30c | Разрешать обратный путь только для проверенных соединений на выходе Linux | T-29.29a | `scripts/transit/linux` | done |
+| T-29.30d | Проверять обратную связь с клиентом перед ускорением на Linux | T-29.30c, T-29.30a | `scripts/transit/linux` | done |
 | T-29.30a | Проверять двустороннюю передачу через выбранный интерфейс Linux | T-29.27b | `bin/alpha-probe` | done |
 | T-11 | Укрепление, документация, релизы | T-07 | `.github/workflows/*`, `README.md`, `docs/*` | done (PR #19, #20) |
 | T-12 | Скорость выше `wireguard-go` | T-10 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*` | done |
