@@ -56,10 +56,13 @@ use tracing::{debug, error, info, warn};
 use tun_rs::{GROTable, SyncDevice, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN};
 use zeroize::{Zeroize, Zeroizing};
 
+use super::channels::Mode;
 use crate::routing::RoutingTable;
 
+mod parallel;
 #[cfg(feature = "openwrt")]
 pub(super) mod transit;
+use parallel::{Distribution, Routes};
 
 /// Batches that may wait in the receive FIFO before the UDP reader blocks.
 const FIFO_DEPTH: usize = 256;
@@ -110,7 +113,7 @@ pub(crate) struct Shared {
     transit: Option<Mutex<transit::Transit>>,
     clock: TunnelClock,
     /// One TUN queue and UDP socket per pipeline; never empty.
-    queues: Vec<Queue>,
+    queues: Arc<[Queue]>,
     https: Option<HttpsSide>,
     routing: RoutingTable,
     mtu: u16,
@@ -302,7 +305,7 @@ impl Shared {
     /// the HTTPS transport, if configured (`SPEC.md` §12).
     pub(crate) fn new(
         endpoint: Endpoint,
-        queues: Vec<Queue>,
+        queues: Arc<[Queue]>,
         https: Option<HttpsSide>,
         routing: RoutingTable,
         mtu: u16,
@@ -805,6 +808,8 @@ pub(crate) fn spawn(
     shared: Arc<Shared>,
     https_inbound: Option<HttpsInbound>,
     supervisor: Option<(PeerId, Supervisor)>,
+    mode: Mode,
+    additional: Vec<(Arc<Shared>, HttpsInbound)>,
 ) -> std::io::Result<Receiver<&'static str>> {
     let stopped_rx = shared
         .stopped_rx
@@ -813,14 +818,43 @@ pub(crate) fn spawn(
         .take()
         .ok_or_else(|| std::io::Error::other("dataplane already started"))?;
     let stopped = shared.stopped_tx.clone();
+    if mode != Mode::Standard {
+        let mut clients = Vec::new();
+        for (lane, inbound) in additional {
+            let client = Supervisor::new(alpha_cli::transport::select::TransportMode::Https, None);
+            spawn_threads(
+                Arc::clone(&lane),
+                Some(inbound),
+                Some((PeerId(0), client)),
+                stopped.clone(),
+                mode,
+            )?;
+            clients.push(lane);
+        }
+        let s = Arc::clone(&shared);
+        let routes = Distribution::new(mode, clients);
+        spawn_watched("alpha-tun-rd", &stopped, move || tun_reader(&s, 0, routes))?;
+    }
+    spawn_threads(shared, https_inbound, supervisor, stopped, mode)?;
+    Ok(stopped_rx)
+}
+
+fn spawn_threads(
+    shared: Arc<Shared>,
+    https_inbound: Option<HttpsInbound>,
+    supervisor: Option<(PeerId, Supervisor)>,
+    stopped: mpsc::Sender<&'static str>,
+    mode: Mode,
+) -> std::io::Result<()> {
+    let single = mode == Mode::Standard;
+    // All clients share one receive budget. A server has a single HTTPS reader.
+    let depth = match &shared.https {
+        Some(HttpsSide::Client(_)) => FIFO_DEPTH / mode.count(),
+        _ => FIFO_DEPTH,
+    };
     let mut https_inbound = https_inbound;
     for q in 0..shared.queues.len() {
-        if let Err(err) = setsockopt(&shared.io(q).udp, sockopt::UdpGroSegment, &true) {
-            info!(%err, "UDP GRO unavailable, reading datagrams one by one");
-        }
-        let (rx_fifo, rx_order) = mpsc::sync_channel::<RxBatch>(FIFO_DEPTH);
-        let s = Arc::clone(&shared);
-        spawn_watched("alpha-tun-rd", &stopped, move || tun_reader(&s, q))?;
+        let (rx_fifo, rx_order) = mpsc::sync_channel::<RxBatch>(depth);
         // The HTTPS side joins the first pipeline.
         if let Some(inbound) = https_inbound.take() {
             let s = Arc::clone(&shared);
@@ -829,13 +863,25 @@ pub(crate) fn spawn(
                 https_reader(&s, &inbound, &fifo);
             })?;
         }
-        let s = Arc::clone(&shared);
-        spawn_watched("alpha-udp-rd", &stopped, move || {
-            udp_reader(&s, q, &rx_fifo)
-        })?;
+        // A group has one shared TUN reader and accepts no UDP traffic.
+        if single {
+            if let Err(err) = setsockopt(&shared.io(q).udp, sockopt::UdpGroSegment, &true) {
+                info!(%err, "UDP GRO unavailable, reading datagrams one by one");
+            }
+            let s = Arc::clone(&shared);
+            spawn_watched("alpha-tun-rd", &stopped, move || tun_reader(&s, q, ()))?;
+            let s = Arc::clone(&shared);
+            spawn_watched("alpha-udp-rd", &stopped, move || {
+                udp_reader(&s, q, &rx_fifo)
+            })?;
+        }
         let s = Arc::clone(&shared);
         spawn_watched("alpha-tun-wr", &stopped, move || {
-            tun_writer(&s, q, &rx_order);
+            if single {
+                tun_writer::<true>(&s, q, &rx_order);
+            } else {
+                tun_writer::<false>(&s, q, &rx_order);
+            }
         })?;
     }
     if let (Some((peer, sup)), Some(HttpsSide::Client(client))) = (supervisor, &shared.https) {
@@ -847,7 +893,7 @@ pub(crate) fn spawn(
     }
     let s = shared;
     spawn_watched("alpha-timer", &stopped, move || timer_loop(&s))?;
-    Ok(stopped_rx)
+    Ok(())
 }
 
 /// Pause after a failed read so a lasting error (device gone) does not
@@ -872,7 +918,7 @@ const TUN_READ_OFFSET: usize = SEAL_HEADROOM;
 ///
 /// The thread reuses sealed slots. Any IP bytes that were not sealed
 /// are wiped before the next read, including the original offload frame.
-fn tun_reader(shared: &Shared, q: usize) {
+fn tun_reader(shared: &Shared, q: usize, mut routes: impl Routes) {
     let io = shared.io(q);
     let read_len = tun_read_len(shared.mtu);
     let mut raw = vec![0u8; VIRTIO_NET_HDR_LEN + 65_535];
@@ -917,7 +963,8 @@ fn tun_reader(shared: &Shared, q: usize) {
             warn!("system clock unavailable");
             continue;
         };
-        route_tun_read(&shared.routing, &mut bufs, frame, &mut routed);
+        routes.begin(shared);
+        route_tun_read(&shared.routing, &mut routes, &mut bufs, frame, &mut routed);
 
         // Consecutive packets for the same peer form one run.
         if shared.https.is_some() {
@@ -928,6 +975,10 @@ fn tun_reader(shared: &Shared, q: usize) {
             let run_len = rest.iter().take_while(|(p, _)| *p == peer_id).count();
             let (run, later) = rest.split_at(run_len);
             rest = later;
+            let Some((shared, peer_id)) = routes.channel(shared, peer_id) else {
+                wipe_tun_slots(&mut bufs, run.iter().map(|&(_, i)| i));
+                continue;
+            };
             let planned = {
                 let mut refs = [&[][..]; IDEAL_BATCH_SIZE];
                 let Some(packets) = refs.get_mut(..run.len()) else {
@@ -951,6 +1002,11 @@ fn tun_reader(shared: &Shared, q: usize) {
             match planned {
                 Ok(prepared) => {
                     seal_run(prepared, run, &mut bufs, &sizes, &mut out, &mut origin);
+                    // Two clients can share the same remote socket address.
+                    // Flush each run through exactly the client that sealed it.
+                    if routes.flush_run() {
+                        send_and_return(shared, io, &mut out, &mut origin, &mut bufs, &mut writer);
+                    }
                 }
                 Err(actions) => {
                     wipe_tun_slots(&mut bufs, run.iter().map(|&(_, i)| i));
@@ -991,15 +1047,18 @@ fn wipe_tun_slots(bufs: &mut [Vec<u8>], indices: impl IntoIterator<Item = usize>
 
 fn route_tun_read(
     routing: &RoutingTable,
+    routes: &mut impl Routes,
     bufs: &mut [Vec<u8>],
     sizes: &[usize],
     routed: &mut Vec<(PeerId, usize)>,
 ) {
     routed.clear();
     for (i, &len) in sizes.iter().enumerate() {
-        if let Some(peer_id) =
-            read_packet(bufs, i, len).and_then(|pkt| routing.lookup_destination(pkt))
-        {
+        let peer = read_packet(bufs, i, len).and_then(|pkt| {
+            let matched = routing.lookup_destination(pkt)?;
+            routes.select(pkt, matched)
+        });
+        if let Some(peer_id) = peer {
             routed.push((peer_id, i));
         } else {
             wipe_tun_slots(bufs, [i]);
@@ -1283,12 +1342,12 @@ fn note_valid_https(valid: &mut Vec<SocketAddr>, src: PeerAddr) {
 /// UDP or HTTPS -> TUN, stage 2: in arrival order, commit authenticated packets
 /// (replay window, roaming, session confirmation) and write them to TUN;
 /// everything else goes through the regular `handle_datagram` path.
-fn tun_writer(shared: &Shared, q: usize, order: &Receiver<RxBatch>) {
+fn tun_writer<const UDP: bool>(shared: &Shared, q: usize, order: &Receiver<RxBatch>) {
     let io = shared.io(q);
     let mut gro = GROTable::default();
     let mut tun_out = TunQueue::default();
     let mut udp_out: Sealed = Vec::new();
-    let mut spare = LocalBufs::new(&shared.bufs, shared.mtu);
+    let mut spare = UDP.then(|| LocalBufs::new(&shared.bufs, shared.mtu));
     let mut next: Option<RxBatch> = None;
     let mut outcomes: Vec<(usize, RxOutcome)> = Vec::new();
     // HTTPS connections that carried an accepted message (`SPEC.md` §12.6).
@@ -1374,7 +1433,13 @@ fn tun_writer(shared: &Shared, q: usize, order: &Receiver<RxBatch>) {
                 RxOutcome::Drop => {}
             }
         }
-        batch.recycle(&shared.read_bufs, &mut spare);
+        // HTTPS-only links have no UDP reader to consume the recycled buffers.
+        // Dropping the batch wipes plaintext without filling an unused pool.
+        if let Some(spare) = &mut spare {
+            batch.recycle(&shared.read_bufs, spare);
+        } else {
+            drop(batch);
+        }
         // Outside the endpoint lock: the hub takes its own.
         shared.touch_https(&mut valid_https);
         // Batches already queued behind this one join the same
@@ -2288,10 +2353,22 @@ mod tests {
         let (mut bufs, mut sizes) = read_into(&packets);
         sizes[2] = usize::MAX;
         let mut routed = vec![(PeerId(8), 1)];
-        route_tun_read(&routing(), &mut bufs, &sizes, &mut routed);
+        route_tun_read(&routing(), &mut (), &mut bufs, &sizes, &mut routed);
         assert_eq!(routed, vec![(PeerId(0), 1)]);
         assert!(read_packet(&bufs, 1, sizes[1]).unwrap() == packets[1]);
         assert!(bufs[0].iter().chain(&bufs[2]).all(|&v| v == 0));
+    }
+
+    #[test]
+    fn tun_wipe_covers_packets_without_a_ready_channel() {
+        let mut packets = packets_of_len(&[80]);
+        packets[0][16..20].copy_from_slice(&[10, 77, 0, 2]);
+        let (mut bufs, sizes) = read_into(&packets);
+        let mut routes = Distribution::new(Mode::Balanced, Vec::new());
+        let mut routed = Vec::new();
+        route_tun_read(&routing(), &mut routes, &mut bufs, &sizes, &mut routed);
+        assert!(routed.is_empty());
+        assert!(bufs[0].iter().all(|&v| v == 0));
     }
 
     #[test]

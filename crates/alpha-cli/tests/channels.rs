@@ -118,6 +118,27 @@ fn counts_profiles_on_the_client_and_peers_on_the_server() {
 }
 
 #[test]
+fn up_rejects_unrelated_profiles_before_network_setup() {
+    let link = Link::new("channel-up");
+    let output = Command::new(env!("CARGO_BIN_EXE_alpha"))
+        .current_dir(&link.0)
+        .args([
+            "up",
+            "c1",
+            "--channels",
+            "balanced",
+            "--channel",
+            "c1",
+            "--interface",
+            "invalid/name",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("distinct identities"));
+}
+
+#[test]
 fn requires_same_inline_https_ca_across_channels() {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;

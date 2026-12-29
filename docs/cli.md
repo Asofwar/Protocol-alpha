@@ -186,6 +186,8 @@ Arguments:
 
 Options:
   -i, --interface <INTERFACE>  TUN interface name (defaults to `alpha0`) [default: alpha0]
+      --channels <CHANNELS>    Parallel HTTP/2 link (experimental): one, two, four or adaptive lanes [default: standard] [possible values: standard, balanced, performance, adaptive]
+      --channel <FILE>         Additional client profile on this link. Repeat once per extra lane
 ```
 
 Поднимает туннель по конфигу и работает на переднем плане, пока его не остановят. Роль (сервер или клиент) берётся из конфига: есть `listen_port`, значит сервер.
@@ -194,6 +196,15 @@ Options:
 sudo alpha up /etc/alpha/client.toml              # интерфейс alpha0
 sudo alpha up /etc/alpha/client.toml -i alpha1    # второй туннель на той же машине
 ```
+
+Параметры `--channels` и `--channel` доступны только в Linux. Сначала проверьте каждый конец участка командой `check-config`, затем запустите `up` с теми же файлами и параметрами. Для двух соединений HTTP/2 команды выглядят так.
+
+```bash
+sudo alpha up server.toml --channels balanced                         # на сервере
+sudo alpha up client1.toml --channels balanced --channel client2.toml   # на клиенте
+```
+
+По умолчанию действует `standard`. В режимах `balanced`, `performance` и `adaptive` все каналы используют один интерфейс TUN и один набор маршрутов. Клиент не переключается на UDP. Сервер резервирует один UDP-порт из `listen_port`, но не принимает через него пакеты. В режиме `adaptive` клиент поддерживает четыре соединения и распределяет данные между ними по мере появления новых потоков.
 
 Имя интерфейса: от 1 до 15 символов, только латинские буквы, цифры, `-` и `_`, иначе `error: invalid interface name`.
 

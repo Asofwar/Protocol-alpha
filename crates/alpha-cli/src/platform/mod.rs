@@ -30,10 +30,14 @@ use crate::config::Config;
 pub const DEFAULT_INTERFACE_NAME: &str = "alpha0";
 
 /// Brings up the tunnel interface and runs the packet loop until Ctrl+C / `alpha down`.
-pub fn up(config: Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub fn up(
+    config: Config,
+    ifname: &str,
+    #[cfg(target_os = "linux")] group: Option<channels::Group>,
+) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "linux")]
     {
-        linux::up(config, ifname)
+        linux::up(config, ifname, group)
     }
     #[cfg(target_os = "windows")]
     {
