@@ -39,6 +39,25 @@ final class DiagnosticsTests: XCTestCase {
         XCTAssertThrowsError(try DiagnosticHistory(Data("bad".utf8)))
     }
 
+    func testOneNewCodeDoesNotHideTheRestOfTheSavedHistory() throws {
+        let original = try [event(1), event(2), event(3)]
+        let data = try PropertyListEncoder().encode(original)
+        var items = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [[String: Any]])
+        items[1]["code"] = "future"
+        let mixed = try PropertyListSerialization.data(fromPropertyList: items, format: .binary, options: 0)
+        XCTAssertEqual(try DiagnosticHistory(mixed).rows.map(\.seq), [1, 3])
+    }
+
+    func testUnknownReasonDoesNotDiscardOtherEventsFromTheSameReply() throws {
+        let original = try [event(1), event(2), event(3)]
+        let data = try JSONEncoder().encode(original)
+        var items = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
+        items[1]["reason"] = "private.example"
+        let mixed = try JSONSerialization.data(withJSONObject: items)
+        XCTAssertEqual(Diagnostic.batch(mixed).map(\.seq), [1, 3])
+        XCTAssertTrue(Diagnostic.batch(Data("malformed".utf8)).isEmpty)
+    }
+
     func testArbitraryStringsCannotBecomeCodes() {
         let data = Data(#"{"seq":1,"time_ms":1,"last_ms":1,"count":1,"level":"warn","code":"https_lost","reason":"private/path"}"#.utf8)
         XCTAssertThrowsError(try JSONDecoder().decode(Diagnostic.self, from: data))

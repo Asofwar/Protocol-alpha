@@ -114,18 +114,19 @@ extension Vault {
         return item
     }
 
-    private static func snapshot(_ keychain: Keychain) throws -> DiagnosticHistory? {
+    private static func snapshot(_ keychain: Keychain) throws -> Data? {
         var query = try journalQuery(keychain)
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         query[kSecReturnData as String] = true
         let (status, value) = keychain.match(query)
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = value as? Data else { throw AlphaError.storage }
-        return try DiagnosticHistory(data)
+        return data
     }
 
     static func diagnostics(using keychain: Keychain = .device) throws -> [Diagnostic] {
-        try snapshot(keychain)?.rows ?? []
+        guard let data = try snapshot(keychain) else { return [] }
+        return try DiagnosticHistory(data).rows
     }
 
     /// Only the extension writes, on one serial queue. Re-read on changes so
@@ -133,7 +134,9 @@ extension Vault {
     static func appendDiagnostics(_ rows: [Diagnostic], using keychain: Keychain = .device) throws {
         guard !rows.isEmpty else { return }
         let existing = try snapshot(keychain)
-        var history = existing ?? DiagnosticHistory()
+        // A locked Keychain throws above. Only a successfully read, damaged
+        // snapshot may be replaced when a new event arrives.
+        var history = existing.flatMap { try? DiagnosticHistory($0) } ?? DiagnosticHistory()
         history.append(rows)
         var item = try journalQuery(keychain)
         let bytes = try history.encoded()

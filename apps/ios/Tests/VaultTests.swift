@@ -84,6 +84,21 @@ final class VaultTests: XCTestCase {
         """.utf8))
     }
 
+    func testNextRecordRepairsCorruptHistoryButNeverReplacesLockedData() throws {
+        let items = Items()
+        let keychain = items.keychain
+        try Vault.appendDiagnostics([Diagnostic(.start, .info)], using: keychain)
+        items.rows["journal"]?[kSecValueData as String] = Data("corrupt".utf8)
+        XCTAssertThrowsError(try Vault.diagnostics(using: keychain))
+        let event = Diagnostic(.control_failed, .error)
+        try Vault.appendDiagnostics([event], using: keychain)
+        XCTAssertEqual(try Vault.diagnostics(using: keychain), [event])
+        items.locked = true
+        XCTAssertThrowsError(try Vault.appendDiagnostics([Diagnostic(.offline, .warn)], using: keychain))
+        items.locked = false
+        XCTAssertEqual(try Vault.diagnostics(using: keychain), [event])
+    }
+
     func testSystemStopReasonsDifferFromManualStops() {
         XCTAssertEqual(Diagnostic(stop: .userInitiated).level, .info)
         XCTAssertEqual(Diagnostic(stop: .userInitiated).code, .user_stopped)

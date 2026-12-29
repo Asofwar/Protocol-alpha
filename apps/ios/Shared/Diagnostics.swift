@@ -45,6 +45,23 @@ extension Diagnostic {
     }
 }
 
+// Decode each item independently across app upgrades. An unknown value
+// must never become display text or conceal the surrounding known events.
+private struct DiagnosticItem: Decodable {
+    let row: Diagnostic?
+
+    init(from decoder: Decoder) {
+        row = try? Diagnostic(from: decoder)
+    }
+}
+
+extension Diagnostic {
+    static func batch(_ data: Data) -> [Diagnostic] {
+        let items = try? JSONDecoder().decode([DiagnosticItem].self, from: data)
+        return items?.compactMap(\.row) ?? []
+    }
+}
+
 /// A single small snapshot shared with the app even after the extension exits.
 struct DiagnosticHistory {
     private(set) var rows: [Diagnostic] = []
@@ -55,8 +72,10 @@ struct DiagnosticHistory {
 
     init(_ data: Data) throws {
         guard data.count <= Self.byteLimit else { throw AlphaError.storage }
-        rows = try PropertyListDecoder().decode([Diagnostic].self, from: data)
-        guard rows.count <= Self.limit else { throw AlphaError.storage }
+        let items = try PropertyListDecoder().decode([DiagnosticItem].self, from: data)
+        guard items.count <= Self.limit else { throw AlphaError.storage }
+        rows = items.compactMap(\.row)
+        guard items.isEmpty || !rows.isEmpty else { throw AlphaError.storage }
     }
 
     mutating func append(_ changes: [Diagnostic]) {

@@ -91,9 +91,7 @@ final class CoreLink {
 
     func diagnostics() throws -> [Diagnostic] {
         try writeFrame(Data("J".utf8))
-        let data = try readFrame()
-        // A future diagnostic field must never stop a healthy tunnel.
-        return (try? JSONDecoder().decode([Diagnostic].self, from: data)) ?? []
+        return Diagnostic.batch(try readFrame())
     }
 
     func workerStopped() throws -> Bool {
