@@ -95,6 +95,7 @@
 | T-29.21 | Совместная отправка готовых сообщений WebSocket | T-29.20 | `transport/{mod,https,https_client}.rs` | done (PR #297) |
 | T-29.22 | Выбор BBR для исходящего HTTPS-соединения в Linux | T-29.21 | `config`, `client`, `transport/https_client`, `docs/configuration.md` | done (PR #302) |
 | T-29.22a | Выбор BBR для клиента HTTPS через UCI | T-29.22 | `platform/openwrt`, `netifd`, `docs/openwrt.md` | done (PR #303) |
+| T-29.28a | Проверять настройки двух независимых сторон транзитного узла до запуска | T-29.22 | `bin/alpha-bridge/{main,setup,policy}.rs` | done |
 | T-29.22b | Настройка BBR для клиента HTTPS в LuCI | T-29.22a | `openwrt/files/www`, `openwrt/po`, `openwrt/tests` | done (PR #304) |
 | T-29.27b | Закреплять исходящий UDP-порт клиента без смены его роли | T-10 | `client`, `config`, `profile`, `openwrt/settings`, `docs/configuration.md` | done |
 | T-29.27c | Передавать исходящий UDP-порт из UCI в клиент OpenWrt | T-29.27b | `platform/openwrt`, `netifd`, `openwrt/tests`, `docs/openwrt.md` | done |
