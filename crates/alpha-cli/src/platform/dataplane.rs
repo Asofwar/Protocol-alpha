@@ -628,10 +628,11 @@ struct RxItem {
 }
 
 impl RxBatch {
-    /// Restore sender order only within a run of committed UDP packets from
-    /// one session. The replay window and roaming already saw arrival order.
+    /// A UDP relay can hand HTTPS packets out of order. Restore sender order
+    /// only within a run committed for one source and session. The replay
+    /// window and roaming already saw arrival order.
     /// Sort references, never the payload buffers or the protocol state.
-    fn order_udp(&self, outcomes: &mut [(usize, RxOutcome)]) {
+    fn order_committed(&self, outcomes: &mut [(usize, RxOutcome)]) {
         let delivered = |(i, result): &(usize, RxOutcome)| match result {
             RxOutcome::Deliver(_) => self.items.get(*i),
             _ => None,
@@ -640,8 +641,7 @@ impl RxBatch {
             let (Some(a), Some(b)) = (delivered(a), delivered(b)) else {
                 return false;
             };
-            matches!(a.src, PeerAddr::Udp(_))
-                && a.src == b.src
+            a.src == b.src
                 && a.target
                     .as_ref()
                     .zip(b.target.as_ref())
@@ -1199,7 +1199,7 @@ fn note_valid_https(valid: &mut Vec<SocketAddr>, src: PeerAddr) {
     }
 }
 
-/// UDP -> TUN, stage 2: in arrival order, commit authenticated packets
+/// UDP or HTTPS -> TUN, stage 2: in arrival order, commit authenticated packets
 /// (replay window, roaming, session confirmation) and write them to TUN;
 /// everything else goes through the regular `handle_datagram` path.
 fn tun_writer(shared: &Shared, q: usize, order: &Receiver<RxBatch>) {
@@ -1266,7 +1266,7 @@ fn tun_writer(shared: &Shared, q: usize, order: &Receiver<RxBatch>) {
                 shared.timer.schedule(at);
             }
         }
-        batch.order_udp(&mut outcomes);
+        batch.order_committed(&mut outcomes);
         for (i, outcome) in outcomes.drain(..) {
             let Some(item) = batch.items.get(i) else {
                 continue;
@@ -2243,15 +2243,16 @@ mod tests {
     }
 
     #[test]
-    fn udp_delivery_restores_order_after_commit_without_crossing_replays_or_transports() {
+    fn delivery_restores_order_after_commit_without_crossing_replays_or_sources() {
         let now = Duration::from_secs(5);
         let (mut client, mut server) = established_pair(now);
-        let packets = packets_of_len(&[500, 501, 502, 503, 504, 505, 506, 507]);
+        let packets = packets_of_len(&[500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511]);
         let wires = sealed(&mut client, now, &packets);
         let mut batch = RxBatch::default();
         let from = udp(CLIENT);
         let moved = udp("192.0.2.17:51821");
         let https = PeerAddr::Https(CLIENT.parse().unwrap());
+        let other = PeerAddr::Https("192.0.2.10:40001".parse().unwrap());
         for (src, i) in [
             (from, 5),
             (from, 0),
@@ -2260,8 +2261,13 @@ mod tests {
             (from, 4),
             (from, 3),
             (moved, 2),
-            (https, 7),
-            (https, 6),
+            (https, 11),
+            (https, 10),
+            (https, 11),
+            (https, 9),
+            (https, 8),
+            (other, 7),
+            (other, 6),
         ] {
             batch.push_owned(src, wires[i].clone());
         }
@@ -2279,14 +2285,47 @@ mod tests {
             outcomes.push((i, outcome));
         }
 
-        batch.order_udp(&mut outcomes);
+        batch.order_committed(&mut outcomes);
         assert!(matches!(outcomes[3], (3, RxOutcome::Drop)));
+        assert!(matches!(outcomes[9], (9, RxOutcome::Drop)));
         let delivered: Vec<_> = outcomes
             .iter()
             .filter(|(_, outcome)| matches!(outcome, RxOutcome::Deliver(_)))
             .map(|(i, _)| batch.packet(&batch.items[*i]).len())
             .collect();
-        assert_eq!(delivered, [500, 501, 505, 503, 504, 502, 507, 506]);
+        assert_eq!(
+            delivered,
+            [500, 501, 505, 503, 504, 502, 510, 511, 508, 509, 506, 507]
+        );
+    }
+
+    #[test]
+    fn https_delivery_never_merges_session_counters_at_the_same_address() {
+        let now = Duration::from_secs(5);
+        let src = PeerAddr::Https(CLIENT.parse().unwrap());
+        let mut batch = RxBatch::default();
+        let mut outcomes = Vec::new();
+        // Both sessions have peer 0 and start their counters at the same value.
+        for _ in 0..2 {
+            let (mut client, mut server) = established_pair(now);
+            let wires = sealed(&mut client, now, &packets_of_len(&[500, 501]));
+            for mut wire in wires.into_iter().rev() {
+                let target = server.data_target(now, src, &wire).unwrap();
+                let (counter, ip) = target
+                    .cipher
+                    .open_in_place(&target.header, &mut wire)
+                    .unwrap();
+                assert!(server.commit_data(now, &target, counter, src, false));
+                outcomes.push((batch.items.len(), RxOutcome::Deliver(target.peer_id)));
+                batch.push_owned(src, wire);
+                let item = batch.items.last_mut().unwrap();
+                item.target = Some(target);
+                item.opened = Some((counter, ip));
+            }
+        }
+        batch.order_committed(&mut outcomes);
+        let order: Vec<_> = outcomes.iter().map(|(i, _)| *i).collect();
+        assert_eq!(order, [1, 0, 3, 2]);
     }
 
     #[test]
