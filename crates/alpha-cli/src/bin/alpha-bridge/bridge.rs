@@ -1,7 +1,7 @@
 //! In-memory forwarding between two independent responders. Socket I/O and
 //! queue waits happen only after releasing the session lock.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use alpha_core::{
     constants::DATA_PACKET_OVERHEAD, Action, Endpoint, PeerAddr, PeerId, PreparedSend, Tai64n,
@@ -75,6 +75,9 @@ impl Bridge {
         };
         let mut output = Output::default();
         let mut kept = 0;
+        let mut counters = [0; BURST];
+        let mut previous = None;
+        let mut run = 0;
         for index in 0..frames.len().min(BURST) {
             let (remote, data) = &mut frames[index];
             let src = if from_udp {
@@ -116,6 +119,24 @@ impl Bridge {
             }
             data.truncate(ip.end);
             frames.swap(kept, index);
+            if from_udp {
+                // SPEC §5: replay and roaming see arrival order. Only reorder
+                // adjacent accepted messages from the same sender and session.
+                if !previous.is_some_and(|(next, addr, cipher)| {
+                    next == index && addr == src && Arc::ptr_eq(&cipher, &session.cipher)
+                }) {
+                    run = kept;
+                }
+                previous = Some((index + 1, src, session.cipher));
+                counters[kept] = counter;
+                // The common in-order path moves nothing. On inversion move
+                // only frame handles, never copy or reallocate the plaintext.
+                if run < kept && counter < counters[kept - 1] {
+                    let pos = run + counters[run..kept].partition_point(|&n| n < counter);
+                    counters[pos..=kept].rotate_right(1);
+                    frames[pos..=kept].rotate_right(1);
+                }
+            }
             kept += 1;
         }
 

@@ -199,3 +199,108 @@ fn no_transit_before_confirmation_or_after_expiry_and_no_replay_refresh() {
     ))];
     assert_eq!(bridge.forward(true, &mut data, later, wall(later)).count, 1);
 }
+
+fn marked(source: &mut Endpoint, udp: bool, now: Duration, port: u8) -> Frame {
+    let mut packet = PACKET;
+    if !udp {
+        packet.swap(13, 17);
+    }
+    packet[21] = port;
+    sent(source.send_ip_packet(now, wall(now), PeerId(0), &packet, &mut OsRng))
+}
+
+fn delivered(
+    bridge: &mut Bridge,
+    target: &mut Endpoint,
+    udp: bool,
+    now: Duration,
+    frames: &mut [Frame],
+) -> Vec<u8> {
+    let result = bridge.forward(udp, frames, now, wall(now));
+    assert_eq!(result.target, Some(remote(!udp)));
+    assert!(result.control.is_empty());
+    frames[..result.count]
+        .iter()
+        .map(|(_, bytes)| {
+            let actions = target.handle_datagram(now, wall(now), remote(!udp), bytes, &mut OsRng);
+            actions
+                .into_iter()
+                .find_map(|action| match action {
+                    Action::DeliverIpPacket { bytes, .. } if bytes[8] == 63 => Some(bytes[21]),
+                    _ => None,
+                })
+                .expect("each forwarded frame must arrive as one authorized packet")
+        })
+        .collect()
+}
+
+#[test]
+fn restores_a_reversed_udp_burst_without_reordering_https() {
+    let (mut bridge, mut router, mut exit) = hosts();
+    let now = Duration::ZERO;
+    connect(&mut bridge, &mut router, true, now);
+    connect(&mut bridge, &mut exit, false, now);
+    for udp in [false, true] {
+        let (source, target) = if udp {
+            (&mut router, &mut exit)
+        } else {
+            (&mut exit, &mut router)
+        };
+        let mut expected: Vec<_> = (0..BURST as u8).collect();
+        let mut frames: Vec<_> = expected
+            .iter()
+            .map(|&port| marked(source, udp, now, port))
+            .collect();
+        frames.reverse();
+        if !udp {
+            expected.reverse();
+        }
+        assert_eq!(
+            delivered(&mut bridge, target, udp, now, &mut frames),
+            expected
+        );
+    }
+}
+
+#[test]
+fn udp_order_stops_at_replay_bad_tag_policy_drop_and_roaming() {
+    let (mut bridge, mut router, mut exit) = hosts();
+    let now = Duration::ZERO;
+    connect(&mut bridge, &mut router, true, now);
+    connect(&mut bridge, &mut exit, false, now);
+    let mut frames: Vec<_> = (0..13)
+        .map(|port| marked(&mut router, true, now, port))
+        .collect();
+    let moved: SocketAddr = "192.0.2.6:1234".parse().unwrap();
+    frames[2].0 = moved;
+    frames[3].0 = moved;
+    frames[6] = marked(&mut router, false, now, 99); // wrong source IP
+    *frames[9].1.last_mut().unwrap() ^= 1;
+    frames.reverse();
+    frames.insert(2, frames[0].clone()); // replay splits 12,11 from 10
+    assert_eq!(
+        delivered(&mut bridge, &mut exit, true, now, &mut frames),
+        [11, 12, 10, 7, 8, 4, 5, 2, 3, 0, 1]
+    );
+    assert_eq!(bridge.udp.peer_addr(PeerId(0)), Some(remote(true)));
+    assert!(frames[11..]
+        .iter()
+        .all(|(_, bytes)| bytes.iter().all(|&x| x == 0)));
+}
+
+#[test]
+fn udp_order_never_crosses_a_session_change() {
+    let (mut bridge, mut router, mut exit) = hosts();
+    let now = Duration::ZERO;
+    connect(&mut bridge, &mut router, true, now);
+    connect(&mut bridge, &mut exit, false, now);
+    let [a, b, c, d] = [0, 1, 2, 3].map(|id| marked(&mut router, true, now, id));
+    let later = Duration::from_secs(1);
+    connect(&mut bridge, &mut router, true, later);
+    let [e, f] = [4, 5].map(|id| marked(&mut router, true, later, id));
+    let mut frames = [d, c, f, e, b, a];
+    assert_eq!(
+        delivered(&mut bridge, &mut exit, true, later, &mut frames),
+        [2, 3, 4, 5, 0, 1]
+    );
+}
