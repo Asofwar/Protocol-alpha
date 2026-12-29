@@ -366,3 +366,71 @@ fn invalid_modes_and_incomplete_peers_fail_closed() {
         assert!(settings::from_uci(&vault, &data, &[]).is_err(), "{field}");
     }
 }
+
+#[test]
+fn transit_peer_requires_explicit_selective_routing_and_separate_identity() {
+    let lab = Lab::new();
+    let vault = Vault(&lab.0);
+    let key = |kind| vault.public(&vault.store(kind, "").unwrap()).unwrap();
+    let mut data = json!({
+        "proto":"alpha","role":"client","transport":"udp","addresses":["10.7.0.2/32"],
+        "key_id":vault.store("x25519","").unwrap(),"pq_id":vault.store("pq","").unwrap(),
+        "public_key":key("x25519"),"pq_public_key":key("pq"),"udp_source_port":"51822",
+        "allowed_ips":["0.0.0.0/0"],"endpoint":"192.0.2.2:51820",
+        "route_allowed_ips":"0","defaultroute":"0"
+    });
+    let load = |iface: &Value| settings::from_uci(&vault, iface, &[]);
+    let (normal, link) = load(&data).unwrap();
+    assert_eq!(normal.peers.len(), 1);
+    let baseline = link.update("test", &normal);
+    data["transit_port"] = json!("51821");
+    assert!(load(&data).is_err());
+    data["transit_public_key"] = key("x25519").into();
+    data["transit_pq_public_key"] = key("pq").into();
+    let (cfg, link) = load(&data).unwrap();
+    assert_eq!(cfg.peers.len(), 2);
+    assert_eq!(
+        cfg.peers[1].endpoint,
+        Some("192.0.2.2:51821".parse().unwrap())
+    );
+    assert!(cfg.peers[1].pq_public_key.is_some());
+    assert_eq!(cfg.peers[1].keepalive, Some(5));
+    let actual = link.update("test", &cfg);
+    for field in ["ipaddr", "ip6addr", "routes", "routes6"] {
+        assert_eq!(baseline[field], actual[field]);
+    }
+    assert_eq!(actual["routes"], json!([]));
+    for (field, id) in [
+        ("public_key", "key_id"),
+        ("transit_public_key", "key_id"),
+        ("pq_public_key", "pq_id"),
+        ("transit_pq_public_key", "pq_id"),
+    ] {
+        let local = vault.public(data[id].as_str().unwrap()).unwrap();
+        let mut bad = data.clone();
+        bad[field] = format!(" {local} ").into();
+        assert!(load(&bad).is_err(), "{field} must identify a remote peer");
+    }
+    for (name, value) in [
+        ("transit_port", json!("51820")),
+        ("transit_port", json!("0")),
+        ("transit_port", json!("-1")),
+        ("transit_port", json!([])),
+        ("transit_public_key", data["public_key"].clone()),
+        ("transit_pq_public_key", data["pq_public_key"].clone()),
+        ("transit_pq_public_key", json!("invalid")),
+        ("pq_public_key", Value::Null),
+        ("defaultroute", json!("1")),
+        ("route_allowed_ips", json!("1")),
+        ("udp_source_port", Value::Null),
+        ("addresses", json!(["10.7.0.2/24"])),
+        ("addresses", json!(["::2/128"])),
+        ("allowed_ips", json!(["10.7.0.0/24"])),
+        ("transport", json!("auto")),
+        ("psk_id", json!(vault.store("psk", "").unwrap())),
+    ] {
+        let mut bad = data.clone();
+        bad[name] = value;
+        assert!(load(&bad).is_err(), "{name}");
+    }
+}

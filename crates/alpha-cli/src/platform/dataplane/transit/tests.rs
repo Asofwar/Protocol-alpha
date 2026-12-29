@@ -214,3 +214,89 @@ fn mixed_batch_maps_two_independent_sessions_and_rejects_other_sources() {
         ]
     ));
 }
+
+#[test]
+fn packets_opened_on_the_control_path_still_need_a_matching_request() {
+    use super::super::TunQueue;
+    use crate::routing::RoutingTable;
+
+    let (mut first, mut second, mut servers) = connected();
+    let routing = RoutingTable::with_return_path("10.77.98.2".parse().unwrap());
+    // 10.77.98.2:12345 -> 9.9.9.9:443, empty UDP payload.
+    let request = [
+        69, 0, 0, 28, 0, 0, 64, 0, 64, 17, 188, 112, 10, 77, 98, 2, 9, 9, 9, 9, 48, 57, 1, 187, 0,
+        8, 0, 0,
+    ];
+    let mut reply = request;
+    reply[12..20].rotate_left(4);
+    reply[20..24].rotate_left(2);
+    let mut queue = TunQueue::default();
+    for allowed in [false, true] {
+        if allowed {
+            assert_eq!(routing.lookup_destination(&request), Some(PeerId(0)));
+        }
+        let now = Duration::from_secs(1);
+        let actions = servers[1].send_ip_packet(now, wall(1), LOCAL, &reply, &mut OsRng);
+        let (_, bytes) = datagrams(actions).pop().unwrap();
+        let mut batch = RxBatch::default();
+        // No preselected target: session confirmation and data can arrive in one batch.
+        batch.push_owned(udp(SECOND), bytes);
+        let RxOutcome::Slow(actions) =
+            second.commit(&mut first, now, wall(1), &batch, &batch.items[0])
+        else {
+            panic!("missing control-path actions");
+        };
+        let mut delivered = false;
+        for action in actions {
+            if let Action::DeliverIpPacket { peer_id, bytes } = action {
+                assert_eq!(peer_id, SECONDARY);
+                delivered = queue.push(&routing, peer_id, &bytes);
+            }
+        }
+        assert_eq!(delivered, allowed);
+    }
+    assert_eq!(routing.lookup_destination(&request), Some(SECONDARY));
+}
+
+#[test]
+fn only_a_fresh_authentic_keepalive_delays_the_secondary_probe() {
+    let (mut first, mut second, mut servers) = connected();
+    let actions = servers[1].tick(Duration::from_secs(5), wall(5), &mut OsRng);
+    let (_, bytes) = datagrams(actions).pop().unwrap();
+    let packet = || {
+        let mut batch = RxBatch::default();
+        batch.push_owned(udp(SECOND), bytes.clone());
+        batch
+    };
+    assert!(matches!(
+        receive(&mut first, &mut second, 5, packet()).as_slice(),
+        [RxOutcome::Deliver(SECONDARY)]
+    ));
+    assert!(matches!(
+        receive(&mut first, &mut second, 14, packet()).as_slice(),
+        [RxOutcome::Drop]
+    ));
+    for (at, expected) in [(19, 0), (20, 1), (21, 1)] {
+        let now = Duration::from_secs(at);
+        let mut actions = first.tick(now, wall(at), &mut OsRng);
+        second.tick(&mut first, now, wall(at), &mut actions);
+        assert_eq!(
+            first.handshake_status(now, LOCAL).unwrap().pending_attempts,
+            0
+        );
+        assert_eq!(
+            second
+                .endpoint
+                .handshake_status(now, LOCAL)
+                .unwrap()
+                .pending_attempts,
+            expected
+        );
+        if at == 21 {
+            assert!(
+                datagrams(actions).is_empty(),
+                "must not replace a pending handshake"
+            );
+        }
+    }
+}
