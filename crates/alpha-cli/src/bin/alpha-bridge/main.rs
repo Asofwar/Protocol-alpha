@@ -8,6 +8,7 @@ use alpha_cli::config::parse_and_validate_config;
 use clap::Parser;
 use zeroize::Zeroizing;
 
+pub mod bridge;
 pub mod policy;
 mod setup;
 
