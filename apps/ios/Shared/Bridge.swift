@@ -89,13 +89,21 @@ final class CoreLink {
         return ready.remote_ip
     }
 
-    func checkWorker() throws {
+    func diagnostics() throws -> [Diagnostic] {
+        try writeFrame(Data("J".utf8))
+        let data = try readFrame()
+        // A future diagnostic field must never stop a healthy tunnel.
+        return (try? JSONDecoder().decode([Diagnostic].self, from: data)) ?? []
+    }
+
+    func workerStopped() throws -> Bool {
         // Drain a bounded number per tick. The Rust queue holds at most 64 events.
         for _ in 0..<64 {
             try writeFrame(Data("E".utf8))
             guard let event = try reply(Event?.self) else { break }
-            if event.type == "stopped" { throw AlphaError.startup }
+            if event.type == "stopped" { return true }
         }
+        return false
     }
 
     func stats() throws -> TunnelStats {

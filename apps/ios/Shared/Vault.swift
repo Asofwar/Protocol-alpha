@@ -103,3 +103,53 @@ enum Vault {
         guard keychain.remove(try query(keychain, id)) == errSecSuccess else { throw AlphaError.storage }
     }
 }
+
+extension Vault {
+    // A distinct service keeps journal data out of profile listings and makes
+    // clearing the journal independent of any saved or running profile.
+    private static func journalQuery(_ keychain: Keychain) throws -> Item {
+        var item = try query(keychain)
+        item[kSecAttrService as String] = "ProtocolAlpha.diagnostics"
+        item[kSecAttrAccount as String] = "journal"
+        return item
+    }
+
+    private static func snapshot(_ keychain: Keychain) throws -> DiagnosticHistory? {
+        var query = try journalQuery(keychain)
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        query[kSecReturnData as String] = true
+        let (status, value) = keychain.match(query)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = value as? Data else { throw AlphaError.storage }
+        return try DiagnosticHistory(data)
+    }
+
+    static func diagnostics(using keychain: Keychain = .device) throws -> [Diagnostic] {
+        try snapshot(keychain)?.rows ?? []
+    }
+
+    /// Only the extension writes, on one serial queue. Re-read on changes so
+    /// a clear from the app cannot be undone by a cached snapshot.
+    static func appendDiagnostics(_ rows: [Diagnostic], using keychain: Keychain = .device) throws {
+        guard !rows.isEmpty else { return }
+        let existing = try snapshot(keychain)
+        var history = existing ?? DiagnosticHistory()
+        history.append(rows)
+        var item = try journalQuery(keychain)
+        let bytes = try history.encoded()
+        if existing == nil {
+            item[kSecValueData as String] = bytes
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            guard keychain.add(item) == errSecSuccess else { throw AlphaError.storage }
+        } else {
+            let status = keychain.update(item, [kSecValueData as String: bytes])
+            // If cleared during this update, discard the stale write.
+            guard status == errSecSuccess || status == errSecItemNotFound else { throw AlphaError.storage }
+        }
+    }
+
+    static func clearDiagnostics(using keychain: Keychain = .device) throws {
+        let status = keychain.remove(try journalQuery(keychain))
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw AlphaError.storage }
+    }
+}

@@ -1,3 +1,4 @@
+import NetworkExtension
 import Security
 import XCTest
 @testable import Alpha
@@ -21,7 +22,9 @@ final class VaultTests: XCTestCase {
 
         func match(_ query: Vault.Item) -> (OSStatus, Any?) {
             XCTAssertEqual(query[kSecAttrAccessGroup as String] as? String, "test.shared")
-            XCTAssertEqual(query[kSecAttrService as String] as? String, "ProtocolAlpha.profiles")
+            let diagnostics = query[kSecAttrAccount as String] as? String == "journal"
+            XCTAssertEqual(query[kSecAttrService as String] as? String,
+                           diagnostics ? "ProtocolAlpha.diagnostics" : "ProtocolAlpha.profiles")
             if locked { return (errSecInteractionNotAllowed, nil) }
             if let account = query[kSecAttrAccount as String] as? String {
                 reads += 1
@@ -79,6 +82,43 @@ final class VaultTests: XCTestCase {
         allowed_ips = ["0.0.0.0/0"]
         \(peerExtra)
         """.utf8))
+    }
+
+    func testSystemStopReasonsDifferFromManualStops() {
+        XCTAssertEqual(Diagnostic(stop: .userInitiated).level, .info)
+        XCTAssertEqual(Diagnostic(stop: .userInitiated).code, .user_stopped)
+        XCTAssertEqual(Diagnostic(stop: .noNetworkAvailable).code, .no_network)
+        XCTAssertEqual(Diagnostic(stop: .unrecoverableNetworkChange).code, .network_change_stop)
+        XCTAssertEqual(Diagnostic(stop: .superceded).code, .superseded)
+        XCTAssertEqual(Diagnostic(stop: .connectionFailed).level, .error)
+        XCTAssertEqual(Diagnostic(stop: .none).code, .stopped)
+    }
+
+    func testDiagnosticsAreSeparateBoundedAndClearableWithAnActiveProfile() throws {
+        let items = Items()
+        let keychain = items.keychain
+        let profile = try Profile(name: "local")
+        try Vault.add(profile, content: source(), using: keychain)
+        XCTAssertTrue(try Vault.diagnostics(using: keychain).isEmpty)
+        try Vault.appendDiagnostics([], using: keychain)
+        XCTAssertEqual(items.rows.count, 1)
+        let first = Diagnostic(.start, .info)
+        let second = Diagnostic(.pump_failed, .error)
+        try Vault.appendDiagnostics([first], using: keychain)
+        try Vault.appendDiagnostics([second], using: keychain)
+        XCTAssertEqual(try Vault.diagnostics(using: keychain), [first, second])
+        XCTAssertEqual(items.rows["journal"]?[kSecAttrService as String] as? String, "ProtocolAlpha.diagnostics")
+
+        items.rejectWrite = true
+        XCTAssertThrowsError(try Vault.appendDiagnostics([Diagnostic(.offline, .warn)], using: keychain))
+        XCTAssertEqual(try Vault.diagnostics(using: keychain), [first, second])
+        items.locked = true
+        XCTAssertThrowsError(try Vault.diagnostics(using: keychain))
+        items.locked = false
+        try Vault.clearDiagnostics(using: keychain)
+        try Vault.clearDiagnostics(using: keychain)
+        XCTAssertEqual(try Vault.list(using: keychain), [profile])
+        XCTAssertTrue(try Vault.diagnostics(using: keychain).isEmpty)
     }
 
     func testEditKeepsPrivateRootInTheProfileOnly() throws {
