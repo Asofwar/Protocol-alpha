@@ -54,6 +54,8 @@ table inet lab {
     counter fast { }
     chain pre {
         type filter hook prerouting priority -150;
+        # Count only the tested IPv4 traffic, excluding background IPv6 packets.
+        meta nfproto != ipv4 return
         iifname "first" counter name plain
         iifname "second" counter name fast
         iifname "second" ct mark set 1
