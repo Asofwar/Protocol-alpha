@@ -125,10 +125,14 @@ impl Link {
     }
 }
 
-// A listener conflict persists until an operator changes the port or
-// releases it. Let netifd retry transient failures (e.g. uplink not ready).
-fn start_failure(server: bool, err: &(dyn std::error::Error + 'static)) -> (&'static str, bool) {
-    if server
+fn fixed_port(cfg: &Config) -> bool {
+    cfg.interface.listen_port.is_some() || cfg.interface.udp_source_port.is_some()
+}
+
+// A fixed port conflict persists until the operator frees or changes the port.
+// Let netifd retry transient failures (e.g. uplink not ready).
+fn start_failure(fixed: bool, err: &(dyn std::error::Error + 'static)) -> (&'static str, bool) {
+    if fixed
         && err
             .downcast_ref::<std::io::Error>()
             .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
@@ -198,9 +202,9 @@ pub(crate) fn run(action: Action) -> Result<()> {
         return Err("interface already exists".into());
     }
     crate::init_logging();
-    let server = cfg.interface.listen_port.is_some();
+    let fixed = fixed_port(&cfg);
     linux::run_up(cfg, name, linux::Network::Netifd(link)).inspect_err(|err| {
-        let (code, block_restart) = start_failure(server, err.as_ref());
+        let (code, block_restart) = start_failure(fixed, err.as_ref());
         report_failure(name, code, block_restart);
     })
 }

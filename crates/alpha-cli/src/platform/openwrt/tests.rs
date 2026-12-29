@@ -51,7 +51,7 @@ fn keys_stay_out_of_uci_and_the_rpc_reply() {
 }
 
 #[test]
-fn block_restarts_only_for_listener_conflicts() {
+fn block_restarts_only_for_fixed_port_conflicts() {
     use std::io::{Error, ErrorKind};
     let busy = Error::from(ErrorKind::AddrInUse);
     assert_eq!(start_failure(true, &busy), ("ALPHA_PORT", true));
@@ -219,12 +219,16 @@ fn udp_source_port_reaches_the_client_socket_only_when_configured() {
         assert_eq!(cfg.interface.listen_port, None);
         alpha_cli::client::udp_bind_addr(&cfg)
     };
+    let busy = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+    let conflict = |iface: &Value| start_failure(fixed_port(&load(iface).unwrap()), &busy);
+    assert_eq!(conflict(&data), ("ALPHA_START", false));
     assert_eq!(bind(&data), "0.0.0.0:0".parse().unwrap());
     for bad in [json!("0"), json!("65536"), json!("bad"), json!(["51822"])] {
         data["udp_source_port"] = bad;
         assert!(load(&data).is_err());
     }
     data["udp_source_port"] = json!("51822");
+    assert_eq!(conflict(&data), ("ALPHA_PORT", true));
     assert_eq!(bind(&data), "0.0.0.0:51822".parse().unwrap());
     data["endpoint"] = json!("[2001:db8::1]:51820");
     data["https_endpoint"] = json!("alpha.test:443");
@@ -297,6 +301,7 @@ fn server_uses_enabled_peers_and_rejects_unsafe_files() {
         settings::from_uci(&vault, &iface, &[peer("10.7.0.1/24"), peer("10.7.0.2/24")]).is_err()
     );
     assert_eq!(cfg.interface.listen_port, Some(51821));
+    assert!(fixed_port(&cfg));
     assert_eq!(cfg.interface.udp_source_port, None);
     let mut conflict = iface.clone();
     conflict["udp_source_port"] = json!("51822");

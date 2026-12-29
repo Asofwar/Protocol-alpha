@@ -95,6 +95,7 @@
 | T-29.22b | Настройка BBR для клиента HTTPS в LuCI | T-29.22a | `openwrt/files/www`, `openwrt/po`, `openwrt/tests` | done (PR #304) |
 | T-29.27b | Закреплять исходящий UDP-порт клиента без смены его роли | T-10 | `client`, `config`, `profile`, `openwrt/settings`, `docs/configuration.md` | done |
 | T-29.27c | Передавать исходящий UDP-порт из UCI в клиент OpenWrt | T-29.27b | `platform/openwrt`, `netifd`, `openwrt/tests`, `docs/openwrt.md` | done |
+| T-29.27d | Останавливать перезапуски netifd при занятом порте клиента | T-29.27c | `platform/openwrt`, `openwrt`, `docs/openwrt.md` | done |
 | T-14 | Максимальная скорость | T-12 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*`, `crates/alpha-cli/src/client*`, `docs/benchmarks.md`, `scripts/bench-pair.sh` | done (PR #43, #46, #55, #56, #59, #63, #67, #70, #74, #76, #79, #84) |
 | T-14.7a | Очищать пропущенные пакеты в поточном клиенте | T-14.7 | `client/threads.rs`, `client/threads/tests.rs` | done |
 | T-29.9a | Распределение IP-потоков между каналами | T-14 | `alpha-cli/src/flow.rs`, `fuzz` | done (PR #266) |

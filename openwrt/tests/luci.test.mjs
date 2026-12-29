@@ -52,6 +52,7 @@ function formFields(proto, props = {}) {
 test('a port conflict explains how to restart the server', () => {
 	const { errors } = protocol();
 	assert.match(errors.ALPHA_PORT, /port.+in use/i);
+	assert.doesNotMatch(errors.ALPHA_PORT, /server/i);
 	assert.match(errors.ALPHA_PORT, /restart/i);
 	assert.notEqual(errors.ALPHA_PORT, errors.ALPHA_START);
 });
