@@ -1280,6 +1280,22 @@ fn journal_tells_of_another_network_on_https() {
     assert_eq!(story.step(Some(900), 0, https), up);
 }
 
+/// The first handshake succeeded, but HTTPS already reported a disconnect
+/// before the once-a-second tracker got to sample that session.
+#[test]
+fn negative_a_late_handshake_sample_does_not_undo_an_https_cut() {
+    let (_, https) = addrs();
+    let mut story = Story::new();
+    assert_eq!(story.cut(Some(1), 0), []);
+    // A new TCP connection alone is not proof the server kept the session.
+    assert_eq!(story.step(Some(1), 0, https), []);
+    assert_eq!(
+        story.step(Some(3), 0, https),
+        [connected(Transport::Https, HTTPS)]
+    );
+    assert_eq!(story.step(Some(3), 0, https), []);
+}
+
 /// The HTTPS client tells of a cut and of the new connection. The server
 /// may have started anew: that the old session has time left does not mean
 /// that the tunnel works.
