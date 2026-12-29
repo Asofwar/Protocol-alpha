@@ -1242,7 +1242,10 @@ impl StatusTracker {
         self.note_no_answer(status, addr, probe, https_before, control);
 
         let started = status.session_started_at;
-        let new_session = started.is_some() && started != self.session_started_at;
+        // HTTPS may have reported a cut since this handshake completed.
+        // Do not follow the cut with a stale "connected" or "moved".
+        let new_session =
+            started.is_some() && started != self.session_started_at && is_up(addr, self.https);
         if new_session {
             self.unanswered = false;
         }
