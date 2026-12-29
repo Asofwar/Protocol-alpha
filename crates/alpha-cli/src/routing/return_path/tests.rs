@@ -1,5 +1,5 @@
 use super::*;
-use crate::routing::RoutingTable;
+use crate::{clock::tests::Sleeper, routing::RoutingTable};
 
 const ROUTER: Ipv4Addr = Ipv4Addr::new(10, 92, 0, 2);
 const SERVER: Ipv4Addr = Ipv4Addr::new(9, 9, 9, 9);
@@ -158,4 +158,130 @@ fn secondary_needs_a_local_request_and_an_exact_reverse_tuple() {
     for peer in [PeerId(0), PeerId(1)] {
         assert!(!table.is_allowed_source(peer, &query));
     }
+}
+
+#[test]
+fn new_syn_replaces_old_approval_and_binds_the_ack_even_at_wraparound() {
+    let table = RoutingTable::with_return_path(ROUTER);
+    let syn = tcp(false, 2, 100, 0);
+    let reply = tcp(true, 18, 851, 101);
+    let ack = tcp(false, 16, 101, 852);
+    assert_eq!(table.lookup_destination(&syn), Some(PeerId(0)));
+    assert!(!table.is_allowed_source(PeerId(1), &tcp(true, 18, 851, 102)));
+    assert!(!table.is_allowed_source(PeerId(1), &tcp(true, 16, 851, 101)));
+    assert!(table.is_allowed_source(PeerId(1), &reply));
+    assert_eq!(table.lookup_destination(&ack), Some(PeerId(1)));
+    assert_eq!(
+        table.lookup_destination(&tcp(false, 2, u32::MAX, 0)),
+        Some(PeerId(0))
+    );
+    assert!(!table.is_allowed_source(PeerId(1), &reply));
+    assert!(table.is_allowed_source(PeerId(1), &tcp(true, 18, 888, 0)));
+    assert!(table.is_allowed_source(PeerId(1), &tcp(true, 20, 889, 0)));
+    assert!(!table.is_allowed_source(PeerId(1), &tcp(true, 16, 889, 0)));
+}
+
+#[test]
+fn syn_payload_may_be_accepted_or_deferred_but_a_different_ack_is_not_a_reply() {
+    let table = RoutingTable::with_return_path(ROUTER);
+    let mut syn = tcp(false, 2, 100, 0);
+    syn.extend_from_slice(&[4, 5, 6]);
+    syn[3] = 43;
+    checksum(&mut syn);
+    for ack in [101, 104] {
+        assert_eq!(table.lookup_destination(&syn), Some(PeerId(0)));
+        assert!(!table.is_allowed_source(PeerId(1), &tcp(true, 18, 200, 105)));
+        assert!(table.is_allowed_source(PeerId(1), &tcp(true, 18, 200, ack)));
+    }
+}
+
+#[test]
+fn after_primary_handshake_first_data_still_requires_a_matching_reply() {
+    let table = RoutingTable::with_return_path(ROUTER);
+    let syn = tcp(false, 2, 100, 0);
+    let syn_ack = tcp(true, 18, 851, 101);
+    let ack = tcp(false, 16, 101, 852);
+    let mut data = ack.clone();
+    data.extend_from_slice(&[4, 5, 6]);
+    data[3] = 43;
+    checksum(&mut data);
+    assert_eq!(table.lookup_destination(&syn), Some(PeerId(0)));
+    assert!(table.is_allowed_source(PeerId(0), &syn_ack));
+    assert!(!table.is_allowed_source(PeerId(1), &syn_ack));
+    assert_eq!(table.lookup_destination(&ack), Some(PeerId(0)));
+    assert_eq!(table.lookup_destination(&data), Some(PeerId(0)));
+    assert!(!table.is_allowed_source(PeerId(1), &syn_ack));
+    assert!(!table.is_allowed_source(PeerId(1), &tcp(true, 16, 851, 101)));
+    assert!(table.is_allowed_source(PeerId(1), &tcp(true, 16, 852, 104)));
+    assert_eq!(
+        table.lookup_destination(&tcp(false, 16, 104, 852)),
+        Some(PeerId(1))
+    );
+}
+
+#[test]
+fn retry_on_primary_and_resume_a_live_tcp_connection_without_a_new_syn() {
+    let mut table = RoutingTable::with_return_path(ROUTER);
+    let sleeper = Sleeper::default();
+    table.return_path.as_mut().unwrap().clock = sleeper.clock();
+    let request = tcp(false, 16, 101, 852);
+    let response = tcp(true, 16, 852, 101);
+    assert_eq!(table.lookup_destination(&request), Some(PeerId(0)));
+    assert!(!table.is_allowed_source(PeerId(1), &tcp(true, 16, 4, 5)));
+    assert!(table.is_allowed_source(PeerId(1), &response));
+    for _ in 0..5 {
+        sleeper.sleep_secs(12);
+        assert_eq!(table.lookup_destination(&request), Some(PeerId(1)));
+        assert!(table.is_allowed_source(PeerId(1), &response));
+    }
+    // A short gap without ACKs must not put this stream back on the primary.
+    sleeper.sleep_secs(118);
+    assert_eq!(table.lookup_destination(&request), Some(PeerId(1)));
+    sleeper.sleep_secs(3);
+    assert_eq!(table.lookup_destination(&request), Some(PeerId(0)));
+    assert!(table.is_allowed_source(PeerId(1), &response));
+    sleeper.sleep_secs(121);
+    assert!(!table.is_allowed_source(PeerId(1), &response));
+    assert_eq!(table.lookup_destination(&request), Some(PeerId(0)));
+    assert!(table.is_allowed_source(PeerId(1), &response));
+    assert_eq!(table.lookup_destination(&request), Some(PeerId(1)));
+}
+
+#[test]
+fn udp_retries_on_primary_after_fifteen_seconds_without_a_reply() {
+    let mut table = RoutingTable::with_return_path(ROUTER);
+    let sleeper = Sleeper::default();
+    table.return_path.as_mut().unwrap().clock = sleeper.clock();
+    let request = packet(false, 12345, 443, None);
+    let reply = packet(true, 12345, 443, None);
+    assert_eq!(table.lookup_destination(&request), Some(PeerId(0)));
+    assert!(table.is_allowed_source(PeerId(1), &reply));
+    sleeper.sleep_secs(14);
+    assert_eq!(table.lookup_destination(&request), Some(PeerId(1)));
+    sleeper.sleep_secs(2);
+    assert_eq!(table.lookup_destination(&request), Some(PeerId(0)));
+    assert!(table.is_allowed_source(PeerId(1), &reply));
+    assert_eq!(table.lookup_destination(&request), Some(PeerId(1)));
+}
+
+#[test]
+fn a_full_bucket_never_transfers_authorization_or_keeps_udp_alive_on_replies_alone() {
+    let mut table = RoutingTable::with_return_path(ROUTER);
+    let sleeper = Sleeper::default();
+    let paths = table.return_path.as_mut().unwrap();
+    paths.clock = sleeper.clock();
+    paths.buckets = Box::new([Mutex::default()]);
+    for port in 1000..1005 {
+        assert_eq!(
+            table.lookup_destination(&packet(false, port, 80, None)),
+            Some(PeerId(0))
+        );
+        assert!(table.is_allowed_source(PeerId(1), &packet(true, port, 80, None)));
+        sleeper.sleep_secs(1);
+    }
+    assert!(!table.is_allowed_source(PeerId(1), &packet(true, 1000, 80, None)));
+    sleeper.sleep_secs(20);
+    assert!(table.is_allowed_source(PeerId(1), &packet(true, 1004, 80, None)));
+    sleeper.sleep_secs(10);
+    assert!(!table.is_allowed_source(PeerId(1), &packet(true, 1004, 80, None)));
 }
