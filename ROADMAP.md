@@ -99,6 +99,7 @@
 | T-29.28b | Проверять направление и адреса пакета до пересылки между двумя сеансами | T-29.28a | `alpha-bridge/policy`, `fuzz` | done |
 | T-29.28c | Передавать проверенные пакеты между независимыми сеансами Alpha в памяти | T-29.28b | `alpha-bridge/bridge.rs`, `bridge/tests.rs` | done |
 | T-29.28d | Запускать транзит UDP и HTTP/2 в одном процессе Linux без промежуточных TUN | T-29.28c | `alpha-bridge/{main,runtime}.rs` | done |
+| T-29.28f | Восстанавливать порядок подтверждённых пакетов UDP перед пересылкой на мосту | T-29.28d | `bin/alpha-bridge/bridge.rs`, `bridge/tests.rs` | done |
 | T-29.22b | Настройка BBR для клиента HTTPS в LuCI | T-29.22a | `openwrt/files/www`, `openwrt/po`, `openwrt/tests` | done (PR #304) |
 | T-29.27b | Закреплять исходящий UDP-порт клиента без смены его роли | T-10 | `client`, `config`, `profile`, `openwrt/settings`, `docs/configuration.md` | done |
 | T-29.27c | Передавать исходящий UDP-порт из UCI в клиент OpenWrt | T-29.27b | `platform/openwrt`, `netifd`, `openwrt/tests`, `docs/openwrt.md` | done |
