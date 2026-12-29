@@ -131,6 +131,7 @@
 | T-29.11c | Счётчики процессов и соединений | T-29.8b | `transport`, `docs/architecture.md` | done (PR #283) |
 | T-29.11d | Выдача метрик для наблюдателя | T-29.11c | `platform/linux`, `alpha-managed@.service` | done (PR #285) |
 | T-18 | Постквантовая аутентификация (SPEC 0.2) | T-13 | `SPEC.md`, `crates/alpha-core/src/{handshake,handshake_v2,kem,assembly,obfs,constants}.rs`, `crates/alpha-core/src/endpoint/*`, `crates/alpha-cli/src/{keys,config,client,diagnose,main}.rs`, `crates/alpha-cli/src/platform/linux.rs`, `scripts/netns-test.sh`, `fuzz/*` | done |
+| T-29.9e | Проверка переключения и возврата каналов | T-29.9c | `dataplane`, `docs/cli.md` | done (PR #290) |
 | T-20 | GUI-клиент в духе WG Tunnel (Android и компьютеры) | T-15, T-16 | `apps/{autotunnel,ui,app,desktop}/*`, `apps/settings.gradle.kts`, `apps/gradle/libs.versions.toml`, `crates/alpha-cli/src/service*`, `docs/{desktop-app,desktop-service,android}.md` | done (PR #51, #58, #77, #80, #83, #91–#101); до выпуска ручная проверка на устройствах, см. раздел T-20 |
 | T-28.2c | Учитывать непроверенные исключения Wi-Fi в правилах доверия и выбора профиля | T-20 | `service/rules`, `apps/autotunnel`, `docs/android.md` | done (PR #308) |
 | T-29.12a | Графики скорости и задержки с показателями процессов Alpha | T-29.10a | `admin/web`, `deploy/tests` | done (PR #273) |
