@@ -90,6 +90,32 @@ pub enum HttpsFailure {
     Protocol,
 }
 
+/// The last operation observed on a live HTTPS connection. Only stable
+/// categories go into the journal, never a message or a peer's close text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpsLoss {
+    /// The interface no longer owns the local address of the socket.
+    AddressLost,
+    /// The local sender of the outgoing queue went away.
+    QueueClosed,
+    /// Sending a WebSocket message failed.
+    WriteFailed,
+    /// The send deadline expired without progress.
+    WriteTimeout,
+    /// The HTTP/2 request body stopped accepting data.
+    RequestClosed,
+    /// Reading a WebSocket message or an HTTP/2 frame failed.
+    ReadFailed,
+    /// The HTTP/2 record length was invalid (SPEC.md §12.4.2).
+    InvalidRecord,
+    /// The incoming stream reached its end.
+    StreamEnded,
+    /// Preserve the rest of an entry written by a newer service.
+    #[serde(other)]
+    Unknown,
+}
+
 /// One event. Its `code` is the name in snake case.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
@@ -175,6 +201,15 @@ pub enum Event {
     HttpsLost {
         /// Address of the server.
         server: String,
+        /// Observed cause, absent in older journals.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<HttpsLoss>,
+        /// Actual framing on this connection, not the preference in the profile.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        framing: Option<String>,
+        /// Scheduled wait. A network change or shutdown may interrupt it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_ms: Option<u64>,
     },
     /// The name of the HTTPS server had no address when the tunnel started;
     /// it is looked up again while the tunnel tries UDP.
@@ -266,10 +301,15 @@ impl Event {
             | Self::NoAnswer { server: text, .. }
             | Self::Connected { server: text, .. }
             | Self::Moved { server: text, .. }
-            | Self::HttpsLost { server: text }
             | Self::HttpsNoAddress { host: text }
             | Self::SendFailed { error: text }
             | Self::Failed { error: text } => clean(text),
+            Self::HttpsLost {
+                server, framing, ..
+            } => {
+                clean(server);
+                framing.iter_mut().for_each(clean);
+            }
             Self::HttpsConnected { server, framing } => {
                 clean(server);
                 clean(framing);

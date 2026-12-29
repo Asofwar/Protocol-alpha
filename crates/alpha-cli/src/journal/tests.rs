@@ -98,7 +98,12 @@ fn https_connections_that_lead_nowhere_do_not_push_the_rest_out() {
         server: server(),
         framing: "h2".into(),
     };
-    let lost = Event::HttpsLost { server: server() };
+    let lost = Event::HttpsLost {
+        server: server(),
+        reason: Some(HttpsLoss::ReadFailed),
+        framing: Some("h2".into()),
+        retry_ms: Some(1000),
+    };
     let silent = Event::NoAnswer {
         transport: Transport::Https,
         server: server(),
@@ -140,9 +145,9 @@ fn an_https_connection_and_its_failure_do_not_hide_behind_each_other() {
         server: "192.0.2.1:443".into(),
         framing: "h2".into(),
     };
-    let lost = Event::HttpsLost {
-        server: "192.0.2.1:443".into(),
-    };
+    let old = json!({"code":"https_lost","server":"192.0.2.1:443"});
+    let lost: Event = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&lost).unwrap(), old);
     let refused = Event::HttpsFailed {
         reason: HttpsFailure::Tcp,
         status: None,

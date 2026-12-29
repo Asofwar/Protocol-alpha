@@ -1315,6 +1315,9 @@ fn cuts_of_a_working_tunnel_do_not_push_the_rest_out() {
         let started = Some(minute / 2 * 120);
         story.control.note(Event::HttpsLost {
             server: HTTPS.into(),
+            reason: None,
+            framing: None,
+            retry_ms: None,
         });
         story.tracker.https = None;
         story.see_quietly(status(started, 0), https);
