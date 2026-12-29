@@ -344,6 +344,25 @@ impl Shared {
         self.endpoint.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn prepare_run(
+        &self,
+        now: Duration,
+        wall: Tai64n,
+        peer: PeerId,
+        packets: &[&[u8]],
+    ) -> Result<PreparedSend, Vec<Action>> {
+        let plan = |ep: &mut Endpoint, id| {
+            let planned = ep.prepare_send(now, wall, id, packets, &mut OsRng);
+            if planned.is_ok() {
+                if let Some(at) = ep.data_timer_deadline(now, [id]) {
+                    self.timer.schedule(at);
+                }
+            }
+            planned
+        };
+        plan(&mut self.endpoint(), peer)
+    }
+
     fn now(&self) -> Duration {
         self.clock.now()
     }
@@ -908,15 +927,7 @@ fn tun_reader(shared: &Shared, q: usize) {
                     wipe_tun_slots(&mut bufs, run.iter().map(|&(_, i)| i));
                     continue;
                 }
-                let now = shared.now();
-                let mut endpoint = shared.endpoint();
-                let planned = endpoint.prepare_send(now, unix_now, peer_id, packets, &mut OsRng);
-                if planned.is_ok() {
-                    if let Some(at) = endpoint.data_timer_deadline(now, [peer_id]) {
-                        shared.timer.schedule(at);
-                    }
-                }
-                planned
+                shared.prepare_run(shared.now(), unix_now, peer_id, packets)
             };
             match planned {
                 Ok(prepared) => {
@@ -1189,6 +1200,39 @@ fn open_targets(batch: &mut RxBatch) {
     }
 }
 
+fn commit_item(
+    endpoint: &mut Endpoint,
+    now: Duration,
+    unix_now: Tai64n,
+    batch: &RxBatch,
+    item: &RxItem,
+) -> RxOutcome {
+    match (&item.target, &item.opened) {
+        (Some(target), Some((counter, ip))) => {
+            // A replay inside the window fails the commit and is
+            // dropped silently (`SPEC.md` §5, §6.6).
+            let keepalive = ip.is_empty();
+            if endpoint.commit_data(now, target, *counter, item.src, keepalive) {
+                RxOutcome::Deliver(target.peer_id)
+            } else {
+                RxOutcome::Drop
+            }
+        }
+        // Failed AEAD: `open_in_place` wiped it (`SPEC.md` §6.6).
+        // A handshake whose masked bytes happen to unmask to a
+        // session's index (2^-32 per session) is lost with it,
+        // like any lost datagram, and is sent again.
+        (Some(_), None) => RxOutcome::Drop,
+        (None, _) => RxOutcome::Slow(endpoint.handle_datagram(
+            now,
+            unix_now,
+            item.src,
+            batch.message(item),
+            &mut OsRng,
+        )),
+    }
+}
+
 /// Remembers that a message from `src` was accepted by the core, if it came
 /// over HTTPS; each connection is listed once per batch.
 fn note_valid_https(valid: &mut Vec<SocketAddr>, src: PeerAddr) {
@@ -1232,30 +1276,7 @@ fn tun_writer(shared: &Shared, q: usize, order: &Receiver<RxBatch>) {
         {
             let mut endpoint = shared.endpoint();
             for (i, item) in batch.items.iter().enumerate() {
-                let outcome = match (&item.target, &item.opened) {
-                    (Some(target), Some((counter, ip))) => {
-                        // A replay inside the window fails the commit and is
-                        // dropped silently (`SPEC.md` §5, §6.6).
-                        let keepalive = ip.is_empty();
-                        if endpoint.commit_data(now, target, *counter, item.src, keepalive) {
-                            RxOutcome::Deliver(target.peer_id)
-                        } else {
-                            RxOutcome::Drop
-                        }
-                    }
-                    // Failed AEAD: `open_in_place` wiped it (`SPEC.md` §6.6).
-                    // A handshake whose masked bytes happen to unmask to a
-                    // session's index (2^-32 per session) is lost with it,
-                    // like any lost datagram, and is sent again.
-                    (Some(_), None) => RxOutcome::Drop,
-                    (None, _) => RxOutcome::Slow(endpoint.handle_datagram(
-                        now,
-                        unix_now,
-                        item.src,
-                        batch.message(item),
-                        &mut OsRng,
-                    )),
-                };
+                let outcome = commit_item(&mut endpoint, now, unix_now, &batch, item);
                 outcomes.push((i, outcome));
             }
             let committed = outcomes.iter().filter_map(|(_, outcome)| match outcome {
