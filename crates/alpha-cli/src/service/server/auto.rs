@@ -181,8 +181,9 @@ impl<R: TunnelRunner> Service<R> {
             state.seen = None;
             state.engine.network_changed(auto.now(), network)
         } else {
+            // A timer or retry still belongs to the previous network.
             state.seen = Some(network);
-            state.engine.poll(auto.now())
+            return;
         };
         self.obey(&mut state, action).await;
         auto.publish(&state);
@@ -247,7 +248,13 @@ impl<R: TunnelRunner> Service<R> {
         }
         let action = state.engine.rules_changed(auto.now(), config.rules.clone());
         state.config = config;
-        self.obey(&mut state, action).await;
+        if state.seen.is_some() {
+            // The engine assumes its action succeeded. Recheck against the
+            // actual tunnel once the network settles, even after further edits.
+            state.engine.failed();
+        } else {
+            self.obey(&mut state, action).await;
+        }
         auto.publish(&state);
         Ok(auto.status())
     }

@@ -9,6 +9,17 @@ export function size(value, rate = false) {
   return decimal.format(value) + "\u00a0" + ["Б","КБ","МБ","ГБ","ТБ"][index] + (rate ? "/с" : "");
 }
 
+// Rates are bytes per second, like the aggregate chart. Stored totals
+// outlive a failed poll, but its rates can no longer be shown as current.
+export function transfer(client,live) {
+  const t = client.traffic;
+  const row = (name,kind,bytes) => ({name,kind,
+    volume:bytes == null ? "Нет данных" : size(bytes),
+    rate:live && t?.[kind] != null ? size(t[kind],true) : null
+  });
+  return [row("Получено","rx",t?.received),row("Отправлено","tx",t?.sent)];
+}
+
 export const exhausted = c => c.quota_mib > 0 && c.used_bytes >= c.quota_mib * 1048576;
 
 export function active(c, at) {
@@ -56,6 +67,42 @@ export function escape(text) {
 
 export function initials(name) {
   return (name.match(/[\p{L}\p{N}]+/gu) || ["?"]).slice(0,2).map(part => Array.from(part)[0]).join("").toUpperCase();
+}
+
+// Keep one readable stem across the two downloads and the system share sheet.
+// The fixed prefix also protects names reserved by Windows.
+export function profileFiles(name,{id,profile,qr},browser = window) {
+  const words = Array.from(name.normalize("NFC")).slice(0,48).join("").match(/[\p{L}\p{N}]+/gu) || [];
+  const stem = ["Alpha",...words,Number.isSafeInteger(id) ? id : null].filter(Boolean).join("-");
+  const toml = {name:stem+".toml",type:"application/toml",data:profile};
+  let png = null, file = null;
+  if (qr) {
+    try {
+      const bytes = atob(qr);
+      if (bytes.startsWith("\x89PNG\r\n\x1a\n")) {
+        png = {name:stem+".png",type:"image/png",data:Uint8Array.from(bytes,c=>c.charCodeAt(0))};
+      }
+    } catch { /* The TOML is enough to import the profile. */ }
+  }
+  const nav = browser.navigator;
+  if (typeof browser.File === "function" && typeof nav?.share === "function" && typeof nav.canShare === "function") {
+    try {
+      const candidate = new browser.File([profile],toml.name,{type:toml.type});
+      if (nav.canShare({files:[candidate]})) file = candidate;
+    } catch { /* Downloads remain available when file sharing is blocked. */ }
+  }
+  return {toml,png,file};
+}
+
+// Call from the click itself. A profile must never become a link or a text preview.
+export async function shareProfile(file,event,nav = navigator) {
+  if (!file || !event.isTrusted || nav.userActivation?.isActive === false) return "";
+  try {
+    await nav.share({files:[file]});
+  } catch (error) {
+    if (error?.name !== "AbortError") return "Не удалось передать файл. Скачайте TOML и отправьте его вручную.";
+  }
+  return "";
 }
 
 // Quote CSV fields, including values that a spreadsheet would treat as a formula.

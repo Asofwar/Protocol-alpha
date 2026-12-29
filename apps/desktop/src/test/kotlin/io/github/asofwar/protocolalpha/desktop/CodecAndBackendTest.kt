@@ -20,6 +20,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
@@ -171,6 +172,17 @@ class CodecAndBackendTest {
     }
 
     @Test
+    fun httpsCaSurvivesServiceRoundTrip() {
+        val codecClient = ServiceProfileCodec(connected(fake()))
+        val original = profile()
+        val ca = "dGVzdENB"
+        val scoped = original.copy(peer = original.peer.copy(httpsCaDer = ca))
+        assertNull(ProfileViewJson.encode(original)["peer"]!!.jsonObject["https_ca_der"])
+        assertEquals(ca, ProfileViewJson.encode(scoped)["peer"]!!.jsonObject["https_ca_der"]!!.jsonPrimitive.content)
+        assertEquals(ca, codecClient.parseProfile("home", codecClient.toToml(scoped)).peer.httpsCaDer)
+    }
+
+    @Test
     fun negativeRejectedProfilesNameTheProblem() {
         val codecClient = ServiceProfileCodec(connected(fake()))
         val e = assertFailsWith<ProfileError> { codecClient.toToml(profile(addresses = listOf("bad"))) }
@@ -182,6 +194,9 @@ class CodecAndBackendTest {
     @Test
     fun negativeUnexpectedViewsAreRefused() {
         val view = ProfileViewJson.encode(profile())
+        val peer = JsonObject(view["peer"]!!.jsonObject + ("https_ca_der" to JsonObject(emptyMap())))
+        val badCa = JsonObject(view + ("peer" to peer))
+        assertFailsWith<ProfileError> { ProfileViewJson.decode("x", badCa, privateKey, null, null) }
         val odd = JsonObject(view + ("extra" to JsonNull))
         assertFailsWith<ProfileError> { ProfileViewJson.decode("x", odd, ByteArray(32), null, null) }
         val noPeer = JsonObject(view - "peer")
@@ -262,6 +277,52 @@ class CodecAndBackendTest {
         assertTrue(service.seen.any { it.method == "down" })
         val lines = service.clientLinks.flatMap { it.written }
         assertTrue(lines.all { line -> line.all { it == 0.toByte() } }, "the profile sent to `up` was wiped")
+    }
+
+    @Test
+    fun initialStateCannotOverwriteAnImmediateProfileError() = runBlocking {
+        val service = fake()
+        val control = connected(service, subscribe = true)
+        val data = connected(service)
+        val dispatcher = StandardTestDispatcher()
+        val observers = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            // Hold dispatched work until the service has already rejected the profile.
+            val backend = ServiceTunnelBackend(control, data, ServiceProfileCodec(data), observers)
+            backend.start(profile(addresses = listOf("bad")))
+            val expected = TunnelState.Error("home", "invalid profile JSON: invalid IP address syntax")
+            assertEquals(expected, backend.state.value)
+            dispatcher.scheduler.runCurrent()
+            assertEquals(expected, backend.state.value)
+            assertTrue(service.seen.none { it.method == "up" })
+        } finally {
+            observers.cancel()
+            dispatcher.scheduler.runCurrent()
+        }
+    }
+
+    @Test
+    fun disconnectedControlTakesPriorityOverTheCachedState() = runBlocking {
+        val service = fake()
+        service.state = buildJsonObject { put("state", "up"); put("name", "home"); put("transport", "udp") }
+        val control = connected(service, subscribe = true)
+        val data = connected(service)
+        service.refuse = Unavailability.NOT_RUNNING
+        service.dropAll()
+        withTimeout(5_000) { control.status.first { it is ServiceStatus.Unavailable } }
+
+        val dispatcher = StandardTestDispatcher()
+        val observers = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val backend = ServiceTunnelBackend(control, data, ServiceProfileCodec(data), observers)
+            val expected = TunnelState.Error(null, DesktopStrings.unavailable(Unavailability.NOT_RUNNING))
+            assertEquals(expected, backend.state.value)
+            dispatcher.scheduler.runCurrent()
+            assertEquals(expected, backend.state.value)
+        } finally {
+            observers.cancel()
+            dispatcher.scheduler.runCurrent()
+        }
     }
 
     @Test
@@ -370,7 +431,7 @@ class CodecAndBackendTest {
         val platform = DesktopPlatformServices(
             client,
             ServiceUpdater(client.control, client.data, scope),
-            ServiceAutoTunnel(client.control, ServiceProfileCodec(client.data), scope),
+            ServiceAutoTunnel(client, ServiceProfileCodec(client.data), scope),
             scope,
         ) { null }
         val traits = platform.traits

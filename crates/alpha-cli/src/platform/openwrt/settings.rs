@@ -32,11 +32,11 @@ pub(super) fn load(name: &str, vault: &Vault<'_>) -> Result<(Config, Link)> {
     Ok((cfg, link))
 }
 
-fn text<'a>(data: &'a Value, key: &str) -> Option<&'a str> {
+pub(super) fn text<'a>(data: &'a Value, key: &str) -> Option<&'a str> {
     data[key].as_str().filter(|s| !s.is_empty())
 }
 
-fn flag(data: &Value, key: &str, default: bool) -> Result<bool> {
+pub(super) fn flag(data: &Value, key: &str, default: bool) -> Result<bool> {
     match text(data, key) {
         Some("1" | "true" | "yes" | "on") => Ok(true),
         Some("0" | "false" | "no" | "off") => Ok(false),
@@ -45,7 +45,7 @@ fn flag(data: &Value, key: &str, default: bool) -> Result<bool> {
     }
 }
 
-fn prefixes(data: &Value, key: &str) -> Result<Vec<IpNet>> {
+pub(super) fn prefixes(data: &Value, key: &str) -> Result<Vec<IpNet>> {
     let strings: Vec<String> = match &data[key] {
         Value::String(s) => vec![s.clone()],
         value => serde_json::from_value(value.clone()).map_err(|_| format!("missing {key}"))?,
@@ -60,7 +60,7 @@ fn prefixes(data: &Value, key: &str) -> Result<Vec<IpNet>> {
         .collect()
 }
 
-fn tls_file(name: &str) -> Result<PathBuf> {
+pub(super) fn tls_file(name: &str) -> Result<PathBuf> {
     if name.is_empty()
         || name.starts_with('.')
         || !name
@@ -72,7 +72,7 @@ fn tls_file(name: &str) -> Result<PathBuf> {
     Ok(Path::new("/etc/alpha/tls").join(name))
 }
 
-fn secret_path(vault: &Vault<'_>, data: &Value) -> Result<Option<String>> {
+pub(super) fn secret_path(vault: &Vault<'_>, data: &Value) -> Result<Option<String>> {
     text(data, "path_id")
         .map(|id| {
             let path = zeroize::Zeroizing::new(std::fs::read_to_string(vault.file("path", id)?)?);
@@ -96,8 +96,10 @@ fn peer(vault: &Vault<'_>, data: &Value, client: bool) -> Result<PeerFileConfig>
         https_endpoint: None,
         https_path: None,
         https_ca_file: None,
+        https_ca_der: None,
         transport: None,
         https_framing: None,
+        https_tcp_bbr: None,
     };
     if client {
         p.transport = text(data, "transport")
@@ -112,15 +114,105 @@ fn peer(vault: &Vault<'_>, data: &Value, client: bool) -> Result<PeerFileConfig>
                 .transpose()?;
             p.https_path = secret_path(vault, data)?;
             p.https_ca_file = text(data, "ca_file").map(tls_file).transpose()?;
+            // Only an absent option may select the default trust roots.
+            // validate_config checks the DER and rejects a simultaneous ca_file.
+            if let Some(ca) = data.get("https_ca_der") {
+                p.https_ca_der = Some(ca.as_str().ok_or("invalid https_ca_der")?.to_owned());
+            }
             p.https_framing = text(data, "https_framing")
                 .map(|s| serde_json::from_value(json!(s)))
                 .transpose()?;
+            if p.https_endpoint.is_some() && text(data, "https_tcp_bbr").is_some() {
+                p.https_tcp_bbr = Some(flag(data, "https_tcp_bbr", false)?);
+            }
         }
         if p.effective_transport() == TransportMode::Udp && p.endpoint.is_none() {
             return Err("missing UDP endpoint".into());
         }
+    } else if data.get("https_ca_der").is_some() {
+        return Err("https_ca_der is a client option".into());
     }
     Ok(p)
+}
+
+// Only the primary peer can start a flow. The secondary peer is reachable
+// on the same host, with a separate public identity and no netifd route.
+fn transit_peer(
+    vault: &Vault<'_>,
+    data: &Value,
+    cfg: &mut Config,
+) -> Result<Option<std::net::Ipv4Addr>> {
+    if [
+        "transit_port",
+        "transit_public_key",
+        "transit_pq_public_key",
+    ]
+    .iter()
+    .all(|key| data.get(*key).is_none())
+    {
+        return Ok(None);
+    }
+    let [primary] = cfg.peers.as_slice() else {
+        return Err("transit requires one primary client peer".into());
+    };
+    let [IpNet::V4(addr)] = cfg.interface.address.as_slice() else {
+        return Err("transit requires a single IPv4 host".into());
+    };
+    let local = addr.addr();
+    if addr.prefix_len() != 32
+        || local.is_unspecified()
+        || local.is_broadcast()
+        || local.is_loopback()
+        || local.is_multicast()
+        || cfg.interface.listen_port.is_some()
+        || cfg.interface.udp_source_port.is_none()
+        || primary.effective_transport() != TransportMode::Udp
+        || primary.pq_public_key.is_none()
+        || primary.psk_file.is_some()
+        || !matches!(primary.allowed_ips.as_slice(),
+            [IpNet::V4(net)] if net.addr().is_unspecified() && net.prefix_len() == 0)
+        || flag(data, "route_allowed_ips", true)?
+        || flag(data, "defaultroute", true)?
+    {
+        return Err("invalid transit client, address or routing policy".into());
+    }
+    let Some(std::net::SocketAddr::V4(mut endpoint)) = primary.endpoint else {
+        return Err("transit requires an IPv4 endpoint".into());
+    };
+    let port: u16 = text(data, "transit_port")
+        .ok_or("missing transit port")?
+        .parse()?;
+    if port == endpoint.port() {
+        return Err("transit port must be distinct".into());
+    }
+    endpoint.set_port(port);
+    let peer = peer(
+        vault,
+        &json!({
+            "transport":"udp", "endpoint":endpoint.to_string(), "allowed_ips":["0.0.0.0/0"],
+            "keepalive":"5",
+            "public_key":text(data,"transit_public_key").ok_or("missing transit public key")?,
+            "pq_public_key":text(data,"transit_pq_public_key").ok_or("missing transit PQ key")?,
+        }),
+        true,
+    )?;
+    if peer.pq_public_key.as_deref().map(str::trim)
+        == primary.pq_public_key.as_deref().map(str::trim)
+    {
+        return Err("transit requires a distinct post-quantum public key".into());
+    }
+    // Fail the netifd configuration check before it starts a supervised
+    // process with the router's own identity as one of the servers.
+    let local_key = vault.public(text(data, "key_id").ok_or("missing key_id")?)?;
+    let local_pq = vault.public(text(data, "pq_id").ok_or("missing pq_id")?)?;
+    if [primary, &peer].iter().any(|remote| {
+        remote.public_key.trim() == local_key
+            || remote.pq_public_key.as_deref().map(str::trim) == Some(local_pq.as_str())
+    }) {
+        return Err("transit requires remote server keys".into());
+    }
+    cfg.peers.push(peer);
+    Ok(Some(local))
 }
 
 pub(super) fn from_uci(
@@ -146,6 +238,17 @@ pub(super) fn from_uci(
             Some(text(data, "listen_port").unwrap_or("51820").parse()?)
         } else {
             None
+        },
+        udp_source_port: match data.get("udp_source_port") {
+            None => None,
+            Some(_) if server || text(data, "listen_port").is_some() => {
+                return Err("udp_source_port conflicts with listen_port".into());
+            }
+            Some(port) => Some(
+                port.as_str()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("invalid udp_source_port")?,
+            ),
         },
         mtu: text(data, "mtu").map(str::parse).transpose()?,
         padding: text(data, "padding")
@@ -187,17 +290,21 @@ pub(super) fn from_uci(
     } else {
         None
     };
-    let cfg = Config {
+    let mut cfg = Config {
         interface,
         peers,
         https,
     };
-    validate_config(&cfg)?;
     let mut unique = HashSet::new();
     for prefix in cfg.peers.iter().flat_map(|p| &p.allowed_ips) {
         if !unique.insert(prefix.trunc()) {
             return Err("duplicate allowed prefix".into());
         }
+    }
+    let transit = transit_peer(vault, data, &mut cfg)?;
+    validate_config(&cfg)?;
+    if transit.is_some() {
+        names.push("Transit".into());
     }
     let uplink = text(data, "tunlink").filter(|_| !server);
     if let Some(name) = uplink {
@@ -205,6 +312,7 @@ pub(super) fn from_uci(
     }
     let link = Link {
         names,
+        transit,
         default_route: flag(data, "defaultroute", true)?,
         routes: flag(data, "route_allowed_ips", true)?,
         uplink: uplink.map(str::to_owned),

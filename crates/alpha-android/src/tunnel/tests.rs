@@ -33,6 +33,7 @@ fn client_view(port: u16, server_secret: [u8; 32]) -> ProfileView {
             endpoint: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port))),
             https_endpoint: None,
             https_path: None,
+            https_ca_der: None,
             transport: None,
             allowed_ips: vec!["10.77.0.0/24".parse().unwrap()],
             keepalive: None,
@@ -260,7 +261,6 @@ mod fd {
     use std::net::UdpSocket;
     use std::os::fd::{AsFd, OwnedFd};
     use std::os::unix::net::UnixDatagram;
-    use std::time::SystemTime;
 
     use alpha_cli::config::parse_and_validate_config;
     use alpha_core::{PqSeed, PqStaticKeyPair, PresharedKey, StaticKeyPair};
@@ -414,11 +414,6 @@ mod fd {
 
     fn stats(handle: i64) -> Value {
         parse(&tunnel_stats(handle).expect("tunnel registered"))
-    }
-
-    fn now_ms() -> u64 {
-        let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        u64::try_from(since.as_millis()).unwrap()
     }
 
     /// Sends a packet up through the client and one down through the
@@ -681,7 +676,6 @@ mod fd {
             let port = free_udp_port();
             let (server, server_system) = start_server(port, psk);
             let (fd, client_system) = tun_pair();
-            let before = now_ms();
             let client = start_tunnel_from_parts(
                 fd,
                 &client_view(port, SERVER_KEY).to_json().unwrap(),
@@ -707,12 +701,13 @@ mod fd {
             assert_eq!(stats["tx_bytes"], json!(up.len()));
             assert_eq!(stats["transport"], json!("udp"));
             assert_eq!(stats["endpoint"], json!(format!("udp://127.0.0.1:{port}")));
-            let handshake = stats["last_handshake_ms"].as_u64().unwrap();
-            // The client stores the time to the second.
-            assert!(
-                before - 1000 <= handshake && handshake <= now_ms(),
-                "{stats}"
-            );
+            // The wall clock can jump during the exchange. Compare the app's
+            // timestamp with the one published by this live tunnel.
+            let published = tunnels()[&client].control.stats();
+            let handshake = published.last_handshake.unwrap();
+            let millis = handshake.duration_since(UNIX_EPOCH).unwrap().as_millis();
+            assert!(millis > 0);
+            assert_eq!(stats["last_handshake_ms"], json!(millis));
 
             let events = queue_of(client);
             stop_tunnel(client);

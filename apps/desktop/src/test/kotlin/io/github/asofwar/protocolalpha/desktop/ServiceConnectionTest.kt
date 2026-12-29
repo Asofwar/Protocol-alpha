@@ -1,25 +1,33 @@
 package io.github.asofwar.protocolalpha.desktop
 
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ServiceConnectionTest {
@@ -119,10 +127,90 @@ class ServiceConnectionTest {
     }
 
     @Test
-    fun reconnectsAfterTheServiceRestarts() = runBlocking {
+    fun subscriptionSnapshotPrecedesEventsEvenWhenTheHandshakeResumesLate() = runBlocking {
+        val fake = FakeService()
+        val state = buildJsonObject { put("state", "up") }
+        val update = buildJsonObject { put("available", "0.2.0") }
+        val auto = buildJsonObject { put("enabled", true) }
+        val resume = CountDownLatch(1)
+        val connector = Connector {
+            val link = fake.connect()
+            object : Link by link {
+                override fun write(buf: ByteArray, off: Int, len: Int) {
+                    val request = Json.parseToJsonElement(String(buf, off, len, Charsets.UTF_8)).jsonObject
+                    if (request.stringOrNull("method") != "subscribe") return link.write(buf, off, len)
+                    val lines = """
+                        {"id":${request["id"]},"result":{"state":{"state":"down"}}}
+                        {"event":"state","state":$state}
+                        {"event":"update","update":$update}
+                        {"event":"auto","auto":$auto}
+                    """.trimIndent()
+                    fake.pushRaw("$lines\n".encodeToByteArray())
+                    // Keep the caller in send() until the reader has routed all four lines.
+                    resume.await(5, TimeUnit.SECONDS)
+                }
+            }
+        }
+        val connection = connection(connector, subscribe = true)
+        try {
+            withTimeout(5_000) { connection.auto.first { it == auto } }
+        } finally {
+            resume.countDown()
+        }
+        connection.awaitConnected()
+        assertEquals(
+            listOf(state, update, auto),
+            listOf(connection.events.replayCache.single(), connection.updates.value, connection.auto.value),
+        )
+    }
+
+    @Test
+    fun slowCollectorDoesNotBlockCallsOrLeaveTheLatestStateStale() = runBlocking {
         val fake = FakeService(handler = { Reply.Ok(JsonObject(emptyMap())) })
         val connection = connection(fake, subscribe = true)
         connection.awaitConnected()
+        val slow = launch(start = CoroutineStart.UNDISPATCHED) {
+            connection.events.collect { awaitCancellation() }
+        }
+        try {
+            // Fill the state buffer while the collector still holds the initial state.
+            repeat(80) { fake.pushState(fake.state) }
+            fake.state = buildJsonObject { put("state", "up") }
+            connection.call("subscribe").close()
+            assertEquals(fake.state, connection.events.replayCache.single())
+
+            fake.pushState(buildJsonObject { put("state", "down") })
+            connection.call("status").close() // The preceding event has now been read.
+            assertEquals(fake.state, connection.events.replayCache.single())
+        } finally {
+            slow.cancel()
+        }
+    }
+
+    @Test
+    fun statusDoesNotPublishASnapshotOrClearSubscriptionFields() = runBlocking {
+        val down = buildJsonObject { put("state", "down") }
+        val fake = FakeService(handler = { Reply.Ok(buildJsonObject { put("state", down) }) })
+        fake.state = buildJsonObject { put("state", "up") }
+        fake.update = buildJsonObject { put("available", "0.2.0") }
+        fake.auto = buildJsonObject { put("enabled", true) }
+        val connection = connection(fake, subscribe = true)
+        connection.awaitConnected()
+        connection.call("status").use { assertEquals(down, it.result!!["state"]) }
+        assertEquals(fake.state, connection.events.replayCache.single())
+        assertEquals(fake.update, connection.updates.value)
+        assertEquals(fake.auto, connection.auto.value)
+    }
+
+    @Test
+    fun reconnectsAfterTheServiceRestarts() = runBlocking {
+        val fake = FakeService(handler = { Reply.Ok(JsonObject(emptyMap())) })
+        fake.update = buildJsonObject { put("available", "0.2.0") }
+        fake.auto = buildJsonObject { put("enabled", true) }
+        val connection = connection(fake, subscribe = true)
+        connection.awaitConnected()
+        assertEquals(fake.update, connection.updates.value)
+        assertEquals(fake.auto, connection.auto.value)
         fake.refuse = Unavailability.NOT_RUNNING
         fake.dropAll()
         assertEquals(
@@ -131,8 +219,12 @@ class ServiceConnectionTest {
         )
         val e = assertFailsWith<ServiceUnavailableException> { connection.call("ping") }
         assertEquals(Unavailability.NOT_RUNNING, e.reason)
+        fake.update = null
+        fake.auto = null
         fake.refuse = null
         connection.awaitConnected()
+        assertNull(connection.updates.value)
+        assertNull(connection.auto.value)
         connection.call("ping").close()
         assertEquals(2, fake.seen.count { it.method == "subscribe" }, "subscribed again after the reconnect")
     }

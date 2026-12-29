@@ -19,9 +19,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use alpha_cli::diagnose;
-use alpha_cli::transport::https_client::{
-    client_tls_config, client_tls_config_with_ca_file, HttpsFraming,
-};
+use alpha_cli::transport::https_client::HttpsFraming;
 use clap::{Parser, Subcommand};
 use zeroize::Zeroizing;
 
@@ -408,11 +406,7 @@ fn run_diagnose(file: &Path, flags: DiagnoseFlags) -> Result<ExitCode, Box<dyn s
             .transpose()?,
         server_pq: peer_pq_public_keys(&cfg)?.into_iter().next().flatten(),
     };
-    // The CA the tunnel trusts, on top of the public ones (SPEC §12.2).
-    let tls = match &peer.https_ca_file {
-        Some(ca) => client_tls_config_with_ca_file(ca)?,
-        None => client_tls_config(),
-    };
+    let tls = peer.tls_config()?;
     let mut opts = diagnose::DiagnoseOptions::new(tls);
     opts.https = https;
     opts.url = url;

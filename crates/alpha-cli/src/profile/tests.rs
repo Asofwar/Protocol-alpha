@@ -23,7 +23,7 @@ fn server_pq_public() -> String {
     pq_public_key_of(&SERVER_PQ_SEED).unwrap()
 }
 
-/// A full profile with every optional field set.
+/// A profile with both transports and the default public HTTPS roots.
 fn full_toml() -> String {
     format!(
         r#"[interface]
@@ -167,6 +167,66 @@ fn json_view_round_trip() {
     assert_eq!(rebuilt.view(), profile.view());
 }
 
+fn test_ca_der() -> String {
+    let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+    params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+    let key = rcgen::KeyPair::generate().unwrap();
+    b64(params.self_signed(&key).unwrap().der().as_ref())
+}
+
+#[test]
+fn https_ca_der_survives_app_round_trip() {
+    let ca = test_ca_der();
+    let text = format!("{}https_ca_der = \"{ca}\"\n", pq_toml());
+    let profile = Profile::from_toml(&text).unwrap();
+    let json = profile.view().to_json().unwrap();
+    assert!(json.contains(&format!("\"https_ca_der\":\"{ca}\"")));
+    let view = ProfileView::from_json(&json).unwrap();
+    let rebuilt = Profile::new(view, &DEVICE_KEY, Some(&TEST_PSK), Some(&DEVICE_PQ_SEED)).unwrap();
+    let exported = rebuilt.to_toml().unwrap();
+    let imported = Profile::from_toml(&exported).unwrap();
+    assert_eq!(imported.view(), profile.view());
+    let cfg = imported.to_config().unwrap();
+    let peer = &cfg.peers[0];
+    assert!(peer.https_ca_der.as_deref() == Some(ca.as_str()));
+    assert!(peer.https_ca_file.is_none());
+    for value in [&imported as &dyn fmt::Debug, &cfg] {
+        assert!(!format!("{value:?}").contains(&ca));
+        assert!(!format!("{value:#?}").contains(&ca));
+    }
+}
+
+#[test]
+fn https_ca_der_is_omitted_for_legacy_profiles() {
+    for text in [minimal_toml(), full_toml()] {
+        let profile = Profile::from_toml(&text).unwrap();
+        let json = profile.view().to_json().unwrap();
+        assert!(!json.contains("https_ca_der"));
+        assert_eq!(&ProfileView::from_json(&json).unwrap(), profile.view());
+        assert!(!profile.to_toml().unwrap().contains("https_ca_der"));
+        assert!(profile.to_config().unwrap().peers[0].https_ca_der.is_none());
+    }
+}
+
+#[test]
+fn https_ca_der_requires_a_valid_certificate_and_https_endpoint() {
+    let udp = format!("{}https_ca_der = \"{}\"\n", minimal_toml(), test_ca_der());
+    assert!(err_of(&udp).contains("https_endpoint"));
+    let profile = Profile::from_toml(&full_toml()).unwrap();
+    let mut edited = serde_json::to_value(profile.view()).unwrap();
+    for bad in ["", "not base64!", &b64(&DEVICE_KEY)] {
+        let msg = err_of(&format!("{}https_ca_der = \"{bad}\"\n", full_toml()));
+        assert!(msg.contains("https_ca_der"));
+        assert!(!msg.contains(&b64(&DEVICE_KEY)));
+        edited["peer"]["https_ca_der"] = bad.into();
+        let view = ProfileView::from_json(&edited.to_string()).unwrap();
+        let err = Profile::new(view, &DEVICE_KEY, Some(&TEST_PSK), None).unwrap_err();
+        assert!(err.to_string().contains("https_ca_der"));
+        assert!(!err.to_string().contains(&b64(&DEVICE_KEY)));
+    }
+}
+
 #[test]
 fn config_matches_profile() {
     let profile = Profile::from_toml(&full_toml()).unwrap();
@@ -199,6 +259,26 @@ fn debug_hides_keys() {
     assert!(!text.contains("51, 51, 51"));
     assert!(!text.contains("70, 70, 70"));
     assert_no_secrets(&text);
+}
+
+#[test]
+fn debug_hides_https_path_and_peer_keys() {
+    let profile = Profile::from_toml(&pq_toml()).unwrap();
+    let view = profile.view();
+    let cfg = profile.to_config().unwrap();
+    let path = view.peer.https_path.as_deref().unwrap();
+    let pq = view.peer.pq_public_key.as_deref().unwrap();
+    let values: [&dyn fmt::Debug; 5] = [&profile, view, &view.peer, &cfg, &cfg.peers[0]];
+    for value in values {
+        for text in [format!("{value:?}"), format!("{value:#?}")] {
+            assert!(!text.contains(path));
+            assert!(!text.contains(&view.peer.public_key));
+            assert!(!text.contains(pq));
+        }
+    }
+    // Explicit export must still preserve the path.
+    assert!(profile.to_toml().unwrap().contains(path));
+    assert!(view.to_json().unwrap().contains(path));
 }
 
 #[test]

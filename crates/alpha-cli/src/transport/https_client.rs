@@ -13,13 +13,13 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::mpsc::{SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use alpha_core::constants::{MAX_WS_MESSAGE, WS_SEND_QUEUE};
-use bytes::Bytes;
-use futures_util::{SinkExt as _, StreamExt as _};
+use bytes::Buf as _;
+use futures_util::StreamExt as _;
 use http_body_util::BodyExt as _;
 use hyper::body::Incoming;
 use hyper::client::conn::http2::SendRequest;
@@ -38,7 +38,7 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::WebSocketStream;
 
 use super::https::{ring_provider, HttpsError};
-use super::records::{encode_batch, send_pending, ChannelBody, RecordDecoder};
+use super::records::{send_pending, BatchEncoder, BodyChunk, ChannelBody, RecordDecoder};
 use crate::journal::{Event, HttpsFailure, TunnelJournal};
 
 /// Time limit for one TCP connect attempt to one resolved address.
@@ -86,7 +86,7 @@ const ALPN_HTTP11: &[u8] = b"http/1.1";
 /// `content-type` of both bodies of the tunnel stream (`SPEC.md` §12.4.2).
 const TUNNEL_CONTENT_TYPE: &str = "application/octet-stream";
 
-type Ws = WebSocketStream<TlsStream<TcpStream>>;
+type Ws = WebSocketStream<TlsStream<super::Stream>>;
 
 /// Builds the client TLS configuration (`SPEC.md` §12.2): `rustls` with the
 /// ring provider, TLS 1.3 only, the `webpki-roots` trust anchors, ALPN
@@ -133,11 +133,9 @@ pub fn client_tls_config_with_ca_file(
     Ok(client_tls_config_with_roots(roots))
 }
 
-/// [`client_tls_config`] with explicit trust anchors (tests trust a
-/// self-signed certificate).
-pub(crate) fn client_tls_config_with_roots(
-    roots: rustls::RootCertStore,
-) -> Arc<rustls::ClientConfig> {
+/// [`client_tls_config`] trusting only the supplied anchors. The relay uses
+/// this for its private CA without adding public roots (SPEC §12.2).
+pub fn client_tls_config_with_roots(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
     // SPEC §12.2: the client offers only TLS 1.3.
     // The ring provider always supports TLS 1.3, so this cannot fail; the
     // input is a compile-time constant, not network data.
@@ -201,6 +199,8 @@ pub struct HttpsClientSettings {
     pub tls: Arc<rustls::ClientConfig>,
     /// Framing inside TLS: HTTP/2 stream or WebSocket.
     pub framing: HttpsFraming,
+    /// Request BBR on this client's Linux TCP sockets, including reconnects.
+    pub tcp_bbr: bool,
 }
 
 /// A server name whose addresses were not known at the start: whoever looks
@@ -261,16 +261,45 @@ struct Live {
     framing: Option<HttpsFraming>,
 }
 
+/// One supervisor per client, either a Tokio task or a blocking thread.
+#[derive(Default)]
+struct Signals {
+    reconnect: Notify,
+    ready: Notify,
+    blocking_ready: OnceLock<SyncSender<()>>,
+}
+
+impl Signals {
+    fn wake_blocking(&self) -> bool {
+        let Some(tx) = self.blocking_ready.get() else {
+            return false;
+        };
+        // A full channel already guarantees a step that rechecks both states.
+        let _ = tx.try_send(());
+        true
+    }
+}
+
 /// Handle of the HTTPS transport client. The connection itself is run by a
 /// task spawned in [`start_client`]; that task ends when the handle is
 /// dropped.
 pub struct HttpsClient {
     live: Arc<Mutex<Live>>,
     enabled: watch::Sender<bool>,
-    reconnect: Arc<Notify>,
+    signals: Arc<Signals>,
 }
 
 impl HttpsClient {
+    /// Attach a queue with no connection task so tests can control its capacity.
+    #[cfg(test)]
+    pub(crate) fn set_test_queue(&self, remote: SocketAddr, tx: mpsc::Sender<bytes::Bytes>) {
+        *lock(&self.live) = Live {
+            tx: Some(super::SendQueue::new(remote, tx)),
+            remote: Some(remote),
+            framing: Some(HttpsFraming::H2),
+        };
+    }
+
     /// Queues one protocol message on the current connection.
     ///
     /// Never blocks, so it can be called from plain OS threads. Returns
@@ -326,7 +355,27 @@ impl HttpsClient {
     /// a new connection attempt at once. For a connection known to be dead
     /// before TCP notices, as after a long sleep.
     pub fn reconnect(&self) {
-        self.reconnect.notify_one();
+        self.signals.reconnect.notify_one();
+    }
+
+    /// Subscribe before enabling the client. The blocking supervisor gets
+    /// one pending wakeup at most and rechecks the connection and uplink.
+    /// A second subscription returns `None`.
+    pub fn ready_receiver(&self) -> Option<std::sync::mpsc::Receiver<()>> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.signals.blocking_ready.set(tx).ok()?;
+        Some(rx)
+    }
+
+    /// Wake the subscribed thread after an uplink change. Only the
+    /// supervisor decides if the connection needs replacing (§12.8).
+    pub fn wake_blocking_supervisor(&self) {
+        self.signals.wake_blocking();
+    }
+
+    /// Async counterpart of [`Self::ready_receiver`].
+    pub(crate) async fn ready(&self) {
+        self.signals.ready.notified().await;
     }
 
     /// True while a connection to the server is up (HTTP/2 tunnel stream
@@ -400,20 +449,20 @@ fn spawn_client(
     settings.tls = Arc::new(tls);
     let (enabled, enabled_rx) = watch::channel(false);
     let live = Arc::new(Mutex::new(Live::default()));
-    let reconnect = Arc::new(Notify::new());
+    let signals = Arc::new(Signals::default());
     tokio::spawn(manager(
         settings,
         inbound,
         timing,
         Arc::clone(&live),
         enabled_rx,
-        Arc::clone(&reconnect),
+        Arc::clone(&signals),
         journal,
     ));
     Arc::new(HttpsClient {
         live,
         enabled,
-        reconnect,
+        signals,
     })
 }
 
@@ -470,9 +519,10 @@ async fn manager(
     timing: Timing,
     live: Arc<Mutex<Live>>,
     mut enabled: watch::Receiver<bool>,
-    reconnect: Arc<Notify>,
+    signals: Arc<Signals>,
     journal: Option<TunnelJournal>,
 ) {
+    let inbound = super::InboundQueue::new("client", inbound);
     let note = |event: Event| {
         if let Some(journal) = &journal {
             journal.note(event);
@@ -506,7 +556,7 @@ async fn manager(
                 }
                 Stop::Shutdown => return,
             },
-            () = reconnect.notified() => {
+            () = signals.reconnect.notified() => {
                 backoff = timing.backoff_min;
                 continue;
             }
@@ -526,12 +576,16 @@ async fn manager(
                     framing: framing_name(framing).into(),
                 });
                 let started = Instant::now();
-                let (tx, rx) = mpsc::channel(WS_SEND_QUEUE);
+                let (tx, rx) = super::SendQueue::channel(remote, WS_SEND_QUEUE);
                 {
                     let mut l = lock(&live);
-                    l.tx = Some(super::SendQueue::new(remote, tx));
+                    l.tx = Some(tx);
                     l.remote = Some(remote);
                     l.framing = Some(framing);
+                }
+                // Publish the queue and address before waking the supervisor.
+                if !signals.wake_blocking() {
+                    signals.ready.notify_one();
                 }
                 let end = tokio::select! {
                     end = run_session(conn, remote, rx, &inbound, &mut enabled) => end,
@@ -542,7 +596,7 @@ async fn manager(
                         SessionEnd::Lost
                     }
                     // Dropped without a goodbye: nobody is there to hear it.
-                    () = reconnect.notified() => SessionEnd::Replaced,
+                    () = signals.reconnect.notified() => SessionEnd::Replaced,
                 };
                 // Drops the queue: messages not yet sent are lost, like UDP.
                 *lock(&live) = Live::default();
@@ -580,7 +634,7 @@ async fn manager(
                 Stop::Disabled => backoff = timing.backoff_min,
                 Stop::Shutdown => return,
             },
-            () = reconnect.notified() => backoff = timing.backoff_min,
+            () = signals.reconnect.notified() => backoff = timing.backoff_min,
         }
     }
 }
@@ -754,7 +808,7 @@ struct H2Tunnel {
     _requests: SendRequest<ChannelBody>,
     /// Request body: chunks of records to the server. Dropping it ends the
     /// request body (`END_STREAM`).
-    body_tx: mpsc::Sender<Bytes>,
+    body_tx: mpsc::Sender<BodyChunk>,
     /// Response body: records from the server.
     incoming: Incoming,
 }
@@ -840,10 +894,20 @@ async fn connect_address(
     if let Err(e) = socket2::SockRef::from(&tcp).set_tcp_user_timeout(Some(SEND_STALL_TIMEOUT)) {
         tracing::debug!(error = %e, "could not set TCP_USER_TIMEOUT");
     }
+    // Set congestion control on each new socket, including reconnects.
+    // Other peers and the Linux default keep their own settings.
+    #[cfg(target_os = "linux")]
+    if settings.tcp_bbr {
+        if let Err(error) = socket2::SockRef::from(&tcp).set_tcp_congestion(b"bbr") {
+            tracing::warn!(%error, "TCP BBR unavailable for the HTTPS client, keeping the system default");
+        }
+    }
     if let Err(e) = tcp.set_nodelay(true) {
         tracing::debug!(error = %e, "set TCP_NODELAY failed");
     }
 
+    #[cfg(target_os = "linux")]
+    let tcp = super::Stream::new(tcp, None);
     let tls = TlsConnector::from(Arc::clone(&settings.tls))
         .connect(server_name, tcp)
         .await
@@ -877,7 +941,7 @@ async fn connect_address(
 /// the secret path with a streaming body. Succeeds once the server answered
 /// `200`; the response body then carries the server's records.
 async fn connect_h2(
-    tls: TlsStream<TcpStream>,
+    tls: TlsStream<super::Stream>,
     settings: &HttpsClientSettings,
 ) -> Result<H2Tunnel, ConnectError> {
     let mut builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
@@ -937,8 +1001,8 @@ enum SessionEnd {
 async fn run_session(
     conn: Conn,
     remote: SocketAddr,
-    outbound: mpsc::Receiver<Bytes>,
-    inbound: &SyncSender<(SocketAddr, Vec<u8>)>,
+    outbound: super::QueueReceiver,
+    inbound: &super::InboundQueue,
     enabled: &mut watch::Receiver<bool>,
 ) -> SessionEnd {
     match conn {
@@ -952,8 +1016,8 @@ async fn run_session(
 async fn run_ws_session(
     mut ws: Ws,
     remote: SocketAddr,
-    mut outbound: mpsc::Receiver<Bytes>,
-    inbound: &SyncSender<(SocketAddr, Vec<u8>)>,
+    mut outbound: super::QueueReceiver,
+    inbound: &super::InboundQueue,
     enabled: &mut watch::Receiver<bool>,
 ) -> SessionEnd {
     loop {
@@ -961,7 +1025,8 @@ async fn run_ws_session(
             msg = outbound.recv() => {
                 // The sender lives in `Live` until this session returns.
                 let Some(msg) = msg else { return SessionEnd::Lost };
-                let send = tokio::time::timeout(SEND_STALL_TIMEOUT, ws.send(Message::Binary(msg)));
+                let write = outbound.send_websocket(&mut ws, msg);
+                let send = tokio::time::timeout(SEND_STALL_TIMEOUT, write);
                 tokio::select! {
                     r = send => match r {
                         Ok(Ok(())) => {}
@@ -979,12 +1044,9 @@ async fn run_ws_session(
             }
             incoming = ws.next() => match incoming {
                 Some(Ok(Message::Binary(data))) => {
-                    match inbound.try_send((remote, data.to_vec())) {
-                        Ok(()) | Err(TrySendError::Full(_)) => {}
-                        Err(TrySendError::Disconnected(_)) => {
-                            close_ws(ws).await;
-                            return SessionEnd::Shutdown;
-                        }
+                    if !inbound.push_websocket(remote, &data) {
+                        close_ws(ws).await;
+                        return SessionEnd::Shutdown;
                     }
                 }
                 // Text is ignored (SPEC §12.4); ping, pong and close are
@@ -1007,23 +1069,25 @@ async fn run_ws_session(
 async fn run_h2_session(
     mut tunnel: H2Tunnel,
     remote: SocketAddr,
-    mut outbound: mpsc::Receiver<Bytes>,
-    inbound: &SyncSender<(SocketAddr, Vec<u8>)>,
+    mut outbound: super::QueueReceiver,
+    inbound: &super::InboundQueue,
     enabled: &mut watch::Receiver<bool>,
 ) -> SessionEnd {
     let mut decoder = RecordDecoder::new();
     // A batch waiting for the request body, and the stall timer armed for
     // it: a send stalled SEND_STALL_TIMEOUT ends the connection.
-    let mut pending: Option<Bytes> = None;
+    let mut pending: Option<BodyChunk> = None;
+    let mut encoder = BatchEncoder::default();
     let stall = tokio::time::sleep(Duration::ZERO);
-    tokio::pin!(stall);
+    // Keep the watch registration when a frame or an outbound batch wins.
+    let disabled = until_disabled(enabled);
+    tokio::pin!(stall, disabled);
     loop {
         tokio::select! {
-            msg = outbound.recv(), if pending.is_none() => {
+            msg = outbound.recv_batch(&mut encoder), if pending.is_none() => {
                 // The sender lives in `Live` until this session returns.
-                let Some(first) = msg else { return SessionEnd::Lost };
-                let batch = encode_batch(&first, || outbound.try_recv().ok());
-                if batch.is_empty() {
+                let Some(batch) = msg else { return SessionEnd::Lost };
+                if !batch.has_remaining() {
                     continue;
                 }
                 match tunnel.body_tx.try_send(batch) {
@@ -1052,12 +1116,7 @@ async fn run_h2_session(
                 Some(Ok(frame)) => {
                     // Trailers carry nothing for the tunnel.
                     let Ok(data) = frame.into_data() else { continue };
-                    let delivered = decoder.drain_chunk(&data, |record| {
-                        !matches!(
-                            inbound.try_send((remote, record.to_vec())),
-                            Err(TrySendError::Disconnected(_))
-                        )
-                    });
+                    let delivered = decoder.drain_chunk(&data, |record| inbound.push_h2(remote, record));
                     match delivered {
                         Ok(Some(_)) => {
                             // Release the DATA frame before waiting for peer shutdown.
@@ -1082,7 +1141,7 @@ async fn run_h2_session(
                     return SessionEnd::Lost;
                 }
             },
-            stop = until_disabled(enabled) => {
+            stop = &mut disabled => {
                 close_h2(tunnel).await;
                 return session_end(stop);
             }
@@ -1263,6 +1322,7 @@ mod tests {
     ) -> Client {
         let (tx, rx) = sync_channel(64);
         let settings = HttpsClientSettings {
+            tcp_bbr: false,
             host: "localhost".to_string(),
             port: server.hub.local_addr().port(),
             addrs: Vec::new(),
@@ -1378,6 +1438,7 @@ mod tests {
     async fn send_is_false_without_connection_and_when_queue_is_full() {
         let (tx, _rx) = sync_channel(1);
         let settings = HttpsClientSettings {
+            tcp_bbr: false,
             host: "localhost".to_string(),
             port: 9,
             addrs: Vec::new(),
@@ -1397,11 +1458,7 @@ mod tests {
 
         // Simulate a live connection whose queue nobody drains.
         let (qtx, mut qrx) = mpsc::channel(WS_SEND_QUEUE);
-        *lock(&client.live) = Live {
-            tx: Some(crate::transport::SendQueue::new(remote, qtx)),
-            remote: Some(remote),
-            framing: Some(HttpsFraming::H2),
-        };
+        client.set_test_queue(remote, qtx);
         assert!(client.is_connected());
         let other = "127.0.0.1:444".parse().unwrap();
         assert_eq!(client.send_tun_batch(other, packets.into_iter()), 0);
@@ -1441,6 +1498,51 @@ mod tests {
         assert_eq!(recv(&server.inbound).await.1, max);
         assert!(server.hub.send(local, &max));
         assert_eq!(recv(&c.inbound).await.1, max);
+
+        // Cross a flush boundary in each direction over the real WebSocket.
+        for n in 0..9u8 {
+            assert!(c.client.send(&[n]));
+            assert!(server.hub.send(local, &[n]));
+        }
+        for n in 0..9u8 {
+            assert_eq!(recv(&server.inbound).await.1, [n]);
+            assert_eq!(recv(&c.inbound).await.1, [n]);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_last_handle_releases_the_session() {
+        use std::sync::mpsc::TryRecvError;
+
+        for framing in [HttpsFraming::WebSocket, HttpsFraming::H2] {
+            let server = start_server_with(Timeouts::default(), true).await;
+            let c = client_with(
+                &server,
+                &server.ws_path,
+                trusting(&server.cert_der),
+                framing,
+            );
+            c.client.set_enabled(true);
+            wait_for("connection", || c.client.is_connected()).await;
+            assert_eq!(c.client.framing(), Some(framing));
+            let remote = client_addr_at_server(&server, &c).await;
+
+            // Leave both ends idle and the inbound receiver open. Only dropping
+            // the final handle should tell the manager to stop.
+            let live = Arc::downgrade(&c.client.live);
+            let signals = Arc::downgrade(&c.client.signals);
+            let queue = Arc::downgrade(lock(&c.client.live).tx.as_ref().unwrap());
+            drop(c.client);
+            wait_for("client manager shutdown", || {
+                matches!(c.inbound.try_recv(), Err(TryRecvError::Disconnected))
+            })
+            .await;
+            assert!(live.upgrade().is_none());
+            assert!(signals.upgrade().is_none());
+            assert!(queue.upgrade().is_none());
+            wait_for("server drop", || server.hub.connection_count() == 0).await;
+            assert!(!server.hub.send(remote, b"closed"));
+        }
     }
 
     #[tokio::test]
@@ -1490,13 +1592,17 @@ mod tests {
     async fn reconnect_replaces_a_live_connection_at_once() {
         let server = start_server(Timeouts::default()).await;
         let c = client_with_long_backoff(&server);
+        let ready = c.client.ready_receiver().unwrap();
         c.client.set_enabled(true);
         wait_for("connection", || c.client.is_connected()).await;
+        ready.try_recv().expect("wake even before the thread waits");
         let first = client_addr_at_server(&server, &c).await;
 
         c.client.reconnect();
         wait_for("old connection closed", || !server.hub.send(first, b"x")).await;
         wait_for("new connection", || c.client.is_connected()).await;
+        ready.try_recv().expect("wake on reconnection");
+        assert!(ready.try_recv().is_err());
         assert_ne!(client_addr_at_server(&server, &c).await, first);
     }
 
@@ -1512,6 +1618,25 @@ mod tests {
 
         c.client.reconnect();
         wait_for("new connection", || c.client.is_connected()).await;
+    }
+
+    #[tokio::test]
+    async fn network_changes_wake_only_a_subscribed_blocking_supervisor() {
+        use futures_util::FutureExt as _;
+
+        let server = start_server(Timeouts::default()).await;
+        let c = client_for(&server, &server.ws_path, trusting(&server.cert_der));
+        c.client.wake_blocking_supervisor();
+        assert!(c.client.ready().now_or_never().is_none());
+        let wake = c.client.ready_receiver().unwrap();
+        assert!(wake.try_recv().is_err());
+        // A move and a ready connection can arrive before the same step.
+        c.client.wake_blocking_supervisor();
+        c.client.wake_blocking_supervisor();
+        assert_eq!(wake.try_recv(), Ok(()));
+        assert!(wake.try_recv().is_err());
+        assert!(c.client.ready().now_or_never().is_none());
+        assert!(!c.client.is_connected());
     }
 
     #[tokio::test]
@@ -1642,6 +1767,7 @@ mod tests {
         let server = start_server(Timeouts::default()).await;
         let (tx, _rx) = sync_channel(64);
         let mut settings = HttpsClientSettings {
+            tcp_bbr: false,
             host: "localhost".to_string(),
             port: server.hub.local_addr().port(),
             addrs: Vec::new(),
@@ -1656,11 +1782,14 @@ mod tests {
             ("localhost", settings.port)
         );
         let client = start_client_with_timing(settings.clone(), tx, fast_timing());
+        let ready = client.ready_receiver().unwrap();
         client.set_enabled(true);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!client.is_connected());
+        assert!(ready.try_recv().is_err());
         late.found.send(vec![server.hub.local_addr()]).unwrap();
         wait_for("connection", || client.is_connected()).await;
+        ready.try_recv().expect("wake after a late DNS answer");
 
         settings.addrs = vec![server.hub.local_addr()];
         assert!(settings.wait_for_addrs().is_none(), "nothing to wait for");
@@ -1673,6 +1802,7 @@ mod tests {
         let connect_with = |addrs: Vec<SocketAddr>| {
             let (tx, rx) = sync_channel(64);
             let settings = HttpsClientSettings {
+                tcp_bbr: false,
                 host: "localhost".to_string(),
                 port,
                 addrs,
@@ -1720,6 +1850,7 @@ mod tests {
     ) -> Vec<Event> {
         let (tx, _rx) = sync_channel(64);
         let settings = HttpsClientSettings {
+            tcp_bbr: false,
             host: "localhost".to_string(),
             port,
             addrs: vec![SocketAddr::from(([127, 0, 0, 1], port))],
@@ -1901,6 +2032,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn https_ca_der_limits_trust_to_the_named_server() {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+
+        let server = start_server_with(Timeouts::default(), true).await;
+        let other = start_server_with(Timeouts::default(), true).await;
+        let addr = server.hub.local_addr();
+        let peer: crate::config::PeerFileConfig = toml::from_str(&format!(
+            "public_key = \"{}\"\nallowed_ips = [\"0.0.0.0/0\"]\n\
+             https_endpoint = \"localhost:{}\"\nhttps_ca_der = \"{}\"",
+            STANDARD.encode(TEST_SERVER_PUB),
+            addr.port(),
+            STANDARD.encode(server.cert_der.as_ref()),
+        ))
+        .unwrap();
+        let mut settings = crate::client::https_client_settings(&peer, &TEST_SERVER_PUB)
+            .unwrap()
+            .unwrap();
+        settings.addrs = vec![addr];
+        Arc::make_mut(&mut settings.tls).alpn_protocols = client_alpn(HttpsFraming::Auto);
+        let (conn, _, _) = connect(&settings, 0, CONNECT_TIMEOUT).await.unwrap();
+        assert!(matches!(conn, Conn::H2(_)));
+        drop(conn);
+
+        // Same DNS name with a different issuer; same issuer with a wrong name.
+        settings.addrs = vec![other.hub.local_addr()];
+        assert!(matches!(
+            connect(&settings, 0, CONNECT_TIMEOUT).await,
+            Err(ConnectError::Tls(_))
+        ));
+        settings.addrs = vec![addr];
+        settings.host = "wrong.invalid".into();
+        assert!(matches!(
+            connect(&settings, 0, CONNECT_TIMEOUT).await,
+            Err(ConnectError::Tls(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn ca_file_adds_a_trusted_root() {
         let server = start_server(Timeouts::default()).await;
         let dir = TempDir::new("ca");
@@ -1999,6 +2169,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (tx, _rx) = sync_channel(1);
         let settings = HttpsClientSettings {
+            tcp_bbr: false,
             host: "localhost".to_string(),
             port: addr.port(),
             addrs: vec![addr],
@@ -2089,8 +2260,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn debug_log_names_the_framing_but_not_the_path() {
+    fn capture_debug_log() -> (LogBuf, tracing::subscriber::DefaultGuard, tracing::Dispatch) {
         let logs = LogBuf::default();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::DEBUG)
@@ -2098,13 +2268,94 @@ mod tests {
             .finish();
         // Thread-local: the test runtime, server and client all run on
         // this thread.
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let guard = tracing::subscriber::set_default(subscriber);
         // While only one dispatcher exists, tracing-core caches a callsite's
         // interest from the default of whichever thread hits it first, so a
         // test on another thread could disable these callsites for this one.
         // A second live dispatcher makes it consult every dispatcher.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         tracing::callsite::rebuild_interest_cache();
+        (logs, guard, second)
+    }
+
+    #[tokio::test]
+    async fn inbound_drops_are_bounded_and_do_not_stop_a_full_queue() {
+        for framing in [HttpsFraming::WebSocket, HttpsFraming::H2] {
+            let (logs, _guard, _second) = capture_debug_log();
+            let drops = |role: &str| {
+                let prefix = format!(
+                    "HTTPS inbound drops role={role} framing={} ",
+                    framing_name(framing)
+                );
+                let bytes = logs.0.lock().unwrap();
+                std::str::from_utf8(&bytes)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| {
+                        line.split_once(prefix.as_str())
+                            .map(|(_, tail)| tail.to_owned())
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let server = start_server_with(Timeouts::default(), true).await;
+            let connect = || {
+                let c = client_with(
+                    &server,
+                    &server.ws_path,
+                    trusting(&server.cert_der),
+                    framing,
+                );
+                c.client.set_enabled(true);
+                c
+            };
+            let c = connect();
+            wait_for("connection", || c.client.is_connected()).await;
+            let remote = client_addr_at_server(&server, &c).await;
+            // Both test channels hold 64 messages. Let eight more arrive.
+            for _ in 0..72 {
+                assert!(c.client.send(b"private-test-data"));
+                assert!(server.hub.send(remote, b"private-test-data"));
+            }
+            wait_for("both receive queues to overflow", || {
+                ["server", "client"]
+                    .iter()
+                    .all(|role| drops(role).iter().any(|s| s.ends_with("total=8")))
+            })
+            .await;
+            let full = [1, 2, 4, 8].map(|n| format!("reason=\"full\" total={n}"));
+            for (role, rx) in [("client", &c.inbound), ("server", &server.inbound)] {
+                assert_eq!(drops(role), full);
+                assert_eq!(rx.try_iter().count(), 64);
+            }
+            assert_eq!(client_addr_at_server(&server, &c).await, remote);
+            assert!(server.hub.send(remote, b"next"));
+            assert_eq!(recv(&c.inbound).await.1, b"next");
+
+            drop(c.inbound);
+            assert!(server.hub.send(remote, b"closed"));
+            wait_for("client shutdown", || !c.client.is_connected()).await;
+            assert_eq!(drops("client")[4], "reason=\"closed\" total=1");
+
+            // A different connection feeds the same server queue.
+            let next = connect();
+            wait_for("next connection", || next.client.is_connected()).await;
+            for _ in 0..72 {
+                assert!(next.client.send(b"private-test-data"));
+            }
+            wait_for("shared server counter", || drops("server").len() >= 5).await;
+            drop(server.inbound);
+            assert!(next.client.send(b"closed"));
+            wait_for("closed server queue", || drops("server").len() >= 6).await;
+            assert_eq!(
+                &drops("server")[4..],
+                ["reason=\"full\" total=16", "reason=\"closed\" total=1"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn debug_log_names_the_framing_but_not_the_path() {
+        let (logs, _guard, _second) = capture_debug_log();
         let server = start_server_with(Timeouts::default(), true).await;
         connects_with(&server, HttpsFraming::H2, HttpsFraming::H2).await;
         connects_with(&server, HttpsFraming::WebSocket, HttpsFraming::WebSocket).await;
@@ -2164,6 +2415,33 @@ mod tests {
         assert!(server.inbound.try_recv().is_err());
         let text = format!("{}", ConnectError::H2Status(StatusCode::NOT_FOUND));
         assert!(text.contains("404") && !text.contains("/wrong"));
+    }
+
+    #[test]
+    fn h2_stop_watch_survives_ready_frames_until_disable_or_shutdown() {
+        use futures_util::FutureExt;
+
+        for disable in [true, false] {
+            let (tx, mut rx) = watch::channel(true);
+            let stop = until_disabled(&mut rx);
+            tokio::pin!(stop);
+            // Other branches can repeatedly win the session select.
+            for _ in 0..8 {
+                assert!(stop.as_mut().now_or_never().is_none());
+            }
+            // The latest value still wins if the client was re-enabled
+            // between polls. A stale notification must not end the session.
+            tx.send(false).unwrap();
+            tx.send(true).unwrap();
+            assert!(stop.as_mut().now_or_never().is_none());
+            if disable {
+                tx.send(false).unwrap();
+                assert!(matches!(stop.now_or_never(), Some(Stop::Disabled)));
+            } else {
+                drop(tx);
+                assert!(matches!(stop.now_or_never(), Some(Stop::Shutdown)));
+            }
+        }
     }
 
     #[tokio::test]
@@ -2307,7 +2585,7 @@ mod tests {
                     };
                     let service = hyper::service::service_fn(move |req: Request<Incoming>| {
                         let (tx, rx) = mpsc::channel(1);
-                        let _ = tx.try_send(Bytes::from_static(payload));
+                        let _ = tx.try_send(bytes::Bytes::from_static(payload));
                         // Keep both bodies open as long as the stream lives.
                         tokio::spawn(async move {
                             let _request_body = req.into_body();
@@ -2331,6 +2609,7 @@ mod tests {
     fn client_of_raw(addr: SocketAddr, cert: &CertificateDer<'static>) -> Client {
         let (tx, rx) = sync_channel(64);
         let settings = HttpsClientSettings {
+            tcp_bbr: false,
             host: "localhost".to_string(),
             port: addr.port(),
             addrs: vec![addr],
@@ -2389,6 +2668,7 @@ mod tests {
         Arc::make_mut(&mut tls).alpn_protocols = client_alpn(HttpsFraming::H2);
         let address = second.hub.local_addr();
         let mut settings = HttpsClientSettings {
+            tcp_bbr: false,
             host: "localhost".into(),
             port: address.port(),
             addrs: vec![first.hub.local_addr(), address],
@@ -2416,6 +2696,7 @@ mod tests {
         let bad = stub.local_addr().unwrap();
         let (tx, _inbound) = sync_channel(64);
         let settings = HttpsClientSettings {
+            tcp_bbr: false,
             host: "localhost".into(),
             port: good.port(),
             addrs: vec![bad, good],

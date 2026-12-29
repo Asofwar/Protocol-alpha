@@ -125,7 +125,7 @@ pub struct Config {
 }
 
 /// `[https]` section: the server side of the HTTPS transport (`SPEC.md` §12).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpsFileConfig {
     /// TCP address to listen on (defaults to `0.0.0.0:443`).
@@ -150,6 +150,17 @@ pub struct HttpsFileConfig {
     /// default when omitted or when the kernel does not support it.
     #[serde(default)]
     pub tcp_bbr: bool,
+}
+
+// The listener's tunnel path is secret (SPEC.md §12.3).
+impl fmt::Debug for HttpsFileConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpsFileConfig")
+            .field("listen", &self.listen)
+            .field("http2", &self.http2)
+            .field("tcp_bbr", &self.tcp_bbr)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HttpsFileConfig {
@@ -187,6 +198,8 @@ pub struct InterfaceConfig {
     pub pq_private_key_file: Option<PathBuf>,
     /// UDP port to listen on (server only).
     pub listen_port: Option<u16>,
+    /// Fixed local UDP source port (client only). Omit to let the OS choose.
+    pub udp_source_port: Option<u16>,
     /// IP addresses/prefixes assigned to the TUN interface.
     pub address: Vec<IpNet>,
     /// Tunnel MTU (defaults to `1380`).
@@ -196,7 +209,7 @@ pub struct InterfaceConfig {
 }
 
 /// `[[peer]]` section of the configuration file.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeerFileConfig {
     /// Base64-encoded static X25519 public key of the peer.
@@ -226,6 +239,9 @@ pub struct PeerFileConfig {
     /// `webpki-roots` anchors (`SPEC.md` §12.2); certificate and name checks
     /// stay as they are.
     pub https_ca_file: Option<PathBuf>,
+    /// A single base64 DER trust anchor for this server (SPEC §12.2).
+    /// Replaces the public roots and cannot be combined with a CA file.
+    pub https_ca_der: Option<String>,
     /// Transport mode `udp | https | auto` (`SPEC.md` §12.8). Defaults to
     /// `auto` when both `endpoint` and `https_endpoint` are set, to `https`
     /// when only `https_endpoint` is, and to `udp` otherwise.
@@ -235,6 +251,20 @@ pub struct PeerFileConfig {
     /// `h2` and the WebSocket otherwise, `h2` requires HTTP/2, `websocket`
     /// offers only `http/1.1`. Needs `https_endpoint`.
     pub https_framing: Option<HttpsFraming>,
+    /// Request BBR for this client's HTTPS connections on Linux. Requires
+    /// `https_endpoint`. Absent or false keeps the system TCP default.
+    pub https_tcp_bbr: Option<bool>,
+}
+
+// Omit both the custom path and the key that determines its default.
+impl fmt::Debug for PeerFileConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerFileConfig")
+            .field("transport", &self.transport)
+            .field("https_framing", &self.https_framing)
+            .field("https_tcp_bbr", &self.https_tcp_bbr)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Default TCP port of the HTTPS transport (`SPEC.md` §12.2).
@@ -316,7 +346,43 @@ impl InterfaceConfig {
     }
 }
 
+// Limit decoding before allocating for a certificate from an imported profile.
+// DER must contain one complete trust anchor, never a PEM bundle.
+fn profile_root(data: &str) -> Result<rustls::RootCertStore, &'static str> {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+
+    const MAX_CA_BASE64: usize = 16 * 1024;
+    const BAD: &str = "https_ca_der must contain one base64 DER certificate";
+    if data.len() > MAX_CA_BASE64 {
+        return Err(BAD);
+    }
+    let der = STANDARD.decode(data).map_err(|_| BAD)?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(der.into()).map_err(|_| BAD)?;
+    Ok(roots)
+}
+
 impl PeerFileConfig {
+    /// TLS policy shared by the tunnel and `alpha diagnose` (SPEC §12.2).
+    /// An invalid private anchor must never fall back to public trust.
+    pub fn tls_config(&self) -> Result<std::sync::Arc<rustls::ClientConfig>, ConfigError> {
+        use crate::transport::https_client::{
+            client_tls_config, client_tls_config_with_ca_file, client_tls_config_with_roots,
+        };
+        match (&self.https_ca_file, &self.https_ca_der) {
+            (None, None) => Ok(client_tls_config()),
+            (Some(path), None) => client_tls_config_with_ca_file(path)
+                .map_err(|e| ConfigError::Validation(format!("https_ca_file: {e}"))),
+            (None, Some(der)) => profile_root(der)
+                .map(client_tls_config_with_roots)
+                .map_err(|msg| ConfigError::Validation(msg.into())),
+            (Some(_), Some(_)) => Err(ConfigError::Validation(
+                "https_ca_file conflicts with https_ca_der".into(),
+            )),
+        }
+    }
+
     /// Returns the effective keepalive interval in seconds.
     #[must_use]
     pub fn effective_keepalive(&self) -> u64 {
@@ -379,6 +445,25 @@ pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
         if port == 0 {
             return Err(ConfigError::Validation(
                 "interface.listen_port must be greater than 0".to_owned(),
+            ));
+        }
+    }
+    if let Some(port) = config.interface.udp_source_port {
+        if port == 0 {
+            return Err(ConfigError::Validation(
+                "interface.udp_source_port must be greater than 0".to_owned(),
+            ));
+        }
+        if config.interface.listen_port.is_some() {
+            return Err(ConfigError::Validation(
+                "interface.udp_source_port conflicts with interface.listen_port".to_owned(),
+            ));
+        }
+        if !config.peers.iter().any(|peer| {
+            peer.endpoint.is_some() && peer.effective_transport() != TransportMode::Https
+        }) {
+            return Err(ConfigError::Validation(
+                "interface.udp_source_port requires a peer using UDP".to_owned(),
             ));
         }
     }
@@ -529,11 +614,13 @@ fn validate_peer_transport(
     let uses_https = peer.https_endpoint.is_some()
         || peer.https_path.is_some()
         || peer.https_ca_file.is_some()
+        || peer.https_ca_der.is_some()
         || peer.https_framing.is_some()
+        || peer.https_tcp_bbr.is_some()
         || peer.transport.is_some_and(|t| t != TransportMode::Udp);
     if is_server && uses_https {
         return err(
-            "https_endpoint, https_path, https_ca_file, https_framing and transport \
+            "https_endpoint, https_path, https_ca_file, https_ca_der, https_framing, https_tcp_bbr and transport \
              are client settings; the server uses [https]",
         );
     }
@@ -543,9 +630,23 @@ fn validate_peer_transport(
     if peer.https_framing.is_some() && peer.https_endpoint.is_none() {
         return err("https_framing needs https_endpoint");
     }
+    if peer.https_tcp_bbr.is_some() && peer.https_endpoint.is_none() {
+        return err("https_tcp_bbr needs https_endpoint");
+    }
     if let Some(path) = &peer.https_path {
         if !valid_ws_path(path) {
             return err("https_path must start with '/' and use only letters, digits and -_.~/");
+        }
+    }
+    if let Some(der) = &peer.https_ca_der {
+        if peer.https_endpoint.is_none() {
+            return err("https_ca_der needs https_endpoint");
+        }
+        if peer.https_ca_file.is_some() {
+            return err("https_ca_file conflicts with https_ca_der");
+        }
+        if let Err(msg) = profile_root(der) {
+            return err(msg);
         }
     }
     if let Some(ca) = &peer.https_ca_file {
@@ -701,6 +802,21 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("with the HTTPS transport"), "{err}");
+    }
+
+    #[test]
+    fn debug_hides_https_path_in_server_config() {
+        let cfg = https_config(
+            "listen_port = 51820",
+            "cert_file = \"/c.pem\"\nkey_file = \"/k.pem\"\npath = \"/test-server-path\"",
+        )
+        .unwrap();
+        let https = cfg.https.as_ref().unwrap();
+        let path = https.path.as_deref().unwrap();
+        for value in [&cfg as &dyn fmt::Debug, https] {
+            assert!(!format!("{value:?}").contains(path));
+            assert!(!format!("{value:#?}").contains(path));
+        }
     }
 
     #[test]
@@ -901,6 +1017,21 @@ mod tests {
     }
 
     #[test]
+    fn https_tcp_bbr_requires_a_client_https_endpoint() {
+        let https = r#"https_endpoint = "[2001:db8::1]:443""#;
+        for v in ["true", "false"] {
+            client_peer(&format!("{https}\nhttps_tcp_bbr = {v}")).unwrap();
+            assert!(client_peer(&format!(
+                "endpoint = \"203.0.113.1:51820\"\nhttps_tcp_bbr = {v}"
+            ))
+            .is_err());
+        }
+        for bad in ["1", "\"true\"", "\"bbr\""] {
+            assert!(client_peer(&format!("{https}\nhttps_tcp_bbr = {bad}")).is_err());
+        }
+    }
+
+    #[test]
     fn https_framing_defaults_to_auto() {
         let cfg =
             client_peer("endpoint = \"203.0.113.1:51820\"\nhttps_endpoint = \"vpn.example.com\"")
@@ -960,6 +1091,31 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("https_framing needs https_endpoint"), "{err}");
+    }
+
+    #[test]
+    fn https_ca_der_is_a_single_client_anchor() {
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let der = ck.cert.der();
+        let ca = STANDARD.encode(der);
+        assert_eq!(profile_root(&ca).unwrap().len(), 1);
+        let peer = format!("https_endpoint = \"127.0.0.1:8443\"\nhttps_ca_der = \"{ca}\"");
+        let cfg = client_peer(&peer).unwrap();
+        assert!(!format!("{:?}", cfg.peers[0]).contains(&ca));
+        for invalid in [
+            format!("endpoint = \"127.0.0.1:80\"\nhttps_ca_der = \"{ca}\""),
+            format!("{peer}\nhttps_ca_file = \"/ca.pem\""),
+            "https_endpoint = \"127.0.0.1\"\nhttps_ca_der = \"\"".to_owned(),
+            "https_endpoint = \"127.0.0.1\"\nhttps_ca_der = \"!!\"".to_owned(),
+            "https_endpoint = \"127.0.0.1\"\nhttps_ca_der = \"QUJD\"".to_owned(),
+            peer.replace(&ca, &STANDARD.encode([der.as_ref(), der.as_ref()].concat())),
+            peer.replace(&ca, &STANDARD.encode([der.as_ref(), &[0xff]].concat())),
+            peer.replace(&ca, &"A".repeat(16 * 1024 + 1)),
+        ] {
+            let error = client_peer(&invalid).unwrap_err().to_string();
+            assert!(error.contains("https_ca_der"));
+            assert!(!error.contains(&ca));
+        }
     }
 
     #[test]
@@ -1049,6 +1205,8 @@ mod tests {
             "transport = \"auto\"",
             "https_framing = \"h2\"",
             "https_framing = \"websocket\"",
+            "https_tcp_bbr = true",
+            "https_tcp_bbr = false",
         ] {
             let toml = format!(
                 "[interface]\nprivate_key_file = \"/k\"\nlisten_port = 51820\n\

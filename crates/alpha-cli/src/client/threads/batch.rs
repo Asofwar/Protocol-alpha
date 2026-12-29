@@ -71,6 +71,22 @@ pub fn run_len(lens: impl IntoIterator<Item = usize>) -> usize {
     run
 }
 
+/// The UDP reader and sender share one socket. If enabling nonblocking
+/// reads also makes a send return WouldBlock, wait once for write space.
+fn send<T>(udp: &UdpSocket, operation: impl Fn(&UdpSocket) -> io::Result<T>) -> io::Result<T> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Networking::WinSock::POLLWRNORM;
+        imp::try_io(udp, POLLWRNORM, || operation(udp))
+    }
+    #[cfg(not(target_os = "windows"))]
+    operation(udp)
+}
+
+pub(super) fn send_to(udp: &UdpSocket, bytes: &[u8], dst: SocketAddr) -> io::Result<usize> {
+    send(udp, |socket| socket.send_to(bytes, dst))
+}
+
 /// Sends `datagrams` (as [`run_len`] allows) to `dst` in one system call.
 /// Fails with [`io::ErrorKind::Unsupported`] where batching does not exist.
 pub fn send_segments(udp: &UdpSocket, dst: SocketAddr, datagrams: &[&[u8]]) -> io::Result<()> {
@@ -81,20 +97,22 @@ pub fn send_segments(udp: &UdpSocket, dst: SocketAddr, datagrams: &[&[u8]]) -> i
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let segment = u16::try_from(first.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
-    imp::send_segments(udp, dst, segment, datagrams)
+    send(udp, |socket| {
+        imp::send_segments(socket, dst, segment, datagrams)
+    })
 }
 
 /// Asks the kernel to join received datagrams of one sender (UDP GRO).
 /// True if it will: reads must then go through [`recv_coalesced`] with a
 /// buffer of 64 KiB, or joined datagrams would be cut short.
-pub(super) fn enable_gro(udp: &UdpSocket) -> bool {
+pub fn enable_gro(udp: &UdpSocket) -> bool {
     imp::enable_gro(udp)
 }
 
 /// One read: its length, the sender, and the size of each joined datagram
 /// if the kernel joined several (UDP GRO; the last may be shorter). Fails
 /// with [`io::ErrorKind::InvalidData`] when the read did not fit in `buf`.
-pub(super) fn recv_coalesced(
+pub fn recv_coalesced(
     udp: &UdpSocket,
     buf: &mut [u8],
 ) -> io::Result<(usize, SocketAddr, Option<usize>)> {
@@ -105,7 +123,7 @@ pub(super) fn recv_coalesced(
 /// kernel joined several (the last may be shorter), or the whole read.
 /// Nothing for an empty read; never panics on any length (`CLAUDE.md`
 /// §6.7).
-pub(super) fn segments(len: usize, segment: Option<usize>) -> impl Iterator<Item = Range<usize>> {
+pub fn segments(len: usize, segment: Option<usize>) -> impl Iterator<Item = Range<usize>> {
     let step = match segment {
         Some(size) if size > 0 => size,
         _ => len.max(1),
@@ -358,8 +376,9 @@ mod imp {
     use std::ptr;
 
     use windows_sys::Win32::Networking::WinSock::{
-        setsockopt, WSAGetLastError, WSASendMsg, CMSGHDR, IPPROTO_UDP, SOCKADDR, SOCKET,
-        UDP_SEND_MSG_SIZE, WSABUF, WSAEINVAL, WSAENOPROTOOPT, WSAEOPNOTSUPP, WSAMSG,
+        setsockopt, WSAGetLastError, WSAPoll, WSASendMsg, CMSGHDR, IPPROTO_UDP, POLLRDNORM,
+        SOCKADDR, SOCKET, UDP_SEND_MSG_SIZE, WSABUF, WSAEINVAL, WSAENOPROTOOPT, WSAEOPNOTSUPP,
+        WSAMSG, WSAPOLLFD, WSAPOLL_EVENT_FLAGS,
     };
 
     /// A `UDP_SEND_MSG_SIZE` control message: the header and its `u32`, laid
@@ -480,12 +499,39 @@ mod imp {
         false
     }
 
-    /// A plain `recv_from`: one datagram per read.
+    /// Avoid an extra system call on a busy socket. A readiness timeout
+    /// cancels only the wait. No receive owns a packet at that point.
+    pub(super) fn try_io<T>(
+        udp: &UdpSocket,
+        events: WSAPOLL_EVENT_FLAGS,
+        mut operation: impl FnMut() -> io::Result<T>,
+    ) -> io::Result<T> {
+        match operation() {
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+            result => return result,
+        }
+        let mut fd = WSAPOLLFD {
+            fd: raw(udp),
+            events,
+            revents: 0,
+        };
+        let timeout = super::super::STOP_POLL.as_millis() as i32;
+        // SAFETY: `fd` is one initialized descriptor. Both the descriptor
+        // and its borrowed socket outlive this synchronous call.
+        match unsafe { WSAPoll(&raw mut fd, 1, timeout) } {
+            -1 => Err(last_error()),
+            0 => Err(io::ErrorKind::TimedOut.into()),
+            // Retry on error notifications too, to get the socket error.
+            _ => operation(),
+        }
+    }
+
+    /// One datagram per read.
     pub(super) fn recv_coalesced(
         udp: &UdpSocket,
         buf: &mut [u8],
     ) -> io::Result<(usize, SocketAddr, Option<usize>)> {
-        let (len, src) = udp.recv_from(buf)?;
+        let (len, src) = try_io(udp, POLLRDNORM, || udp.recv_from(buf))?;
         Ok((len, src, None))
     }
 }
@@ -536,6 +582,26 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     use crate::client::tests::ipv6_loopback_available;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn nonblocking_udp_send_retries_only_would_block_and_only_once() {
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        udp.set_nonblocking(true).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let result = send(&udp, |_| {
+            calls.set(calls.get() + 1);
+            Err::<(), _>(io::ErrorKind::WouldBlock.into())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(calls.get(), 2);
+        let result = send(&udp, |_| {
+            calls.set(calls.get() + 1);
+            Err::<(), _>(io::ErrorKind::ConnectionReset.into())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(calls.get(), 3);
+    }
 
     #[test]
     fn mixed_sizes_only_inspect_the_prefix_and_first_boundary() {

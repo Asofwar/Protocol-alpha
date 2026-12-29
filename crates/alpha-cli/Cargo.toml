@@ -15,6 +15,10 @@ path = "src/main.rs"
 name = "alpha-admin"
 path = "src/admin/main.rs"
 
+[[example]]
+name = "bench_clock"
+test = true
+
 [features]
 # The OpenWrt package runs alpha under netifd and exposes a restricted rpcd API.
 openwrt = []
@@ -106,6 +110,15 @@ libc = "0.2"
 # manager side of `alpha service`: dispatcher, install, uninstall.
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-service = "0.8.1"
+# The active routes and the connected Wi-Fi name (without scanning).
+windows-collections = "0.2.0"
+windows = { version = "0.61.3", features = [
+    "Networking_Connectivity",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_System_WinRT",
+] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Networking_WinSock",

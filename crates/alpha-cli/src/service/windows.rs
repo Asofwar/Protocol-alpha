@@ -461,8 +461,9 @@ pub async fn run<R: TunnelRunner>(
     }
 }
 
-/// Brings back the tunnel that ran before a restart and serves clients until
-/// `stop` completes, then stops the tunnel.
+/// Enables rules for the current Windows network unless the caller provided
+/// a reader, restores the tunnel and serves clients until `stop` completes.
+/// The service stops the tunnel before returning.
 pub async fn serve_until<R, F>(
     service: Arc<Service<R>>,
     listener: PipeListener,
@@ -472,6 +473,7 @@ pub async fn serve_until<R, F>(
     R: TunnelRunner,
     F: Future<Output = ()>,
 {
+    let service = service.with_networks(Box::new(network::current));
     let accept = tokio::spawn(run(Arc::clone(&service), listener, server));
     let resume = tokio::spawn(Arc::clone(&service).resume());
     stop.await;
@@ -675,6 +677,8 @@ fn secure_dir(
     }
     Ok(dir)
 }
+
+mod network;
 
 #[cfg(test)]
 mod tests;

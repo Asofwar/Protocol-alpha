@@ -1,7 +1,8 @@
 import test from "node:test";
 import { readFileSync } from "node:fs";
+import { File } from "node:buffer";
 import assert from "node:assert/strict";
-import { activity, active, matching, groups, termNote, escape, initials, size, total, csv } from "../../crates/alpha-cli/src/admin/web/model.mjs";
+import { activity, active, matching, groups, termNote, escape, initials, size, total, transfer, csv, profileFiles, shareProfile } from "../../crates/alpha-cli/src/admin/web/model.mjs";
 
 test("each panel control has a unique target, distinct from SVG symbols", () => {
   const html = readFileSync(new URL("../../crates/alpha-cli/src/admin/web/index.html",import.meta.url),"utf8");
@@ -22,6 +23,63 @@ const data = {at:1000, since:950, ok:true, clients:[
   {...client,id:3,ip:"10.84.0.4",name:"Планшет",traffic:null}
 ]};
 
+const sample = {id:7,profile:"[interface]\n# Тест\n",qr:"iVBORw0KGgoA/4A="};
+
+test("both downloads retain bytes and use the same readable, safe name", () => {
+  const {toml,png,file} = profileFiles(" Анна • ноу" + "тбук/..\\\n\u202e",sample,{});
+  assert.deepEqual(toml,{name:"Alpha-Анна-ноутбук-7.toml",type:"application/toml",data:sample.profile});
+  assert.equal(png.name,"Alpha-Анна-ноутбук-7.png");
+  assert.equal(png.type,"image/png");
+  assert.deepEqual(png.data,Uint8Array.from(Buffer.from(sample.qr,"base64")));
+  assert.equal(file,null);
+  assert.equal(profileFiles("../\u0000💻",sample,{}).toml.name,"Alpha-7.toml");
+  assert.equal(profileFiles("CON.exe",sample,{}).toml.name,"Alpha-CON-exe-7.toml");
+  assert.ok(Buffer.byteLength(profileFiles("界".repeat(500),sample,{}).toml.name) < 255);
+});
+
+test("the TOML remains available without a usable QR or a file share target", () => {
+  const share = () => assert.fail("no user gesture");
+  for (const browser of [{}, {navigator:{share}}, {File,navigator:{canShare:()=>true}},
+    {File,navigator:{share,canShare:()=>false}}, {File,navigator:{share,canShare:()=>{throw Error();}}}]) {
+    for (const qr of [undefined,"bad!","bm90LXBuZw=="]) {
+      const files = profileFiles("Дом",{...sample,qr},browser);
+      assert.equal(files.file,null);
+      assert.equal(files.png,null);
+      assert.equal(files.toml.data,sample.profile);
+    }
+  }
+});
+
+test("only a trusted active gesture shares the checked TOML file, without a URL or text",async () => {
+  const calls = [];
+  let checked;
+  const nav = {canShare:data=>{ checked=data;return true; },share:data=>calls.push(data)};
+  const {file,toml} = profileFiles("Телефон",sample,{File,navigator:nav});
+  assert.ok(file instanceof File);
+  assert.deepEqual(checked,{files:[file]});
+  assert.equal(file.name,toml.name);
+  assert.equal(file.type,toml.type);
+  assert.equal(await file.text(),sample.profile);
+  await shareProfile(file,{isTrusted:false},nav);
+  await shareProfile(file,{isTrusted:true},{...nav,userActivation:{isActive:false}});
+  await shareProfile(null,{isTrusted:true},nav);
+  assert.equal(calls.length,0);
+  const send = shareProfile(file,{isTrusted:true},nav);
+  assert.deepEqual(calls,[{files:[file]}]);
+  assert.equal(calls[0].files[0],file);
+  assert.equal(await send,"");
+});
+
+test("a cancelled share is silent, other failures cannot echo profile data",async () => {
+  const file = new File([sample.profile],"Alpha-7.toml");
+  const send = share => shareProfile(file,{isTrusted:true},{share});
+  assert.equal(await send(async()=>{throw new DOMException("cancel","AbortError");}),"");
+  const error = await send(()=>{throw new Error(sample.profile);});
+  assert.match(error,/Скачайте TOML/);
+  assert.ok(!error.includes(sample.profile));
+  assert.equal(await file.text(),sample.profile);
+});
+
 test("access is independent from activity and missing statistics", () => {
   assert.equal(active(client,1000),true);
   assert.equal(active(client,1020),false);
@@ -33,6 +91,18 @@ test("access is independent from activity and missing statistics", () => {
   assert.equal(total(data.clients[2]),0);
   assert.equal(total(client),3200);
   assert.match(size(total(client),true),/^3,2\sКБ\/с$/u);
+});
+
+test("per-client traffic pairs totals with the matching live byte rates", () => {
+  const profile = {...client,traffic:{...client.traffic,rx:3250000,tx:0}};
+  assert.deepEqual(transfer(profile,true),[
+    {name:"Получено",kind:"rx",volume:"2,7\u00a0КБ",rate:"3,3\u00a0МБ/с"},
+    {name:"Отправлено",kind:"tx",volume:"500\u00a0Б",rate:"0\u00a0Б/с"}
+  ]);
+  assert.equal(transfer(profile,false)[0].volume,"2,7\u00a0КБ");
+  assert.equal(transfer(profile,false)[0].rate,null);
+  assert.equal(transfer(client,true)[1].rate,null);
+  assert.equal(transfer(data.clients[2],true)[0].volume,"Нет данных");
 });
 
 test("search, filters and unicode initials", () => {

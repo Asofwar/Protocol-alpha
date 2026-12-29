@@ -90,9 +90,9 @@ sealed interface Target {
  * 4. a tunnel whose name wildcard matches;
  * 5. [AutoTunnelSettings.wifiTunnel], then the default tunnel, then the first one.
  *
- * Among wildcards the longest pattern wins. A tunnel whose `!` entry matches the
- * network is skipped. Remaining ties go to the tunnel higher in [tunnels].
- * A Wi-Fi whose name is unknown is treated as untrusted, so the tunnel stays up.
+ * Among wildcards the longest pattern wins. Remaining ties go to the tunnel higher
+ * in [tunnels]. A known address can establish trust without a name. An exception
+ * that matches or cannot be checked blocks the entire list it belongs to.
  */
 fun decide(network: Network?, settings: AutoTunnelSettings, tunnels: List<TunnelRule>): Target {
     if (!settings.enabled) return Target.Keep

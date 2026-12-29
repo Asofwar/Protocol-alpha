@@ -57,6 +57,27 @@ function Test-Adapter([string] $Alias = $Adapter) {
     [bool](Get-NetAdapter -Name $Alias -IncludeHidden -ErrorAction SilentlyContinue)
 }
 
+# Match the server's UDP socket: dual-stack when available, IPv4 otherwise.
+# Spread candidates below the dynamic range to avoid reserved port blocks.
+function Get-TestServerPort {
+    for ($port = 20000; $port -lt 36000; $port += 1000) {
+        $probe = [Net.Sockets.Socket]::new('Dgram', 'Udp')
+        try {
+            $address = $probe.AddressFamily -eq 'InterNetworkV6' ? [Net.IPAddress]::IPv6Any : [Net.IPAddress]::Any
+            $endpoint = [Net.IPEndPoint]::new($address, $port)
+            $probe.ExclusiveAddressUse = $true
+            $probe.Bind($endpoint)
+            return $port
+        } catch [Net.Sockets.SocketException] {
+            if ($_.Exception.SocketErrorCode -notin 'AccessDenied', 'AddressAlreadyInUse') { throw }
+            Write-Host "Skipping UDP $endpoint ($($_.Exception.SocketErrorCode))"
+        } finally {
+            $probe.Dispose()
+        }
+    }
+    throw 'No UDP test server port available'
+}
+
 # Everything the full tunnel is to set, checked after each start of it.
 function Assert-FullTunnel {
     Wait-Until 'the last route of the full tunnel is there' { Get-TunnelRoute '8000::/1' }
@@ -118,10 +139,12 @@ try {
     $serverPublic = Invoke-Alpha 'pubkey' $serverKey
     $clientPublic = Invoke-Alpha 'pubkey' $clientKey
 
+    $ServerPort = Get-TestServerPort
+    Write-Host "Local server port $ServerPort"
     Set-Content "$WorkDir\srv.toml" @"
 [interface]
 private_key_file = '$WorkDir\srv.key'
-listen_port = 51820
+listen_port = $ServerPort
 address = ["10.78.0.1/24"]
 
 [[peer]]
@@ -138,7 +161,7 @@ $common
 
 [[peer]]
 public_key = "$serverPublic"
-endpoint = "127.0.0.1:51820"
+endpoint = "127.0.0.1:$ServerPort"
 allowed_ips = ["10.79.0.0/24"]
 "@
     $full = @"
@@ -158,7 +181,11 @@ allowed_ips = ["0.0.0.0/0", "::/0"]
     Write-Host '--- a split tunnel to a server on this computer'
     $serverProcess = Start-Process $Exe -PassThru -NoNewWindow -RedirectStandardError "$WorkDir\srv.log" `
         -ArgumentList 'up', "$WorkDir\srv.toml", '--interface', $ServerAdapter
-    Wait-Until 'the server is up' { Test-Adapter $ServerAdapter }
+    Wait-Until 'the server is up' {
+        if ($serverProcess.HasExited) { throw "Local server exited with $($serverProcess.ExitCode) on port $ServerPort" }
+        (Test-Adapter $ServerAdapter) -and
+            [bool](Get-NetUDPEndpoint -OwningProcess $serverProcess.Id -LocalPort $ServerPort -ErrorAction SilentlyContinue)
+    }
     Start-Tunnel 'split' $split
     Wait-Until 'the route into the tunnel is there' { Get-TunnelRoute '10.79.0.0/24' }
     # Windows must not hold it back to look for a duplicate.

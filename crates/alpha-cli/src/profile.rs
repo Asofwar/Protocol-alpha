@@ -129,7 +129,7 @@ pub struct ProfileView {
 }
 
 /// The `[[peer]]` part of a [`ProfileView`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeerView {
     /// Server's public key in base64.
@@ -146,12 +146,28 @@ pub struct PeerView {
     pub https_endpoint: Option<String>,
     /// Own secret WebSocket path.
     pub https_path: Option<String>,
+    /// Optional sole HTTPS trust anchor for this server, in base64 DER
+    /// format (§12.2 of `SPEC.md`). Omitted for the public trust store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https_ca_der: Option<String>,
     /// Transport mode: `udp`, `https` or `auto`.
     pub transport: Option<String>,
     /// Prefixes routed into the tunnel.
     pub allowed_ips: Vec<IpNet>,
     /// Keepalive interval in seconds.
     pub keepalive: Option<u64>,
+}
+
+// A view can be logged before validation. Omit raw strings, including
+// the path and the server key that determines its default (SPEC.md §12.3).
+impl fmt::Debug for PeerView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerView")
+            .field("udp", &self.endpoint.is_some())
+            .field("https", &self.https_endpoint.is_some())
+            .field("keepalive", &self.keepalive)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProfileView {
@@ -226,6 +242,8 @@ struct PeerSection {
     https_endpoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     https_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    https_ca_der: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     transport: Option<String>,
 }
@@ -275,6 +293,7 @@ impl Profile {
                 endpoint: peer.endpoint,
                 https_endpoint: peer.https_endpoint,
                 https_path: peer.https_path,
+                https_ca_der: peer.https_ca_der,
                 transport: peer.transport,
                 allowed_ips: peer.allowed_ips,
                 keepalive: peer.keepalive,
@@ -347,6 +366,7 @@ impl Profile {
                 keepalive: view.peer.keepalive,
                 https_endpoint: view.peer.https_endpoint.clone(),
                 https_path: view.peer.https_path.clone(),
+                https_ca_der: view.peer.https_ca_der.clone(),
                 transport: view.peer.transport.clone(),
             }],
         };
@@ -424,6 +444,7 @@ impl Profile {
             interface: InterfaceConfig {
                 private_key_file: PathBuf::from(INLINE_KEY),
                 listen_port: None,
+                udp_source_port: None,
                 address: view.addresses.clone(),
                 mtu: view.mtu,
                 padding,
@@ -440,8 +461,10 @@ impl Profile {
                 https_endpoint,
                 https_path: view.peer.https_path.clone(),
                 https_ca_file: None,
+                https_ca_der: view.peer.https_ca_der.clone(),
                 // `auto`: HTTP/2 when the server picks ALPN h2 (SPEC.md §12.8).
                 https_framing: None,
+                https_tcp_bbr: None,
                 transport,
             }],
             https: None,

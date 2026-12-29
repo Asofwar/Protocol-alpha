@@ -310,11 +310,25 @@ case "${1:-status}" in
         if [[ -e $conf/domain ]]; then panel; fi
         ;;
     speedtest)
-        (( $# <= 2 )) || fail 'Укажите номер участка от 1 до 8, primary, reserve или allow.'
+        (( $# <= 2 )) || [[ $2 == chain && $# == 3 && $3 =~ ^[1-8]$ ]] ||
+            fail 'Укажите номер участка от 1 до 8, primary, reserve, allow или chain с числом участков от 1 до 8.'
         case "${2:-primary}" in
+            chain)
+                [[ $role == entry && -s $conf/pa-down.toml ]] || fail 'Проверить весь каскад можно только на входе.'
+                "$lib/alpha-admin" speedtest --chain "${@:3}" ||
+                    fail 'Проверьте длину каскада, связь и версии узлов. На промежуточных серверах нужно управление, на выходе без управления выполните sudo alphactl speedtest allow. Между замерами нужна минута.'
+                ;;
             allow)
                 ((previous > 0)) || fail 'У этого узла нет предыдущего соседа.'
-                touch /run/alpha-speedtest.allow
+                # Publish one boot-relative timestamp for the unprivileged observer.
+                read -r uptime _ </proc/uptime
+                [[ $uptime =~ ^[0-9]+\.[0-9]{2}$ ]] || fail 'Не удалось узнать время работы узла.'
+                grant=$(mktemp /run/.alpha-speedtest.XXXXXXXXXX)
+                trap 'rm -f -- "$grant"' EXIT
+                printf '%s\n' "$uptime" >"$grant"
+                chmod 0644 "$grant"
+                mv -fT -- "$grant" /run/alpha-speedtest.allow
+                trap - EXIT
                 echo 'Предыдущий узел может начать замер в течение двух минут.'
                 ;;
             primary|reserve|[1-8])
@@ -332,7 +346,7 @@ case "${1:-status}" in
                 "$lib/alpha-admin" speedtest "${flags[@]}" ||
                     fail 'Проверьте связь и версию узлов. На соседнем узле без управления выполните sudo alphactl speedtest allow. Между замерами нужна минута.'
                 ;;
-            *) fail 'Укажите номер участка от 1 до 8, primary, reserve или allow.' ;;
+            *) fail 'Укажите номер участка от 1 до 8, primary, reserve, chain или allow.' ;;
         esac
         ;;
     doctor)
@@ -354,6 +368,35 @@ case "${1:-status}" in
             fail 'Переключить транспорт не удалось. Проверьте командой sudo alphactl doctor.'
         fi
         echo "Транспорт до следующего узла — ${2^^}."
+        ;;
+    affinity)
+        case "$role" in
+            entry) incoming=pa-users ;;
+            relay) incoming=pa-up ;;
+            *) fail 'Настройка доступна на входе и промежуточных узлах каскада.' ;;
+        esac
+        (( $# <= 2 )) || fail 'Укажите on, off или status.'
+        flag=$conf/relay-affinity
+        [[ ! -L $flag && ( ! -e $flag || ( -f $flag && ! -s $flag ) ) ]] || fail "Проверьте файл $flag."
+        case "${2-status}" in
+            on) touch "$flag" ;;
+            off) rm -f -- "$flag" ;;
+            status) ;;
+            *) fail 'Укажите on, off или status.' ;;
+        esac
+        if [[ -f $flag ]]; then
+            echo 'При следующем запуске службы попробуют занять разные ядра.'
+        else
+            echo 'При следующем запуске ядра выберет Linux.'
+        fi
+        for dev in "$incoming" pa-down; do
+            cpus=
+            pid=$(systemctl show -p MainPID --value "alpha-managed@$dev.service") || pid=
+            if [[ $pid =~ ^[1-9][0-9]*$ ]]; then
+                cpus=$(awk '$1 == "Cpus_allowed_list:" {print $2}' "/proc/$pid/status" 2>/dev/null) || cpus=
+            fi
+            echo "$dev · разрешённые CPU сейчас · ${cpus:-нет данных}"
+        done
         ;;
     probe)
         exec 8>/run/lock/alpha-probe.lock
@@ -495,5 +538,5 @@ case "${1:-status}" in
         rm -f /usr/local/sbin/alphactl
         echo "Управляемые службы удалены."
         ;;
-    *) fail 'Команды — status, doctor, speedtest, exit, transport, probe, login, metrics-key, reset-tokens, reset-access, invite, forget-invite, routes, backup, verify, restore, https, update, update-caddy, rollback, backup-recipient, remove.' ;;
+    *) fail 'Команды — status, doctor, speedtest, exit, transport, affinity, probe, login, metrics-key, reset-tokens, reset-access, invite, forget-invite, routes, backup, verify, restore, https, update, update-caddy, rollback, backup-recipient, remove.' ;;
 esac

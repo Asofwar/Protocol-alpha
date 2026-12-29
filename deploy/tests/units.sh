@@ -23,4 +23,5 @@ for unit in "$repo"/deploy/units/*.service; do
     done
 done
 ((bad == 0)) || exit 1
+bash "$repo/deploy/tests/affinity.sh"
 echo 'units ok'

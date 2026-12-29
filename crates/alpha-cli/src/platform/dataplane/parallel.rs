@@ -136,6 +136,8 @@ mod tests {
         let (stopped_tx, stopped_rx) = mpsc::channel();
         Arc::new(Shared {
             endpoint: Mutex::new(endpoint),
+            #[cfg(feature = "openwrt")]
+            transit: None,
             clock: TunnelClock::new(),
             queues: Arc::from([]),
             https: None,

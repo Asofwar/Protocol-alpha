@@ -15,6 +15,8 @@ test("show newest first with local times, public targets and distinct outcomes",
   assert.equal(html.match(/role="listitem"/g).length,3);
   assert.ok(html.includes(date(at)));
   assert.match(html,/Переход на TCP · Участок 2–3.*Нет подтверждения.*Профиль №57.*Выполнено.*одноразовым кодом.*Отклонено/s);
+  assert.match(auditView({entries:[{at,event:{action:"speedtest",number:8}}]}),/Замер скорости · Весь каскад/);
+  assert.doesNotMatch(auditView({entries:[{at,event:{action:"transport_tcp",number:8}}]}),/Весь каскад/);
   assert.match(auditView({entries:[{at,event:{action:"speedtest",number:9}}]}),/Замер скорости · Резерв/);
 });
 

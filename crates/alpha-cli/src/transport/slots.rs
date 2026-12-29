@@ -77,6 +77,14 @@ impl Slots {
 }
 
 impl Slot {
+    #[cfg(target_os = "linux")]
+    pub(super) fn admitted(&self) -> bool {
+        self.guest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none()
+    }
+
     /// The connection proved to be a tunnel and no longer counts against
     /// its address, which many clients may share (NAT).
     pub(super) fn admit(&self) {

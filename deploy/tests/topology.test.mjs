@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {speedTarget, speedView, exitRows, pathChange, selectAllowed, canSwitch, switchResult, bits, commandFor, pendingLink, checkRoute, routeMap, exits, hopDetails, changes} from "../../crates/alpha-cli/src/admin/web/topology.mjs";
+import {speedTarget, speedCommand, speedView, exitRows, pathChange, selectAllowed, canSwitch, switchResult, bits, commandFor,
+  pendingLink, checkRoute, routeMap, exits, hopDetails, changes, sampleLinks, linkReadings} from "../../crates/alpha-cli/src/admin/web/topology.mjs";
 
 const node = {index:0, at:99, next:{tcp:true,reached:true,rtt_us:2300,attempts:10,missed:1,tx_bps:1200000,rx_bps:null}};
 const exit = {index:1,at:93,next:null,internet:{check6:true,ipv6:"2001:db8::80",at:87}};
@@ -129,6 +130,42 @@ test("measure only connected legs reachable via authorized relays", () => {
   assert.equal(speedTarget({...state,reserve:true,exits:{reserve_connected:true}},9).hop,9);
 });
 
+test("the chain test names only the length of the complete primary route", () => {
+  const entry = {...state,ok:true,role:"entry",next:"peer",labels:["<in>","Middle","Exit"]};
+  const single = speedTarget(entry,"chain");
+  assert.equal(single.hops,1);
+  assert.equal(single.allow,true);
+  assert.deepEqual(speedCommand(single),{action:"speedtest_chain",hops:1});
+  assert.deepEqual(speedCommand(speedTarget(state,0)),{action:"speedtest",hop:0});
+  const relay = {...node,index:1,managed:true,next:{reached:true,tcp:false}};
+  const end = {...exit,index:2,managed:true};
+  const full = {...entry,network:[node,relay,end],reserve:true,exits:{active:"reserve"}};
+  const target = speedTarget(full,"chain");
+  assert.equal(target.hops,2);
+  assert.equal(target.allow,false);
+  assert.equal(target.transport,"TCP → UDP");
+  assert.deepEqual(speedCommand(target),{action:"speedtest_chain",hops:2});
+  const sample = {bytes:67108864,us:2000000};
+  const report = {hops:2,up:sample,down:sample};
+  const html = speedView(report,target);
+  assert.match(html,/&lt;in&gt;.*Exit/);
+  assert.match(html,/К выходу.*268,44\sМбит\/с.*64 МиБ.*2 с/s);
+  assert.doesNotMatch(html,/К соседу|<in>/);
+  for (const bad of [null,{...report,hops:1},{...report,hop:0},{hop:1,up:sample,down:sample}])
+    assert.equal(speedView(bad,target),null);
+  assert.equal(speedView(report,speedTarget(state,0)),null);
+  const long = Array.from({length:8},(_,index) => ({...relay,index}));
+  assert.equal(speedTarget({...entry,network:[...long,{...exit,index:8}]},"chain").hops,8);
+  for (const invalid of [
+    {ok:false},{role:"relay"},{next:null},{network:[node]},{network:[node,relay]},
+    {network:[node,exit,end]},{network:[node,{...relay,managed:false},end]},
+    {network:[node,{...relay,next:{reached:false,tcp:true}},end]},
+    {network:[node,{...relay,index:0},end]},{network:[node,{...exit,next:undefined}]},
+    {network:[node,{...exit,at:54}]},{network:[node,{...exit,at:106}]},
+    {network:[...long,{...relay,index:8},{...exit,index:9}]}
+  ]) assert.equal(speedTarget({...entry,...invalid},"chain"),null);
+});
+
 test("confirmed goodput uses bits per second and rejects stale or incomplete samples", () => {
   const target = speedTarget({...state,labels:["<entry>","Выход"]},0);
   const data = {hop:0,up:{bytes:1048576,us:1000000},down:{bytes:2097152,us:1000000}};
@@ -141,4 +178,127 @@ test("confirmed goodput uses bits per second and rejects stale or incomplete sam
       {...data,down:{bytes:128*1024**2,us:20000}}]) {
     assert.equal(speedView(bad,target),null);
   }
+});
+
+test("link charts use a distinct, bounded series per segment and transport", () => {
+  const relay = {...node,index:1,at:100};
+  let log = sampleLinks([], [node,relay,exit]);
+  assert.deepEqual(log.map(series => series.length),[1,1,0]);
+  log = sampleLinks(log,[node,{...relay,at:104}]);
+  assert.deepEqual(log.map(series => series.length),[1,2]);
+  for (let at=100; at<=420; at++) log = sampleLinks(log,[{...node,at}]);
+  assert.ok(log[0].length <= 100);
+  assert.equal(log[0].at(-1).at,420);
+  assert.equal(sampleLinks(log,[{...node,at:721}])[0].length,1);
+  assert.equal(sampleLinks(log,[node])[0].length,1);
+  assert.equal(sampleLinks(log,[{...node,at:424,next:{...node.next,tcp:false}}])[0].length,1);
+  assert.deepEqual(sampleLinks(log,[]),[]);
+});
+
+test("plots break across missing readings and long pauses without inventing zeros", () => {
+  const sample = (at,rtt_us) => ({...node,at,next:{...node.next,rx_bps:0,rtt_us}});
+  let log=[];
+  for (const hop of [sample(90,4400),sample(94,null),sample(98,1000),sample(124,1200)]) {
+    log = sampleLinks(log,[hop]);
+  }
+  const html = hopDetails({...state,network:[sample(124,1200),exit]},0,JSON.stringify,log)[1];
+  assert.match(html,/4,4\sмс/);
+  assert.match(html,/1,2\sМбит\/с/);
+  assert.match(html,/0\sбит\/с/);
+  assert.doesNotMatch(html,/NaN|Infinity/);
+  assert.match(html,/id="link-readings"/);
+  // All three valid RTT observations must stand alone: one missing echo
+  // followed by a long pause. No line may connect them.
+  const path = html.match(/class="line latency".*?<path d="([^"]+)"/s)[1];
+  assert.equal(path.match(/M/g).length,3);
+  assert.doesNotMatch(path,/L/);
+  const readings=linkReadings(log[0],0);
+  assert.match(readings,/Нет замера/);
+  assert.match(readings,/data-hop="0"/);
+  assert.doesNotMatch(readings,/NaN|Infinity/);
+});
+
+test("optional process metrics are distinct from host utilization and unrelated packet loss", () => {
+  const alpha = [
+    {name:"pa-down",at:98,cpu:177,rss_bytes:42000000,queue_drops:0,tcp_retrans:23},
+    {name:"pa-users",cpu:null,rss_bytes:null,queue_drops:null,tcp_retrans:null},
+    {name:"<b>client</b>",cpu:987}
+  ];
+  const html = hopDetails({...state,network:[{...node,alpha},exit]},0,JSON.stringify)[1];
+  assert.match(html,/177\s%/);
+  assert.match(html,/42\sМБ/);
+  assert.match(html,/Повторы TCP.+23/);
+  assert.match(html,/Сбросы.+0/);
+  assert.doesNotMatch(html,/<b>client|987|null|undefined|<script/);
+  assert.doesNotMatch(hopDetails(state,0,JSON.stringify)[1],/Процессы Alpha|Сбросы|Повторы TCP/);
+});
+
+test("a reporting peer can miss every ICMP echo", () => {
+  const silent = {...node,next:{...node.next,rtt_us:null,missed:10}};
+  const report = {...state,network:[silent,exit]};
+  assert.equal(checkRoute(report),"");
+  assert.match(routeMap(report),/Потери ICMP 100\s%/);
+  const html = hopDetails(report,0,JSON.stringify)[1];
+  assert.match(html,/передаёт отчёты/);
+  assert.doesNotMatch(html,/id="link-readings"|0\sмс/);
+});
+
+function reading(at,link={},process={}) {
+  return {...node,at,next:{...node.next,...link},resources:{uptime:at+120},
+    alpha:[{name:"pa-users",cpu:28,queue_drops:500},
+      {name:"pa-down",at,generation:4,cpu:18,rss_bytes:1000000,queue_drops:20,tcp_retrans:2,...process}]};
+}
+
+function previousReadings(...nodes) {
+  const [points] = nodes.reduce((log,hop) => sampleLinks(log,[hop]),[]);
+  return linkReadings(points,0);
+}
+
+test("a rate drop keeps only the relevant historical measurements", () => {
+  const dip = reading(104,{tx_bps:600000,rtt_us:18500,missed:2},{cpu:123,rss_bytes:78000000,queue_drops:23,tcp_retrans:7});
+  const series = sampleLinks(sampleLinks([],[reading(100)]),[dip]);
+  dip.alpha[1].cpu=9;
+  const html = linkReadings(sampleLinks(series,[reading(108,{tx_bps:1000000},{generation:5})])[0],0);
+  const recent = html.split("<details")[0];
+  assert.match(recent,/Отправка снизилась.+1,2\sМбит\/с.+600\sКбит\/с/);
+  assert.match(recent,/Задержка.+18,5\sмс/);
+  assert.match(recent,/ICMP.+2 из 10/);
+  assert.match(recent,/123\s% CPU.+78\sМБ RSS/);
+  assert.match(recent,/Сбросы HTTPS \+3.+Повторы TCP \+5/);
+  assert.doesNotMatch(recent,/9\s% CPU|500|undefined|NaN/);
+  assert.match(html,/Новая серия счётчиков/);
+  assert.doesNotMatch(JSON.stringify(sampleLinks([],[reading(1,{token:"private"},{secret:"private"})])),/private/);
+});
+
+test("ordinary idling, clock gaps, stale counters and resets do not explain a slowdown", () => {
+  const slow = {tx_bps:400000};
+  const base = reading(100);
+  for (const report of [reading(104,slow), reading(104,{tx_bps:0,rtt_us:45000}),
+    reading(104,{...slow,rtt_us:12300}),reading(104,{tx_bps:600001,missed:2}),
+    reading(104,{...slow,tx_bps:null,missed:4}),reading(104,slow,{at:99,tcp_retrans:8}),
+    reading(104,slow,{generation:5,queue_drops:100}),
+    reading(104,slow,{generation:null,tcp_retrans:15}),
+    reading(104,slow,{queue_drops:10,tcp_retrans:15}),
+    reading(104,slow,{at:100,tcp_retrans:18}),
+    {...reading(104,slow,{tcp_retrans:15}),resources:{uptime:1}},
+    reading(120,{...slow,missed:3},{tcp_retrans:9})]) {
+    assert.doesNotMatch(previousReadings(base,report),/class="group episodes"/);
+  }
+  for (const report of [reading(104,slow,{tcp_retrans:3}),reading(104,slow,{queue_drops:21}),
+    reading(104,{...slow,missed:2}),reading(104,{...slow,rtt_us:12301})]) {
+    assert.match(previousReadings(base,report),/class="group episodes"/);
+  }
+  const mirrored = reading(100,{rx_bps:2000,rtt_us:40000},{generation:0});
+  assert.doesNotMatch(previousReadings(mirrored,reading(104,{rx_bps:1000,rtt_us:60000})),/class="group episodes"/);
+  assert.match(previousReadings(mirrored,reading(104,{rx_bps:1000},{generation:0,queue_drops:21})),/Приём снизился/);
+});
+
+test("an outage is reported once, even without counters, and recent episodes are bounded", () => {
+  const offline={...node,next:{...node.next,reached:false,tx_bps:null,rtt_us:null}};
+  const log = previousReadings(node,{...offline,at:103},{...offline,at:107});
+  assert.equal(log.split("<details")[0].match(/Узел не ответил/g).length,1);
+  const events = Array.from({length:12},(_,i)=>({...((i%2) ? offline : node),at:100+i*4}));
+  const all = previousReadings(...events);
+  assert.equal(all.split("<details")[0].match(/Узел не ответил/g).length,3);
+  assert.doesNotMatch(all,/undefined|NaN|CPU|RSS/);
 });

@@ -77,6 +77,7 @@ class EditorSession internal constructor(
     publicKey: String,
     private var psk: ByteArray?,
     private val httpsPath: String?,
+    private val httpsCaDer: String?,
     private val includedApps: List<String>,
     private val excludedApps: List<String>,
     private val codec: ProfileCodec,
@@ -161,6 +162,11 @@ class EditorSession internal constructor(
         // A long key is often pasted with line breaks; base64 has no whitespace.
         val serverPqKey = draft.serverPqKey.filterNot { it.isWhitespace() }.ifEmpty { null }
         if (serverPqKey != null && pqPrivateKey == null) throw ProfileError(Strings.PQ_NEEDS_OWN_KEY)
+        val httpsEndpoint = draft.httpsEndpoint.trim().ifEmpty { null }
+        // Never transfer the imported trust anchor or silently fall back to public roots.
+        if (httpsCaDer != null && httpsEndpoint != initial.httpsEndpoint) {
+            throw ProfileError(Strings.HTTPS_CA_ADDRESS)
+        }
         val raw = TunnelProfile(
             name = name,
             privateKey = privateKey.copyOf(),
@@ -172,8 +178,9 @@ class EditorSession internal constructor(
                 publicKey = draft.serverKey.trim(),
                 psk = psk?.copyOf(),
                 endpoint = draft.endpoint.trim().ifEmpty { null },
-                httpsEndpoint = draft.httpsEndpoint.trim().ifEmpty { null },
+                httpsEndpoint = httpsEndpoint,
                 httpsPath = httpsPath,
+                httpsCaDer = httpsCaDer,
                 transport = draft.transport,
                 allowedIps = splitList(draft.allowedIps),
                 keepalive = keepalive,
@@ -384,6 +391,7 @@ class AppController(
                 publicKey = pair.publicKey,
                 psk = null,
                 httpsPath = null,
+                httpsCaDer = null,
                 includedApps = emptyList(),
                 excludedApps = emptyList(),
                 codec = codec,
@@ -416,6 +424,7 @@ class AppController(
                 publicKey = publicKey,
                 psk = profile.peer.psk?.copyOf(),
                 httpsPath = profile.peer.httpsPath,
+                httpsCaDer = profile.peer.httpsCaDer,
                 includedApps = profile.includedApps,
                 excludedApps = profile.excludedApps,
                 codec = codec,

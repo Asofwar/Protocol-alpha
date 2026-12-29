@@ -107,6 +107,7 @@ class ProfileJsonTest {
         }
         // Without an ML-KEM key the field is left out, as before T-21.
         assertFalse(peer.has("pq_public_key"))
+        assertFalse(peer.has("https_ca_der"))
     }
 
     @Test
@@ -151,6 +152,16 @@ class ProfileJsonTest {
         assertEquals(null, decoded.peer.psk)
         assertEquals(null, decoded.peer.pqPublicKey)
         assertEquals(null, decoded.pqPrivateKey)
+    }
+
+    @Test
+    fun httpsCaSurvivesJniRoundTripAndCopy() {
+        val der = "dGVzdENB"
+        val json = mutated { it.getJSONObject("peer").put("https_ca_der", der) }
+        val profile = ProfileJson.decode("office", json, key(7), null, null).copy(name = "work")
+        assertEquals(der, JSONObject(ProfileJson.encode(profile)).getJSONObject("peer").getString("https_ca_der"))
+        val withNull = mutated { it.getJSONObject("peer").put("https_ca_der", JSONObject.NULL) }
+        assertEquals(null, ProfileJson.decode("office", withNull, key(7), null, null).peer.httpsCaDer)
     }
 
     @Test
@@ -213,6 +224,7 @@ class ProfileJsonTest {
         assertRejected(mutated { it.getJSONObject("peer").put("keepalive", "25") }, "peer.keepalive")
         assertRejected(mutated { it.getJSONObject("peer").put("public_key", 42) }, "peer.public_key")
         assertRejected(mutated { it.getJSONObject("peer").put("pq_public_key", 42) }, "peer.pq_public_key")
+        assertRejected(mutated { it.getJSONObject("peer").put("https_ca_der", 42) }, "peer.https_ca_der")
         assertRejected(mutated { it.put("peer", "server") }, "peer")
     }
 

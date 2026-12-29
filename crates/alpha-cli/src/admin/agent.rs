@@ -209,6 +209,7 @@ fn issue(node: &Node, slot: u8) -> Result<(Public, Zeroizing<String>)> {
                 endpoint: node.endpoint,
                 https_endpoint: https,
                 https_path: None,
+                https_ca_der: None,
                 transport: Some(transport.into()),
                 allowed_ips: vec!["0.0.0.0/0".parse()?, "::/0".parse()?],
                 keepalive: Some(25),
@@ -673,6 +674,9 @@ fn connection(
     let cmd = request::parse(&bytes);
     if let Some(Request::Speedtest { hop }) = cmd {
         return job.start(dir, 0, hop, conn);
+    }
+    if let Some(Request::SpeedtestChain { hops }) = cmd {
+        return job.start_chain(dir, hops, conn);
     }
     let result = cmd
         .ok_or("invalid")

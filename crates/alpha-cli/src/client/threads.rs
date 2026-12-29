@@ -37,7 +37,7 @@ use rand_core::OsRng;
 use tokio::sync::{mpsc, Notify};
 use tokio::time::{interval, sleep_until, timeout, Instant, MissedTickBehavior};
 use tracing::{debug, info, warn};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{
     current_tai64n, handshake_after_move, ClientError, ClientHttps, Control, HttpsInbound,
@@ -213,6 +213,10 @@ async fn run_inner<T: BlockingTun>(
         ..
     } = setup;
     let udp = udp_family::bind_tunnel_udp(bind, role)?;
+    #[cfg(test)]
+    if let Some(bound) = setup.bound_port {
+        let _ = bound.send(udp.local_addr()?.port());
+    }
     let udp_v6 = udp_family::is_ipv6_socket(&udp);
     tune_udp(&udp)?;
     let batch_sends = batch::probe(&udp);
@@ -254,11 +258,12 @@ async fn run_inner<T: BlockingTun>(
 
     let mut second = interval(SUPERVISOR_PERIOD);
     second.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let ready = https.as_ref().and_then(ClientHttps::explicit_client);
     let mut tracker = StatusTracker::new(server);
     if server.is_some() {
         control.emit(TunnelEvent::Connecting);
     }
-    shared.timer.reset(shared.now() + Duration::from_secs(1));
+    shared.timer.start(shared.now());
 
     let result = loop {
         let tick_at = Instant::now() + shared.timer.deadline().saturating_sub(shared.now());
@@ -281,7 +286,7 @@ async fn run_inner<T: BlockingTun>(
                     shared.dispatch(actions);
                 }
             }
-            _ = second.tick() => {
+            () = super::supervisor_tick(&mut second, ready.as_deref()) => {
                 let now = shared.now();
                 let mut actions = Vec::new();
                 let mut seen = None;
@@ -310,11 +315,8 @@ async fn run_inner<T: BlockingTun>(
             }
             () = sleep_until(tick_at) => {
                 let now = shared.now();
-                // Before the tick, so a nearer tick it or a packet thread
-                // asks for is kept.
-                shared.timer.reset(now + Duration::from_secs(1));
-                let Some(unix_now) = current_tai64n() else { continue };
-                let actions = shared.endpoint().tick(now, unix_now, &mut OsRng);
+                let wall = current_tai64n();
+                let actions = shared.timer.tick(&mut shared.endpoint(), now, wall);
                 shared.dispatch(actions);
             }
         }
@@ -364,17 +366,27 @@ impl<T: BlockingTun> Shared<T> {
         self.stopping.load(Ordering::SeqCst)
     }
 
-    /// Executes endpoint actions: handshakes, keepalives, queued packets,
-    /// timer requests.
+    /// Dispatches only control actions from timers and transport changes.
+    fn dispatch(&self, actions: Vec<Action>) {
+        self.dispatch_with_tx(actions.into_iter().map(|action| (action, 0)));
+    }
+
+    /// Executes endpoint actions, including data flushed from the queue.
     ///
     /// Datagrams from the timer and the receive path go out from their own
     /// threads, so a keepalive may overtake a packet the TUN reader is still
     /// sealing; the replay window (`SPEC.md` §5) accepts that.
-    fn dispatch(&self, actions: Vec<Action>) {
-        for action in actions {
+    fn dispatch_with_tx(&self, actions: impl IntoIterator<Item = (Action, usize)>) {
+        for (action, ip_bytes) in actions {
             match action {
-                Action::SendDatagram { addr, bytes } => self.send_message(addr, &bytes),
-                Action::DeliverIpPacket { peer_id, bytes } => self.deliver(peer_id, &bytes),
+                Action::SendDatagram { addr, bytes } => {
+                    if self.send_message(addr, &bytes) {
+                        self.control.sent_ip(ip_bytes);
+                    }
+                }
+                Action::DeliverIpPacket { peer_id, bytes } => {
+                    self.deliver(peer_id, &Zeroizing::new(bytes));
+                }
                 Action::ScheduleTick { at } => self.timer.schedule(at),
             }
         }
@@ -382,13 +394,17 @@ impl<T: BlockingTun> Shared<T> {
 
     /// Sends one protocol message on the transport of `addr`. A message
     /// that cannot be sent is dropped like a lost datagram.
-    fn send_message(&self, addr: PeerAddr, bytes: &[u8]) {
+    fn send_message(&self, addr: PeerAddr, bytes: &[u8]) -> bool {
         match addr {
             PeerAddr::Udp(dst) => {
                 let to = udp_family::for_socket(dst, self.udp_v6);
-                if let Err(err) = self.udp.send_to(bytes, to) {
-                    debug!(%addr, %err, "failed to send UDP datagram");
-                    self.control.send_failed(&err);
+                match batch::send_to(&self.udp, bytes, to) {
+                    Ok(n) => n == bytes.len(),
+                    Err(err) => {
+                        debug!(%addr, %err, "failed to send UDP datagram");
+                        self.control.send_failed(&err);
+                        false
+                    }
                 }
             }
             PeerAddr::Https(dst) => {
@@ -401,23 +417,36 @@ impl<T: BlockingTun> Shared<T> {
                 if !sent {
                     debug!(%addr, "HTTPS connection gone or queue full, dropping message");
                 }
+                sent
             }
         }
     }
 
     /// Sends sealed datagrams for `dst` in as few system calls as the
     /// platform allows (`batch.rs`); falls back to one call per datagram
-    /// for good once the platform refuses.
-    fn send_batched(&self, dst: SocketAddr, datagrams: &[&[u8]]) {
+    /// for good once the platform refuses. Returns the original IP bytes
+    /// of all datagrams the socket accepted.
+    fn send_batched(&self, dst: SocketAddr, datagrams: &[&[u8]], mut sizes: &[usize]) -> usize {
+        let mut accepted = 0;
         let mut rest = datagrams;
         while !rest.is_empty() {
-            let count = batch::run_len(rest.iter().map(|d| d.len()));
+            let can_batch = rest.len() > 1 && self.batch_sends.load(Ordering::Relaxed);
+            let count = if can_batch {
+                batch::run_len(rest.iter().map(|d| d.len()))
+            } else {
+                rest.len()
+            };
             let (run, later) = rest.split_at(count.min(rest.len()));
+            let (ip_sizes, remaining) = sizes.split_at(run.len());
             rest = later;
-            if run.len() > 1 && self.batch_sends.load(Ordering::Relaxed) {
+            sizes = remaining;
+            if can_batch && run.len() > 1 {
                 let to = udp_family::for_socket(dst, self.udp_v6);
                 match batch::send_segments(&self.udp, to, run) {
-                    Ok(()) => continue,
+                    Ok(()) => {
+                        accepted += ip_sizes.iter().sum::<usize>();
+                        continue;
+                    }
                     Err(err) if batch::unsupported(&err) => {
                         info!(%err, "batched UDP sends unavailable, sending one by one");
                         self.batch_sends.store(false, Ordering::Relaxed);
@@ -432,10 +461,13 @@ impl<T: BlockingTun> Shared<T> {
                     }
                 }
             }
-            for message in run {
-                self.send_message(PeerAddr::Udp(dst), message);
+            for (message, &len) in run.iter().zip(ip_sizes) {
+                if self.send_message(PeerAddr::Udp(dst), message) {
+                    accepted += len;
+                }
             }
         }
+        accepted
     }
 
     /// Writes a decrypted IP packet to TUN if the peer may use its source
@@ -480,8 +512,8 @@ impl<T: BlockingTun> Shared<T> {
             let unix_now = current_tai64n()?;
             let actions = self
                 .endpoint()
-                .handle_datagram(now, unix_now, src, message, &mut OsRng);
-            self.dispatch(actions);
+                .handle_datagram_with_tx(now, unix_now, src, message, &mut OsRng);
+            self.dispatch_with_tx(actions);
             return None;
         };
         // Failed AEAD: `open_in_place` wiped the message; drop it silently
@@ -498,9 +530,7 @@ impl<T: BlockingTun> Shared<T> {
             // silently (`SPEC.md` §5, §6.6).
             let committed = endpoint.commit_data(now, &target, counter, src, keepalive);
             if committed {
-                if let Some(at) = endpoint.timer_deadline(now) {
-                    self.timer.schedule(at);
-                }
+                self.timer.schedule_data(&endpoint, now, target.peer_id);
             }
             committed
         };
@@ -552,6 +582,8 @@ struct Timer {
     /// Next tick, in nanoseconds of [`Shared::now`].
     deadline: AtomicU64,
     changed: Notify,
+    /// Accessed only with the endpoint locked, together with the tick reset.
+    missed_tick: AtomicBool,
 }
 
 impl Timer {
@@ -559,11 +591,50 @@ impl Timer {
         Self {
             deadline: AtomicU64::new(u64::MAX),
             changed: Notify::new(),
+            missed_tick: AtomicBool::new(false),
         }
     }
 
     fn nanos(at: Duration) -> u64 {
         u64::try_from(at.as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    /// The packet threads are running already. Keep their earlier deadline
+    /// without waking the task before it starts waiting.
+    fn start(&self, now: Duration) {
+        self.deadline
+            .fetch_min(Self::nanos(now + Duration::from_secs(1)), Ordering::SeqCst);
+    }
+
+    /// The same lock protects packet commits and the reset. A packet cannot
+    /// observe a new periodic deadline before learning that the sweep failed.
+    fn tick(
+        &self,
+        endpoint: &mut MutexGuard<'_, Endpoint>,
+        now: Duration,
+        wall: Option<alpha_core::Tai64n>,
+    ) -> Vec<Action> {
+        self.reset(now + Duration::from_secs(1));
+        self.missed_tick.store(wall.is_none(), Ordering::Relaxed);
+        match wall {
+            Some(wall) => endpoint.tick(now, wall, &mut OsRng),
+            None => Vec::new(),
+        }
+    }
+
+    /// A successful send or commit changes one peer. Keep other deadlines
+    /// via fetch_min, or recover them all if the clock prevented a full tick.
+    fn schedule_data(&self, endpoint: &MutexGuard<'_, Endpoint>, now: Duration, peer: PeerId) {
+        // Scanning one or two peers is already cheap and also covers any
+        // deadlines the timer task has not yet dispatched.
+        let at = if endpoint.peer_count() <= 2 || self.missed_tick.load(Ordering::Relaxed) {
+            endpoint.timer_deadline(now)
+        } else {
+            endpoint.data_timer_deadline(now, [peer])
+        };
+        if let Some(at) = at {
+            self.schedule(at);
+        }
     }
 
     /// Moves the next tick to `at` if that is earlier.
@@ -584,8 +655,7 @@ impl Timer {
     }
 }
 
-/// Large socket buffers, and a read timeout so the UDP reader notices a
-/// stop.
+/// Large socket buffers and a bounded wait so the UDP reader notices a stop.
 fn tune_udp(udp: &UdpSocket) -> io::Result<()> {
     let sock = socket2::SockRef::from(udp);
     for (what, result) in [
@@ -596,6 +666,13 @@ fn tune_udp(udp: &UdpSocket) -> io::Result<()> {
             info!(%err, "cannot enlarge the UDP {what} buffer");
         }
     }
+    // Winsock can lose a datagram arriving at the SO_RCVTIMEO deadline.
+    // Wait for readiness in `batch`, never time out a receive in progress.
+    #[cfg(target_os = "windows")]
+    {
+        udp.set_nonblocking(true)
+    }
+    #[cfg(not(target_os = "windows"))]
     udp.set_read_timeout(Some(STOP_POLL))
 }
 
@@ -710,9 +787,8 @@ fn tun_buf_capacity(mtu: u16) -> usize {
 /// headroom, plans them under the endpoint lock, seals each in place and
 /// sends it, all on this thread.
 ///
-/// The buffers stay with this thread. A packet that is not sealed (no route,
-/// or the slow path, which copies it) stays in its buffer until the next
-/// read overwrites it, like a TUN read buffer.
+/// Sealing replaces the packet in place or wipes it on failure. Clear
+/// only the slots that did not reach the sealer before the next read.
 fn tun_reader<T: BlockingTun>(s: &Shared<T>) -> Result<(), ClientError> {
     let read_len = tun_buf_capacity(s.mtu) - AEAD_TAG_LEN;
     let mut bufs: Vec<Vec<u8>> = (0..TUN_BATCH)
@@ -728,16 +804,17 @@ fn tun_reader<T: BlockingTun>(s: &Shared<T>) -> Result<(), ClientError> {
             return Ok(());
         }
         let Some(unix_now) = current_tai64n() else {
+            wipe_tun_slots(&mut bufs, 0..count);
             continue;
         };
         routed.clear();
         for (i, &len) in sizes.iter().enumerate().take(count) {
-            let Some(packet) = packet_at(&bufs, i, len) else {
-                continue;
-            };
-            if let Some(peer_id) = s.routing.lookup_destination(packet) {
-                s.control.tx_bytes.fetch_add(len as u64, Ordering::Relaxed);
+            if let Some(peer_id) =
+                packet_at(&bufs, i, len).and_then(|packet| s.routing.lookup_destination(packet))
+            {
                 routed.push((peer_id, i));
+            } else {
+                wipe_tun_slots(&mut bufs, [i]);
             }
         }
         // Consecutive packets for the same peer are planned together.
@@ -757,22 +834,36 @@ fn tun_reader<T: BlockingTun>(s: &Shared<T>) -> Result<(), ClientError> {
                         .filter_map(|&(_, i)| packet_at(&bufs, i, *sizes.get(i)?)),
                 );
                 if packets.len() != run.len() {
+                    wipe_tun_slots(&mut bufs, run.iter().map(|&(_, i)| i));
                     continue;
                 }
                 let now = s.now();
                 let mut endpoint = s.endpoint();
-                let planned = endpoint.prepare_send(now, unix_now, peer_id, packets, &mut OsRng);
+                let planned =
+                    endpoint.prepare_send_with_tx(now, unix_now, peer_id, packets, &mut OsRng);
                 if planned.is_ok() {
-                    if let Some(at) = endpoint.timer_deadline(now) {
-                        s.timer.schedule(at);
-                    }
+                    s.timer.schedule_data(&endpoint, now, peer_id);
                 }
                 planned
             };
             match planned {
                 Ok(prepared) => seal_and_send(s, prepared, run, &mut bufs, &sizes, &mut writer),
-                Err(actions) => s.dispatch(actions),
+                Err(actions) => {
+                    // The slow path has already copied any queued packets.
+                    wipe_tun_slots(&mut bufs, run.iter().map(|&(_, i)| i));
+                    s.dispatch_with_tx(actions);
+                }
             }
+        }
+    }
+}
+
+/// A skipped slot can still contain a plaintext suffix after a shorter read.
+fn wipe_tun_slots(bufs: &mut [Vec<u8>], indices: impl IntoIterator<Item = usize>) {
+    for i in indices {
+        if let Some(buf) = bufs.get_mut(i) {
+            // Keep the slot sized for the next read.
+            buf.as_mut_slice().zeroize();
         }
     }
 }
@@ -803,13 +894,19 @@ fn read_tun_batch<T: BlockingTun>(
                     count += 1;
                     break;
                 }
-                Err(_) if s.is_stopping() => return Ok(0),
+                Err(_) if s.is_stopping() => {
+                    wipe_tun_slots(bufs, 0..=count);
+                    return Ok(0);
+                }
                 Err(err) if err.kind() == ErrorKind::WouldBlock && count > 0 => return Ok(count),
                 Err(err)
                     if matches!(err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
                 // A device that failed once (closed, revoked, removed) keeps
                 // failing: end the tunnel instead of spinning on it.
-                Err(err) => return Err(format!("TUN device failed: {err}").into()),
+                Err(err) => {
+                    wipe_tun_slots(bufs, 0..=count);
+                    return Err(format!("TUN device failed: {err}").into());
+                }
             }
         }
     }
@@ -855,29 +952,34 @@ fn seal_and_send<T: BlockingTun>(
     // not all be read again (never expected) is dropped whole, so a padding
     // length never meets another packet.
     if slots.len() != run.len() || run.len() > TUN_BATCH {
+        wipe_tun_slots(bufs, run.iter().map(|&(_, i)| i));
         return;
     }
-    let mut sealed_at = [None; TUN_BATCH];
-    for (index, ((counter, pad), &(_, i))) in sealed_at.iter_mut().zip(slots.into_iter().zip(run)) {
+    // Compact both arrays together so a failed seal cannot shift the IP
+    // lengths relative to the accepted prefix of an HTTPS batch (§12.7).
+    let mut sealed_at = [0; TUN_BATCH];
+    let mut ip_sizes = [0; TUN_BATCH];
+    let mut count = 0;
+    for ((counter, pad), &(_, i)) in slots.into_iter().zip(run) {
         let (Some(buf), Some(&len)) = (bufs.get_mut(i), sizes.get(i)) else {
+            wipe_tun_slots(bufs, [i]);
             continue;
         };
         buf.truncate(SEAL_HEADROOM.saturating_add(len));
         if cipher.seal_in_place(counter, buf, pad).is_ok() {
-            *index = Some(i);
+            sealed_at[count] = i;
+            ip_sizes[count] = len;
+            count += 1;
         }
     }
     let mut refs = [&[][..]; TUN_BATCH];
     let sealed = packet_refs(
         &mut refs,
-        sealed_at[..run.len()]
-            .iter()
-            .filter_map(|&i| bufs.get(i?).map(Vec::as_slice)),
+        sealed_at[..count].iter().map(|&i| bufs[i].as_slice()),
     );
-    match addr {
-        PeerAddr::Udp(dst) if sealed.len() > 1 && s.batch_sends.load(Ordering::Relaxed) => {
-            s.send_batched(dst, sealed);
-        }
+    let ip_sizes = &ip_sizes[..count];
+    let accepted = match addr {
+        PeerAddr::Udp(dst) => s.send_batched(dst, sealed, ip_sizes),
         PeerAddr::Https(remote) => {
             let sent = s.https.as_ref().map_or(0, |client| {
                 client.send_from_tun(remote, sealed.iter().copied(), writer)
@@ -885,13 +987,10 @@ fn seal_and_send<T: BlockingTun>(
             if sent < sealed.len() {
                 debug!(%addr, dropped = sealed.len() - sent, "HTTPS send queue full or closed");
             }
+            ip_sizes.iter().take(sent).sum()
         }
-        _ => {
-            for message in sealed {
-                s.send_message(addr, message);
-            }
-        }
-    }
+    };
+    s.control.sent_ip(accepted);
 }
 
 /// UDP -> TUN: one read at a time, which holds several datagrams of one

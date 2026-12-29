@@ -123,6 +123,8 @@ pub enum Request {
     Transport { hop: u8, tcp: bool },
     /// Measure a primary leg by source index, or 9 for the reserve.
     Speedtest { hop: u8 },
+    /// Measure the entire primary route with a known number of segments.
+    SpeedtestChain { hops: u8 },
     /// Allocate an address and issue new keys.
     Create {
         revision: u64,
@@ -241,6 +243,9 @@ pub fn parse(input: &[u8]) -> Option<Request> {
         return None;
     }
     if matches!(cmd,Request::Speedtest { hop } if hop>=8 && hop!=9) {
+        return None;
+    }
+    if matches!(cmd, Request::SpeedtestChain { hops: 0 | 9.. }) {
         return None;
     }
     if matches!(cmd, Request::Transport { hop: 8.., .. }) {
@@ -389,6 +394,24 @@ mod tests {
             parse(br#"{"action":"label_node","hop":0,"name":"a\u202eb","expected":""}"#).is_none()
         );
     }
+    #[test]
+    fn speedtest_chain_requires_only_a_primary_hop_count() {
+        for hops in 0..=10 {
+            let body = format!(r#"{{"action":"speedtest_chain","hops":{hops}}}"#);
+            assert_eq!(parse(body.as_bytes()).is_some(), (1..=8).contains(&hops));
+        }
+        for invalid in [
+            r#"{"action":"speedtest_chain"}"#,
+            r#"{"action":"speedtest_chain","hop":2}"#,
+            r#"{"action":"speedtest_chain","hops":"2"}"#,
+            r#"{"action":"speedtest_chain","hops":2,"host":"example.org"}"#,
+            r#"{"action":"speedtest_chain","hops":2,"port":80}"#,
+            r#"{"action":"speedtest_chain","hops":2,"bytes":65536}"#,
+        ] {
+            assert!(parse(invalid.as_bytes()).is_none());
+        }
+    }
+
     #[test]
     fn cannot_turn_around_or_request_arbitrary_frames() {
         assert_eq!(

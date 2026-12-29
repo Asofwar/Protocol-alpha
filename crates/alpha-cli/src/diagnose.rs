@@ -517,7 +517,11 @@ impl Clock {
     }
 
     fn unix_now() -> Result<Tai64n, String> {
-        let dur = SystemTime::now()
+        #[cfg(not(test))]
+        let wall = SystemTime::now();
+        #[cfg(test)]
+        let wall = tests::handshake_time();
+        let dur = wall
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "system clock is before 1970".to_owned())?;
         Tai64n::from_unix(dur.as_secs(), dur.subsec_nanos())
@@ -1188,6 +1192,8 @@ async fn https_handshake(
         // The client sets the ALPN list by the framing.
         tls: Arc::clone(&opts.tls),
         framing: target.framing,
+        // The diagnostic checks reachability, not transfer speed.
+        tcp_bbr: false,
         // The address the TCP and TLS steps reached: test the same server.
         addrs: vec![addr],
     };
@@ -1564,6 +1570,18 @@ mod tests {
         )
     }
 
+    // A running tunnel and both diagnostic probes share a test peer. Keep
+    // their timestamps on the same timeline even if the VM corrects its clock
+    // between requests. No test changes the host clock or the peer checks.
+    pub(super) fn handshake_time() -> SystemTime {
+        use std::sync::LazyLock;
+        use std::time::Instant;
+
+        static START: LazyLock<(SystemTime, Instant)> =
+            LazyLock::new(|| (SystemTime::now(), Instant::now()));
+        START.0 + START.1.elapsed()
+    }
+
     fn unix_now() -> Tai64n {
         Clock::unix_now().unwrap()
     }
@@ -1704,7 +1722,7 @@ mod tests {
             .unwrap_or(0);
         // The counter keeps parallel tests apart where the clock is coarse
         // (macOS), which otherwise made them share and overwrite one directory.
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static NEXT: crate::AtomicU64 = crate::AtomicU64::new(0);
         let seq = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "alpha-diagnose-{}-{nanos}-{seq}",

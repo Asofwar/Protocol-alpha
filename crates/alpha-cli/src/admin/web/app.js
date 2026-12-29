@@ -6,9 +6,10 @@ import {sessionsView, confirmRevoke} from "./access.mjs";
 import {installPanel, instructions} from "./install.mjs";
 import {clientLink} from "./invite.mjs";
 import {fieldsFor, limitSummary, limitView} from "./limits.mjs";
-import {active, activity, exhausted, matching, groups, termNote, escape as esc, initials, size, total, date, csv} from "./model.mjs";
+import {active, activity, exhausted, matching, groups, termNote, escape as esc, initials, size, total, transfer, date, csv, profileFiles, shareProfile} from "./model.mjs";
 
-import {speedTarget, speedView, exitNames, selectAllowed, exitRows, pathChange, canSwitch, switchResult, commandFor, pendingLink, checkRoute, routeMap, exits, hopDetails, changes} from "./topology.mjs";
+import {speedTarget, speedCommand, speedView, exitNames, selectAllowed, exitRows, pathChange, canSwitch, switchResult, commandFor,
+  pendingLink, checkRoute, routeMap, exits, hopDetails, changes, sampleLinks, linkReadings} from "./topology.mjs";
 
 import {summarize, dailyCsv, historyView} from "./history.mjs";
 
@@ -18,6 +19,7 @@ const icon = (name, css = "") => `<svg aria-hidden="true" class="${css}"><use hr
 const pages = {clients:"Клиенты",path:"Сеть",usage:"Трафик",host:"Сервер"};
 const messages = {
   speedtest:"Не удалось измерить скорость. Проверьте доступ к соседу и версию Alpha на обоих узлах. Между замерами должна пройти минута.",
+  chain:"Замер не завершён. Проверьте связь с выходом и версию Alpha на всех узлах. Повторите через минуту.",
   speed_busy:"Уже идёт замер. Дождитесь его окончания.",
   expired:"Срок доступа истёк. Продлите его в карточке клиента.",
   label:"Название уже изменилось или его не удалось сохранить. Откройте карточку заново.",
@@ -47,6 +49,7 @@ const messages = {
   unknown:"Не удалось выполнить запрос. Проверьте состояние сервера."
 };
 let state = null;
+let linkHistory = [];
 let page = "clients";
 let filter = "all";
 let pending = false;
@@ -80,16 +83,39 @@ async function copy(text, button) {
     button.disabled = true;
     setTimeout(() => { button.innerHTML = original; button.disabled = false; },1800);
   } catch {
-    if (sheet.open) message($("sheet-error"),"Браузер не разрешил копирование. Скопируйте текст вручную.");
+    if (!button.isConnected) return;
+    if (sheet.open) message($("sheet-error"),button.id === "copy-profile" ? "Не удалось скопировать настройки. Скачайте TOML." :
+      "Браузер не разрешил копирование. Скопируйте текст вручную.");
     else toast("Выделите команду и скопируйте вручную.");
   }
 }
-function save(name, text, type) {
+const profileDownloads = new Set();
+function releaseDownload(url) {
+  profileDownloads.delete(url);
+  URL.revokeObjectURL(url);
+}
+
+function save(name, data, type) {
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([text],{type}));
-  a.download = name;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href),3000);
+  const url = URL.createObjectURL(new Blob([data],{type}));
+  try {
+    a.href = url;
+    a.download = name;
+    document.body.append(a);
+    a.click();
+    return url;
+  } finally {
+    a.remove();
+    setTimeout(releaseDownload,3000,url);
+  }
+}
+
+function clearProfile() {
+  if (!issued) return;
+  $("sheet-inner").querySelector(".profile .qr")?.removeAttribute("src");
+  issued.png?.data.fill(0);
+  issued = null;
+  for (const url of profileDownloads) releaseDownload(url);
 }
 
 let enrollmentTimer;
@@ -110,7 +136,8 @@ function clearSheet() {
   clearTimeout(codeTimer);
   delete sheet.dataset.hop;
   dailyReport = null;
-  issued = selected = null;
+  clearProfile();
+  selected = null;
   $("sheet-inner").replaceChildren();
   $("sheet-title").textContent = "";
   message($("sheet-error"),"");
@@ -124,6 +151,7 @@ function locked(reason = "") {
   alerts = false;
   transition = changes();
   state = null;
+  linkHistory = [];
   if (sheet.open) sheet.close();
   clearSheet();
   for (const id of ["rows","breakdown","chart","rates","details","stations","egress","path-status"]) $(id).replaceChildren();
@@ -183,6 +211,7 @@ async function refresh() {
     const notice = pathChange(state?.exits,next.exits);
     if (notice) announce(notice,"alpha-path");
     state = next;
+    linkHistory = sampleLinks(linkHistory,next.network);
     verified = true;
     $("boot").hidden = $("gate").hidden = true;
     $("shell").hidden = false;
@@ -281,8 +310,8 @@ function list() {
   if (!items.length) {
     const empty = !all.length;
     $("empty").querySelector("h2").textContent = empty ? "Пока нет клиентов" : "Нет совпадений";
-    $("empty").querySelector("p").textContent = empty ? "Добавьте клиента и передайте ему профиль файлом или через QR-код." : "Измените запрос или сбросьте фильтр.";
-    $("empty-action").textContent = empty ? "Добавить клиента" : "Показать всех";
+    $("empty").querySelector("p").textContent = empty ? "Создайте профиль и передайте его владельцу устройства файлом или через QR-код." : "Измените запрос или сбросьте фильтр.";
+    $("empty-action").textContent = empty ? "Создать профиль" : "Показать всех";
   }
   const enabled = all.filter(c => c.enabled && !exhausted(c)).length;
   const live = all.filter(c => active(c,state.at)).length;
@@ -342,44 +371,56 @@ function announce(note,tag) {
 }
 
 function refreshLinkButtons() {
+  const chain = $("chain-test");
+  chain.hidden = state?.role !== "entry" || !state.next;
+  const ready = verified && speedTarget(state,"chain");
+  chain.disabled = !ready || !!transportJob || !!measuring;
+  const note = $("chain-note");
+  note.hidden = chain.hidden || !!ready;
+  if (!note.hidden) note.textContent = "Для замера нужны свежие отчёты всех узлов и управление на промежуточных серверах.";
   for (const id of ["speed-test","change-link"]) {
     if ($(id)) $(id).disabled = !!transportJob || !!measuring || !verified;
   }
 }
 
-function testLink() {
-  const hop = Number(sheet.dataset.hop);
+function testLink(hop) {
+  const chain = hop === "chain";
   const target = speedTarget(state,hop);
   if (!target || !verified || transportJob || measuring) return;
   delete sheet.dataset.hop;
-  openSheet("Измерить скорость",`
-    <p>${esc(target.title)} · ${target.transport}</p>
+  openSheet(chain ? "Проверить весь каскад" : "Измерить скорость",`
+    <p>${esc(target.title)} · ${esc(target.transport)}</p>
+    ${chain ? "<p>Проверим основной маршрут от входа до выхода. Подключение клиентов не изменится.</p>" : ""}
     <p>Проверка нагрузит канал на несколько секунд. Через туннель пройдёт до 64 МиБ в каждую сторону.</p>
-    ${target.allow ? '<p>Если на соседнем узле выключено управление, сначала выполните на нём <code>sudo alphactl speedtest allow</code>.</p>' : ""}
+    ${target.allow ? '<p>Перед замером выполните на '+(chain ? "выходе" : "соседнем узле")+
+      ' <code>sudo alphactl speedtest allow</code>. Разрешение действует две минуты.</p>' : ""}
     <button class="wide primary" id="run-speed">Начать замер</button>
     <button class="wide plain" id="cancel">Отмена</button>`);
   const run = $("run-speed");
   run.onclick = async () => {
     if (measuring || transportJob) return;
-    if (!verified || speedTarget(state,hop)?.transport !== target.transport) {
-      message($("sheet-error"),"Связь или транспорт изменились. Откройте участок заново.");
+    const current = speedTarget(state,hop);
+    if (!verified || !current || current.transport !== target.transport || current.hops !== target.hops ||
+        current.title !== target.title || current.allow !== target.allow) {
+      message($("sheet-error"),"Маршрут изменился или связь прервалась. Начните проверку заново.");
       return;
     }
     measuring = target;
+    refreshLinkButtons();
     run.disabled = true;
     run.textContent = "Измеряем скорость…";
     run.setAttribute("aria-busy","true");
     message($("sheet-error"),"");
     $("cancel").textContent = "Закрыть";
     try {
-      const report = await request("/api",{action:"speedtest",hop});
+      const report = await request("/api",speedCommand(target));
       if (measuring !== target || !sheet.open || !run.isConnected) return;
       const html = speedView(report,target);
-      if (!html) throw new Error(messages.speedtest);
-      openSheet("Скорость участка",html+'<button class="wide primary" id="cancel">Готово</button>');
+      if (!html) throw new Error(chain ? messages.chain : messages.speedtest);
+      openSheet(chain ? "Скорость каскада" : "Скорость участка",html+'<button class="wide primary" id="cancel">Готово</button>');
     } catch (e) {
       if (measuring !== target || !sheet.open || !run.isConnected) return;
-      message($("sheet-error"),e.message);
+      message($("sheet-error"),chain && e.code === "speedtest" ? messages.chain : e.message);
       run.disabled = false;
       run.removeAttribute("aria-busy");
       run.textContent = "Повторить";
@@ -502,14 +543,14 @@ function network() {
   });
   while (target.children.length > items.length) target.lastElementChild.remove();
   if (sheet.open && sheet.dataset.hop != null) {
-    const [title, html] = hopDetails(state,Number(sheet.dataset.hop),values) ||
+    const [title, html] = hopDetails(state,Number(sheet.dataset.hop),values,linkHistory) ||
       ["Узел недоступен",'<p>Нет свежего отчёта об этом узле.</p>'];
-    const restore = ["change-link","name-node","speed-test"].find(id => document.activeElement?.id === id);
+    const restore = ["change-link","name-node","speed-test","link-readings"].find(id => document.activeElement?.id === id);
     $("sheet-title").textContent = title;
     $("sheet-inner").innerHTML = html;
-    refreshLinkButtons();
     if (restore) ($(restore) || $("close-sheet")).focus({preventScroll:true});
   }
+  refreshLinkButtons();
   $("path-choice").hidden = !state.reserve;
   if (state.reserve) {
     for (const button of document.querySelectorAll("[data-route]")) {
@@ -571,6 +612,8 @@ function render() {
   if (page === "path") network();
   if (page === "usage") usage();
   if (page === "host") host();
+  const stats = $("client-stats");
+  if (stats) stats.innerHTML = clientStats(state.clients.find(c => c.id === selected?.id));
 }
 function graph(points) {
   const chart = $("chart");
@@ -616,15 +659,17 @@ function usage() {
     "Скорость всех клиентов за последние пять минут. Обновление каждые 3 секунды.";
   const sorted = state.clients.slice().sort((a,b) => total(b)-total(a));
   const focusId = $("breakdown").contains(document.activeElement) && document.activeElement.dataset.view;
+  const cell = ({name,kind,volume,rate}) => `<span class="bytes ${kind}">${icon(kind === "rx" ? "down" : "up")}
+    <span><span class="sr">${name} </span>${volume}${rate ? `<small>${rate}</small>` : ""}</span></span>`;
   $("breakdown").innerHTML = sorted.map(c => `<button class="line" data-view="${c.id}">
-    ${person(c)}<span class="bytes rx">${icon("down")}<span class="sr">Принято </span>${size(c.traffic?.received || 0)}</span>
-    <span class="bytes tx">${icon("up")}<span class="sr">Отправлено </span>${size(c.traffic?.sent || 0)}</span></button>`).join("") ||
+    ${person(c)}${transfer(c,state.ok && verified).map(cell).join("")}</button>`).join("") ||
       '<p class="empty">Здесь появится трафик клиентов.</p>';
   if (focusId) $("breakdown").querySelector('[data-view="'+focusId+'"]')?.focus({preventScroll:true});
   $("period").textContent = "Данные с " + date(state.since) + ". График показывает последние 100 замеров.";
 }
 
 function openSheet(title,html) {
+  clearProfile();
   $("sheet-title").textContent = title;
   $("sheet-inner").innerHTML = html;
   message($("sheet-error"),"");
@@ -639,6 +684,13 @@ function button(action,label,symbol,danger = false) {
   return `<button class="line${danger ? " red" : ""}" data-edit="${action}">${icon(symbol)}${label}${icon("right","chev")}</button>`;
 }
 
+function clientStats(c) {
+  if (!c) return '<div class="line">Профиль удалён.</div>';
+  const rates = transfer(c,state.ok && verified);
+  return values([["Активность",c.traffic?.last ? date(c.traffic.last) : "Нет данных"],
+    ...rates.map(({name,volume,rate}) => [name,rate ? volume+" · "+rate : volume])]);
+}
+
 function details(c) {
   selected = {...c, revision:state.revision};
   const rows = [
@@ -646,12 +698,9 @@ function details(c) {
     ["Срок",c.expires_at ? date(c.expires_at) : "Бессрочно"],
     ["Группа",c.group || "Без группы"],
     ["IPv4",c.ip], ["IPv6",c.ipv6],
-    ["Профиль выдан",date(c.issued)],
-    ["Активность",c.traffic?.last ? date(c.traffic.last) : "Нет данных"],
-    ["Получено",size(c.traffic?.received || 0)],
-    ["Отправлено",size(c.traffic?.sent || 0)]
+    ["Профиль выдан",date(c.issued)]
   ];
-  openSheet(c.name,values(rows) + '<div class="group">' +
+  openSheet(c.name,values(rows) + `<h2>Трафик</h2><div id="client-stats">${clientStats(c)}</div><div class="group">` +
     button("limits",state.role === "entry" ? "Маршрут и лимиты" : "Лимиты","network") +
     button("history","История трафика","traffic") +
     (state.domain && c.enabled ? button("offer",c.offered_until ? "Управлять ссылкой" : "Пригласить по ссылке","key") : "") +
@@ -740,7 +789,7 @@ function offered(reply) {
 const policy = {rate:"Скорость",quota:"Лимит трафика",client_path:"Маршрут"};
 function edit(action) {
   const c = selected;
-  if (action === "offer") { issued = null; offer(c); return; }
+  if (action === "offer") { offer(c); return; }
   if (action === "limits") { openSheet(c.name, limitSummary(c,state)); return; }
   if (Object.hasOwn(policy,action)) { openSheet(policy[action],limitView(action,c,state)); return; }
   if (action === "history") { historyPage(c); return; }
@@ -783,14 +832,19 @@ function edit(action) {
 }
 
 function newProfile(reply, name) {
-  issued = reply;
-  const image = reply.qr ? '<img class="qr" width="340" height="340" alt="QR-код профиля" src="data:image/png;base64,'+reply.qr+'">' : "";
-  const text = reply.qr ? "Отсканируйте код в приложении Alpha или скачайте файл." : "QR-код недоступен. Скачайте файл.";
+  const files = profileFiles(name,reply);
+  const image = files.png ? `<img class="qr" width="340" height="340" alt="QR-код профиля" src="data:image/png;base64,${esc(reply.qr)}">` : "";
+  const text = files.png ? "Отсканируйте код в Alpha или сохраните файл." : "QR-код недоступен. Сохраните файл.";
   openSheet("Профиль готов",`<div class="profile"><p>${esc(name)}</p>${image}
-    <p class="foot">${text} После закрытия окна получить ключ повторно нельзя.</p>
-    <button class="wide primary" id="download">${icon("save")}Скачать профиль</button>
+    <p class="foot">${text} Передавайте ключ только владельцу устройства. После закрытия окна восстановить ключ нельзя.</p>
+    <div class="profile-downloads">
+      <button class="primary" id="download">${icon("save")}Скачать TOML</button>
+      ${files.png ? `<button class="soft" id="download-qr" aria-label="Скачать QR-код в PNG">${icon("save")}QR-код (PNG)</button>` : ""}
+    </div>
+    ${files.file ? `<button class="wide plain" id="share-profile">${icon("share")}Поделиться файлом</button>` : ""}
     <button class="wide plain" id="copy-profile">${icon("copy")}Скопировать настройки</button>
     ${state.domain && selected?.enabled !== false ? '<button class="wide plain" data-edit="offer">Пригласить по ссылке</button>' : ""}</div>`);
+  issued = files;
   selected={id:reply.id,revision:reply.revision,name};
 }
 
@@ -820,7 +874,7 @@ async function submit(form) {
   for (const control of sheet.querySelectorAll("input,button,select")) control.disabled = true;
   try {
     const result = await request("/api",data);
-    if (!result) return;
+    if (!result || !sheet.open || !form.isConnected) return;
     if (action === "offer") {
       if (data.enable) offered(result);
       else {sheet.close();toast("Ссылка отозвана");}
@@ -1221,7 +1275,14 @@ document.addEventListener("click",event => {
   if (key.end) { sessions(key.end); return; }
   if (key.copy) { copy(key.copy,button); return; }
   if (!state) return;
-  if (button.id === "speed-test") { testLink(); return; }
+  if (button.id === "chain-test") { testLink("chain"); return; }
+  if (button.id === "speed-test") { testLink(Number(sheet.dataset.hop)); return; }
+  if (button.id === "link-readings") {
+    const index = Number(sheet.dataset.hop);
+    delete sheet.dataset.hop;
+    openSheet("Замеры на участке",linkReadings(linkHistory[index],index));
+    return;
+  }
   if (button.id === "name-node") { editNode(); return; }
   if (button.id === "daily-back") {
     const latest = state.clients.find(item => item.id === selected?.id);
@@ -1233,12 +1294,12 @@ document.addEventListener("click",event => {
   if (key.route) { chooseExit(key.route); return; }
   if (key.transport) { chooseLink(key.transport); return; }
   if (key.hop != null) {
-    const info = hopDetails(state,Number(key.hop),values);
+    const info = hopDetails(state,Number(key.hop),values,linkHistory);
     if (info) {
       sheet.dataset.hop = key.hop;
       openSheet(...info);
       refreshLinkButtons();
-    }
+    } else if (sheet.open) sheet.close();
     return;
   }
   if (key.page) navigate(key.page);
@@ -1255,10 +1316,25 @@ document.addEventListener("click",event => {
   if (key.edit) edit(key.edit);
   if (button.id === "cancel") sheet.close();
   if (button.id === "copy-url") copy($("client-url").value,button);
-  if (button.id === "copy-profile" && issued) copy(issued.profile,button);
-  if (button.id === "download" && issued) {
-    save("alpha-"+issued.id+".toml",issued.profile,"application/toml");
-    button.innerHTML = icon("check") + "Скачать ещё раз";
+  if (!issued || !sheet.open || button.disabled) return;
+  if (button.id === "copy-profile") copy(issued.toml.data,button);
+  if (button.id === "share-profile" && issued.file) {
+    button.disabled = true;
+    message($("sheet-error"),"");
+    shareProfile(issued.file,event).then(problem => {
+      if (!button.isConnected) return;
+      button.disabled = false;
+      if (problem) message($("sheet-error"),problem);
+    });
+  }
+  const file = button.id === "download" ? issued.toml : button.id === "download-qr" ? issued.png : null;
+  if (file) {
+    message($("sheet-error"),"");
+    try {
+      profileDownloads.add(save(file.name,file.data,file.type));
+    } catch {
+      message($("sheet-error"),"Не удалось скачать файл. Скопируйте настройки или повторите попытку.");
+    }
   }
 });
 
@@ -1267,7 +1343,11 @@ window.addEventListener("resize",() => {
 });
 window.addEventListener("pagehide",() => {
   devicePrompt?.abort();
-  if (issued || auditReport || currentKeys || sheet.dataset.nodeCode || sheet.querySelector("[data-security]")) {sheet.close();clearSheet();}
+  const issuing = pending && sheet.querySelector('form[data-action="create"],form[data-action="reissue"]');
+  if (issued || issuing || auditReport || currentKeys || sheet.dataset.nodeCode || sheet.querySelector("[data-security]")) {
+    sheet.close();
+    clearSheet();
+  }
   showLoginCode(needsCode);
   $("token").value = "";
 });

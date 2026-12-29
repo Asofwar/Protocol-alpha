@@ -30,7 +30,7 @@ const actions = {
   exit_auto:["network","Автоматический выбор выхода"],
   transport_tcp:["network","Переход на TCP",link],
   transport_udp:["network","Переход на UDP",link],
-  speedtest:["network","Замер скорости",link],
+  speedtest:["network","Замер скорости",n => n === 8 ? "Весь каскад" : link(n)],
   create:["clients","Создание профиля"],
   rate:["clients","Изменение лимита скорости",profile],
   quota:["clients","Изменение лимита трафика",profile],

@@ -128,6 +128,9 @@ impl Vault<'_> {
             "public_key":peer.public_key, "pq_public_key":peer.pq_public_key,
             "endpoint":peer.endpoint, "https_endpoint":peer.https_endpoint
         });
+        if let Some(der) = &peer.https_ca_der {
+            fields["https_ca_der"] = json!(der);
+        }
         if let Some(path) = &peer.https_path {
             fields["path_id"] = json!(self.store("path", path)?);
         }
