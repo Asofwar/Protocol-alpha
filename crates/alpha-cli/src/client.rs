@@ -629,7 +629,7 @@ impl TunnelSetup {
         self.mtu
     }
 
-    /// Local UDP address to bind (port 0 on a client).
+    /// Local UDP address to bind (port 0 by default on a client).
     #[must_use]
     pub fn bind_addr(&self) -> SocketAddr {
         self.bind
@@ -648,6 +648,7 @@ impl TunnelSetup {
 /// A server binds `[::]:listen_port`, a dual-stack socket that takes
 /// clients over IPv4 and IPv6 ([`crate::udp_family`]). A client needs that
 /// same socket if any of its UDP destinations uses IPv6, regardless of order.
+/// The client uses an ephemeral port unless it sets `udp_source_port`.
 #[must_use]
 pub fn udp_bind_addr(config: &Config) -> SocketAddr {
     if let Some(port) = config.interface.listen_port {
@@ -662,7 +663,7 @@ pub fn udp_bind_addr(config: &Config) -> SocketAddr {
     } else {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED)
     };
-    SocketAddr::new(ip, 0)
+    SocketAddr::new(ip, config.interface.udp_source_port.unwrap_or(0))
 }
 
 /// Settings of the HTTPS transport client for `peer`, or `None` when the

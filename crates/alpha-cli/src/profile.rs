@@ -444,6 +444,7 @@ impl Profile {
             interface: InterfaceConfig {
                 private_key_file: PathBuf::from(INLINE_KEY),
                 listen_port: None,
+                udp_source_port: None,
                 address: view.addresses.clone(),
                 mtu: view.mtu,
                 padding,

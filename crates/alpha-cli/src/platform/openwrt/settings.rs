@@ -159,6 +159,7 @@ pub(super) fn from_uci(
         } else {
             None
         },
+        udp_source_port: None,
         mtu: text(data, "mtu").map(str::parse).transpose()?,
         padding: text(data, "padding")
             .map(|s| serde_json::from_value(json!(s)))
