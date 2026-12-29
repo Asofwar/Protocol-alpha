@@ -110,6 +110,7 @@
 | T-29.9a | Распределение IP-потоков между каналами | T-14 | `alpha-cli/src/flow.rs`, `fuzz` | done (PR #266) |
 | T-29.9b | Проверка профилей многоканального участка | T-29.9a | `alpha-cli`, `docs/cli.md` | done (PR #269) |
 | T-29.9c | Запуск группы каналов для одного туннеля | T-29.9b | `platform`, `transport/https` | done (PR #277) |
+| T-29.9j | Оставлять место хотя бы для одного сообщения в каждой очереди приёма | T-29.9c | `platform/{channels,dataplane,linux}.rs` | done |
 | T-29.9d | Изолированная проверка многоканального участка | T-29.9c | `scripts/channels-test.sh`, `docs` | done (PR #282) |
 | T-29.9f | Загрузка процессора и память в тесте каналов | T-29.9d | `scripts/channels-test.sh`, `docs/channels.md` | done (PR #295) |
 | T-29.9g | Одинаковая задержка при установке соединения и замере | T-29.9f | `scripts/channels-test.sh`, `docs/channels.md` | done (PR #296) |
