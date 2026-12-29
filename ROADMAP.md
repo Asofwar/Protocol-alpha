@@ -99,6 +99,7 @@
 | T-29.29b | Проверить повторное открытие потока и возврат на основной путь | T-29.29a | `return_path/tests.rs`, `fuzz/return_path` | done |
 | T-29.29c | Разделить подготовку отправки и приём сообщения конкретного сеанса | T-29.29b | `platform/dataplane.rs` | done |
 | T-29.29d | Разделить состояние двух сеансов в клиенте OpenWrt | T-29.29c | `platform/dataplane/transit.rs`, `linux.rs` | done |
+| T-29.29e | Включать второй путь по явным параметрам клиента OpenWrt | T-29.29d | `platform/openwrt/settings.rs`, `alpha.sh` | done |
 | T-29.27d | Останавливать перезапуски netifd при занятом порте клиента | T-29.27c | `platform/openwrt`, `openwrt`, `docs/openwrt.md` | done |
 | T-14 | Максимальная скорость | T-12 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*`, `crates/alpha-cli/src/client*`, `docs/benchmarks.md`, `scripts/bench-pair.sh` | done (PR #43, #46, #55, #56, #59, #63, #67, #70, #74, #76, #79, #84) |
 | T-14.7a | Очищать пропущенные пакеты в поточном клиенте | T-14.7 | `client/threads.rs`, `client/threads/tests.rs` | done |

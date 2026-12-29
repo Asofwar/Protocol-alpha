@@ -135,6 +135,86 @@ fn peer(vault: &Vault<'_>, data: &Value, client: bool) -> Result<PeerFileConfig>
     Ok(p)
 }
 
+// Only the primary peer can start a flow. The secondary peer is reachable
+// on the same host, with a separate public identity and no netifd route.
+fn transit_peer(
+    vault: &Vault<'_>,
+    data: &Value,
+    cfg: &mut Config,
+) -> Result<Option<std::net::Ipv4Addr>> {
+    if [
+        "transit_port",
+        "transit_public_key",
+        "transit_pq_public_key",
+    ]
+    .iter()
+    .all(|key| data.get(*key).is_none())
+    {
+        return Ok(None);
+    }
+    let [primary] = cfg.peers.as_slice() else {
+        return Err("transit requires one primary client peer".into());
+    };
+    let [IpNet::V4(addr)] = cfg.interface.address.as_slice() else {
+        return Err("transit requires a single IPv4 host".into());
+    };
+    let local = addr.addr();
+    if addr.prefix_len() != 32
+        || local.is_unspecified()
+        || local.is_broadcast()
+        || local.is_loopback()
+        || local.is_multicast()
+        || cfg.interface.listen_port.is_some()
+        || cfg.interface.udp_source_port.is_none()
+        || primary.effective_transport() != TransportMode::Udp
+        || primary.pq_public_key.is_none()
+        || primary.psk_file.is_some()
+        || !matches!(primary.allowed_ips.as_slice(),
+            [IpNet::V4(net)] if net.addr().is_unspecified() && net.prefix_len() == 0)
+        || flag(data, "route_allowed_ips", true)?
+        || flag(data, "defaultroute", true)?
+    {
+        return Err("invalid transit client, address or routing policy".into());
+    }
+    let Some(std::net::SocketAddr::V4(mut endpoint)) = primary.endpoint else {
+        return Err("transit requires an IPv4 endpoint".into());
+    };
+    let port: u16 = text(data, "transit_port")
+        .ok_or("missing transit port")?
+        .parse()?;
+    if port == endpoint.port() {
+        return Err("transit port must be distinct".into());
+    }
+    endpoint.set_port(port);
+    let peer = peer(
+        vault,
+        &json!({
+            "transport":"udp", "endpoint":endpoint.to_string(), "allowed_ips":["0.0.0.0/0"],
+            "keepalive":"5",
+            "public_key":text(data,"transit_public_key").ok_or("missing transit public key")?,
+            "pq_public_key":text(data,"transit_pq_public_key").ok_or("missing transit PQ key")?,
+        }),
+        true,
+    )?;
+    if peer.pq_public_key.as_deref().map(str::trim)
+        == primary.pq_public_key.as_deref().map(str::trim)
+    {
+        return Err("transit requires a distinct post-quantum public key".into());
+    }
+    // Fail the netifd configuration check before it starts a supervised
+    // process with the router's own identity as one of the servers.
+    let local_key = vault.public(text(data, "key_id").ok_or("missing key_id")?)?;
+    let local_pq = vault.public(text(data, "pq_id").ok_or("missing pq_id")?)?;
+    if [primary, &peer].iter().any(|remote| {
+        remote.public_key.trim() == local_key
+            || remote.pq_public_key.as_deref().map(str::trim) == Some(local_pq.as_str())
+    }) {
+        return Err("transit requires remote server keys".into());
+    }
+    cfg.peers.push(peer);
+    Ok(Some(local))
+}
+
 pub(super) fn from_uci(
     vault: &Vault<'_>,
     data: &Value,
@@ -210,25 +290,29 @@ pub(super) fn from_uci(
     } else {
         None
     };
-    let cfg = Config {
+    let mut cfg = Config {
         interface,
         peers,
         https,
     };
-    validate_config(&cfg)?;
     let mut unique = HashSet::new();
     for prefix in cfg.peers.iter().flat_map(|p| &p.allowed_ips) {
         if !unique.insert(prefix.trunc()) {
             return Err("duplicate allowed prefix".into());
         }
     }
+    let transit = transit_peer(vault, data, &mut cfg)?;
+    validate_config(&cfg)?;
+    if transit.is_some() {
+        names.push("Transit".into());
+    }
     let uplink = text(data, "tunlink").filter(|_| !server);
     if let Some(name) = uplink {
         super::linux::validate_ifname(name)?;
     }
     let link = Link {
-        transit: None,
         names,
+        transit,
         default_route: flag(data, "defaultroute", true)?,
         routes: flag(data, "route_allowed_ips", true)?,
         uplink: uplink.map(str::to_owned),
