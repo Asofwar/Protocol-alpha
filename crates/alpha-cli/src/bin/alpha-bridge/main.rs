@@ -1,4 +1,4 @@
-//! Check two isolated Alpha responders for one UDP/IPv4 to HTTPS/IPv6 route.
+//! Forward one authorized route between UDP/IPv4 and HTTPS/IPv6 responders.
 
 #![forbid(unsafe_code)]
 
@@ -10,12 +10,14 @@ use zeroize::Zeroizing;
 
 pub mod bridge;
 pub mod policy;
+#[cfg(target_os = "linux")]
+mod runtime;
 mod setup;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 #[derive(Parser)]
-#[command(version, about = "Validate one UDP/IPv4 to HTTPS/IPv6 Alpha bridge")]
+#[command(version, about = "Forward one UDP/IPv4 to HTTPS/IPv6 Alpha route")]
 struct Args {
     /// Server configuration for the router's UDP/IPv4 session.
     #[arg(long)]
@@ -26,7 +28,7 @@ struct Args {
     https: PathBuf,
 
     /// Validate the route, keys and TLS certificate without binding sockets.
-    #[arg(long, required = true)]
+    #[arg(long)]
     check: bool,
 }
 
@@ -34,8 +36,21 @@ fn main() -> Result<(), Error> {
     let args = Args::parse();
     let udp = parse_and_validate_config(&Zeroizing::new(fs::read_to_string(args.udp)?))?;
     let https = parse_and_validate_config(&Zeroizing::new(fs::read_to_string(args.https)?))?;
-    let _policy = policy::Policy::new(&udp, &https)?;
-    let _responders = setup::responders(&udp, &https)?;
-    println!("Bridge configuration valid");
-    Ok(())
+    let policy = policy::Policy::new(&udp, &https)?;
+    let responders = setup::responders(&udp, &https)?;
+    if args.check {
+        println!("Bridge configuration valid");
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let port = udp.interface.listen_port.ok_or("missing UDP port")?;
+        let (udp, https, settings) = responders;
+        runtime::run(port, settings, bridge::Bridge::new(udp, https, policy))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (policy, responders);
+        Err("forwarding requires Linux".into())
+    }
 }

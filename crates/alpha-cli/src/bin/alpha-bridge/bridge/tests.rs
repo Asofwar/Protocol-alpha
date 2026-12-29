@@ -6,7 +6,7 @@ use alpha_core::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 
 // A minimum IPv4/UDP datagram between the two test addresses.
-const PACKET: [u8; 28] = [
+pub(crate) const PACKET: [u8; 28] = [
     69, 0, 0, 28, 0, 0, 64, 0, 64, 17, 38, 21, 10, 92, 0, 2, 10, 93, 0, 2, 24, 43, 24, 44, 0, 8, 0,
     0,
 ];
@@ -15,7 +15,7 @@ fn wall(now: Duration) -> Tai64n {
     Tai64n::from_unix(1_700_000_000 + now.as_secs(), now.subsec_nanos()).unwrap()
 }
 
-fn hosts() -> (Bridge, Endpoint, Endpoint) {
+pub(crate) fn hosts() -> (Bridge, Endpoint, Endpoint) {
     let pair = |subnet, listener| {
         let client = StaticKeyPair::generate(&mut OsRng);
         let server = StaticKeyPair::generate(&mut OsRng);
@@ -72,7 +72,7 @@ fn remote(udp: bool) -> PeerAddr {
     }
 }
 
-fn sent(actions: Vec<Action>) -> Frame {
+pub(crate) fn sent(actions: Vec<Action>) -> Frame {
     actions
         .into_iter()
         .find_map(|action| match action {
