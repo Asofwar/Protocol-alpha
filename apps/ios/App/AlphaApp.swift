@@ -67,6 +67,11 @@ private struct ProfileList: View {
                 }
             }
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    NavigationLink { DiagnosticsView() } label: {
+                        Label(localized("Журнал", "Journal"), systemImage: "list.bullet.rectangle")
+                    }
+                }
                 if model.busy {
                     ToolbarItem(placement: .primaryAction) { ProgressView() }
                 } else if !model.profiles.isEmpty {
