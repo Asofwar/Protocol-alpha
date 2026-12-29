@@ -227,6 +227,7 @@ pub(super) fn from_uci(
         super::linux::validate_ifname(name)?;
     }
     let link = Link {
+        transit: None,
         names,
         default_route: flag(data, "defaultroute", true)?,
         routes: flag(data, "route_allowed_ips", true)?,

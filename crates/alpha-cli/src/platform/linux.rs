@@ -462,9 +462,23 @@ pub(super) fn run_up(
     ep_cfg.padding_mode = config.interface.effective_padding();
     ep_cfg.local_pq = local_pq;
 
+    #[cfg(feature = "openwrt")]
+    let mut pq_keys = pq_keys;
+    #[cfg(feature = "openwrt")]
+    let transit = match &network {
+        Network::Netifd(link) if link.transit.is_some() => Some(dataplane::transit::Transit::load(
+            &config,
+            &ep_cfg,
+            &mut peer_configs,
+            &mut pq_keys,
+        )?),
+        _ => None,
+    };
     let mut endpoint = Endpoint::new(ep_cfg, peer_configs);
     // SPEC §4.7.4: peers with an ML-KEM key always use handshake v0.2.
     let pq_peers = alpha_cli::client::apply_peer_pq_keys(&mut endpoint, pq_keys);
+    #[cfg(feature = "openwrt")]
+    let pq_peers = pq_peers + usize::from(transit.is_some());
     if pq_peers > 0 {
         info!(peers = pq_peers, "post-quantum handshake v0.2 enabled");
     }
@@ -475,6 +489,12 @@ pub(super) fn run_up(
         RoutingTable::new(pool.routes())
     } else {
         RoutingTable::new(allowed_lists.clone())
+    };
+
+    #[cfg(feature = "openwrt")]
+    let routing = match &network {
+        Network::Netifd(link) => link.transit.map_or(routing, RoutingTable::with_return_path),
+        _ => routing,
     };
 
     let bind_addr = alpha_cli::client::udp_bind_addr(&config);
@@ -549,7 +569,13 @@ pub(super) fn run_up(
         .map(|(dev, udp)| Queue::new(dev, udp))
         .collect();
     let shared = Arc::new(dataplane::Shared::new(
-        endpoint, queues, https_side, routing, mtu,
+        endpoint,
+        queues,
+        https_side,
+        routing,
+        mtu,
+        #[cfg(feature = "openwrt")]
+        transit,
     )?);
     if let Network::Managed(pool) = &network {
         pool.clone().listen(Arc::clone(&shared))?;

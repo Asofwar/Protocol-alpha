@@ -63,6 +63,7 @@ pub(super) struct Link {
     routes: bool,
     default_route: bool,
     uplink: Option<String>,
+    pub(super) transit: Option<std::net::Ipv4Addr>,
 }
 
 fn ubus(object: &str, method: &str, message: &Value) -> Result<Value> {
