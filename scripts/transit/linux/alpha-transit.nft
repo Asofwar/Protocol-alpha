@@ -1,0 +1,95 @@
+table inet alpha_transit {
+    set ready4 { type ipv4_addr; flags timeout; timeout 12s; size 1; }
+    set local4 {
+        type ipv4_addr; flags interval;
+        elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8,
+                     169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24,
+                     192.31.196.0/24, 192.52.193.0/24, 192.88.99.0/24, 192.168.0.0/16,
+                     192.175.48.0/24, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24,
+                     224.0.0.0/3 }
+    }
+    # Before IPv4 reassembly at -400, only this peer can reserve the packet bit.
+    chain fragments {
+        type filter hook prerouting priority -410; policy accept;
+        iifname $primary ip saddr $client ip frag-off & 0x3fff != 0 meta mark set meta mark | 0x08000000
+        iifname $fast ip frag-off & 0x3fff != 0 drop
+    }
+    # Only previously accepted original packets can acquire the reserved connmark.
+    # This hook runs after every FORWARD filter and before the existing source NAT.
+    chain approve {
+        type filter hook postrouting priority 98; policy accept;
+        iifname $primary oifname $wan ip saddr $client ct direction original jump first
+        # Reaching postrouting on the selected path proves all earlier gates accepted it.
+        # Once a TCP reply uses fast, do not splice the flow back across stale conntrack.
+        iifname $wan oifname $fast ip daddr $client ip protocol tcp ct direction reply ct status snat ct mark & 0x18000000 == 0x18000000 ct mark set ct mark & 0xf7ffffff
+    }
+    chain first {
+        meta mark & 0x08000000 != 0 meta mark set meta mark & 0xf7ffffff return
+        ip daddr @local4 return
+        ip hdrlength != 5 return
+        ip frag-off & 0x3fff != 0 return
+        meta l4proto { tcp, udp } th dport { 0, 53, 853 } return
+        meta l4proto { tcp, udp } th sport { 0, 53, 853 } return
+        ct state new tcp flags & (syn|ack|rst|fin) == syn ct mark set ct mark | 0x08000000
+        # A pure ACK must not authorize a fast reply, including ACKs with TCP options.
+        ct mark & 0x18000000 == 0x08000000 ct state established ct status assured ct status snat tcp flags & (syn|ack|rst|fin) == ack jump with_data
+        ct state new ip protocol udp ct mark set ct mark | 0x10000000
+    }
+    # IPv4 header length already matched 5 words. TCP header length is in words.
+    chain with_data {
+        tcp doff 5 ip length > 40 ct mark set ct mark | 0x10000000 return
+        tcp doff 6 ip length > 44 ct mark set ct mark | 0x10000000 return
+        tcp doff 7 ip length > 48 ct mark set ct mark | 0x10000000 return
+        tcp doff 8 ip length > 52 ct mark set ct mark | 0x10000000 return
+        tcp doff 9 ip length > 56 ct mark set ct mark | 0x10000000 return
+        tcp doff 10 ip length > 60 ct mark set ct mark | 0x10000000 return
+        tcp doff 11 ip length > 64 ct mark set ct mark | 0x10000000 return
+        tcp doff 12 ip length > 68 ct mark set ct mark | 0x10000000 return
+        tcp doff 13 ip length > 72 ct mark set ct mark | 0x10000000 return
+        tcp doff 14 ip length > 76 ct mark set ct mark | 0x10000000 return
+        tcp doff 15 ip length > 80 ct mark set ct mark | 0x10000000 return
+    }
+    # Reverse the earlier masquerade first. Limit the mark to replies for this peer on the WAN.
+    chain choose {
+        type filter hook prerouting priority -90; policy accept;
+        iifname $wan ip daddr $client meta mark set meta mark & 0xefffffff
+        iifname $wan ip daddr $client tcp flags & syn == syn return
+        iifname $wan ip daddr $client ip protocol tcp ct status & assured == 0 return
+        iifname $wan ip daddr $client ip daddr @ready4 ct direction reply ct state established ct status snat ct original ip saddr $client ct mark & 0x10000000 == 0x10000000 ip hdrlength 5 ip frag-off & 0x3fff == 0 ip saddr != @local4 meta l4proto { tcp, udp } th dport != { 0, 53, 853 } th sport != { 0, 53, 853 } meta mark set meta mark | 0x10000000
+    }
+    chain input {
+        type filter hook input priority -10; policy accept;
+        iifname $primary ip saddr $client ip daddr $server udp sport $client_port udp dport $server_port udp length 9 accept
+        iifname $fast ip saddr $client ip daddr $server udp sport $client_port udp dport $server_port udp length { 9, 40 } accept
+        ip daddr $server udp dport $server_port drop
+        iifname $primary ip saddr $client ip daddr $server drop
+        iifname $fast drop
+    }
+    chain output {
+        type filter hook output priority 10; policy accept;
+        oifname $fast ip saddr $server ip daddr $client udp sport $server_port udp dport $client_port udp length 40 meta mark & 0x10000000 == 0x10000000 accept
+        ip saddr $server udp sport $server_port drop
+    }
+    chain isolate {
+        type filter hook forward priority -10; policy accept;
+        iifname { $primary, $fast } ip daddr $server udp dport $server_port drop
+        iifname { $primary, $fast } ip saddr $client ct state invalid,untracked drop
+        iifname $wan ip daddr $client ct state invalid,untracked drop
+        iifname $primary oifname $wan ip saddr $client ip protocol tcp ct mark & 0x18000000 == 0x10000000 drop
+        iifname $wan oifname $primary ip daddr $client ip protocol tcp ct mark & 0x18000000 == 0x10000000 drop
+
+        iifname $wan ip daddr $client oifname != { $primary, $fast } drop
+        iifname $fast ip protocol tcp ip saddr != @ready4 drop
+        iifname $fast jump from_fast
+        oifname $fast jump to_fast
+    }
+    chain from_fast {
+        ip protocol tcp tcp flags & syn == syn drop
+        oifname $wan ip saddr $client ip daddr != @local4 ct state established ct status snat ct direction original ct original ip saddr $client ct mark & 0x10000000 == 0x10000000 ip hdrlength 5 ip frag-off & 0x3fff == 0 meta l4proto { tcp, udp } th dport != { 0, 53, 853 } th sport != { 0, 53, 853 } accept
+        drop
+    }
+    chain to_fast {
+        iifname $wan ip daddr $client ct direction reply ct state established ct status snat ct original ip saddr $client ct mark & 0x10000000 == 0x10000000 meta mark & 0x10000000 == 0x10000000 meta l4proto { tcp, udp } accept
+        drop
+    }
+}
