@@ -39,7 +39,7 @@ use tokio_tungstenite::WebSocketStream;
 
 use super::https::{ring_provider, HttpsError};
 use super::records::{send_pending, BatchEncoder, BodyChunk, ChannelBody, RecordDecoder};
-use crate::journal::{Event, HttpsFailure, HttpsLoss, TunnelJournal};
+use crate::journal::{CertificateIssue, Event, HttpsFailure, HttpsLoss, TunnelJournal};
 
 /// Time limit for one TCP connect attempt to one resolved address.
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -695,6 +695,7 @@ impl ConnectError {
     /// The failure as the connection journal keeps it. Like the messages
     /// above, it never holds the secret path.
     fn event(&self) -> Event {
+        let mut certificate_issue = None;
         let (reason, status, detail) = match self {
             ConnectError::BadHost => (HttpsFailure::Host, None, None),
             ConnectError::Resolve => (HttpsFailure::Dns, None, None),
@@ -703,11 +704,14 @@ impl ConnectError {
             ConnectError::Tls(e) => {
                 let inner = e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>());
                 match inner {
-                    Some(rustls::Error::InvalidCertificate(why)) => (
-                        HttpsFailure::Certificate,
-                        None,
-                        Some(certificate_error(why)),
-                    ),
+                    Some(rustls::Error::InvalidCertificate(why)) => {
+                        certificate_issue = verification_issue(why);
+                        (
+                            HttpsFailure::Certificate,
+                            None,
+                            Some(certificate_error(why)),
+                        )
+                    }
                     _ => (HttpsFailure::Tls, None, Some(e.to_string())),
                 }
             }
@@ -727,9 +731,24 @@ impl ConnectError {
         Event::HttpsFailed {
             reason,
             status,
+            certificate_issue,
             detail,
         }
     }
+}
+
+fn verification_issue(error: &CertificateError) -> Option<CertificateIssue> {
+    use CertificateError as Error;
+    Some(match error {
+        Error::UnknownIssuer => CertificateIssue::UnknownIssuer,
+        Error::Expired | Error::ExpiredContext { .. } => CertificateIssue::Expired,
+        Error::NotValidYet | Error::NotValidYetContext { .. } => CertificateIssue::NotYetValid,
+        Error::NotValidForName | Error::NotValidForNameContext { .. } => {
+            CertificateIssue::NameMismatch
+        }
+        Error::Revoked => CertificateIssue::Revoked,
+        _ => return None,
+    })
 }
 
 /// Why the certificate is not accepted. Unlike the text of rustls it leaves
@@ -1881,6 +1900,7 @@ mod tests {
                 reason,
                 status,
                 detail,
+                ..
             }) => (*reason, *status, detail.is_some()),
             other => panic!("{other:?}"),
         };
@@ -1897,6 +1917,10 @@ mod tests {
         let port = server.hub.local_addr().port();
         let path = server.ws_path.clone();
         let events = journal_of(port, &path, client_tls_config(), HttpsFraming::WebSocket, 1).await;
+        assert_eq!(
+            serde_json::to_value(&events[0]).unwrap()["certificate_issue"],
+            "unknown_issuer"
+        );
         assert_eq!(failure(events), (HttpsFailure::Certificate, None, true));
         let tls = trusting(&server.cert_der);
         let events = journal_of(port, &path, tls.clone(), HttpsFraming::H2, 1).await;
@@ -1923,15 +1947,34 @@ mod tests {
         assert_eq!(failure(events), (HttpsFailure::Tls, None, true));
     }
 
+    #[test]
+    fn only_identified_certificate_failures_get_an_issue() {
+        assert_eq!(
+            verification_issue(&CertificateError::NotValidForName),
+            Some(CertificateIssue::NameMismatch)
+        );
+        assert_eq!(
+            verification_issue(&CertificateError::Revoked),
+            Some(CertificateIssue::Revoked)
+        );
+        assert_eq!(verification_issue(&CertificateError::BadEncoding), None);
+    }
+
     /// The error text of rustls holds the time of the attempt: with it no
     /// two failures would be the same.
     #[tokio::test]
     async fn failures_of_an_outdated_certificate_are_counted_in_one_entry() {
-        for (from, to, text) in [
-            (2000, 2001, "certificate expired at 978307200 (UNIX)"),
+        for (from, to, issue, text) in [
+            (
+                2000,
+                2001,
+                CertificateIssue::Expired,
+                "certificate expired at 978307200 (UNIX)",
+            ),
             (
                 3000,
                 3001,
+                CertificateIssue::NotYetValid,
                 "certificate not valid before 32503680000 (UNIX)",
             ),
         ] {
@@ -1959,6 +2002,7 @@ mod tests {
             let expected = Event::HttpsFailed {
                 reason: HttpsFailure::Certificate,
                 status: None,
+                certificate_issue: Some(issue),
                 detail: Some(text.into()),
             };
             assert_eq!(events, [expected]);

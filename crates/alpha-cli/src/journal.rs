@@ -90,6 +90,25 @@ pub enum HttpsFailure {
     Protocol,
 }
 
+/// Stable findings of the TLS verifier. No certificate names or chain data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CertificateIssue {
+    /// The chain did not lead to a trusted authority.
+    UnknownIssuer,
+    /// The validity period ended.
+    Expired,
+    /// The validity period has not started.
+    NotYetValid,
+    /// The name or address did not match the certificate.
+    NameMismatch,
+    /// The certificate was revoked.
+    Revoked,
+    /// Keep the event if a newer service knows more issues.
+    #[serde(other)]
+    Unknown,
+}
+
 /// The last operation observed on a live HTTPS connection. Only stable
 /// categories go into the journal, never a message or a peer's close text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,6 +230,9 @@ pub enum Event {
         /// The HTTP status for [`HttpsFailure::Status`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<u16>,
+        /// Present for a recognized certificate verification failure.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        certificate_issue: Option<CertificateIssue>,
         /// The error of the system or the TLS library.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,

@@ -50,8 +50,16 @@ fn record(entry: &Entry) -> Value {
             set_framing(&mut row, framing);
             "https_connected"
         }
-        Event::HttpsFailed { reason, status, .. } => {
+        Event::HttpsFailed {
+            reason,
+            status,
+            certificate_issue,
+            ..
+        } => {
             row["reason"] = json!(reason);
+            if let Some(issue) = certificate_issue {
+                row["certificate_issue"] = json!(issue);
+            }
             if let Some(status) = status {
                 row["status"] = json!(status);
             }
@@ -96,7 +104,7 @@ fn set_framing(row: &mut Value, framing: &str) {
 
 #[cfg(test)]
 mod tests {
-    use alpha_cli::journal::{HttpsFailure, HttpsLoss};
+    use alpha_cli::journal::{CertificateIssue, HttpsFailure, HttpsLoss};
 
     use super::*;
 
@@ -159,10 +167,17 @@ mod tests {
             },
             Event::HttpsFailed {
                 reason: HttpsFailure::Status,
+                certificate_issue: None,
                 status: Some(403),
                 detail: Some(secret()),
             },
             Event::Failed { error: secret() },
+            Event::HttpsFailed {
+                reason: HttpsFailure::Certificate,
+                status: None,
+                certificate_issue: Some(CertificateIssue::UnknownIssuer),
+                detail: Some(secret()),
+            },
         ] {
             journal.note(Some(&secret()), event);
         }
@@ -175,6 +190,7 @@ mod tests {
         assert_eq!(rows[0]["framing"], "websocket");
         assert!(rows[1].get("framing").is_none());
         assert_eq!(rows[2]["status"], 403);
+        assert_eq!(rows[4]["certificate_issue"], "unknown_issuer");
         assert_eq!(rows[3]["level"], "error");
     }
 }

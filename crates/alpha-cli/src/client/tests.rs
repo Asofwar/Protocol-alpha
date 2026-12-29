@@ -1340,6 +1340,7 @@ fn cuts_of_a_working_tunnel_do_not_push_the_rest_out() {
         if minute % 3 == 0 {
             story.control.note(Event::HttpsFailed {
                 reason: HttpsFailure::Timeout,
+                certificate_issue: None,
                 status: None,
                 detail: None,
             });

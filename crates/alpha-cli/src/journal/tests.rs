@@ -3,6 +3,24 @@ use serde_json::json;
 use super::*;
 
 #[test]
+fn certificate_details_are_optional_for_old_and_new_journals() {
+    let old = json!({"code": "https_failed", "reason": "certificate"});
+    let event: Event = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(event).unwrap(), old);
+
+    let future =
+        json!({"code": "https_failed", "reason": "certificate", "certificate_issue": "new_issue"});
+    assert!(matches!(
+        serde_json::from_value(future).unwrap(),
+        Event::HttpsFailed {
+            reason: HttpsFailure::Certificate,
+            certificate_issue: Some(CertificateIssue::Unknown),
+            ..
+        }
+    ));
+}
+
+#[test]
 fn android_stop_reason_survives_storage_and_marks_unexpected_stops() {
     let dir = TempDir::new();
     let journal = Journal::open(dir.file());
@@ -178,6 +196,7 @@ fn an_https_connection_and_its_failure_do_not_hide_behind_each_other() {
     assert_eq!(serde_json::to_value(&lost).unwrap(), old);
     let refused = Event::HttpsFailed {
         reason: HttpsFailure::Tcp,
+        certificate_issue: None,
         status: None,
         detail: Some("refused".into()),
     };
@@ -476,6 +495,7 @@ fn texts_are_cut_and_stay_on_one_line() {
         None,
         Event::HttpsFailed {
             reason: HttpsFailure::Tls,
+            certificate_issue: None,
             status: None,
             detail: Some(detail),
         },
@@ -510,6 +530,7 @@ fn entries_in_json() {
     });
     tunnel.note(Event::HttpsFailed {
         reason: HttpsFailure::NoHttp2,
+        certificate_issue: None,
         status: None,
         detail: None,
     });
