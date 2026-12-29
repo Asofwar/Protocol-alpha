@@ -42,7 +42,16 @@ fun journalLine(entry: JournalEntry): JournalLine {
         "send_failed" -> line("Система не даёт отправить данные серверу", v["error"])
         "failed" -> line("Туннель остановился с ошибкой", v["error"])
         "retry" -> line("Следующая попытка через ${v["delay_secs"] ?: "?"} ${Strings.SECONDS}")
-        "stopped" -> line("Туннель выключен")
+        "stopped" -> when (v["reason"]) {
+            "permission_revoked" -> line(
+                "Android отозвал разрешение на подключение",
+                "Так бывает после отключения в настройках Android или запуска другого туннеля.",
+            )
+            "service_destroyed" -> line("Служба Android завершилась при работающем туннеле")
+            "replaced" -> line("Туннель остановлен перед новым подключением")
+            "requested" -> line("Туннель выключен по запросу приложения")
+            else -> line("Туннель выключен")
+        }
         else -> line(entry.code, v.entries.joinToString(", ") { "${it.key}: ${it.value}" })
     }
 }

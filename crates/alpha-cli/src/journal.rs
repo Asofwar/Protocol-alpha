@@ -116,6 +116,24 @@ pub enum HttpsLoss {
     Unknown,
 }
 
+/// A lifecycle callback reported by the client. The platform does not tell
+/// us who revoked permission or why an active service was destroyed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    /// The app or a notification requested a stop.
+    Requested,
+    /// A new start replaced the existing connection.
+    Replaced,
+    /// Android called VpnService.onRevoke.
+    PermissionRevoked,
+    /// Android destroyed the service while a tunnel was still running.
+    ServiceDestroyed,
+    /// A journal from a newer client.
+    #[serde(other)]
+    Unknown,
+}
+
 /// One event. Its `code` is the name in snake case.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
@@ -235,7 +253,11 @@ pub enum Event {
         delay_secs: u64,
     },
     /// The tunnel was stopped.
-    Stopped,
+    Stopped {
+        /// Absent on the desktop and in logs from older Android builds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<StopReason>,
+    },
 }
 
 impl Event {
@@ -251,8 +273,14 @@ impl Event {
             | Self::HttpsOn
             | Self::HttpsConnected { .. }
             | Self::Retry { .. }
-            | Self::Stopped => Level::Info,
-            Self::NoAnswer { .. }
+            | Self::Stopped {
+                reason:
+                    None | Some(StopReason::Requested | StopReason::Replaced | StopReason::Unknown),
+            } => Level::Info,
+            Self::Stopped {
+                reason: Some(StopReason::PermissionRevoked | StopReason::ServiceDestroyed),
+            }
+            | Self::NoAnswer { .. }
             | Self::Lost { .. }
             | Self::Offline
             | Self::HttpsFailed { .. }
@@ -326,7 +354,7 @@ impl Event {
             | Self::HttpsOn
             | Self::DnsNotApplied
             | Self::Retry { .. }
-            | Self::Stopped => {}
+            | Self::Stopped { .. } => {}
         }
     }
 }

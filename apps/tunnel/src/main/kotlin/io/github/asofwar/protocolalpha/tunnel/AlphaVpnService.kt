@@ -101,7 +101,7 @@ public class AlphaVpnService : VpnService() {
         when (action) {
             ACTION_STOP -> onControl {
                 TunnelRuntime.profiles.clear()
-                finish(TunnelState.Down)
+                finish(TunnelState.Down, reason = StopReason.REQUESTED)
             }
             ACTION_START -> {
                 val profile = TunnelRuntime.profiles.take()
@@ -137,7 +137,7 @@ public class AlphaVpnService : VpnService() {
         // tunnel is down.
         onControl {
             TunnelRuntime.profiles.clear()
-            finish(TunnelState.Down)
+            finish(TunnelState.Down, reason = StopReason.PERMISSION_REVOKED)
         }
     }
 
@@ -149,7 +149,7 @@ public class AlphaVpnService : VpnService() {
         onControl {
             running?.let { old ->
                 stopRunning()
-                ConnectionJournal.stopped(old.name)
+                ConnectionJournal.stopped(old.name, StopReason.SERVICE_DESTROYED)
                 TunnelRuntime.state.value = TunnelState.Down
             }
         }
@@ -158,7 +158,7 @@ public class AlphaVpnService : VpnService() {
 
     /** [TunnelRuntime.stop] for the app; on the control dispatcher. */
     internal fun stopByApp() {
-        finish(TunnelState.Down)
+        finish(TunnelState.Down, reason = StopReason.REQUESTED)
     }
 
     private fun onControl(block: suspend () -> Unit) {
@@ -207,7 +207,7 @@ public class AlphaVpnService : VpnService() {
             setState(TunnelState.Connecting(name))
             // The old tunnel still runs until its interface is replaced, but
             // for the reader of the journal it ends where the new one starts.
-            running?.let { ConnectionJournal.stopped(it.name) }
+            running?.let { ConnectionJournal.stopped(it.name, StopReason.REPLACED) }
             ConnectionJournal.started(name, bySystem)
             try {
                 // Loads libalpha_android.so before there is a descriptor to lose.
@@ -378,14 +378,14 @@ public class AlphaVpnService : VpnService() {
      * of it unless [tell] is `false`: the state is not new then. On the
      * control dispatcher.
      */
-    private fun finish(state: TunnelState, tell: Boolean = true) {
+    private fun finish(state: TunnelState, tell: Boolean = true, reason: StopReason? = null) {
         generation++
         val old = running
         stopRunning()
         when {
             !tell -> Unit
             state is TunnelState.Error -> ConnectionJournal.failed(state.name, state.message)
-            old != null -> ConnectionJournal.stopped(old.name)
+            old != null -> ConnectionJournal.stopped(old.name, reason)
         }
         TunnelRuntime.state.value = state
         synchronized(startLock) {

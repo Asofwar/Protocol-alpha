@@ -26,6 +26,7 @@ private val events = setOf(
     "https_failed", "https_lost", "https_no_address", "dns_not_applied", "send_failed",
     "failed", "retry", "stopped",
 )
+private val stops = setOf("permission_revoked", "service_destroyed", "replaced", "requested")
 private val failures = setOf("host", "dns", "timeout", "tcp", "certificate", "tls", "status", "no_http2", "protocol")
 private val losses = setOf(
     "address_lost", "queue_closed", "write_failed", "write_timeout", "request_closed",
@@ -35,7 +36,12 @@ private val losses = setOf(
 // Never fall back to serializing unknown fields from a newer service.
 private fun JournalEntry.safeValues(): Map<String, String> = values.filter { (key, value) ->
     when (key) {
-        "reason" -> (code == "https_failed" && value in failures) || (code == "https_lost" && value in losses)
+        "reason" -> when (code) {
+            "https_failed" -> value in failures
+            "https_lost" -> value in losses
+            "stopped" -> value in stops
+            else -> false
+        }
         "transport", "from", "to" -> value == "udp" || value == "https"
         "framing" -> value == "h2" || value == "websocket"
         "restored" -> value == "true" || value == "false"

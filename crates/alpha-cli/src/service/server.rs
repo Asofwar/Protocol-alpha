@@ -504,7 +504,7 @@ impl<R: TunnelRunner> Supervisor<R> {
             }
         }
         info!(%name, "tunnel stopped");
-        self.journal.note(Event::Stopped);
+        self.journal.note(Event::Stopped { reason: None });
         self.state.send_replace(State::Down);
     }
 

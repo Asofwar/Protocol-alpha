@@ -2,6 +2,34 @@ use serde_json::json;
 
 use super::*;
 
+#[test]
+fn android_stop_reason_survives_storage_and_marks_unexpected_stops() {
+    let dir = TempDir::new();
+    let journal = Journal::open(dir.file());
+    for reason in [
+        "permission_revoked",
+        "service_destroyed",
+        "replaced",
+        "requested",
+    ] {
+        let json = json!({"code": "stopped", "reason": reason});
+        let event = serde_json::from_value(json).unwrap();
+        journal.note(Some("phone"), event);
+    }
+    let old = serde_json::from_value(json!({"code": "stopped"})).unwrap();
+    journal.note(Some("phone"), old);
+    drop(journal);
+    let rows = Journal::open(dir.file()).read(0).entries;
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0].level, Level::Warn);
+    assert_eq!(rows[1].level, Level::Warn);
+    for row in &rows[2..] {
+        assert_eq!(row.level, Level::Info);
+    }
+    assert_eq!(json!(rows[0].event)["reason"], "permission_revoked");
+    assert_eq!(json!(rows[4].event), json!({"code": "stopped"}));
+}
+
 /// A directory that goes away with the test.
 struct TempDir(PathBuf);
 
@@ -72,7 +100,7 @@ fn repeated_events_are_counted_in_one_entry() {
     assert_eq!((first.time_ms, first.last_ms), (2_000, 362_000));
 
     // What happened since is not hidden inside an older entry.
-    journal.note_at(Some("home"), Event::Stopped, 401_000);
+    journal.note_at(Some("home"), Event::Stopped { reason: None }, 401_000);
     journal.note_at(Some("home"), start.clone(), 402_000);
     journal.note_at(Some("home"), start.clone(), 403_000);
     journal.note_at(Some("home"), failed("no route"), 404_000);
@@ -80,7 +108,7 @@ fn repeated_events_are_counted_in_one_entry() {
     assert_eq!(
         tail,
         [
-            (Event::Stopped, 1),
+            (Event::Stopped { reason: None }, 1),
             (start.clone(), 1),
             (start, 1),
             (failed("no route"), 1),
@@ -228,7 +256,7 @@ fn the_oldest_entries_go_first() {
 #[test]
 fn a_reader_gets_only_what_changed() {
     let journal = Journal::new();
-    journal.note_at(None, Event::Stopped, 1);
+    journal.note_at(None, Event::Stopped { reason: None }, 1);
     journal.note_at(None, failed("a"), 2);
     journal.note_at(None, failed("b"), 3);
     let page = journal.read(0);
@@ -418,8 +446,11 @@ fn negative_numbers_from_a_damaged_file_do_not_overflow() {
     fs::write(dir.file(), line).unwrap();
     let journal = Journal::open(dir.file());
     journal.note(None, failed("a"));
-    journal.note(None, Event::Stopped);
-    assert_eq!(all(&journal), [(failed("a"), max), (Event::Stopped, 1)]);
+    journal.note(None, Event::Stopped { reason: None });
+    assert_eq!(
+        all(&journal),
+        [(failed("a"), max), (Event::Stopped { reason: None }, 1)]
+    );
 }
 
 #[test]
