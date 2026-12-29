@@ -105,14 +105,14 @@ pub fn send_segments(udp: &UdpSocket, dst: SocketAddr, datagrams: &[&[u8]]) -> i
 /// Asks the kernel to join received datagrams of one sender (UDP GRO).
 /// True if it will: reads must then go through [`recv_coalesced`] with a
 /// buffer of 64 KiB, or joined datagrams would be cut short.
-pub(super) fn enable_gro(udp: &UdpSocket) -> bool {
+pub fn enable_gro(udp: &UdpSocket) -> bool {
     imp::enable_gro(udp)
 }
 
 /// One read: its length, the sender, and the size of each joined datagram
 /// if the kernel joined several (UDP GRO; the last may be shorter). Fails
 /// with [`io::ErrorKind::InvalidData`] when the read did not fit in `buf`.
-pub(super) fn recv_coalesced(
+pub fn recv_coalesced(
     udp: &UdpSocket,
     buf: &mut [u8],
 ) -> io::Result<(usize, SocketAddr, Option<usize>)> {
@@ -123,7 +123,7 @@ pub(super) fn recv_coalesced(
 /// kernel joined several (the last may be shorter), or the whole read.
 /// Nothing for an empty read; never panics on any length (`CLAUDE.md`
 /// §6.7).
-pub(super) fn segments(len: usize, segment: Option<usize>) -> impl Iterator<Item = Range<usize>> {
+pub fn segments(len: usize, segment: Option<usize>) -> impl Iterator<Item = Range<usize>> {
     let step = match segment {
         Some(size) if size > 0 => size,
         _ => len.max(1),

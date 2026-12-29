@@ -6,6 +6,7 @@ use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::Arc;
 use std::time::Duration;
 
+use alpha_cli::client::udp_batch;
 use alpha_cli::journal::{Event, HttpsFailure, Journal, TunnelJournal};
 use alpha_cli::keys::write_secret_file;
 use alpha_cli::transport::https::{server_tls_config, start_server, HttpsHub, HttpsServerSettings};
@@ -197,6 +198,8 @@ async fn carries_opaque_messages_only_between_the_fixed_peers() {
     let router = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    // Exercise already-enabled GRO as well as kernels without that option.
+    let _ = udp_batch::enable_gro(&udp);
     let bind = udp.local_addr().unwrap();
     args.udp_bind = bind;
     args.udp_peer = router.local_addr().unwrap();
@@ -239,6 +242,19 @@ async fn carries_opaque_messages_only_between_the_fixed_peers() {
     assert_eq!(src, bind);
     assert_eq!(&buf[..n], reply);
     assert!(stranger.try_recv(&mut buf).is_err());
+    let router = router.into_std().unwrap();
+    let packets = [&[6; 1410][..], &[7; 1410], &[8; 29]];
+    if udp_batch::send_segments(&router, bind, &packets).is_err() {
+        for packet in packets {
+            router.send_to(packet, bind).unwrap();
+        }
+    }
+    // A joined read can exceed MAX_WS_MESSAGE. Its short final datagram
+    // must be checked on its own, even if the first two are valid.
+    router.send_to(&[9; 30], bind).unwrap();
+    for packet in [&[6; 1410][..], &[7; 1410], &[9; 30]] {
+        assert_eq!(next(&rx).await.1, packet);
+    }
     relay.abort();
     assert!(relay.await.unwrap_err().is_cancelled());
 }
