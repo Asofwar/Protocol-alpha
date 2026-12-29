@@ -39,7 +39,7 @@ use tokio_tungstenite::WebSocketStream;
 
 use super::https::{ring_provider, HttpsError};
 use super::records::{send_pending, BatchEncoder, BodyChunk, ChannelBody, RecordDecoder};
-use crate::journal::{Event, HttpsFailure, TunnelJournal};
+use crate::journal::{Event, HttpsFailure, HttpsLoss, TunnelJournal};
 
 /// Time limit for one TCP connect attempt to one resolved address.
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -593,7 +593,7 @@ async fn manager(
                         // Dropping the session also drops the TLS stream / H2 driver.
                         tracing::debug!("HTTPS source address removed, reconnecting");
                         backoff = timing.backoff_min;
-                        SessionEnd::Lost
+                        SessionEnd::Lost(HttpsLoss::AddressLost)
                     }
                     // Dropped without a goodbye: nobody is there to hear it.
                     () = signals.reconnect.notified() => SessionEnd::Replaced,
@@ -610,8 +610,11 @@ async fn manager(
                         continue;
                     }
                     SessionEnd::Shutdown => return,
-                    SessionEnd::Lost => note(Event::HttpsLost {
+                    SessionEnd::Lost(reason) => note(Event::HttpsLost {
                         server: remote.to_string(),
+                        reason: Some(reason),
+                        framing: Some(framing_name(framing).into()),
+                        retry_ms: u64::try_from(backoff.as_millis()).ok(),
                     }),
                 }
             }
@@ -987,7 +990,7 @@ async fn connect_h2(
 /// How a session ended.
 enum SessionEnd {
     /// Error or close from the server: reconnect after backoff.
-    Lost,
+    Lost(HttpsLoss),
     /// The client was disabled: closed on purpose.
     Disabled,
     /// [`HttpsClient::reconnect`]: connect again without a backoff.
@@ -1024,7 +1027,7 @@ async fn run_ws_session(
         tokio::select! {
             msg = outbound.recv() => {
                 // The sender lives in `Live` until this session returns.
-                let Some(msg) = msg else { return SessionEnd::Lost };
+                let Some(msg) = msg else { return SessionEnd::Lost(HttpsLoss::QueueClosed) };
                 let write = outbound.send_websocket(&mut ws, msg);
                 let send = tokio::time::timeout(SEND_STALL_TIMEOUT, write);
                 tokio::select! {
@@ -1032,11 +1035,11 @@ async fn run_ws_session(
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => {
                             tracing::debug!(error = %e, "websocket send failed");
-                            return SessionEnd::Lost;
+                            return SessionEnd::Lost(HttpsLoss::WriteFailed);
                         }
                         Err(_) => {
                             tracing::debug!("websocket send stalled, reconnecting");
-                            return SessionEnd::Lost;
+                            return SessionEnd::Lost(HttpsLoss::WriteTimeout);
                         }
                     },
                     stop = until_disabled(enabled) => return stop_ws(ws, stop).await,
@@ -1054,9 +1057,9 @@ async fn run_ws_session(
                 Some(Ok(_)) => {}
                 Some(Err(e)) => {
                     tracing::debug!(error = %e, "websocket closed with error");
-                    return SessionEnd::Lost;
+                    return SessionEnd::Lost(HttpsLoss::ReadFailed);
                 }
-                None => return SessionEnd::Lost,
+                None => return SessionEnd::Lost(HttpsLoss::StreamEnded),
             },
             stop = until_disabled(enabled) => return stop_ws(ws, stop).await,
         }
@@ -1086,7 +1089,7 @@ async fn run_h2_session(
         tokio::select! {
             msg = outbound.recv_batch(&mut encoder), if pending.is_none() => {
                 // The sender lives in `Live` until this session returns.
-                let Some(batch) = msg else { return SessionEnd::Lost };
+                let Some(batch) = msg else { return SessionEnd::Lost(HttpsLoss::QueueClosed) };
                 if !batch.has_remaining() {
                     continue;
                 }
@@ -1098,19 +1101,19 @@ async fn run_h2_session(
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {
                         tracing::debug!("https http/2 request body closed");
-                        return SessionEnd::Lost;
+                        return SessionEnd::Lost(HttpsLoss::RequestClosed);
                     }
                 }
             }
             sent = send_pending(&tunnel.body_tx, &mut pending), if pending.is_some() => {
                 if !sent {
                     tracing::debug!("https http/2 request body closed");
-                    return SessionEnd::Lost;
+                    return SessionEnd::Lost(HttpsLoss::RequestClosed);
                 }
             }
             () = &mut stall, if pending.is_some() => {
                 tracing::debug!("https http/2 send stalled, reconnecting");
-                return SessionEnd::Lost;
+                return SessionEnd::Lost(HttpsLoss::WriteTimeout);
             }
             frame = tunnel.incoming.frame() => match frame {
                 Some(Ok(frame)) => {
@@ -1128,17 +1131,17 @@ async fn run_h2_session(
                         Err(e) => {
                             // SPEC §12.4.2: a bad record ends the connection.
                             tracing::debug!(error = %e, "https http/2 bad record, reconnecting");
-                            return SessionEnd::Lost;
+                            return SessionEnd::Lost(HttpsLoss::InvalidRecord);
                         }
                     }
                 }
                 Some(Err(e)) => {
                     tracing::debug!(error = %e, "https http/2 stream failed");
-                    return SessionEnd::Lost;
+                    return SessionEnd::Lost(HttpsLoss::ReadFailed);
                 }
                 None => {
                     tracing::debug!("https http/2 stream ended by the server");
-                    return SessionEnd::Lost;
+                    return SessionEnd::Lost(HttpsLoss::StreamEnded);
                 }
             },
             stop = &mut disabled => {
@@ -1963,6 +1966,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bad_h2_record_explains_the_cut_without_payload_or_path() {
+        let (addr, cert, _) = raw_h2_server(b"\x00\x00private bytes").await;
+        let events = journal_of(
+            addr.port(),
+            "/opaque-test-path",
+            trusting(&cert),
+            HttpsFraming::H2,
+            2,
+        )
+        .await;
+        let event = serde_json::to_value(&events[1]).unwrap();
+        assert_eq!(event["code"], "https_lost");
+        assert_eq!(event["reason"], "invalid_record");
+        assert_eq!(event["framing"], "h2");
+        assert_eq!(event["retry_ms"], 50);
+        assert!(!event.to_string().contains("private bytes"));
+    }
+
+    #[tokio::test]
     async fn the_journal_tells_of_a_connection_that_is_cut() {
         let server = start_server(Timeouts::default()).await;
         let port = server.hub.local_addr().port();
@@ -1992,7 +2014,12 @@ mod tests {
                     server: server.clone(),
                     framing: "websocket".into(),
                 },
-                Event::HttpsLost { server },
+                Event::HttpsLost {
+                    server,
+                    reason: Some(HttpsLoss::ReadFailed),
+                    framing: Some("websocket".into()),
+                    retry_ms: Some(50),
+                },
             ]
         );
     }
