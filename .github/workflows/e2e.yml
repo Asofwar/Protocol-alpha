@@ -47,6 +47,10 @@ jobs:
         run: sudo bash scripts/obfs-probe-test.sh
       - name: Run HTTPS fallback test
         run: sudo bash scripts/https-fallback-test.sh
+      - name: Check stream distribution across HTTP/2 channels
+        run: |
+          bash scripts/channels-test.test.sh
+          sudo bash scripts/channels-test.sh
       - name: Run client loop on OS threads test
         run: sudo bash scripts/threaded-loop-test.sh
       - name: Run desktop service tunnel test
