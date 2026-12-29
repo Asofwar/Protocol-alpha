@@ -145,6 +145,19 @@ fn carries_packets_and_reports_the_live_handshake() {
     assert_eq!(events[0], json!({"type":"connecting"}));
     assert_eq!(events[1], json!({"type":"up","transport":"udp"}));
     assert!(ask(&control, b"E").is_null());
+
+    // Reading diagnostics must not consume the worker's health events or
+    // reveal the remote address, even after a live exchange.
+    let page = ask(&control, b"J");
+    let rows = page.as_array().expect("journal must be an array");
+    assert_eq!(rows[0]["code"], "connecting");
+    assert_eq!(rows[1]["code"], "connected");
+    assert_eq!(rows[1]["transport"], "udp");
+    assert_eq!(rows[1]["level"], "info");
+    assert!(rows[0]["time_ms"].as_u64().unwrap() > 0);
+    assert!(!page.to_string().contains("127.0.0.1"));
+    assert_eq!(ask(&control, b"J"), json!([]));
+    assert!(ask(&control, b"E").is_null());
     for command in [b"4", b"6"] {
         assert_eq!(ask(&control, command), json!({"error":"exit"}));
     }

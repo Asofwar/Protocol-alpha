@@ -7,9 +7,11 @@
 use std::io::{self, Read, Write};
 use std::os::fd::IntoRawFd;
 use std::os::unix::net::{UnixDatagram, UnixStream};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use alpha_cli::journal::{Journal, TunnelJournal};
 use alpha_cli::transport::select::TransportMode;
 use ipnet::IpNet;
 use serde_json::{json, Value};
@@ -17,6 +19,8 @@ use zeroize::Zeroizing;
 
 use crate::profile::{Profile, MAX_PROFILE_LEN};
 use crate::tunnel;
+
+mod diagnostics;
 
 const OK: &[u8] = br#"{"ok":true}"#;
 const INPUT: &[u8] = br#"{"error":"input"}"#;
@@ -195,12 +199,14 @@ fn serve(mut stream: UnixStream, tun: UnixDatagram) -> io::Result<()> {
         b'S' => {}
         _ => return reply(&stream, INPUT),
     }
-    let started = tunnel::start_resolved(tun.into(), &profile, None);
+    let journal = Arc::new(Journal::new());
+    let log = TunnelJournal::new(Arc::clone(&journal), "ios");
+    let started = tunnel::start_resolved(tun.into(), &profile, Some(log));
     drop(profile);
     let Ok((handle, remote)) = started else {
         return reply(&stream, STARTUP);
     };
-    commands(stream, Running(handle), remote)
+    commands(stream, Running(handle), remote, &journal)
 }
 
 // Keep the guard until the last reply has been written. EOF, an invalid
@@ -231,7 +237,12 @@ fn finish(probe: Option<JoinHandle<io::Result<()>>>) -> io::Result<()> {
     Ok(())
 }
 
-fn commands(mut stream: UnixStream, tunnel: Running, remote: std::net::IpAddr) -> io::Result<()> {
+fn commands(
+    mut stream: UnixStream,
+    tunnel: Running,
+    remote: std::net::IpAddr,
+    journal: &Journal,
+) -> io::Result<()> {
     // An idle tunnel has no control traffic. Closing the stream wakes the
     // reader even during an exit check and dropping Running cancels the check.
     stream.set_read_timeout(None)?;
@@ -241,6 +252,7 @@ fn commands(mut stream: UnixStream, tunnel: Running, remote: std::net::IpAddr) -
     )?;
     let handle = tunnel.0;
     let mut probe = None;
+    let mut after = 0;
     loop {
         let op = command(&mut stream)?;
         if op == b'X' {
@@ -256,6 +268,7 @@ fn commands(mut stream: UnixStream, tunnel: Running, remote: std::net::IpAddr) -
                 None => return reply(&stream, STARTUP),
             },
             b'E' => reply(&stream, event(handle)?.as_bytes())?,
+            b'J' => diagnostics::send(&stream, journal, &mut after)?,
             b'4' | b'6' => {
                 let stream = stream.try_clone()?;
                 probe = Some(thread::Builder::new().name("alpha-ios-exit".into()).spawn(
