@@ -1,5 +1,7 @@
 //! Linux adapter for OpenWrt netifd and rpcd. The protocol itself is unchanged.
 
+mod enroll;
+mod profiles;
 mod settings;
 mod status;
 #[cfg(test)]
@@ -28,6 +30,27 @@ pub(crate) enum Action {
     Check { interface: String },
     /// Run a tunnel as the supervised netifd process.
     Run { interface: String },
+    /// Check the firewall policy for the next profile without changing it.
+    CheckAccess {
+        interface: String,
+        #[arg(long)]
+        home: bool,
+    },
+    /// Prepare an unregistered app profile and its public keys on stdout (private JSON).
+    Prepare {
+        interface: String,
+        transport: String,
+    },
+    /// Register a client and write its one-time TOML profile to a private file.
+    Issue {
+        interface: String,
+        name: String,
+        transport: String,
+        #[arg(long)]
+        home: bool,
+    },
+    /// Revoke a previously issued profile, leaving manual peers untouched.
+    Revoke { interface: String, id: String },
     /// rpcd executable plug-in entry point.
     Rpc {
         operation: String,
@@ -40,6 +63,7 @@ pub(super) struct Link {
     routes: bool,
     default_route: bool,
     uplink: Option<String>,
+    pub(super) transit: Option<std::net::Ipv4Addr>,
 }
 
 fn ubus(object: &str, method: &str, message: &Value) -> Result<Value> {
@@ -102,10 +126,14 @@ impl Link {
     }
 }
 
-// A listener conflict persists until an operator changes the port or
-// releases it. Let netifd retry transient failures (e.g. uplink not ready).
-fn start_failure(server: bool, err: &(dyn std::error::Error + 'static)) -> (&'static str, bool) {
-    if server
+fn fixed_port(cfg: &Config) -> bool {
+    cfg.interface.listen_port.is_some() || cfg.interface.udp_source_port.is_some()
+}
+
+// A fixed port conflict persists until the operator frees or changes the port.
+// Let netifd retry transient failures (e.g. uplink not ready).
+fn start_failure(fixed: bool, err: &(dyn std::error::Error + 'static)) -> (&'static str, bool) {
+    if fixed
         && err
             .downcast_ref::<std::io::Error>()
             .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
@@ -127,6 +155,30 @@ pub(crate) fn run(action: Action) -> Result<()> {
     let vault = Vault(Path::new("/etc/alpha/keys"));
     let name = match &action {
         Action::Check { interface } | Action::Run { interface } => interface,
+        Action::CheckAccess { interface, home } => return profiles::check_access(interface, *home),
+        Action::Prepare {
+            interface,
+            transport,
+        } => return profiles::prepare(&vault, interface, transport),
+        Action::Issue {
+            interface,
+            name,
+            transport,
+            home,
+        } => {
+            use std::io::{IsTerminal, Write};
+            if io::stdout().is_terminal() {
+                return Err("redirect the private profile to a protected file".into());
+            }
+            let access = if *home { "home" } else { "internet" };
+            let delivery = profiles::issue(&vault, interface, name, transport, access)?;
+            io::stdout().lock().write_all(delivery.profile.as_bytes())?;
+            return Ok(());
+        }
+        Action::Revoke { interface, id } => {
+            profiles::revoke(&vault, interface, id)?;
+            return Ok(());
+        }
         Action::Rpc { operation, method } => return rpc(&vault, operation, method.as_deref()),
     };
     linux::validate_ifname(name)?;
@@ -151,9 +203,9 @@ pub(crate) fn run(action: Action) -> Result<()> {
         return Err("interface already exists".into());
     }
     crate::init_logging();
-    let server = cfg.interface.listen_port.is_some();
+    let fixed = fixed_port(&cfg);
     linux::run_up(cfg, name, linux::Network::Netifd(link)).inspect_err(|err| {
-        let (code, block_restart) = start_failure(server, err.as_ref());
+        let (code, block_restart) = start_failure(fixed, err.as_ref());
         report_failure(name, code, block_restart);
     })
 }
@@ -161,6 +213,10 @@ pub(crate) fn run(action: Action) -> Result<()> {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Request {
+    interface: String,
+    name: String,
+    transport: String,
+    access: String,
     id: String,
     kind: String,
     value: Zeroizing<String>,
@@ -173,7 +229,9 @@ fn rpc(vault: &Vault<'_>, operation: &str, method: Option<&str>) -> Result<()> {
             "{}",
             json!({
                 "store":{"kind":"","value":""}, "public":{"id":""}, "import":{"profile":""},
-                "psk":{}, "status":{}
+                "psk":{}, "status":{}, "profiles":{},
+                "issue":{"interface":"","name":"","transport":"","access":""},
+                "revoke":{"interface":"","id":""}
             })
         );
         return Ok(());
@@ -210,6 +268,19 @@ fn rpc(vault: &Vault<'_>, operation: &str, method: Option<&str>) -> Result<()> {
             return Ok(());
         }
         (Some("status"), Some(_)) => json!({"interfaces":status::snapshots()}),
+        (Some("profiles"), Some(_)) => {
+            profiles::list().unwrap_or_else(|_| json!({"error":"NOT_CONFIGURED"}))
+        }
+        (Some("issue"), Some(r)) => {
+            match profiles::issue(vault, &r.interface, &r.name, &r.transport, &r.access) {
+                Ok(delivery) => return profiles::reply(delivery),
+                Err(error) => json!({"error":error}),
+            }
+        }
+        (Some("revoke"), Some(r)) => match profiles::revoke(vault, &r.interface, &r.id) {
+            Ok(()) => json!({"ok":true}),
+            Err(error) => json!({"error":error}),
+        },
         _ => json!({"error":"BAD_REQUEST"}),
     };
     println!("{reply}");

@@ -1,0 +1,79 @@
+#!/bin/sh /etc/rc.common
+# shellcheck shell=dash disable=SC2034
+USE_PROCD=1
+START=96
+STOP=10
+PROBE_BIN=/usr/lib/alpha-transit/alpha-probe
+
+probe_ipv4() {
+	local IFS=. part
+	case "$1" in
+		''|*[!0-9.]*|.*|*.|*..*|0.*|127.*|169.254.*) return 1 ;;
+	esac
+	# Only digits and dots remain. Split the four decimal octets.
+	# shellcheck disable=SC2086
+	set -- $1
+	[ "$#" -eq 4 ] || return 1
+	for part in "$@"; do
+		case "$part" in 0?*|????*) return 1 ;; esac
+		[ "$part" -le 255 ] || return 1
+	done
+	[ "$1" -lt 224 ]
+}
+
+probe_ready() {
+	local state up proto l3_device server peers address ids
+	state=$(ubus -S call "network.interface.$1" status 2>/dev/null) || return 1
+	json_load "$state" || return 1
+	json_get_vars up proto l3_device || return 1
+	[ "$up" = 1 ] && [ "$proto" = alpha ] && [ "$l3_device" = "$1" ] || return 1
+	json_select data || return 1
+	json_get_vars server peers || return 1
+	[ "$server" = 0 ] && [ "$peers" = 2 ] || return 1
+	json_select ..
+	# The two-peer client has exactly one IPv4 tunnel address.
+	json_select ipv4-address && json_get_keys ids && [ "$ids" = 1 ] || return 1
+	json_select 1 || return 1
+	json_get_var address address || return 1
+	[ "$address" = "$2" ]
+}
+
+start_service() {
+	local profile kind name keys key seen enabled interface client server
+	probe_interface=
+	profile=$(ubus -S call uci get '{"config":"alpha_transit","section":"main"}' 2>/dev/null) || return 0
+	json_load "$profile" && json_select values || return 0
+	json_get_var kind .type && json_get_var name .name || return 0
+	[ "$kind" = probe ] && [ "$name" = main ] || return 0
+	json_get_keys keys || return 0
+	for key in $keys; do
+		case " $seen " in *" $key "*) return 0 ;; esac
+		seen="$seen $key"
+		case "$key" in
+			_name|_type|_anonymous|_index) ;;
+			enabled|interface|client|server) json_is_a "$key" string || return 0 ;;
+			*) return 0 ;;
+		esac
+	done
+	json_get_vars enabled interface client server || return 0
+	[ "$enabled" = 1 ] && [ "${#interface}" -le 15 ] || return 0
+	case "$interface" in ''|-*|*[!a-zA-Z0-9_-]*) return 0 ;; esac
+	probe_ipv4 "$client" && probe_ipv4 "$server" && [ "$client" != "$server" ] || return 0
+
+	# Keep this subscription while down. A reload with no instance stops
+	# the previous probe without stopping the service or touching netifd.
+	probe_interface=$interface
+	[ -x "$PROBE_BIN" ] && probe_ready "$interface" "$client" || return 0
+	procd_open_instance main
+	procd_set_param command "$PROBE_BIN" --server "$server" --client "$client" \
+		--device "$interface" --server-port 25689 --client-port 25687 --interval 4
+	procd_set_param netdev "$interface"
+	procd_set_param respawn 60 5 3
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_trigger alpha_transit
+	[ -z "$probe_interface" ] || procd_add_reload_interface_trigger "$probe_interface"
+}

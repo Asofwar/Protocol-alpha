@@ -40,6 +40,7 @@
 | T-06.1 | Скрыть путь HTTPS и ключи пира при отладочном выводе профиля | T-06 | `alpha-cli/src/{config,profile}.rs`, `profile/tests.rs` | done |
 | T-29.3 | Индекс точных адресов и подсетей | T-06 | `routing.rs` | done (PR #260) |
 | T-29.3a | Сверять префиксы IPv4 и IPv6 по маске сети | T-29.3 | `routing.rs` | done (PR #331) |
+| T-29.3b | Ускорить поиск в плотных таблицах подсетей | T-29.3a | `routing.rs` | done |
 | T-29.26 | Выделять место для всей пачки при подготовке отправки | T-14 | `endpoint/mod.rs` | done |
 | T-29.26a | Хранить длины дополнений для коротких пачек на стеке | T-29.26 | `endpoint/mod.rs` | done |
 | T-07 | Linux: UDP, TUN, клиент и сервер | T-05, T-06 | `crates/alpha-cli/*`, `scripts/*` | done (PR #12) |
@@ -81,6 +82,8 @@
 | T-29.25b | Проверять и собирать Linux-бинарник по профилю каскада | T-29.25a | `scripts/build-pgo*.sh`, `docs/benchmarks.md` | done (PR #326) |
 | T-29.25c | Проверять неизменность профилей LLVM во время сборки | T-29.25b | `scripts/build-pgo*.sh`, `docs/benchmarks.md` | done |
 | T-29.25d | Разделить промежуточные файлы Cargo по этапам сборки с PGO | T-29.25c | `scripts/build-pgo*.sh`, `docs/benchmarks.md` | done |
+| T-29.30a | Проверять двустороннюю передачу через выбранный интерфейс Linux | T-29.27b | `bin/alpha-probe` | done |
+| T-29.30b | Запускать проверку пути при готовности клиента в OpenWrt | T-29.30a | `scripts/transit/openwrt` | done |
 | T-11 | Укрепление, документация, релизы | T-07 | `.github/workflows/*`, `README.md`, `docs/*` | done (PR #19, #20) |
 | T-12 | Скорость выше `wireguard-go` | T-10 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*` | done |
 | T-29.17 | Проверка sendmmsg при перестановке датаграмм | T-12 | `platform/dataplane.rs` | done (PR #286) |
@@ -92,6 +95,15 @@
 | T-29.22 | Выбор BBR для исходящего HTTPS-соединения в Linux | T-29.21 | `config`, `client`, `transport/https_client`, `docs/configuration.md` | done (PR #302) |
 | T-29.22a | Выбор BBR для клиента HTTPS через UCI | T-29.22 | `platform/openwrt`, `netifd`, `docs/openwrt.md` | done (PR #303) |
 | T-29.22b | Настройка BBR для клиента HTTPS в LuCI | T-29.22a | `openwrt/files/www`, `openwrt/po`, `openwrt/tests` | done (PR #304) |
+| T-29.27b | Закреплять исходящий UDP-порт клиента без смены его роли | T-10 | `client`, `config`, `profile`, `openwrt/settings`, `docs/configuration.md` | done |
+| T-29.27c | Передавать исходящий UDP-порт из UCI в клиент OpenWrt | T-29.27b | `platform/openwrt`, `netifd`, `openwrt/tests`, `docs/openwrt.md` | done |
+| T-29.29a | Выбирать второй путь после проверенного ответа на запрос клиента | T-29.27b | `routing/return_path.rs`, `packet.rs` | done |
+| T-29.29b | Проверить повторное открытие потока и возврат на основной путь | T-29.29a | `return_path/tests.rs`, `fuzz/return_path` | done |
+| T-29.29c | Разделить подготовку отправки и приём сообщения конкретного сеанса | T-29.29b | `platform/dataplane.rs` | done |
+| T-29.29d | Разделить состояние двух сеансов в клиенте OpenWrt | T-29.29c | `platform/dataplane/transit.rs`, `linux.rs` | done |
+| T-29.29e | Включать второй путь по явным параметрам клиента OpenWrt | T-29.29d | `platform/openwrt/settings.rs`, `alpha.sh` | done |
+| T-29.27d | Останавливать перезапуски netifd при занятом порте клиента | T-29.27c | `platform/openwrt`, `openwrt`, `docs/openwrt.md` | done |
+| T-29.27f | Восстанавливать порядок подтверждённых пакетов HTTPS от ретранслятора | T-14.17 | `platform/dataplane.rs` | done |
 | T-14 | Максимальная скорость | T-12 | `crates/alpha-core/src/{data,endpoint}*`, `crates/alpha-cli/src/platform/*`, `crates/alpha-cli/src/client*`, `docs/benchmarks.md`, `scripts/bench-pair.sh` | done (PR #43, #46, #55, #56, #59, #63, #67, #70, #74, #76, #79, #84) |
 | T-14.7a | Очищать пропущенные пакеты в поточном клиенте | T-14.7 | `client/threads.rs`, `client/threads/tests.rs` | done |
 | T-29.9a | Распределение IP-потоков между каналами | T-14 | `alpha-cli/src/flow.rs`, `fuzz` | done (PR #266) |
@@ -104,6 +116,9 @@
 | T-17 | HTTPS-транспорт и автопереход на Windows | T-13 | `crates/alpha-cli/src/platform/{mod,windows}.rs`, `crates/alpha-cli/src/transport/select.rs` | done |
 | T-29.4 | Подключение HTTPS без ожидания секундного таймера | T-17 | `client`, `transport`, `platform/dataplane.rs` | done (PR #261) |
 | T-29.24 | Сохранять одно ожидание отключения на весь сеанс HTTP/2 | T-29.4 | `transport/https_client.rs` | done (PR #322) |
+| T-29.24a | Проверять завершение сеанса после закрытия клиента HTTPS | T-29.24 | `transport/https_client.rs` | done |
+| T-29.27a | Передавать пакеты одного UDP-клиента через HTTP/2 по IPv6 без раскрытия трафика на промежуточном узле | T-29.24a | `bin/alpha-relay`, `transport/https_client.rs` | done |
+| T-29.27e | Принимать объединённые пакеты UDP на ретрансляторе в Linux | T-29.27a | `alpha-relay`, `client/threads/batch` | done |
 | T-29.6 | Ожидание места в очереди HTTPS по сигналу | T-29.4 | `transport/{mod,https,https_client}.rs` | done (PR #265) |
 | T-29.8a | Чтение записей без лишней копии | T-29.6 | `transport/records.rs` | done (PR #275) |
 | T-29.8b | Пакетная отправка через HTTP/2 | T-29.8a | `transport` | done (PR #278) |
@@ -119,6 +134,13 @@
 | T-29.12a | Графики скорости и задержки с показателями процессов Alpha | T-29.10a | `admin/web`, `deploy/tests` | done (PR #273) |
 | T-29.12b | Скорость каждого клиента в панели | T-29.12a | `admin/web`, `deploy/tests` | done (PR #279) |
 | T-29.12c | История просадок и сопутствующих событий | T-29.12b | `admin/web`, `deploy/tests` | done (PR #284) |
+| T-21.3 | Подготовить профиль приложения на OpenWrt | T-21 | `platform/openwrt`, `docs/openwrt.md` | done |
+| T-21.4 | Показывать профили, выданные на роутере | T-21.3 | `platform/openwrt`, `openwrt/files/usr/share/rpcd` | done |
+| T-21.5 | Проверять доступ гостя и домашнего клиента на OpenWrt | T-21.4 | `platform/openwrt`, `docs/openwrt.md` | done |
+| T-21.6 | Проверять изменения на копии конфигурации OpenWrt | T-21.5 | `platform/openwrt`, `docs/openwrt.md` | done |
+| T-21.7 | Выдавать и отзывать профили на сервере OpenWrt | T-21.6 | `platform/openwrt`, `docs/openwrt.md` | done |
+| T-21.8 | Выдавать TOML и QR через rpcd на OpenWrt | T-21.7 | `platform/openwrt`, `openwrt/files/usr/share/rpcd` | done |
+| T-21.9 | Управлять профилями клиентов в LuCI | T-21.8 | `openwrt/files`, `openwrt/po`, `openwrt/tests` | done |
 | T-21 | Общий профиль приложений и постквантовые ключи в нём | T-16, T-18 | `crates/alpha-cli/src/profile*`, `crates/alpha-android/*`, `apps/tunnel-api/*`, `apps/tunnel/*`, `fuzz/fuzz_targets/app_profile.rs`, `docs/android.md` | done |
 | T-22 | Документация, вики, README и лицензия | T-11 | `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `LICENSE-*`, `docs/*` (кроме `android.md`, `benchmarks.md`, `macos.md`) | done (PR #72) |
 | T-23 | Исправления по итогам документации | T-22 | по подзадачам, см. раздел T-23 | done (PR #73, #75, #78, #81, #82, #85, #87, #88, #89, #90) |
@@ -128,6 +150,7 @@
 | T-29.10d | Устойчивый к переводу часов срок разрешения на замер | T-29.10c | `admin/speed.rs`, `deploy/alphactl.sh` | done (PR #299) |
 | T-24 | Подготовка к первому выпуску | T-23 | по подзадачам, см. раздел T-24 | done (PR #212, #214–#235); ручная проверка на устройствах по `docs/release-checklist.md` |
 | T-24.10a | Восстанавливать резервный запрет маршрутизации при запуске участка каскада | T-24.10 | `deploy/{network,tests/network}.sh` | done |
+| T-24.11a | Выдавать файл TOML и QR-код PNG в панели клиентов | T-24.11 | `crates/alpha-cli/src/admin/web`, `deploy/tests/panel.test.mjs`, `docs/console.md` | done |
 | T-29.11a | Совместимый формат наблюдения за процессами | T-29.10a | `admin/{observer,observation}.rs` | done (PR #276) |
 | T-29.11b | Метрики участков и смена поколения счётчиков | T-29.11a | `admin/{metrics,observer}` | done (PR #281) |
 | T-25 | Установка приложения без ручных шагов | T-20 | `apps/desktop/*`, `scripts/{msi-test.ps1,windows/*}`, `.github/workflows/desktop-packages.yml`, `docs/*` | done (PR #237) |
@@ -527,7 +550,15 @@ keepalive = 25
 - `[T-21.1]` Модуль профиля переезжает в `alpha_cli::profile` без изменений поведения; `alpha-android` его реэкспортирует, fuzz-цель `app_profile` смотрит туда же.
   - `[T-21.1]` Импорт и редактор отклоняют профиль с выбранным UDP, если у сервера указан только адрес HTTPS. Готово.
 - `[T-21]` Импорт, редактор и экспорт профилей сохраняют отдельный корневой сертификат сервера для HTTPS. Старые профили остаются совместимыми. Готово.
+  - `[T-21]` LuCI и OpenWrt сохраняют `https_ca_der` при импорте профиля. Клиент отклоняет сочетание корневого сертификата профиля с дополнительным `ca_file`. Готово.
 - `[T-21.2]` Ключи ML-KEM в профиле, JSON-виде и JNI (`generatePqPrivateKey`, `pqPublicKeyOf`, зерно в `parseProfile`, `toToml`, `startTunnel`), запуск через `TunnelSetup::from_config_with_pq`, поля в `:tunnel-api` и `:tunnel`, тесты и `docs/android.md`.
+- `[T-21.3]` Подготовка профиля приложения для сервера на OpenWrt. Адрес из пула не пересекается с адресами роутера, клиентов и их подсетей. Готово.
+- `[T-21.4]` Список выданных профилей LuCI показывает только имя, адрес, транспорт, доступ и идентификатор. Клиенты, которых добавили вручную, остаются в настройках интерфейса. Готово.
+- `[T-21.5]` Команда `check-access` сверяет зону сервера и списки адресов. Проверка домашнего доступа ограничена выбранной частной сетью и одним адресом клиента. Готово.
+- `[T-21.6]` Перед выдачей профиля настройки проверяются на отдельной копии UCI. Несохранённые правки в LuCI и изменения другого администратора останавливают операцию. Готово.
+- `[T-21.7]` Команды `issue` и `revoke` меняют только выбранный сервер и его правила доступа. При ошибке роутер возвращает прежнюю конфигурацию. Готово.
+- `[T-21.8]` Методы `issue` и `revoke` требуют права записи. Код QR создаётся локально. Если его нельзя построить, клиент получает TOML. Готово.
+- `[T-21.9]` На странице «Сеть → Профили Alpha» можно создать профиль, сохранить TOML и QR-код, отозвать доступ. Для домашней сети требуется явный выбор. Готово.
 
 **Проверка:** тесты профиля (круговой путь с ключами ML-KEM, ключ сервера без своего зерна, неверные длины), туннель на петле с рукопожатием v0.2, fuzz-цель профиля, тесты JVM модуля `:tunnel`.
 
@@ -588,6 +619,7 @@ keepalive = 25
   - ограничения на адрес клиента работают и тогда, когда сервер HTTPS принимает IPv4 и IPv6 на одном сокете. Выполнено;
   - узел умеет отдать порт 443 туннелю: копия сертификата, профили с адресом HTTPS, вход, ссылки и ключи доступа панели на её порту. Выполнено;
   - установщик ставит панель на порт 8443, команда `alphactl https` переключает уже работающий сервер и возвращает настройки при сбое. Выполнено.
+- `[T-24.11a]` Панель выдаёт файл TOML и QR-код PNG при создании и замене профиля. В совместимом браузере можно передать файл через системное меню. При закрытии окна панель удаляет ссылки на скачивание. Выполнено.
 
 Выпуск:
 

@@ -13,11 +13,11 @@ proto_alpha_init_config() {
 	available=1
 	local opt
 	for opt in role key_id pq_id padding tunlink transport endpoint https_endpoint \
-		https_framing path_id ca_file public_key pq_public_key psk_id \
-		https_listen cert_file key_file peer_revision; do
+		https_framing path_id ca_file https_ca_der public_key pq_public_key psk_id \
+		https_listen cert_file key_file peer_revision transit_public_key transit_pq_public_key; do
 		proto_config_add_string "$opt"
 	done
-	for opt in listen_port keepalive mtu; do
+	for opt in listen_port udp_source_port keepalive mtu transit_port; do
 		proto_config_add_int "$opt"
 	done
 	for opt in route_allowed_ips tls http2 tcp_bbr https_tcp_bbr; do

@@ -34,7 +34,18 @@ fn rpcd_can_discover_the_methods_and_parameter_types() {
     assert!(methods["store"]["kind"].is_string());
     assert!(methods["import"]["profile"].is_string());
     assert!(methods["status"].is_object());
+    assert_eq!(methods["profiles"], serde_json::json!({}));
     assert!(methods["public"]["id"].is_string());
+    assert_eq!(
+        methods["issue"],
+        serde_json::json!({
+            "interface":"", "name":"", "transport":"", "access":""
+        })
+    );
+    assert_eq!(
+        methods["revoke"],
+        serde_json::json!({"interface":"", "id":""})
+    );
 }
 
 #[test]
@@ -42,6 +53,11 @@ fn rpc_errors_never_echo_a_profile_or_a_secret() {
     for (method, input) in [
         ("store", r#"{"kind":"x25519","value":"DO_NOT_PRINT"}"#),
         ("import", r#"{"profile":"private_key = 'DO_NOT_PRINT'"}"#),
+        (
+            "issue",
+            r#"{"name":"DO_NOT_PRINT","transport":"https","access":"admin"}"#,
+        ),
+        ("revoke", r#"{"interface":"../lan","id":"DO_NOT_PRINT"}"#),
         ("public", r#"{"id":"../DO_NOT_PRINT"}"#),
         ("store", r#"{"kind":"../../DO_NOT_PRINT","value":"test"}"#),
     ] {
@@ -51,6 +67,44 @@ fn rpc_errors_never_echo_a_profile_or_a_secret() {
         assert!(reply["error"].is_string());
         assert!(!reply.to_string().contains("DO_NOT_PRINT"));
         assert!(out.stderr.is_empty());
+    }
+}
+
+#[test]
+fn profile_preparation_rejects_bad_interfaces_before_calling_ubus() {
+    let out = alpha(&["prepare", "../lan", "https"], "");
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid interface name"));
+}
+
+#[test]
+fn checking_the_firewall_requires_an_interface_name() {
+    for args in [
+        vec!["check-access", "../lan"],
+        vec!["check-access", "../lan", "--home"],
+    ] {
+        let out = alpha(&args, "");
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("invalid interface name"));
+    }
+}
+
+#[test]
+fn registration_rejects_bad_arguments_without_producing_a_profile() {
+    for args in [
+        vec!["issue", "../lan", "Name", "https"],
+        vec!["issue", "alpha_srv", "Name", "invalid"],
+        vec!["revoke", "../lan", "ap0123456789abcdef"],
+    ] {
+        let out = alpha(&args, "");
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).trim(),
+            "error: BAD_REQUEST"
+        );
     }
 }
 

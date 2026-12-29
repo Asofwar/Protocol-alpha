@@ -34,8 +34,8 @@ msgstr "Не удалось импортировать профиль. Испо�
 msgid "Check the Protocol Alpha keys, addresses and peers."
 msgstr "Проверьте ключи, адреса и список узлов Protocol Alpha."
 
-msgid "The server port is in use. Choose another port or free it, then restart the interface."
-msgstr "Порт сервера занят. Освободите его или выберите другой порт, затем перезапустите интерфейс."
+msgid "The configured port is in use. Choose another port or free it, then restart the interface."
+msgstr "Указанный порт занят. Освободите его или выберите другой порт, затем перезапустите интерфейс."
 
 msgid "Check the uplink, server address, port and TUN module."
 msgstr "Проверьте подключение к сети, адрес сервера, порт и модуль TUN."
@@ -73,6 +73,9 @@ msgstr "Свой путь HTTPS"
 msgid "Detach"
 msgstr "Отвязать"
 
+msgid "Detach the profile certificate before adding a CA file."
+msgstr "Чтобы добавить файл, сначала нажмите «Доверять публичным УЦ»."
+
 msgid "Disable to manage routes separately, for example with policy-based routing."
 msgstr "Отключите для самостоятельной настройки маршрутов, например по правилам PBR."
 
@@ -105,6 +108,9 @@ msgstr "Адрес прослушивания HTTPS"
 
 msgid "HTTPS requires an MTU of 2018 or less."
 msgstr "Для HTTPS укажите MTU не больше 2018."
+
+msgid "HTTPS root certificate from profile"
+msgstr "Корневой сертификат HTTPS из профиля"
 
 msgid "Handshake"
 msgstr "Рукопожатие"
@@ -162,6 +168,9 @@ msgstr "Не задан"
 
 msgid "PEM filename in /etc/alpha/tls."
 msgstr "Имя файла PEM в каталоге /etc/alpha/tls."
+
+msgid "Only the root certificate from this profile is trusted."
+msgstr "Для этого сервера Alpha доверяет только сертификату из профиля."
 
 msgid "Packet padding"
 msgstr "Дополнение пакетов"
@@ -268,8 +277,116 @@ msgstr "Для всего трафика IPv4 укажите 0.0.0.0/0, для I
 msgid "Use BBR for HTTPS"
 msgstr "Использовать BBR для HTTPS"
 
+msgid "Use public CAs"
+msgstr "Доверять публичным УЦ"
+
 msgid "Use both ML-KEM keys to enable handshake v0.2."
 msgstr "Для рукопожатия v0.2 задайте оба ключа ML-KEM."
 
 msgid "Waiting for traffic"
 msgstr "Ожидание трафика"
+
+msgid "Allow access to home devices"
+msgstr "Разрешить доступ к домашним устройствам"
+
+msgid "Alpha profiles"
+msgstr "Профили Alpha"
+
+msgid "Apply or discard pending changes in LuCI first."
+msgstr "Сначала примените или отмените изменения в LuCI."
+
+msgid "Applying changes…"
+msgstr "Применяем изменения…"
+
+msgid "Check the profile settings."
+msgstr "Проверьте настройки профиля."
+
+msgid "Close"
+msgstr "Закрыть"
+
+msgid "Could not apply the changes. Check the server status."
+msgstr "Не удалось применить изменения. Проверьте состояние сервера."
+
+msgid "Could not generate the profile. Check the server settings."
+msgstr "Не удалось создать профиль. Проверьте настройки сервера."
+
+msgid "Could not restore the previous settings. Check the server before making more changes."
+msgstr "Не удалось вернуть прежние настройки. Проверьте сервер, прежде чем продолжить."
+
+msgid "Could not share the file. Download the TOML instead."
+msgstr "Не удалось передать файл. Скачайте TOML."
+
+msgid "Create profile"
+msgstr "Создать профиль"
+
+msgid "Creating or revoking a profile will briefly reconnect clients on this Alpha server."
+msgstr "При создании или отзыве профиля связь у клиентов этого сервера Alpha ненадолго прервётся."
+
+msgid "Download QR (PNG)"
+msgstr "Скачать QR-код (PNG)"
+
+msgid "Download TOML"
+msgstr "Скачать TOML"
+
+msgid "HTTPS"
+msgstr "HTTPS"
+
+msgid "Internet and home network"
+msgstr "Интернет и домашняя сеть"
+
+msgid "Internet only"
+msgstr "Только интернет"
+
+msgid "Issued profiles"
+msgstr "Выданные профили"
+
+msgid "No free addresses on this server."
+msgstr "На сервере нет свободных адресов."
+
+msgid "No profiles issued here yet."
+msgstr "Пока нет выданных профилей."
+
+msgid "Open LuCI over HTTPS or use an SSH tunnel to localhost to manage profiles."
+msgstr "Чтобы управлять профилями, откройте LuCI по HTTPS или через SSH-туннель на localhost."
+
+msgid "Profile QR code"
+msgstr "QR-код профиля"
+
+msgid "Profile not found. Refresh this page."
+msgstr "Профиль не найден. Обновите страницу."
+
+msgid "QR code unavailable. Import the TOML file."
+msgstr "QR-код недоступен. Импортируйте файл TOML."
+
+msgid "Refresh this page and check the list before retrying. If you lost the file, revoke the profile and create another one."
+msgstr "Обновите страницу и проверьте список перед повторной попыткой. Если файл не сохранился, отзовите профиль и создайте новый."
+
+msgid "Revoke"
+msgstr "Отозвать"
+
+msgid "Revoke this profile?"
+msgstr "Отозвать профиль?"
+
+msgid "Save the profile now. You can only see it once. The file and QR code contain a private key."
+msgstr "Сохраните профиль сейчас. Открыть его повторно не получится. В файле и QR-коде есть закрытый ключ."
+
+msgid "Set up a server in /etc/config/alpha_profiles. See docs/openwrt.md."
+msgstr "Настройте сервер в /etc/config/alpha_profiles по инструкции в docs/openwrt.md."
+
+msgid "Share TOML"
+msgstr "Поделиться TOML"
+
+msgid "The server is busy. Try again shortly."
+msgstr "Сервер занят. Повторите попытку чуть позже."
+
+msgid "This name is already in use. Choose another one."
+msgstr "Профиль с таким именем уже есть. Выберите другое имя."
+
+msgid "UDP"
+msgstr "UDP"
+
+msgid "Use up to 48 characters, including a letter or digit. Spaces, dots, underscores and hyphens are allowed."
+msgstr "Введите до 48 символов, включая хотя бы одну букву или цифру. Можно использовать пробелы, точки, подчёркивания и дефисы."
+
+msgid "You need write permission to create or revoke profiles."
+msgstr "Чтобы создавать и отзывать профили, нужны права на запись."

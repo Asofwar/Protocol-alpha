@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { File } from 'node:buffer';
 
 function load(file, globals) {
 	const src = readFileSync(new URL('../files/www/luci-static/resources/' + file, import.meta.url), 'utf8');
@@ -51,6 +52,7 @@ function formFields(proto, props = {}) {
 test('a port conflict explains how to restart the server', () => {
 	const { errors } = protocol();
 	assert.match(errors.ALPHA_PORT, /port.+in use/i);
+	assert.doesNotMatch(errors.ALPHA_PORT, /server/i);
 	assert.match(errors.ALPHA_PORT, /restart/i);
 	assert.notEqual(errors.ALPHA_PORT, errors.ALPHA_START);
 });
@@ -104,7 +106,8 @@ test('the form infers HTTPS and automatic mode for interfaces saved without tran
 test('import replaces stale lists, clears secrets and leaves changes in the form', async () => {
 	const values = {}, changed = [], drafts = {};
 	const settings = { key_id: 'x25519-1234567890abcdef', addresses: [ '10.7.0.2/32' ],
-		allowed_ips: [ '10.0.0.0/8' ], transport: 'https', https_endpoint: 'vpn.test', keepalive: 0 };
+		allowed_ips: [ '10.0.0.0/8' ], transport: 'https', https_endpoint: 'vpn.test', keepalive: 0,
+		https_ca_der: 'first-anchor' };
 	const { proto } = protocol({
 		E: (tag, attrs, children) => ({ tag, attrs, children }),
 		ui: { createHandlerFn: (ctx, action) => action },
@@ -124,6 +127,7 @@ test('import replaces stale lists, clears secrets and leaves changes in the form
 	await submit.attrs.click();
 	assert.match(note.textContent, /Cannot import/);
 	assert.deepEqual(values, {});
+	values.ca_file = 'old.pem';
 	values.https_tcp_bbr = values.tcp_bbr = '1';
 	input.value = 'valid';
 	await submit.attrs.click();
@@ -139,7 +143,54 @@ test('import replaces stale lists, clears secrets and leaves changes in the form
 	assert.deepEqual(values.dns, []);
 	assert.deepEqual(values.allowed_ips, settings.allowed_ips);
 	assert.equal(drafts.dns.value, '');
-	assert.deepEqual(changed.sort(), [ 'key_id', 'path_id', 'pq_id', 'psk_id' ]);
+	assert.equal(values.ca_file, '');
+	assert.equal(values.https_ca_der, 'first-anchor');
+	assert.deepEqual(changed.sort(), [ 'https_ca_der', 'key_id', 'path_id', 'pq_id', 'psk_id' ]);
+
+	input.value = 'broken';
+	await submit.attrs.click();
+	assert.equal(values.https_ca_der, 'first-anchor');
+	settings.https_ca_der = 'replacement';
+	input.value = 'valid';
+	await submit.attrs.click();
+	assert.equal(values.https_ca_der, 'replacement');
+	delete settings.https_ca_der;
+	delete settings.https_endpoint;
+	settings.transport = 'udp';
+	input.value = 'valid';
+	await submit.attrs.click();
+	assert.equal(values.https_ca_der, '');
+	assert.equal(values.https_endpoint, '');
+	assert.equal(values.tcp_bbr, '1');
+});
+
+test('the imported HTTPS root is kept in the form until explicitly detached', () => {
+	const { proto } = protocol({
+		E: (tag, attrs, children) => ({ tag, attrs, children }),
+		ui: { createHandlerFn: (ctx, action) => action }
+	});
+	const input = Object.assign(new EventTarget(), { value: 'test-anchor' });
+	const { fields } = formFields(proto, {
+		formvalue: (sid, name) => name == 'https_ca_der' ? input.value : null
+	});
+	const root = fields.https_ca_der;
+	root.map = { checkDepends() {} };
+	root.super = () => ({ querySelector: () => input });
+	const [node, status, detach] = root.renderWidget('test', 0, input.value).children;
+	assert.equal(node.hidden, true);
+	assert.equal(input.value, 'test-anchor');
+	assert.ok(status.textContent && !status.textContent.includes(input.value));
+	assert.notEqual(fields.ca_file.validate('test', 'extra.pem'), true);
+	assert.equal(fields.ca_file.validate('test', ''), true);
+	detach.attrs.click();
+	assert.equal(input.value, '');
+	assert.equal(detach.hidden, true);
+	assert.equal(fields.ca_file.validate('test', 'extra.pem'), true);
+	assert.notEqual(fields.ca_file.validate('test', '../etc/shadow'), true);
+	input.value = 'other-anchor';
+	input.dispatchEvent(new Event('change'));
+	assert.equal(detach.hidden, false);
+	assert.notEqual(fields.ca_file.validate('test', 'extra.pem'), true);
 });
 
 test('editing and removing a server peer updates only the owning interface revision', () => {
@@ -234,4 +285,229 @@ test('a failed RPC still shows only Alpha interfaces and reports missing session
 	});
 	assert.deepEqual(await page.load(), [ [net], null ]);
 	assert.deepEqual(page.details(net).children, [ 'Session data unavailable' ]);
+});
+
+const profilesPath = 'view/network/alpha-profiles.js';
+const peer = { id: 'ap1234567890123456', name: 'Анна', address: '10.7.0.6', transport: 'https', access: 'internet' };
+const issued = { ...peer, id: 'apfedcba9876543210', name: 'Лена', address: '10.7.0.7', profile: 'secret TOML' };
+
+async function profilePage(overrides = {}) {
+	const server = { interface: 'srv', transports: ['udp', 'auto', 'https'], lan: '192.168.1.0/24', clients: [peer] };
+	const calls = [], fills = [], objects = new Map();
+	const window = Object.assign(new EventTarget(), {
+		location: new URL('https://router/'), confirm: () => true, File, ...overrides.window
+	});
+	const events = { isTrusted: true, preventDefault() {} };
+	function E(tag, attrs = {}, children = []) {
+		return Object.assign(new EventTarget(), {
+			tag, attrs, children: [children].flat().filter(Boolean), value: attrs.value ?? children[0]?.value ?? '',
+			append(...items) { this.children.push(...items); },
+			replaceChildren(...items) { this.children = items; },
+			remove() { body.children = body.children.filter(x => x !== this); },
+			showModal() { if (overrides.modalError) throw Error('blocked'); this.open = true; },
+			close() { this.open = false; this.dispatchEvent(new Event('close')); },
+			focus() {},
+			click(trusted = true) { return attrs.click({ ...events, isTrusted: trusted }); },
+			getContext() { return { fillRect(...rect) { fills.push([this.fillStyle, ...rect]); } }; },
+			toBlob(fn) { fn(new Blob(['PNG'], { type: 'image/png' })); }
+		});
+	}
+	const body = E('body');
+	const page = load(profilesPath, {
+		_: String, E, window, navigator: overrides.navigator || {}, document: { body, createTextNode: String },
+		view: { extend: v => v }, L: { hasViewPermission: () => overrides.write !== false },
+		URL: {
+			createObjectURL(file) { const key = 'blob:' + objects.size; objects.set(key, file); return key; },
+			revokeObjectURL(url) { objects.delete(url); }
+		},
+		rpc: { declare: ({ object, method, params, reject }) => {
+			assert.equal(object, 'luci.alpha');
+			assert.equal(reject, true);
+			assert.deepEqual(params ?? [], {
+				profiles: [], issue: ['interface', 'name', 'transport', 'access'], revoke: ['interface', 'id']
+			}[method]);
+			return async (...args) => {
+				calls.push([method, ...args]);
+				return overrides[method] ? overrides[method](...args) : { servers: [server] };
+			};
+		} }
+	});
+	const data = await page.load();
+	body.append(page.render(data));
+	const walk = el => [el, ...(el.children || []).flatMap(walk)];
+	const text = el => el.textContent ?? (el.children ? el.children.map(text).join(' ') : el);
+	const find = (tag, label) => walk(body).find(el => (el.tag === tag || el.attrs?.id === tag) && (!label || text(el) === label));
+	const submit = (name = issued.name) => {
+		find('alpha-name').value = name;
+		return find('form').attrs.submit(events);
+	};
+	return { body, calls, data, fills, objects, window, find, text: () => text(body), submit };
+}
+
+test('profile menu uses its own ACL and all view strings have a Russian translation', () => {
+	const read = path => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
+	const item = JSON.parse(read('files/usr/share/luci/menu.d/luci-proto-alpha.json'))['admin/network/alpha-profiles'];
+	assert.equal(item.title, 'Alpha profiles');
+	assert.deepEqual(item.action, { type: 'view', path: 'network/alpha-profiles' });
+	assert.deepEqual(item.depends.acl, ['luci-alpha-profiles']);
+	const po = read('po/ru/alpha.po');
+	const view = read('files/www/luci-static/resources/' + profilesPath);
+	assert.doesNotMatch(view, /innerHTML|localStorage|sessionStorage|fetch\(|console\./);
+	for (const [, msg] of view.matchAll(/_\('([^']+)'\)/g))
+		assert.equal(po.split('msgid "' + msg + '"\nmsgstr "').length, 2, msg);
+});
+
+test('insecure or read-only LuCI lists clients without issuing or revoking', async () => {
+	for (const options of [{ write: false }, { window: { location: new URL('http://localhost.example/') } }]) {
+		const p = await profilePage(options);
+		assert.match(p.text(), /Анна/);
+		assert.match(p.text(), options.write === false ? /permission/i : /HTTPS/);
+		assert.equal(p.find('form'), undefined);
+		assert.equal(p.find('button', 'Revoke'), undefined);
+		assert.deepEqual(p.calls, [['profiles']]);
+	}
+	const empty = await profilePage({ profiles: () => ({ servers: [] }) });
+	assert.match(empty.text(), /\/etc\/config\/alpha_profiles/);
+	assert.equal(empty.find('form'), undefined);
+});
+
+test('a name must include a letter or digit before asking the server to write', async () => {
+	const p = await profilePage({ issue: () => ({ error: 'INVALID_NAME' }) });
+	for (const name of ['  ', '---', '._. ', 'x'.repeat(49)]) {
+		await p.submit(name);
+		assert.equal(p.calls.length, 1);
+	}
+	await p.submit('Ник-42');
+	assert.deepEqual(p.calls[1], ['issue', 'srv', 'Ник-42', 'https', 'internet']);
+});
+
+test('HTTPS is preferred, access is opt-in and only one RPC runs per submission', async () => {
+	let complete;
+	const p = await profilePage({ issue: () => new Promise(resolve => { complete = resolve; }), window: { location: new URL('http://[::1]:8080') } });
+	assert.match(p.text(), /briefly reconnect/);
+	assert.equal(p.find('alpha-transport').value, 'https');
+	assert.ok(!p.find('alpha-home').checked);
+	await p.submit('bad/name');
+	assert.equal(p.calls.length, 1);
+	p.find('alpha-home').checked = true;
+	const submitted = p.submit();
+	await p.submit();
+	assert.deepEqual(p.calls.slice(1), [['issue', 'srv', issued.name, 'https', 'home']]);
+	complete(issued);
+	await submitted;
+	assert.ok(!p.find('alpha-home').checked);
+	assert.ok(p.find('dialog').open);
+	assert.ok(!p.find('canvas'));
+	assert.doesNotMatch(JSON.stringify(p.data) + p.text(), /secret TOML/);
+	const toml = p.find('a', 'Download TOML');
+	assert.equal(toml.attrs.download, 'Alpha-Лена.toml');
+	assert.equal(await p.objects.get(toml.attrs.href).text(), issued.profile);
+	assert.ok(!p.find('button', 'Share TOML'));
+	p.find('dialog').close();
+	assert.equal(p.objects.size, 0);
+	assert.ok(!p.find('dialog'));
+});
+
+test('changing server drops LAN permission and offers only configured transports', async () => {
+	const servers = ['a', 'b'].map((name, i) => ({
+		interface: name, transports: i ? ['udp'] : ['auto'], lan: i ? '' : '10.0.0.0/24', clients: []
+	}));
+	const p = await profilePage({ profiles: () => ({ servers }), issue: () => ({ error: 'NAME_TAKEN' }) });
+	p.find('alpha-home').checked = true;
+	const select = p.find('alpha-server');
+	select.value = 'b';
+	select.attrs.change();
+	assert.ok(!p.find('alpha-home'));
+	await p.submit();
+	assert.deepEqual(p.calls[1], ['issue', 'b', issued.name, 'udp', 'internet']);
+	assert.match(p.text(), /already/);
+});
+
+test('QR uses MSB-first continuous rows, a four-module margin and releases both downloads on pagehide', async () => {
+	const bits = Buffer.alloc(Math.ceil(21 * 21 / 8));
+	bits[0] = 128; bits[2] = 4; bits[bits.length - 1] = 128;
+	const p = await profilePage({ issue: () => ({ ...issued, qr: bits.toString('base64'), size: 21 }) });
+	await p.submit();
+	const canvas = p.find('canvas');
+	const m = canvas.width / 29;
+	assert.ok(Number.isInteger(m) && m > 0);
+	assert.deepEqual(p.fills, [
+		['#fff', 0, 0, 29*m, 29*m], ['#000', 4*m, 4*m, m, m],
+		['#000', 4*m, 5*m, m, m], ['#000', 24*m, 24*m, m, m]
+	]);
+	assert.equal(p.objects.get(p.find('a', 'Download QR (PNG)').attrs.href).type, 'image/png');
+	p.window.dispatchEvent(new Event('pagehide'));
+	assert.equal(canvas.width, 0);
+	assert.equal(p.objects.size, 0);
+});
+
+test('file sharing requires a real click, a malformed QR or cancelled share keeps TOML available', async () => {
+	const files = [];
+	const p = await profilePage({
+		issue: () => ({ ...issued, qr: 'bad', size: 21 }),
+		navigator: { canShare: data => data.files[0].name.endsWith('.toml'), share: async data => {
+			files.push(data.files[0]);
+			throw new DOMException('secret TOML', files.length === 1 ? 'AbortError' : 'TypeError');
+		} }
+	});
+	await p.submit();
+	assert.ok(!p.find('canvas'));
+	const button = p.find('button', 'Share TOML');
+	await button.click(false);
+	assert.equal(files.length, 0);
+	await button.click();
+	assert.equal(await files[0].text(), issued.profile);
+	assert.doesNotMatch(p.text(), /Could not share|secret TOML/);
+	await button.click();
+	assert.match(p.text(), /Could not share/);
+	assert.doesNotMatch(p.text(), /secret TOML/);
+	assert.ok(p.find('a', 'Download TOML'));
+});
+
+test('only a confirmed revoke removes a client and failed RPCs reveal no server text', async () => {
+	let confirmed = false;
+	const p = await profilePage({
+		window: { confirm: () => confirmed }, revoke: () => ({ ok: true }),
+		issue: () => { throw Error('secret TOML'); }
+	});
+	const revoke = p.find('button', 'Revoke');
+	await revoke.click();
+	assert.equal(p.calls.length, 1);
+	confirmed = true;
+	await revoke.click();
+	assert.deepEqual(p.calls[1], ['revoke', 'srv', peer.id]);
+	assert.doesNotMatch(p.text(), /Анна/);
+	await p.submit();
+	assert.match(p.text(), /check the list/i);
+	assert.doesNotMatch(p.text(), /secret TOML/);
+});
+
+test('a delayed reply after leaving LuCI never opens a dialog or creates download URLs', async () => {
+	const p = await profilePage({ issue: () => issued });
+	const pending = p.submit();
+	p.window.dispatchEvent(new Event('pagehide'));
+	await pending;
+	assert.equal(p.objects.size, 0);
+	assert.ok(!p.find('dialog'));
+});
+
+test('permission changes are checked again before either write and a failed revoke keeps the client', async () => {
+	const opts = { revoke: () => ({ error: 'ROLLBACK_FAILED' }) };
+	const p = await profilePage(opts);
+	opts.write = false;
+	await p.submit();
+	await p.find('button', 'Revoke').click();
+	assert.equal(p.calls.length, 1);
+	opts.write = true;
+	await p.find('button', 'Revoke').click();
+	assert.match(p.text(), /restore the previous settings/);
+	assert.match(p.text(), /Анна/);
+});
+
+test('a blocked dialog never leaves a private file attached to the page', async () => {
+	const p = await profilePage({ issue: () => issued, modalError: true });
+	await p.submit();
+	assert.equal(p.objects.size, 0);
+	assert.ok(!p.find('dialog'));
+	assert.match(p.text(), /check the list/i);
 });

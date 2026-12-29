@@ -133,11 +133,9 @@ pub fn client_tls_config_with_ca_file(
     Ok(client_tls_config_with_roots(roots))
 }
 
-/// [`client_tls_config`] with explicit trust anchors (tests trust a
-/// self-signed certificate).
-pub(crate) fn client_tls_config_with_roots(
-    roots: rustls::RootCertStore,
-) -> Arc<rustls::ClientConfig> {
+/// [`client_tls_config`] trusting only the supplied anchors. The relay uses
+/// this for its private CA without adding public roots (SPEC §12.2).
+pub fn client_tls_config_with_roots(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
     // SPEC §12.2: the client offers only TLS 1.3.
     // The ring provider always supports TLS 1.3, so this cannot fail; the
     // input is a compile-time constant, not network data.
@@ -1509,6 +1507,41 @@ mod tests {
         for n in 0..9u8 {
             assert_eq!(recv(&server.inbound).await.1, [n]);
             assert_eq!(recv(&c.inbound).await.1, [n]);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_last_handle_releases_the_session() {
+        use std::sync::mpsc::TryRecvError;
+
+        for framing in [HttpsFraming::WebSocket, HttpsFraming::H2] {
+            let server = start_server_with(Timeouts::default(), true).await;
+            let c = client_with(
+                &server,
+                &server.ws_path,
+                trusting(&server.cert_der),
+                framing,
+            );
+            c.client.set_enabled(true);
+            wait_for("connection", || c.client.is_connected()).await;
+            assert_eq!(c.client.framing(), Some(framing));
+            let remote = client_addr_at_server(&server, &c).await;
+
+            // Leave both ends idle and the inbound receiver open. Only dropping
+            // the final handle should tell the manager to stop.
+            let live = Arc::downgrade(&c.client.live);
+            let signals = Arc::downgrade(&c.client.signals);
+            let queue = Arc::downgrade(lock(&c.client.live).tx.as_ref().unwrap());
+            drop(c.client);
+            wait_for("client manager shutdown", || {
+                matches!(c.inbound.try_recv(), Err(TryRecvError::Disconnected))
+            })
+            .await;
+            assert!(live.upgrade().is_none());
+            assert!(signals.upgrade().is_none());
+            assert!(queue.upgrade().is_none());
+            wait_for("server drop", || server.hub.connection_count() == 0).await;
+            assert!(!server.hub.send(remote, b"closed"));
         }
     }
 

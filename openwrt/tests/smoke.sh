@@ -85,6 +85,7 @@ set network.atest.role='client'
 set network.atest.key_id='$client'
 set network.atest.public_key='$s_pub'
 set network.atest.endpoint='127.0.0.1:51821'
+set network.atest.udp_source_port='51822'
 add_list network.atest.addresses='10.224.1.2/32'
 add_list network.atest.addresses='fd77:224::2/128'
 add_list network.atest.allowed_ips='10.224.8.0/24'
@@ -105,6 +106,7 @@ ifstatus atest | jsonfilter -e '@["dns-server"][0]' | grep -q '10.224.8.53'
 echo 'NETIFD OK'
 ping -c 1 -W 1 10.224.8.1 >/dev/null 2>&1 || :
 wait_for session
+rpc status '{}' | jsonfilter -e '@.interfaces.asrv.peers[0].endpoint' | grep -Fxq 'udp://127.0.0.1:51822'
 echo 'HANDSHAKE OK'
 ifdown atest
 wait_for down atest
