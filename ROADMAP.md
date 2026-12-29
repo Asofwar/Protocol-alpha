@@ -63,6 +63,7 @@
 | T-29.14n | Сравнивать принятый объём с планом за весь запуск, включая прогрев | T-29.14h | `scripts/compare-cascade*.mjs`, `docs/benchmarks.md` | done |
 | T-29.14o | Сравнивать сборки на транзитном узле с неизменными клиентом и выходом | T-29.14i | `scripts/bench-cascade*`, `docs/benchmarks.md` | done |
 | T-29.14p | Выбирать, какой узел устанавливает соединение на втором участке стенда | T-29.14o | `scripts/{bench,compare}-cascade*`, `docs/benchmarks.md` | done |
+| T-29.14x | Проверять оба варианта транзита и восстановление после обрыва в изолированной сети | T-29.14p | `scripts/transit-smoke.sh`, `docs/transit.md` | done |
 | T-29.14r | Собирать два коммита в отдельных каталогах для сравнения на стенде | T-29.14i | `scripts/build-cascade-pair*.sh`, `docs/benchmarks.md` | done |
 | T-29.14j | Закреплять оба процесса транзитного узла за одним CPU на стенде | T-29.14i | `scripts/bench-cascade*`, `scripts/compare-cascade*`, `docs/benchmarks.md` | done |
 | T-29.14v | Измерять занятость выбранного CPU и обработку прерываний на стенде каскада | T-29.14j | `scripts/bench-cascade*.mjs`, `docs/benchmarks.md` | done |
