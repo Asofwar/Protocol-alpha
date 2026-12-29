@@ -198,6 +198,8 @@ pub struct InterfaceConfig {
     pub pq_private_key_file: Option<PathBuf>,
     /// UDP port to listen on (server only).
     pub listen_port: Option<u16>,
+    /// Fixed local UDP source port (client only). Omit to let the OS choose.
+    pub udp_source_port: Option<u16>,
     /// IP addresses/prefixes assigned to the TUN interface.
     pub address: Vec<IpNet>,
     /// Tunnel MTU (defaults to `1380`).
@@ -443,6 +445,25 @@ pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
         if port == 0 {
             return Err(ConfigError::Validation(
                 "interface.listen_port must be greater than 0".to_owned(),
+            ));
+        }
+    }
+    if let Some(port) = config.interface.udp_source_port {
+        if port == 0 {
+            return Err(ConfigError::Validation(
+                "interface.udp_source_port must be greater than 0".to_owned(),
+            ));
+        }
+        if config.interface.listen_port.is_some() {
+            return Err(ConfigError::Validation(
+                "interface.udp_source_port conflicts with interface.listen_port".to_owned(),
+            ));
+        }
+        if !config.peers.iter().any(|peer| {
+            peer.endpoint.is_some() && peer.effective_transport() != TransportMode::Https
+        }) {
+            return Err(ConfigError::Validation(
+                "interface.udp_source_port requires a peer using UDP".to_owned(),
             ));
         }
     }

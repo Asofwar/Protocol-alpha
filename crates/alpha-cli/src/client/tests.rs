@@ -1529,12 +1529,67 @@ fn setup_reports_routes_and_role() {
 /// A client config whose single peer has `endpoint_lines` (endpoint,
 /// https_endpoint, transport).
 fn client_config_with(endpoint_lines: &str) -> Config {
+    source_port_config("", endpoint_lines).unwrap()
+}
+
+fn source_port_config(interface: &str, peer: &str) -> Result<Config, crate::config::ConfigError> {
     parse_and_validate_config(&format!(
-        "[interface]\nprivate_key_file = \"/unused\"\naddress = [\"10.77.0.2/32\"]\n\n\
-         [[peer]]\npublic_key = \"{}\"\n{endpoint_lines}\nallowed_ips = [\"10.77.0.0/24\"]\n",
+        "[interface]\nprivate_key_file = \"/unused\"\naddress = [\"10.77.0.2/32\"]\n{interface}\n\
+         [[peer]]\npublic_key = \"{}\"\n{peer}\nallowed_ips = [\"10.77.0.0/24\"]\n",
         public_b64(SERVER_KEY),
     ))
-    .unwrap()
+}
+
+#[test]
+fn udp_source_port_preserves_client_role_and_address_family() {
+    let udp =
+        source_port_config("udp_source_port = 51822", "endpoint = \"192.0.2.1:51820\"").unwrap();
+    let setup = TunnelSetup::from_config(
+        &udp,
+        StaticKeyPair::from_secret_bytes(CLIENT_KEY),
+        vec![None],
+    )
+    .unwrap();
+    assert_eq!(setup.role(), EndpointRole::Initiator);
+    assert_eq!(setup.bind_addr(), "0.0.0.0:51822".parse().unwrap());
+    let auto = source_port_config(
+        "udp_source_port = 65535",
+        "endpoint = \"[2001:db8::1]:51820\"\nhttps_endpoint = \"192.0.2.1:443\"",
+    )
+    .unwrap();
+    assert_eq!(udp_bind_addr(&auto), "[::]:65535".parse().unwrap());
+}
+
+#[test]
+fn udp_source_port_in_use_never_falls_back_to_an_ephemeral_port() {
+    let occupied = StdUdpSocket::bind("0.0.0.0:0").unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let cfg = source_port_config(
+        &format!("udp_source_port = {port}"),
+        "endpoint = \"192.0.2.1:51820\"",
+    )
+    .unwrap();
+    let err = crate::udp_family::bind_tunnel_udp(udp_bind_addr(&cfg), EndpointRole::Initiator)
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+}
+
+#[test]
+fn udp_source_port_requires_a_udp_client_and_a_nonzero_port() {
+    let udp = "endpoint = \"192.0.2.1:51820\"";
+    let https = "https_endpoint = \"192.0.2.1:443\"";
+    let https_only = format!("{udp}\n{https}\ntransport = \"https\"");
+    for (interface, peer) in [
+        ("udp_source_port = 0", udp),
+        ("udp_source_port = 51822\nlisten_port = 51820", udp),
+        ("udp_source_port = 51822", https),
+        ("udp_source_port = 51822", &https_only),
+        ("udp_source_port = 51822", ""),
+    ] {
+        let error = source_port_config(interface, peer).unwrap_err();
+        assert!(error.to_string().contains("interface.udp_source_port"));
+    }
+    assert!(source_port_config("udp_source_port = 65536", udp).is_err());
 }
 
 #[test]
