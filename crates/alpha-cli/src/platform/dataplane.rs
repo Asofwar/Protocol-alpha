@@ -58,6 +58,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::routing::RoutingTable;
 
+#[cfg(feature = "openwrt")]
+pub(super) mod transit;
+
 /// Batches that may wait in the receive FIFO before the UDP reader blocks.
 const FIFO_DEPTH: usize = 256;
 
@@ -102,6 +105,9 @@ const SUPERVISOR_PERIOD: Duration = Duration::from_secs(1);
 /// State shared by the pipeline threads of one tunnel.
 pub(crate) struct Shared {
     endpoint: Mutex<Endpoint>,
+    // When both locks are needed, always take endpoint before transit.
+    #[cfg(feature = "openwrt")]
+    transit: Option<Mutex<transit::Transit>>,
     clock: TunnelClock,
     /// One TUN queue and UDP socket per pipeline; never empty.
     queues: Vec<Queue>,
@@ -300,6 +306,7 @@ impl Shared {
         https: Option<HttpsSide>,
         routing: RoutingTable,
         mtu: u16,
+        #[cfg(feature = "openwrt")] transit: Option<transit::Transit>,
     ) -> std::io::Result<Self> {
         if queues.is_empty() {
             return Err(std::io::Error::other("no TUN queue and UDP socket"));
@@ -314,6 +321,8 @@ impl Shared {
             stopped_tx,
             stopped_rx: Mutex::new(Some(stopped_rx)),
             endpoint: Mutex::new(endpoint),
+            #[cfg(feature = "openwrt")]
+            transit: transit.map(Mutex::new),
             clock: TunnelClock::new(),
             queues,
             https,
@@ -342,6 +351,38 @@ impl Shared {
         // A panic in another thread must not wedge the tunnel; every
         // Endpoint call leaves it consistent on its own.
         self.endpoint.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(feature = "openwrt")]
+    fn transit(&self) -> Option<MutexGuard<'_, transit::Transit>> {
+        self.transit
+            .as_ref()
+            .map(|t| t.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn prepare_run(
+        &self,
+        now: Duration,
+        wall: Tai64n,
+        peer: PeerId,
+        packets: &[&[u8]],
+    ) -> Result<PreparedSend, Vec<Action>> {
+        let plan = |ep: &mut Endpoint, id| {
+            let planned = ep.prepare_send(now, wall, id, packets, &mut OsRng);
+            if planned.is_ok() {
+                if let Some(at) = ep.data_timer_deadline(now, [id]) {
+                    self.timer.schedule(at);
+                }
+            }
+            planned
+        };
+        #[cfg(feature = "openwrt")]
+        if peer == PeerId(1) {
+            if let Some(mut second) = self.transit() {
+                return plan(&mut second.endpoint, PeerId(0));
+            }
+        }
+        plan(&mut self.endpoint(), peer)
     }
 
     fn now(&self) -> Duration {
@@ -406,11 +447,8 @@ impl Shared {
         &self,
     ) -> Vec<(alpha_core::endpoint::HandshakeStatus, Option<PeerAddr>)> {
         let ep = self.endpoint();
-        let now = self.now();
-        (0..ep.peer_count())
-            .map(PeerId)
-            .filter_map(|id| Some((ep.handshake_status(now, id)?, ep.peer_addr(id))))
-            .collect()
+        let second = self.transit();
+        transit::sessions(&ep, second.as_deref(), self.now())
     }
 
     /// Executes endpoint actions that do not belong to a data batch
@@ -908,15 +946,7 @@ fn tun_reader(shared: &Shared, q: usize) {
                     wipe_tun_slots(&mut bufs, run.iter().map(|&(_, i)| i));
                     continue;
                 }
-                let now = shared.now();
-                let mut endpoint = shared.endpoint();
-                let planned = endpoint.prepare_send(now, unix_now, peer_id, packets, &mut OsRng);
-                if planned.is_ok() {
-                    if let Some(at) = endpoint.data_timer_deadline(now, [peer_id]) {
-                        shared.timer.schedule(at);
-                    }
-                }
-                planned
+                shared.prepare_run(shared.now(), unix_now, peer_id, packets)
             };
             match planned {
                 Ok(prepared) => {
@@ -1145,20 +1175,38 @@ fn https_reader(shared: &Shared, inbound: &HttpsInbound, fifo: &SyncSender<RxBat
 fn open_batch(shared: &Shared, batch: &mut RxBatch) {
     {
         let now = shared.now();
-        find_targets(&shared.endpoint(), now, batch);
+        let endpoint = shared.endpoint();
+        #[cfg(feature = "openwrt")]
+        let transit = shared.transit();
+        find_selected_targets(now, batch, |_src| {
+            #[cfg(feature = "openwrt")]
+            if let Some(second) = &transit {
+                return second.select(&endpoint, _src);
+            }
+            Some(&*endpoint)
+        });
     }
     open_targets(batch);
 }
 
-/// Finds the session of each message of `batch` (`Endpoint::data_target`).
+#[cfg(test)]
 fn find_targets(endpoint: &Endpoint, now: Duration, batch: &mut RxBatch) {
+    find_selected_targets(now, batch, |_| Some(endpoint));
+}
+
+/// Finds the session of each message of `batch` (`Endpoint::data_target`).
+fn find_selected_targets<'a>(
+    now: Duration,
+    batch: &mut RxBatch,
+    select: impl Fn(PeerAddr) -> Option<&'a Endpoint>,
+) {
     let RxBatch { bufs, items } = batch;
     for item in items {
         let message = bufs
             .get(item.buf)
             .and_then(|buf| buf.get(item.range.clone()))
             .unwrap_or_default();
-        item.target = endpoint.data_target(now, item.src, message);
+        item.target = select(item.src).and_then(|ep| ep.data_target(now, item.src, message));
     }
 }
 
@@ -1186,6 +1234,39 @@ fn open_targets(batch: &mut RxBatch) {
                         start.saturating_add(ip.start)..start.saturating_add(ip.end),
                     )
                 });
+    }
+}
+
+fn commit_item(
+    endpoint: &mut Endpoint,
+    now: Duration,
+    unix_now: Tai64n,
+    batch: &RxBatch,
+    item: &RxItem,
+) -> RxOutcome {
+    match (&item.target, &item.opened) {
+        (Some(target), Some((counter, ip))) => {
+            // A replay inside the window fails the commit and is
+            // dropped silently (`SPEC.md` §5, §6.6).
+            let keepalive = ip.is_empty();
+            if endpoint.commit_data(now, target, *counter, item.src, keepalive) {
+                RxOutcome::Deliver(target.peer_id)
+            } else {
+                RxOutcome::Drop
+            }
+        }
+        // Failed AEAD: `open_in_place` wiped it (`SPEC.md` §6.6).
+        // A handshake whose masked bytes happen to unmask to a
+        // session's index (2^-32 per session) is lost with it,
+        // like any lost datagram, and is sent again.
+        (Some(_), None) => RxOutcome::Drop,
+        (None, _) => RxOutcome::Slow(endpoint.handle_datagram(
+            now,
+            unix_now,
+            item.src,
+            batch.message(item),
+            &mut OsRng,
+        )),
     }
 }
 
@@ -1231,32 +1312,23 @@ fn tun_writer(shared: &Shared, q: usize, order: &Receiver<RxBatch>) {
         let now = shared.now();
         {
             let mut endpoint = shared.endpoint();
+            #[cfg(feature = "openwrt")]
+            let mut transit = shared.transit();
             for (i, item) in batch.items.iter().enumerate() {
-                let outcome = match (&item.target, &item.opened) {
-                    (Some(target), Some((counter, ip))) => {
-                        // A replay inside the window fails the commit and is
-                        // dropped silently (`SPEC.md` §5, §6.6).
-                        let keepalive = ip.is_empty();
-                        if endpoint.commit_data(now, target, *counter, item.src, keepalive) {
-                            RxOutcome::Deliver(target.peer_id)
-                        } else {
-                            RxOutcome::Drop
-                        }
-                    }
-                    // Failed AEAD: `open_in_place` wiped it (`SPEC.md` §6.6).
-                    // A handshake whose masked bytes happen to unmask to a
-                    // session's index (2^-32 per session) is lost with it,
-                    // like any lost datagram, and is sent again.
-                    (Some(_), None) => RxOutcome::Drop,
-                    (None, _) => RxOutcome::Slow(endpoint.handle_datagram(
-                        now,
-                        unix_now,
-                        item.src,
-                        batch.message(item),
-                        &mut OsRng,
-                    )),
-                };
+                #[cfg(feature = "openwrt")]
+                if let Some(second) = &mut transit {
+                    let outcome = second.commit(&mut endpoint, now, unix_now, &batch, item);
+                    outcomes.push((i, outcome));
+                    continue;
+                }
+                let outcome = commit_item(&mut endpoint, now, unix_now, &batch, item);
                 outcomes.push((i, outcome));
+            }
+            #[cfg(feature = "openwrt")]
+            if let Some(second) = &transit {
+                if let Some(at) = second.endpoint.data_timer_deadline(now, [PeerId(0)]) {
+                    shared.timer.schedule(at);
+                }
             }
             let committed = outcomes.iter().filter_map(|(_, outcome)| match outcome {
                 RxOutcome::Deliver(peer) => Some(*peer),
@@ -1323,6 +1395,10 @@ fn tun_writer(shared: &Shared, q: usize, order: &Receiver<RxBatch>) {
 /// Handshake retries, keepalives, rekeys and expiry (`SPEC.md` §4.5, §5).
 fn timer_loop(shared: &Shared) {
     let mut gro = GROTable::default();
+    #[cfg(feature = "openwrt")]
+    if shared.transit.is_some() {
+        shared.timer.schedule(Duration::ZERO);
+    }
     loop {
         {
             let mut deadline = shared
@@ -1350,7 +1426,18 @@ fn timer_loop(shared: &Shared) {
             warn!("system clock unavailable");
             continue;
         };
-        let actions = shared.endpoint().tick(shared.now(), unix_now, &mut OsRng);
+        let actions = {
+            let mut endpoint = shared.endpoint();
+            let now = shared.now();
+            let actions = endpoint.tick(now, unix_now, &mut OsRng);
+            #[cfg(feature = "openwrt")]
+            let mut actions = actions;
+            #[cfg(feature = "openwrt")]
+            if let Some(mut second) = shared.transit() {
+                second.tick(&mut endpoint, now, unix_now, &mut actions);
+            }
+            actions
+        };
         shared.dispatch(shared.io(0), actions, &mut gro);
     }
 }
