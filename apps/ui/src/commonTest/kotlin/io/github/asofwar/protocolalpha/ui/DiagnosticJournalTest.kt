@@ -90,6 +90,31 @@ class DiagnosticJournalTest {
     }
 
     @Test
+    fun aCertificateFailureShowsOnlyItsKnownCause() {
+        fun failure(issue: String, reason: String = "certificate") = event(
+            1, "https_failed", "reason" to reason, "certificate_issue" to issue,
+            "detail" to "invalid peer certificate: private.example",
+        )
+        val cases = mapOf(
+            "unknown_issuer" to "Издатель сертификата неизвестен",
+            "expired" to "Срок действия сертификата истёк",
+            "not_yet_valid" to "Срок действия сертификата ещё не наступил",
+            "name_mismatch" to "Сертификат выдан для другого адреса",
+            "revoked" to "Сертификат отозван",
+        )
+        for ((issue, message) in cases) {
+            val row = diagnosticRows(listOf(failure(issue))).single()
+            assertEquals("https_failed.certificate.$issue", row.tag)
+            assertTrue(message in row.text())
+            assertFalse("private" in row.text())
+        }
+        val unknown = diagnosticRows(listOf(failure("private.example"))).single()
+        assertEquals("https_failed.certificate", unknown.tag)
+        assertFalse("private" in unknown.text())
+        assertFalse("unknown_issuer" in diagnosticRows(listOf(failure("unknown_issuer", "tcp"))).single().text())
+    }
+
+    @Test
     fun aSystemMessageCanExplainTheFailureWithoutSharingItsContents() {
         val rows = diagnosticRows(
             listOf(

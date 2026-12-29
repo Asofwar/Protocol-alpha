@@ -56,10 +56,11 @@ struct DiagnosticLine: Identifiable {
                     unanswered = nil
                 }
             }
-            let tag = [row.code.rawValue, row.reason?.rawValue].compactMap { $0 }.joined(separator: ".")
+            let issue = row.code == .https_failed && row.reason == .certificate ? row.certificate_issue : nil
+            let tag = [row.code.rawValue, row.reason?.rawValue, issue?.rawValue].compactMap { $0 }.joined(separator: ".")
             var title = row.code.title
             var parts: [String] = []
-            if let reason = row.reason { parts.append(reason.message) }
+            if let reason = row.reason { parts.append(issue?.message ?? reason.message) }
             if let transport = row.transport { parts.append(transport.rawValue.uppercased()) }
             if let status = row.status { parts.append("HTTP \(status)") }
             if let framing = row.framing { parts.append(framing == .h2 ? "HTTP/2" : "WebSocket") }
@@ -144,6 +145,29 @@ private extension Diagnostic.Code {
         case .provider_failed: localized("Ошибка расширения туннеля", "Tunnel extension failed")
         case .connection_failed: localized("iOS не удалось установить соединение", "iOS could not connect")
         case .app_update: localized("Туннель остановлен на время обновления", "Tunnel stopped for an update")
+        }
+    }
+}
+
+private extension Diagnostic.CertificateIssue {
+    var message: String? {
+        switch self {
+        case .unknown_issuer:
+            localized("Издатель сертификата неизвестен. Проверьте сертификат в профиле и цепочку сертификатов на сервере.",
+                      "Unknown certificate issuer. Check the certificate in the profile and the server’s certificate chain.")
+        case .expired:
+            localized("Срок действия сертификата истёк. Проверьте дату на устройстве.",
+                      "The certificate has expired. Check the date on your device.")
+        case .not_yet_valid:
+            localized("Срок действия сертификата ещё не наступил. Проверьте дату на устройстве.",
+                      "The certificate is not valid yet. Check the date on your device.")
+        case .name_mismatch:
+            localized("Сертификат выдан для другого адреса. Проверьте адрес сервера в профиле.",
+                      "The certificate is for a different address. Check the server address in the profile.")
+        case .revoked:
+            localized("Сертификат отозван. На сервере нужен новый сертификат.",
+                      "The certificate was revoked. The server needs a new certificate.")
+        case .unknown: nil
         }
     }
 }

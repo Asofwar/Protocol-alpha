@@ -38,6 +38,19 @@ final class DiagnosticTextTests: XCTestCase {
         XCTAssertEqual(rows[2].title, localized("Канал HTTPS снова доступен", "HTTPS channel restored"))
     }
 
+    func testCertificateIssueIsSearchableWithoutTheServerName() throws {
+        let json = """
+        {"time_ms":1234,"last_ms":1234,"seq":2,"count":1,"level":"warn","code":"https_failed",
+         "reason":"certificate","certificate_issue":"unknown_issuer","detail":"private.example"}
+        """
+        let failure = try JSONDecoder().decode(Diagnostic.self, from: Data(json.utf8))
+        let rows = DiagnosticLine.filter(DiagnosticLine.timeline([failure]), query: "unknown_issuer", problems: true)
+        XCTAssertEqual(rows.first?.tag, "https_failed.certificate.unknown_issuer")
+        let report = DiagnosticLine.report(rows)
+        XCTAssertTrue(report.contains(localized("Издатель сертификата неизвестен", "Unknown certificate issuer")))
+        XCTAssertFalse(report.contains("private.example"))
+    }
+
     func testSearchAndCopyUseOnlyMatchingLines() throws {
         let json = """
         {"time_ms":1234,"last_ms":5000,"seq":2,"count":3,"level":"warn","code":"https_lost",

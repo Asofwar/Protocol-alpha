@@ -198,7 +198,7 @@ sudo systemctl restart alpha-service
 | `https_on` | | UDP не работает, включён HTTPS |
 | `https_connected` | `server`, `framing` | соединение HTTPS установлено. `framing`: `h2` или `websocket` |
 | `https_lost` | `server`, `reason`, `framing`, `retry_ms` | соединение HTTPS оборвалось |
-| `https_failed` | `reason`, `status`, `detail` | соединиться по HTTPS не вышло. `reason`: `host`, `dns`, `timeout`, `tcp`, `certificate`, `tls`, `status`, `no_http2`, `protocol` |
+| `https_failed` | `reason`, `status`, `certificate_issue`, `detail` | соединиться по HTTPS не вышло. `reason`: `host`, `dns`, `timeout`, `tcp`, `certificate`, `tls`, `status`, `no_http2`, `protocol` |
 | `https_no_address` | `host` | имя HTTPS-сервера при запуске не нашлось |
 | `dns_not_applied` | | система не взяла DNS-серверы профиля |
 | `send_failed` | `error` | система не даёт отправлять пакеты серверу |
@@ -220,6 +220,8 @@ sudo systemctl restart alpha-service
 | `read_failed` | Ошибка при чтении входящего потока |
 | `invalid_record` | В потоке HTTP/2 получена запись недопустимой длины |
 | `stream_ended` | Входящий поток завершился |
+
+При отказе в проверке сертификата `reason` остаётся равным `certificate`. Если известна причина, в `certificate_issue` приходит один из кодов `unknown_issuer`, `expired`, `not_yet_valid`, `name_mismatch` или `revoked`. Например, по `unknown_issuer` можно найти подключения, для которых не удалось подтвердить издателя. Проверьте сертификат в профиле и цепочку сертификатов на сервере. В отчёт попадает код, а имена из сертификата и исходный текст ошибки остаются на устройстве.
 
 Диагностический отчёт в клиенте собирается из этих событий. Весь список сначала разбирается по профилям, затем к нему применяются фильтры. Отдельно отмечаются восстановление канала HTTPS и возобновление связи внутри туннеля. После перезапуска туннеля отсчёт начинается заново. В отчёте вместо имён стоят номера профилей в пределах текущего журнала. Адреса и текст системных ошибок в него не входят. Обычный журнал сохраняет эти подробности для владельца.
 

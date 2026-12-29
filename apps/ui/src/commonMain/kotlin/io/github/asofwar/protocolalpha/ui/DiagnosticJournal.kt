@@ -28,6 +28,7 @@ private val events = setOf(
 )
 private val stops = setOf("permission_revoked", "service_destroyed", "replaced", "requested")
 private val failures = setOf("host", "dns", "timeout", "tcp", "certificate", "tls", "status", "no_http2", "protocol")
+private val certificateIssues = setOf("unknown_issuer", "expired", "not_yet_valid", "name_mismatch", "revoked")
 private val losses = setOf(
     "address_lost", "queue_closed", "write_failed", "write_timeout", "request_closed",
     "read_failed", "invalid_record", "stream_ended",
@@ -42,6 +43,7 @@ private fun JournalEntry.safeValues(): Map<String, String> = values.filter { (ke
             "stopped" -> value in stops
             else -> false
         }
+        "certificate_issue" -> code == "https_failed" && values["reason"] == "certificate" && value in certificateIssues
         "transport", "from", "to" -> value == "udp" || value == "https"
         "framing" -> value == "h2" || value == "websocket"
         "restored" -> value == "true" || value == "false"
@@ -133,7 +135,8 @@ internal fun diagnosticRows(entries: List<JournalEntry>): List<DiagnosticRow> {
         DiagnosticRow(
             entry.seq, JournalTime.day(entry.timeMs),
             JournalTime.clock(entry.timeMs) + "." + entry.timeMs.mod(1000).toString().padStart(3, '0'),
-            entry.level, name, listOfNotNull(safe.code, safe.values["reason"]).joinToString("."),
+            entry.level, name,
+            listOfNotNull(safe.code, safe.values["reason"], safe.values["certificate_issue"]).joinToString("."),
             describe(safe).let { line -> systemCause(entry)?.let { line.copy(details = listOf(it)) } ?: line },
             journalRepeats(entry),
         )

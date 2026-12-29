@@ -18,6 +18,9 @@ struct Diagnostic: Codable, Identifiable, Equatable {
         case address_lost, queue_closed, write_failed, write_timeout, request_closed
         case read_failed, invalid_record, stream_ended, unknown
     }
+    enum CertificateIssue: String, Codable {
+        case unknown_issuer, expired, not_yet_valid, name_mismatch, revoked, unknown
+    }
     enum Framing: String, Codable { case h2, websocket }
 
     let seq: UInt64
@@ -27,6 +30,7 @@ struct Diagnostic: Codable, Identifiable, Equatable {
     let level: Level
     let code: Code
     let reason: Reason?
+    let certificate_issue: CertificateIssue?
     let transport: Transport?
     let framing: Framing?
     let retry_ms: UInt64?
@@ -41,7 +45,7 @@ extension Diagnostic {
     init(_ code: Code, _ level: Level, at date: Date = Date()) {
         let now = UInt64(max(0, date.timeIntervalSince1970 * 1000))
         self.init(seq: 0, time_ms: now, last_ms: now, count: 1, level: level, code: code,
-                  reason: nil, transport: nil, framing: nil, retry_ms: nil, status: nil)
+                  reason: nil, certificate_issue: nil, transport: nil, framing: nil, retry_ms: nil, status: nil)
     }
 }
 
