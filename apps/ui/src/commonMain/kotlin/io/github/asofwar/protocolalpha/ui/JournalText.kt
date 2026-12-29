@@ -36,7 +36,7 @@ fun journalLine(entry: JournalEntry): JournalLine {
         "https_on" -> line("UDP не проходит, пробуем HTTPS")
         "https_connected" -> line("Соединение HTTPS установлено", v["server"], v["framing"]?.let(::framing))
         "https_failed" -> httpsFailure(v)
-        "https_lost" -> line("Соединение HTTPS оборвалось", v["server"])
+        "https_lost" -> httpsLoss(v)
         "https_no_address" -> line("Не найден адрес сервера HTTPS", v["host"], Strings.JOURNAL_NO_ADDRESS)
         "dns_not_applied" -> line("DNS из профиля не применён", Strings.JOURNAL_DNS)
         "send_failed" -> line("Система не даёт отправить данные серверу", v["error"])
@@ -46,6 +46,32 @@ fun journalLine(entry: JournalEntry): JournalLine {
         else -> line(entry.code, v.entries.joinToString(", ") { "${it.key}: ${it.value}" })
     }
 }
+
+private fun httpsLoss(v: Map<String, String>): JournalLine {
+    val title = when (v["reason"]) {
+        "address_lost" -> "Устройство потеряло сетевой адрес"
+        "queue_closed" -> "Очередь отправки закрылась"
+        "write_failed" -> "Не удалось отправить сообщение WebSocket"
+        "write_timeout" -> "Истекло время ожидания отправки"
+        "request_closed" -> "Закрылась отправка данных по HTTP/2"
+        "read_failed" -> "Не удалось прочитать данные HTTPS"
+        "invalid_record" -> "В потоке HTTP/2 неверная длина записи"
+        "stream_ended" -> "Входящий поток HTTPS завершился"
+        else -> "Соединение HTTPS оборвалось"
+    }
+    val delay = v["retry_ms"]?.toLongOrNull()?.takeIf { it >= 0 }
+    return JournalLine(
+        title,
+        listOfNotNull(
+            v["server"]?.takeIf { it.isNotBlank() },
+            v["framing"]?.let(::framing),
+            delay?.let { "Повторная попытка через ${journalInterval(it)}" },
+        ),
+    )
+}
+
+internal fun journalInterval(ms: Long): String =
+    if (ms % 1000 == 0L) "${ms / 1000} с" else "$ms мс"
 
 private fun httpsFailure(v: Map<String, String>): JournalLine {
     val (title, cause) = when (v["reason"]) {

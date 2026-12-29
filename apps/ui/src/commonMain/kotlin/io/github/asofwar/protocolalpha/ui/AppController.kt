@@ -533,16 +533,24 @@ class AppController(
     // Connection journal
 
     /** Copies [entries] as text. */
-    fun copyJournal(entries: List<JournalEntry>) {
-        val copied = platform.copyToClipboard(journalText(entries, platform.appVersion), sensitive = false)
+    fun copyJournal(entries: List<JournalEntry>) = copyText(journalText(entries, platform.appVersion))
+
+    internal fun copyDiagnostics(rows: List<DiagnosticRow>) = copyText(diagnosticText(rows, platform.appVersion))
+
+    private fun copyText(text: String) {
+        val copied = platform.copyToClipboard(text, sensitive = false)
         say(if (copied) Strings.COPIED else Strings.MSG_FAILED)
     }
 
     /** Saves [entries] as text to a file the user picks. */
-    fun saveJournal(entries: List<JournalEntry>) {
+    fun saveJournal(entries: List<JournalEntry>) = saveText(JOURNAL_FILE, journalText(entries, platform.appVersion))
+
+    internal fun saveDiagnostics(rows: List<DiagnosticRow>) =
+        saveText("protocol-alpha-diagnostics.txt", diagnosticText(rows, platform.appVersion))
+
+    private fun saveText(name: String, text: String) {
         scope.launch {
-            val text = journalText(entries, platform.appVersion)
-            if (runOrSay { platform.saveJournalFile(JOURNAL_FILE, text) } == true) say(Strings.MSG_JOURNAL_SAVED)
+            if (runOrSay { platform.saveJournalFile(name, text) } == true) say(Strings.MSG_JOURNAL_SAVED)
         }
     }
 
