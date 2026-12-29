@@ -535,6 +535,8 @@ class AppController(
     /** Copies [entries] as text. */
     fun copyJournal(entries: List<JournalEntry>) = copyText(journalText(entries, platform.appVersion))
 
+    internal fun copyDiagnostic(row: DiagnosticRow) = copyText(row.text())
+
     internal fun copyDiagnostics(rows: List<DiagnosticRow>) = copyText(diagnosticText(rows, platform.appVersion))
 
     private fun copyText(text: String) {
