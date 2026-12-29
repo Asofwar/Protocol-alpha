@@ -175,4 +175,4 @@ fn reseal(frames: &mut [Frame], plan: PreparedSend) -> usize {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

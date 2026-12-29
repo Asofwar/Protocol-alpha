@@ -2,6 +2,7 @@
 //! most one burst before handing control back to the other direction.
 
 use std::{
+    future::Future,
     io::IoSliceMut,
     net::{Ipv4Addr, SocketAddr, UdpSocket},
     os::fd::AsRawFd,
@@ -41,12 +42,7 @@ struct Server {
 }
 
 pub(super) fn run(port: u16, settings: HttpsServerSettings, bridge: Bridge) -> Result<(), Error> {
-    let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))?;
-    udp.set_read_timeout(Some(READ_TIMEOUT))?;
-    udp.set_write_timeout(Some(Duration::from_millis(10)))?;
-    let socket = socket2::SockRef::from(&udp);
-    let _ = socket.set_recv_buffer_size(4 << 20);
-    let _ = socket.set_send_buffer_size(4 << 20);
+    let udp = bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -56,28 +52,54 @@ pub(super) fn run(port: u16, settings: HttpsServerSettings, bridge: Bridge) -> R
         let mut terminate = signal(SignalKind::terminate())?;
         let (tx, rx) = mpsc::sync_channel(HTTPS_INBOUND_DEPTH);
         let hub = start_server(settings, tx).await?;
-        let server = Arc::new(Server {
-            gso: AtomicBool::new(udp_batch::probe(&udp)),
-            udp,
-            hub,
-            bridge: Mutex::new(bridge),
-            clock: TunnelClock::new(),
-            stopping: AtomicBool::new(false),
-        });
-        let incoming = Arc::clone(&server);
-        let outgoing = Arc::clone(&server);
-        let mut from_udp = tokio::task::spawn_blocking(move || incoming.receive_udp());
-        let mut from_https = tokio::task::spawn_blocking(move || outgoing.receive_https(rx));
-        let result = tokio::select! {
-            _ = interrupt.recv() => Ok(()),
-            _ = terminate.recv() => Ok(()),
-            status = &mut from_udp => status.unwrap_or_else(|_| Err("UDP reader failed".into())),
-            status = &mut from_https => status.unwrap_or_else(|_| Err("HTTPS reader failed".into())),
-            status = server.timers() => status,
-        };
-        server.stopping.store(true, Ordering::Relaxed);
-        result
+        serve(udp, hub, rx, bridge, async {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+        })
+        .await
     })
+}
+
+fn bind(addr: SocketAddr) -> std::io::Result<UdpSocket> {
+    let udp = UdpSocket::bind(addr)?;
+    udp.set_read_timeout(Some(READ_TIMEOUT))?;
+    udp.set_write_timeout(Some(Duration::from_millis(10)))?;
+    let socket = socket2::SockRef::from(&udp);
+    let _ = socket.set_recv_buffer_size(4 << 20);
+    let _ = socket.set_send_buffer_size(4 << 20);
+    Ok(udp)
+}
+
+/// Forward between both transports until `stop` resolves or a worker fails.
+async fn serve(
+    udp: UdpSocket,
+    hub: Arc<HttpsHub>,
+    rx: Receiver<Frame>,
+    bridge: Bridge,
+    stop: impl Future<Output = ()>,
+) -> Result<(), Error> {
+    let server = Arc::new(Server {
+        gso: AtomicBool::new(udp_batch::probe(&udp)),
+        udp,
+        hub,
+        bridge: Mutex::new(bridge),
+        clock: TunnelClock::new(),
+        stopping: AtomicBool::new(false),
+    });
+    let incoming = Arc::clone(&server);
+    let outgoing = Arc::clone(&server);
+    let mut from_udp = tokio::task::spawn_blocking(move || incoming.receive_udp());
+    let mut from_https = tokio::task::spawn_blocking(move || outgoing.receive_https(rx));
+    let result = tokio::select! {
+        () = stop => Ok(()),
+        status = &mut from_udp => status.unwrap_or_else(|_| Err("UDP reader failed".into())),
+        status = &mut from_https => status.unwrap_or_else(|_| Err("HTTPS reader failed".into())),
+        status = server.timers() => status,
+    };
+    server.stopping.store(true, Ordering::Relaxed);
+    result
 }
 
 fn wall() -> Result<Tai64n, Error> {
@@ -235,3 +257,6 @@ fn send_udp(udp: &UdpSocket, addr: SocketAddr, mut frames: &[Frame], gso: &Atomi
         break;
     }
 }
+
+#[cfg(test)]
+mod tests;
