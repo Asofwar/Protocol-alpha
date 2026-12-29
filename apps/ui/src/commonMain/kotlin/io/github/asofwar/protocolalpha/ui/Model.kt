@@ -145,6 +145,9 @@ sealed interface Screen {
     /** What the tunnels tried and why a connection failed. */
     data object Journal : Screen
 
+    /** Searchable journal with redacted details and filtered export. */
+    data object Diagnostics : Screen
+
     /** True for the screens reached from the bottom bar. */
     val isTab: Boolean get() = this == Tunnels || this == AutoTunnel || this == Settings
 }

@@ -61,7 +61,7 @@ private const val REFRESH_MILLIS = 1_000L
 /** What the tunnels tried and why a connection failed, the newest event first (ROADMAP.md T-27). */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun JournalScreen(controller: AppController, source: JournalSource) {
+fun JournalScreen(controller: AppController, source: JournalSource, diagnostics: Boolean = false) {
     val reader = remember(source) { JournalReader(source) }
     // The reader takes one call at a time; "clear" may come during a refresh.
     val reading = remember(source) { Mutex() }
@@ -81,7 +81,20 @@ fun JournalScreen(controller: AppController, source: JournalSource) {
         }
     }
 
-    ScreenFrame(title = Strings.JOURNAL, onBack = { controller.back() }) {
+    if (diagnostics) {
+        Diagnostics(controller, entries, problem)
+        return
+    }
+
+    ScreenFrame(
+        title = Strings.JOURNAL_TITLE,
+        onBack = { controller.back() },
+        actions = {
+            TextButton({ controller.open(Screen.Diagnostics) }, Modifier.testTag("open-diagnostics")) {
+                Text(Strings.DIAGNOSTICS)
+            }
+        },
+    ) {
         val shown = entries.orEmpty()
         FlowRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             val some = shown.isNotEmpty()
@@ -110,19 +123,22 @@ fun JournalScreen(controller: AppController, source: JournalSource) {
                 Text(Strings.JOURNAL_CLEAR)
             }
         }
-        problem?.let { text ->
-            Text(
-                text,
-                Modifier.padding(horizontal = 28.dp, vertical = 8.dp).testTag("journal-problem"),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.error,
-            )
-        }
+        problem?.let { JournalError(it) }
         when {
             shown.isNotEmpty() -> JournalEntries(shown)
             entries != null -> HintText(Strings.JOURNAL_EMPTY, Modifier.padding(horizontal = 12.dp))
         }
     }
+}
+
+@Composable
+internal fun JournalError(text: String) {
+    Text(
+        text,
+        Modifier.padding(horizontal = 28.dp, vertical = 8.dp).testTag("journal-problem"),
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.error,
+    )
 }
 
 @Composable

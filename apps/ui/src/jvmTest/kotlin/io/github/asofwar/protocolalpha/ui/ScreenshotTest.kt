@@ -296,6 +296,25 @@ class ScreenshotTest {
     }
 
     @Test
+    fun diagnosticsOnPhoneAndDesktop() {
+        val entries = journal().dropLast(1) + journal().last().copy(
+            code = "https_lost", level = JournalLevel.WARN,
+            values = mapOf("reason" to "read_failed", "framing" to "h2", "retry_ms" to "1500"),
+        )
+        val phone = Rig()
+        phone.backend.journal = entries
+        phone.controller.open(Screen.Diagnostics)
+        runBlocking { phone.settings.update { it.copy(theme = ThemeMode.LIGHT) } }
+        shoot("diagnostics", phone)
+        shoot("diagnostics-small", phone, widthDp = 320, heightDp = 480, fontScale = 1.3f)
+        val desktop = Rig(FakePlatform.DESKTOP)
+        desktop.backend.journal = entries
+        runBlocking { desktop.settings.update { it.copy(theme = ThemeMode.DARK) } }
+        desktop.controller.open(Screen.Diagnostics)
+        shoot("diagnostics-desktop", desktop, widthDp = 900, heightDp = 700)
+    }
+
+    @Test
     fun journalOnPhone() {
         val rig = Rig()
         rig.backend.journal = journal()
@@ -342,6 +361,56 @@ class ScreenshotTest {
         onNodeWithTag("journal-copy").assertIsNotEnabled()
         onNodeWithTag("back").performClick()
         onNodeWithTag("open-journal").assertExists()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun diagnosticFiltersApplyToTheScreenAndBothExports() = runComposeUiTest {
+        val rig = Rig(FakePlatform.DESKTOP)
+        rig.backend.journal = journal()
+        rig.controller.open(Screen.Journal)
+        setContent { AlphaApp(rig.controller) }
+        val button = onNodeWithTag("open-diagnostics")
+        button.performSemanticsAction(SemanticsActions.RequestFocus).assertIsFocused()
+        button.performKeyInput { pressKey(Key.Enter) }
+        onNodeWithTag("diagnostics-problems").performClick().assertIsOn()
+        onNodeWithTag("diagnostics-copy").performClick()
+        val problems = requireNotNull(rig.platform.copied)
+        assertTrue("WARN" in problems && "ERROR" in problems && "INFO" !in problems, problems)
+        val search = onNodeWithTag("diagnostics-search")
+        search.performTextReplacement("HTTPS_FAILED.TCP")
+        onNodeWithText("Соединение отклонено.").assertIsDisplayed()
+        onNodeWithText(Strings.diagnosticsHint(1, 10)).assertIsDisplayed()
+        onNodeWithTag("diagnostics-copy-7").performClick()
+        val line = requireNotNull(rig.platform.copied)
+        assertTrue("https_failed.tcp" in line && "Дом" !in line && "203.0.113" !in line && '\n' !in line, line)
+        onNodeWithTag("diagnostics-copy").performClick()
+        val copy = requireNotNull(rig.platform.copied)
+        assertEquals(listOf(line), copy.trimEnd().lines().drop(1))
+        onNodeWithTag("diagnostics-save").performClick()
+        waitForIdle()
+        assertEquals("protocol-alpha-diagnostics.txt" to copy, rig.platform.savedFile)
+        search.performTextReplacement("connected")
+        onNodeWithTag("diagnostics-empty").assertIsDisplayed()
+        onNodeWithTag("diagnostics-save").assertIsNotEnabled()
+        onNodeWithTag("diagnostics-copy").assertIsNotEnabled()
+        onNodeWithTag("diagnostics-problems").performClick()
+        onNodeWithTag("diagnostics-copy-9").assertIsDisplayed()
+        onNodeWithTag("back").performClick()
+        onNodeWithTag("journal-clear").assertIsEnabled()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun negativeDiagnosticsShowReadErrorsInsteadOfEmptyResults() = runComposeUiTest {
+        val rig = Rig()
+        rig.backend.journalError = "Служба старой версии"
+        rig.controller.open(Screen.Journal)
+        setContent { AlphaApp(rig.controller) }
+        onNodeWithTag("open-diagnostics").performClick()
+        onNodeWithText("Служба старой версии").assertIsDisplayed()
+        onNodeWithTag("diagnostics-empty").assertDoesNotExist()
+        onNodeWithTag("diagnostics-copy").assertIsNotEnabled()
     }
 
     @OptIn(ExperimentalTestApi::class)

@@ -21,6 +21,7 @@ class JournalTextTest {
         )
         for (code in codes) {
             val title = journalLine(entry(code)).title
+            assertEquals(code, diagnosticRows(listOf(entry(code))).single().tag)
             assertTrue(title != code && title.any { it in 'а'..'я' }, "$code: $title")
         }
         val reasons = listOf("host", "dns", "timeout", "tcp", "certificate", "tls", "status", "no_http2", "protocol")

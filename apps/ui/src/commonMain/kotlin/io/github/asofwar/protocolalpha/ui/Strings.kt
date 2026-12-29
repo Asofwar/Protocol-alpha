@@ -209,6 +209,15 @@ object Strings {
 
     // Connection journal
     const val JOURNAL = "Журнал подключений"
+    const val JOURNAL_TITLE = "Журнал"
+    const val DIAGNOSTICS = "Диагностика"
+    fun diagnosticsHint(shown: Int, total: Int) = "В отчёте $shown из $total. Имена профилей и адреса скрыты."
+    const val DIAGNOSTICS_SEARCH = "Поиск по тексту или коду"
+    const val DIAGNOSTICS_PROBLEMS = "Только проблемы"
+    const val DIAGNOSTICS_NO_RESULTS = "Совпадений нет. Измените запрос или отключите фильтр."
+    const val DIAGNOSTICS_COPY = "Скопировать отчёт"
+    const val DIAGNOSTICS_SAVE = "Сохранить отчёт"
+    const val DIAGNOSTICS_COPY_LINE = "Скопировать запись"
     const val JOURNAL_HINT = "Ключей и посещённых сайтов здесь нет, но есть адрес сервера. Отправляйте журнал только тому, кто помогает с подключением."
     const val JOURNAL_EMPTY = "Записей пока нет. Включите туннель, и здесь появится ход подключения."
     const val JOURNAL_SAVE = "Сохранить в файл"

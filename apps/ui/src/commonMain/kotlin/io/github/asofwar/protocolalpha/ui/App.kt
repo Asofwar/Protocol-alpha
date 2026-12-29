@@ -109,7 +109,9 @@ fun AlphaApp(controller: AppController) {
                                     is Screen.TunnelDetail -> TunnelDetailScreen(controller, screen.id)
                                     is Screen.TunnelEditor -> TunnelEditorScreen(controller, screen.id)
                                     is Screen.SplitTunnel -> SplitTunnelScreen(controller, screen.id)
-                                    Screen.Journal -> controller.journal?.let { JournalScreen(controller, it) }
+                                    Screen.Journal, Screen.Diagnostics -> controller.journal?.let {
+                                        JournalScreen(controller, it, diagnostics = screen == Screen.Diagnostics)
+                                    }
                                 }
                             }
                         }
