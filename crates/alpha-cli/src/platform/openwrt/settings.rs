@@ -159,7 +159,17 @@ pub(super) fn from_uci(
         } else {
             None
         },
-        udp_source_port: None,
+        udp_source_port: match data.get("udp_source_port") {
+            None => None,
+            Some(_) if server || text(data, "listen_port").is_some() => {
+                return Err("udp_source_port conflicts with listen_port".into());
+            }
+            Some(port) => Some(
+                port.as_str()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("invalid udp_source_port")?,
+            ),
+        },
         mtu: text(data, "mtu").map(str::parse).transpose()?,
         padding: text(data, "padding")
             .map(|s| serde_json::from_value(json!(s)))

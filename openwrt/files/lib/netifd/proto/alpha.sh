@@ -17,7 +17,7 @@ proto_alpha_init_config() {
 		https_listen cert_file key_file peer_revision; do
 		proto_config_add_string "$opt"
 	done
-	for opt in listen_port keepalive mtu; do
+	for opt in listen_port udp_source_port keepalive mtu; do
 		proto_config_add_int "$opt"
 	done
 	for opt in route_allowed_ips tls http2 tcp_bbr https_tcp_bbr; do
