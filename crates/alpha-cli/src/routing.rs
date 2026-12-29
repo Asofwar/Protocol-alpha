@@ -9,6 +9,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use alpha_core::PeerId;
 use ipnet::IpNet;
 
+mod return_path;
+use return_path::ReturnPath;
+
 /// Minimum IPv4 header length in bytes.
 const IPV4_MIN_HEADER_LEN: usize = 20;
 
@@ -81,6 +84,7 @@ pub struct RoutingTable {
     hosts: HashMap<IpAddr, PeerId>,
     routes: Vec<(IpNet, PeerId)>,
     prefix_groups: Box<[usize]>,
+    return_path: Option<Box<ReturnPath>>,
 }
 
 impl RoutingTable {
@@ -121,6 +125,19 @@ impl RoutingTable {
             hosts,
             routes,
             prefix_groups,
+            return_path: None,
+        }
+    }
+
+    /// Two fixed IPv4 peers for one router address. Peer 0 decides the route
+    /// of each new flow. Peer 1 may return matching traffic only after a
+    /// local request, and then receive subsequent packets of that flow.
+    /// The caller must enforce established-only forwarding at the exit.
+    #[must_use]
+    pub fn with_return_path(router: Ipv4Addr) -> Self {
+        Self {
+            return_path: Some(Box::new(ReturnPath::new(router))),
+            ..Self::new(Vec::new())
         }
     }
 
@@ -150,8 +167,14 @@ impl RoutingTable {
 
     /// Returns `true` if `packet` is a valid IPv4/IPv6 packet whose source
     /// address is allowed for `peer_id`.
+    ///
+    /// In return-path mode call only after authentication and replay checks
+    /// (SPEC §5). A matching response also selects the route for future sends.
     #[must_use]
     pub fn is_allowed_source(&self, peer_id: PeerId, packet: &[u8]) -> bool {
+        if let Some(paths) = &self.return_path {
+            return paths.inbound(peer_id, packet);
+        }
         let Some((src, _)) = parse_ip_packet_addrs(packet) else {
             return false;
         };
@@ -168,9 +191,13 @@ impl RoutingTable {
     }
 
     /// Finds the peer responsible for `packet`'s destination address using
-    /// longest-prefix match.
+    /// longest-prefix match. In return-path mode this records a local request
+    /// and must only be used for packets read from the trusted TUN interface.
     #[must_use]
     pub fn lookup_destination(&self, packet: &[u8]) -> Option<PeerId> {
+        if let Some(paths) = &self.return_path {
+            return paths.outbound(packet);
+        }
         if !self.prefix_groups.is_empty() {
             return self.lookup_indexed(packet);
         }
