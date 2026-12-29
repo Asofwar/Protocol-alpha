@@ -106,6 +106,39 @@ class DiagnosticJournalTest {
     }
 
     @Test
+    fun missingRepliesCanPrecedeSessionExpiryByMinutes() {
+        val warning = event(1000, "no_answer", "transport" to "udp").copy(count = 2, lastMs = 104000)
+        val lost = event(157994, "lost", "transport" to "udp")
+        val up = event(164995, "connected", "transport" to "udp")
+        val rows = diagnosticRows(listOf(warning, lost, up))
+        val details = rows.last().line.details
+        assertTrue("С первого сообщения «Сервер не отвечает» — 2 мин 43,995 с" in details, details.toString())
+        assertTrue("Без активной сессии — 7,001 с" in details)
+        assertFalse("Длительность перерыва" in rows.last().text())
+
+        val short = diagnosticRows(listOf(warning, up)).last().text()
+        assertTrue("2 мин 43,995 с" in short)
+        assertFalse("Без активной сессии" in short || "восстановлена" in short)
+        val channel = diagnosticRows(listOf(warning, event(100000, "https_lost"), event(107008, "https_connected"), up))
+        assertTrue("Без канала HTTPS — 7,008 с" in channel[2].text())
+        assertFalse("С первого сообщения" in channel[2].text())
+        assertTrue("С первого сообщения" in channel[3].text())
+    }
+
+    @Test
+    fun aWarningDoesNotCarryIntoAnotherConnection() {
+        val warning = event(5000, "no_answer")
+        val up = event(7000, "connected")
+        for (boundary in listOf("start", "moved", "stopped", "failed", "service_started", "service_stopped", "connected")) {
+            val rows = diagnosticRows(listOf(warning, event(6000, boundary), up))
+            assertFalse("С первого сообщения" in rows.last().text(), boundary)
+        }
+        for (other in listOf(up.copy(tunnel = "Работа"), up.copy(timeMs = 1000), up.copy(count = 2))) {
+            assertFalse("С первого сообщения" in diagnosticRows(listOf(warning, other)).last().text())
+        }
+    }
+
+    @Test
     fun recoveryNeedsAnEarlierLossOfTheSameSession() {
         val down = event(5, "lost", "transport" to "udp")
         val up = event(1005, "connected", "transport" to "udp")
@@ -117,7 +150,7 @@ class DiagnosticJournalTest {
             assertFalse("восстановлена" in next.line.title)
         }
         val earlier = diagnosticRows(listOf(down, up.copy(timeMs = 2))).last()
-        assertFalse(earlier.line.details.any { "перерыва" in it })
+        assertFalse("Без активной сессии" in earlier.text())
     }
 
     @Test

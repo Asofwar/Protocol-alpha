@@ -69,12 +69,20 @@ private fun systemCause(entry: JournalEntry): String? {
     }
 }
 
+private fun elapsedTime(ms: Long): String {
+    if (ms < 1000) return "$ms мс"
+    val minutes = if (ms < 60_000) "" else "${ms / 60_000} мин "
+    val fraction = if (ms % 1000 == 0L) "" else "," + (ms % 1000).toString().padStart(3, '0')
+    return "$minutes${ms / 1000 % 60}$fraction с"
+}
+
 /** Follow the transport and the authenticated session separately. A TLS connection alone
  * does not establish the tunnel. Run on the complete timeline before applying filters. */
 internal fun diagnosticRows(entries: List<JournalEntry>): List<DiagnosticRow> {
     val names = mutableMapOf<String, String>()
     val channel = mutableMapOf<String, Long>()
     val session = mutableMapOf<String, Long>()
+    val unanswered = mutableMapOf<String, Long>()
 
     fun describe(entry: JournalEntry): JournalLine {
         if (entry.code == "unknown") return JournalLine("Неизвестное событие")
@@ -82,23 +90,34 @@ internal fun diagnosticRows(entries: List<JournalEntry>): List<DiagnosticRow> {
         if (entry.code == "service_started" || entry.code == "service_stopped") {
             channel.clear()
             session.clear()
+            unanswered.clear()
         }
         val name = entry.tunnel ?: return line
         when (entry.code) {
             "start", "stopped", "failed", "moved" -> {
                 channel.remove(name)
                 session.remove(name)
+                unanswered.remove(name)
             }
+            // The first missed handshake can precede expiry of the active session by minutes.
+            "no_answer" -> if (name !in unanswered) unanswered[name] = entry.timeMs
             "lost" -> session[name] = entry.lastMs
             "https_lost" -> channel[name] = entry.lastMs
             "connected", "https_connected" -> {
                 val https = entry.code == "https_connected"
-                val cut = (if (https) channel else session).remove(name) ?: return line
+                val cut = (if (https) channel else session).remove(name)
+                val warning = if (https) null else unanswered.remove(name)
                 // A folded row can span several reconnects. Its duration is ambiguous.
-                if (entry.count != 1L || cut < 0 || cut > entry.timeMs) return line
-                val title = if (https) "Канал HTTPS снова доступен" else "Связь восстановлена"
-                val elapsed = "Длительность перерыва — ${journalInterval(entry.timeMs - cut)}"
-                return JournalLine(title, listOf(line.title) + line.details + elapsed)
+                if (entry.count != 1L) return line
+                fun since(time: Long?) = time?.takeIf { it in 0..entry.timeMs }?.let { elapsedTime(entry.timeMs - it) }
+                val waited = since(warning)?.let { "С первого сообщения «Сервер не отвечает» — $it" }
+                val elapsed = since(cut)
+                if (elapsed == null) return if (waited == null) line else line.copy(details = line.details + waited)
+                if (https) return JournalLine("Канал HTTPS снова доступен", line.details + "Без канала HTTPS — $elapsed")
+                return JournalLine(
+                    "Связь восстановлена",
+                    listOf(line.title) + line.details + listOfNotNull(waited, "Без активной сессии — $elapsed"),
+                )
             }
         }
         return line

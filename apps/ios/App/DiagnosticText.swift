@@ -15,6 +15,15 @@ struct DiagnosticLine: Identifiable {
         ([time, level.rawValue.uppercased(), tag, title] + details).joined(separator: " · ")
     }
 
+    private static func interval(_ ms: UInt64) -> String {
+        if ms < 1000 { return localized("\(ms) мс", "\(ms) ms") }
+        let minutes = ms / 60_000
+        let seconds = ms / 1000 % 60
+        let prefix = minutes == 0 ? "" : localized("\(minutes) мин ", "\(minutes) min ")
+        let fraction = ms % 1000 == 0 ? "" : localized(",", ".") + String(format: "%03d", Int(ms % 1000))
+        return prefix + "\(seconds)" + fraction + localized(" с", " s")
+    }
+
     static func timeline(_ rows: [Diagnostic]) -> [DiagnosticLine] {
         let clock = DateFormatter()
         clock.locale = Locale(identifier: "en_US_POSIX")
@@ -22,16 +31,30 @@ struct DiagnosticLine: Identifiable {
         func stamp(_ ms: UInt64) -> String { clock.string(from: Date(timeIntervalSince1970: Double(ms) / 1000)) }
         var channel: UInt64?
         var session: UInt64?
+        var unanswered: UInt64?
         return rows.map { row in
             var cut: UInt64?
+            var warning: UInt64?
             switch row.code {
+            case .no_answer: unanswered = unanswered ?? row.time_ms
             case .lost: session = row.last_ms
             case .https_lost: channel = row.last_ms
             case .https_connected: cut = channel; channel = nil
-            case .connected: cut = session; session = nil
-            case .start, .moved, .stopped, .failed, .service_started, .service_stopped: session = nil; channel = nil
+            case .connected:
+                cut = session
+                warning = unanswered
+                session = nil
+                unanswered = nil
+            case .start, .moved, .stopped, .failed, .service_started, .service_stopped:
+                session = nil
+                channel = nil
+                unanswered = nil
             default:
-                if row.seq == 0 && row.code != .exit_failed { session = nil; channel = nil }
+                if row.seq == 0 && row.code != .exit_failed {
+                    session = nil
+                    channel = nil
+                    unanswered = nil
+                }
             }
             let tag = [row.code.rawValue, row.reason?.rawValue].compactMap { $0 }.joined(separator: ".")
             var title = row.code.title
@@ -45,6 +68,11 @@ struct DiagnosticLine: Identifiable {
                 let last = stamp(row.last_ms)
                 parts.append(localized("Всего \(row.count), последний раз \(last)", "Count \(row.count), last at \(last)"))
             }
+            if let warning, row.count == 1, row.time_ms >= warning {
+                let wait = interval(row.time_ms - warning)
+                parts.append(localized("С первого сообщения «Сервер не отвечает» — \(wait)",
+                                       "Since the first “Server not responding” warning — \(wait)"))
+            }
             var elapsed: UInt64?
             if let cut, row.count == 1, row.time_ms >= cut {
                 let ms = row.time_ms - cut
@@ -52,7 +80,10 @@ struct DiagnosticLine: Identifiable {
                 title = row.code == .https_connected
                     ? localized("Канал HTTPS снова доступен", "HTTPS channel restored")
                     : localized("Связь восстановлена", "Connection restored")
-                parts.append(localized("Перерыв \(ms) мс", "Outage \(ms) ms"))
+                let duration = interval(ms)
+                parts.append(row.code == .https_connected
+                    ? localized("Без канала HTTPS — \(duration)", "Without HTTPS — \(duration)")
+                    : localized("Без активной сессии — \(duration)", "Without an active session — \(duration)"))
             }
             return DiagnosticLine(id: row.id, time: stamp(row.time_ms), level: row.level, tag: tag,
                                   title: title, details: parts, elapsed: elapsed)

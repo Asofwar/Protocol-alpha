@@ -7,6 +7,28 @@ final class DiagnosticTextTests: XCTestCase {
                    at: Date(timeIntervalSince1970: seconds))
     }
 
+    func testWarningAndExpiredSessionHaveDifferentStartTimes() throws {
+        let json = """
+        {"time_ms":1000,"last_ms":104000,"seq":1,"count":2,"level":"warn","code":"no_answer","transport":"udp"}
+        """
+        let warning = try JSONDecoder().decode(Diagnostic.self, from: Data(json.utf8))
+        let up = event(.connected, 165)
+        let rows = DiagnosticLine.timeline([warning, event(.lost, 158), up])
+        XCTAssertEqual(rows[2].elapsed, 7000)
+        XCTAssertTrue(rows[2].details.contains(localized("Без активной сессии — 7 с", "Without an active session — 7 s")))
+        let first = localized("С первого сообщения «Сервер не отвечает» — 2 мин 44 с",
+                              "Since the first “Server not responding” warning — 2 min 44 s")
+        XCTAssertTrue(rows[2].details.contains(first))
+        let channel = DiagnosticLine.timeline([warning, event(.https_lost, 3), event(.https_connected, 4.125), up])
+        XCTAssertTrue(channel[2].details.contains(localized("Без канала HTTPS — 1,125 с", "Without HTTPS — 1.125 s")))
+        XCTAssertFalse(channel[2].details.contains(first))
+        XCTAssertTrue(channel[3].details.contains(first))
+        XCTAssertNil(channel[3].elapsed)
+        for boundary in [Diagnostic.Code.start, .stopped, .moved, .failed, .connected, .service_started, .service_stopped] {
+            XCTAssertFalse(DiagnosticLine.timeline([warning, event(boundary, 130), up])[2].details.contains(first))
+        }
+    }
+
     func testSeparateDowntimeAndNoRecoveryAcrossRestarts() {
         let rows = DiagnosticLine.timeline([
             event(.https_lost, 1), event(.lost, 3), event(.https_connected, 4), event(.connected, 8),
