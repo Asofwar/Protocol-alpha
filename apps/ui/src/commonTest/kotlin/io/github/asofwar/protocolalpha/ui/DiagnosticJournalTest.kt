@@ -32,6 +32,31 @@ class DiagnosticJournalTest {
     }
 
     @Test
+    fun androidStopReasonsAreVisibleWithoutTheProfileName() {
+        val rows = diagnosticRows(
+            listOf(
+                event(1, "stopped", "reason" to "permission_revoked", level = JournalLevel.WARN),
+                event(2, "stopped", "reason" to "service_destroyed", level = JournalLevel.WARN),
+                event(3, "stopped", "reason" to "replaced"),
+                event(4, "stopped", "reason" to "requested"),
+                event(5, "stopped", "reason" to "private detail"),
+                event(6, "stopped"),
+            ),
+        )
+        assertEquals(listOf("stopped.permission_revoked", "stopped.service_destroyed"),
+            rows.filtered("", problemsOnly = true).map { it.tag })
+        assertEquals("Android отозвал разрешение на подключение", rows[0].line.title)
+        assertEquals("Служба Android завершилась при работающем туннеле", rows[1].line.title)
+        assertEquals("stopped.replaced", rows[2].tag)
+        assertEquals("stopped.requested", rows[3].tag)
+        assertTrue(rows[2].line.title != rows[3].line.title)
+        assertEquals(rows[4].line.title, rows[5].line.title)
+        assertEquals("Туннель выключен", rows[5].line.title)
+        val report = diagnosticText(rows, "test")
+        assertFalse("private" in report || "Мой дом" in report)
+    }
+
+    @Test
     fun aReportSharesOnlyRecognizedFactsAndKeepsTheTwoProfilesApart() {
         val rows = diagnosticRows(
             listOf(

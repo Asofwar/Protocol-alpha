@@ -82,7 +82,7 @@ fn record(entry: &Entry) -> Value {
             row["retry_ms"] = json!(delay_secs.saturating_mul(1000));
             "retry"
         }
-        Event::Stopped => "stopped",
+        Event::Stopped { .. } => "stopped",
     };
     row["code"] = json!(code);
     row

@@ -6,6 +6,14 @@ import io.github.asofwar.protocolalpha.tunnel.api.JournalPage
 import java.io.File
 import org.json.JSONObject
 
+/** The callback that ended a running tunnel, recorded without guessing who triggered it. */
+internal enum class StopReason(val code: String) {
+    REQUESTED("requested"),
+    REPLACED("replaced"),
+    PERMISSION_REVOKED("permission_revoked"),
+    SERVICE_DESTROYED("service_destroyed"),
+}
+
 /**
  * The connection journal of the process (`crates/alpha-android`,
  * `journal.rs`; ROADMAP.md T-27), a file in the app's private storage. The
@@ -38,7 +46,10 @@ internal object ConnectionJournal {
         note(tunnel, JSONObject().put("code", "failed").put("error", error))
 
     /** [tunnel] was stopped. */
-    fun stopped(tunnel: String) = note(tunnel, JSONObject().put("code", "stopped"))
+    fun stopped(tunnel: String, reason: StopReason? = null) =
+        note(tunnel, JSONObject().put("code", "stopped").apply {
+            if (reason != null) put("reason", reason.code)
+        })
 
     /** What changed after [after]. Throws [JournalException] with [unreadable]. */
     fun read(after: Long, unreadable: String): JournalPage =
