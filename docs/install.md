@@ -17,7 +17,7 @@
 | macOS | да, через `utun`, запуск `sudo alpha up`; транспорт `udp`, `https`, `auto` | нет | нет | готово, архив для Apple silicon входит в релизный workflow; для Mac на Intel только сборка из исходников: [macOS](macos.md) |
 | Android 8.0 и новее, ARM64 или x86-64 | да, приложение ([Android](android.md#7-приложение-app)) | нет | нет | готово, подписанный APK входит в релизы после v0.1.0 |
 | iPhone с iOS 17 и новее | да, через Packet Tunnel, режимы `udp`, `https` и `auto` | нет | нет | [Сборка на Mac](ios.md#сборка-на-mac). Для [установки на телефон](ios.md#установка-на-телефон) подпишите приложение и расширение. В App Store приложения пока нет |
-| Настольное приложение для Windows, macOS и Linux | да, через службу `alpha service` | нет | нет | готово ([Настольное приложение](desktop-app.md)); установщики MSI, DMG, DEB и RPM входят в релизный workflow, без подписи |
+| Настольное приложение для Windows, macOS и Linux | да, через службу `alpha service` | нет | нет | готово ([Настольное приложение](desktop-app.md)); установщики MSI, PKG, DEB и RPM входят в релизный workflow, без подписи |
 
 Сервер HTTPS это секция `[https]` в конфиге сервера ([Транспорт HTTPS](https-transport.md)). На Windows и macOS `alpha up` с такой секцией завершается ошибкой `the HTTPS transport server ([https]) runs on Linux only`.
 
@@ -35,12 +35,12 @@
 | `alpha-vX.Y.Z-x86_64-pc-windows-msvc.zip` | `alpha.exe` для Windows x86_64, те же документы; `wintun.dll` в архив не входит |
 | `alpha-vX.Y.Z-aarch64-apple-darwin.tar.gz` | `alpha` для macOS на Apple silicon (M1 и новее), те же документы; для Mac на Intel сборки нет |
 | `ProtocolAlpha-X.Y.Z-windows-x64.msi` | [Настольное приложение](desktop-app.md) для Windows x64 вместе со службой и `wintun.dll` |
-| `ProtocolAlpha-X.Y.Z-macos-arm64.dmg` | Настольное приложение для macOS на Apple silicon |
+| `ProtocolAlpha-X.Y.Z-macos-arm64.pkg` | Приложение и служба для Mac с Apple silicon. В старых выпусках DMG содержит только приложение. |
 | `protocol-alpha_X.Y.Z-1_amd64.deb`, `protocol-alpha-X.Y.Z-1.x86_64.rpm` | Настольное приложение для Linux x86_64 (Debian и Ubuntu; Fedora, RHEL и openSUSE) |
 | `ProtocolAlpha-X.Y.Z-android.apk` | Приложение для Android 8.0 и новее, ARM64 и x86-64, начиная с релиза после v0.1.0 ([установка](android.md#установка-из-релиза)) |
 | `SHA256SUMS` | контрольные суммы SHA-256 всех файлов |
 
-Настольное приложение работает только вместе со службой `alpha service`. На Windows её ставит MSI, на macOS и Linux она ставится из архива `alpha` того же релиза ([Настольное приложение](desktop-app.md#установка)).
+Приложение и служба `alpha service` нужны одной версии. В Windows их устанавливает MSI, на Mac — PKG. Если вы скачали старый DMG или ставите приложение на Linux, установите службу отдельно из архива того же выпуска. [Инструкция для настольного приложения](desktop-app.md#установка).
 
 Перед распаковкой сверьте контрольную сумму. На Linux, в папке со скачанными файлами:
 

@@ -325,7 +325,7 @@ Gradle-проект `apps/` сейчас содержит три модуля. �
 - `:app`: приложение для Android поверх `:tunnel`: хранилище профилей с ключом Android Keystore, импорт и экспорт файлом и QR-кодом, автовключение в фоне, плитка, запуск при загрузке ([android.md](android.md#7-приложение-app)).
 - `:desktop`: настольное приложение для Windows, macOS и Linux ([desktop-app.md](desktop-app.md)). Туннелю на компьютере нужны права администратора, поэтому его держит служба `alpha service` (`crates/alpha-cli/src/service*`), а приложение без прав управляет ею по локальному каналу: named pipe на Windows, Unix-сокет на macOS и Linux. Служба хранит профили и запускает туннель на переносимом цикле клиента (`client::run_threaded`); ключи и разбор профилей для приложения тоже делает она ([desktop-service.md](desktop-service.md)).
 
-Установщики приложения (MSI, DMG, DEB, RPM) собирает `.github/workflows/desktop-packages.yml`, на PR и для релиза.
+Установщики приложения (MSI, PKG, DEB, RPM) собирает `.github/workflows/desktop-packages.yml`, на PR и для релиза.
 
 ## Чего ещё нет
 

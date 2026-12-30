@@ -207,8 +207,8 @@ fn run_service(args: RunArgs) -> Result<(), Box<dyn Error>> {
             service = service.with_networks(reader);
         }
         match unix::private_dir(Path::new(d.updates_dir)) {
-            // The packages of Linux and macOS hold only the app, so there is
-            // nothing here that the service could install.
+            // On Linux and macOS the user launches the installer. Only
+            // the Windows service applies updates itself.
             Ok(()) => {
                 let updates = Updates::new(args.update_source(), None, d.updates_dir.into());
                 service = service.with_updates(updates);

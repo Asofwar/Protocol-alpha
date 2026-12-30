@@ -1,13 +1,11 @@
 name: Desktop packages
 
-# Installers of the desktop app (ROADMAP T-20.5c): MSI for Windows x64, DMG for
+# Installers of the desktop app (ROADMAP T-20.5c): MSI for Windows x64, PKG for
 # macOS on Apple silicon, DEB and RPM for Linux x86_64, built by jpackage
 # through the Compose Gradle plugin on each OS. Runs on pull requests that
 # touch the apps or what the MSI takes from outside them, and from release.yml,
-# which attaches the packages to the release. The MSI also installs `alpha
-# service` with the Wintun driver library (T-25.1). The other packages hold only
-# the app; there the service comes from the `alpha` archive of the release
-# (docs/desktop-app.md).
+# which attaches the packages to the release. MSI and PKG install the matching
+# service (T-25). Linux still takes it from the release archive.
 
 on:
   pull_request:
@@ -20,6 +18,7 @@ on:
       - "crates/alpha-cli/src/update/**"
       - "scripts/msi-test.ps1"
       - "scripts/windows/**"
+      - "scripts/macos/**"
       - ".github/workflows/desktop-packages.yml"
   workflow_call:
     inputs:
@@ -79,6 +78,10 @@ jobs:
           echo "2c1888d5d1dba377fc7fa14444cf556963747ff9a0a289a3599cf09da03b9e2e  $zip" | sha256sum -c -
           7z x -y -o"$RUNNER_TEMP/wix" "$zip" > /dev/null
           echo "WIX_PATH=$(cygpath -w "$RUNNER_TEMP/wix")" >> "$GITHUB_ENV"
+      - name: Build the service (macOS)
+        if: runner.os == 'macOS'
+        working-directory: .
+        run: cargo build --release --locked --bin alpha
       # The same build as in release.yml; the MSI takes it from this folder.
       - name: Build the service (Windows)
         if: runner.os == 'Windows'
@@ -106,10 +109,18 @@ jobs:
           mkdir -p ../dist
           case "${{ runner.os }}" in
             Windows) cp "$out"/msi/*.msi "../dist/ProtocolAlpha-$version-windows-x64.msi" ;;
-            macOS) cp "$out"/dmg/*.dmg "../dist/ProtocolAlpha-$version-macos-arm64.dmg" ;;
+            macOS) cp "$out/pkg/ProtocolAlpha-$version-macos-arm64.pkg" ../dist/ ;;
             Linux) cp "$out"/deb/*.deb "$out"/rpm/*.rpm ../dist/ ;;
           esac
           ls -l ../dist
+      - name: Install and repair the PKG, verify the service as the app user
+        if: runner.os == 'macOS'
+        working-directory: .
+        timeout-minutes: 5
+        run: |
+          pkg=(dist/ProtocolAlpha-*-macos-arm64.pkg)
+          version="${pkg[0]#dist/ProtocolAlpha-}"
+          bash scripts/macos/installer.test.sh "${pkg[0]}" "${version%-macos-arm64.pkg}"
       # Over version 0.1.0 and a service installed by hand, then a repair, the
       # removal and a first installation.
       - name: Install, repair and remove the MSI (Windows)

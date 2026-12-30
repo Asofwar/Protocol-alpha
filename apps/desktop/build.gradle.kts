@@ -4,9 +4,9 @@
 // Unix socket or a named pipe (docs/desktop-service.md, docs/desktop-app.md).
 //
 // `./gradlew :desktop:run` starts it; `./gradlew :desktop:packageDistributionForCurrentOS`
-// builds the installer of the current OS (T-20.5c): MSI on Windows, DMG on
-// macOS, DEB and RPM on Linux. The MSI also installs the service (T-25.1, see
-// WindowsInstaller below). The workflow desktop-packages.yml builds them in CI
+// builds the installer of the current OS (T-20.5c): MSI on Windows, PKG on
+// macOS, DEB and RPM on Linux. MSI and PKG also install the service (T-25).
+// The workflow desktop-packages.yml builds them in CI
 // and for releases.
 import java.net.URI
 import java.nio.file.FileSystems
@@ -77,7 +77,7 @@ compose.desktop {
         mainClass = "io.github.asofwar.protocolalpha.desktop.MainKt"
 
         nativeDistributions {
-            targetFormats(TargetFormat.Msi, TargetFormat.Dmg, TargetFormat.Deb, TargetFormat.Rpm)
+            targetFormats(TargetFormat.Msi, TargetFormat.Pkg, TargetFormat.Deb, TargetFormat.Rpm)
             packageName = "ProtocolAlpha"
             packageVersion = workspaceVersion
             description = "Protocol Alpha client"
@@ -231,6 +231,32 @@ abstract class WindowsInstaller @Inject constructor(private val processes: ExecO
 
 // The Compose plugin adds its tasks after this script is evaluated, too.
 afterEvaluate {
+    // jpackage's stock PKG only carries the app. Route both Gradle entry
+    // points through pkgbuild so a manual build also includes the daemon.
+    if (System.getProperty("os.name").startsWith("Mac", ignoreCase = true)) {
+        val pkg = tasks.named<AbstractJPackageTask>("packagePkg")
+        val macInstaller = tasks.register<Exec>("packageMacInstaller") {
+            group = "compose desktop"
+            description = "Builds the macOS package with the app and launch daemon"
+            dependsOn("createDistributable")
+            val image = pkg.get().appImage.get().asFile.resolve("ProtocolAlpha.app")
+            val output = pkg.get().destinationDir.get().asFile.resolve("ProtocolAlpha-$workspaceVersion-macos-arm64.pkg")
+            val service = rootDir.resolve("../target/release/alpha")
+            val scripts = rootDir.resolve("../scripts/macos")
+            inputs.dir(image)
+            inputs.file(service)
+            inputs.dir(scripts)
+            inputs.property("version", workspaceVersion)
+            outputs.file(output)
+            commandLine("/bin/bash", scripts.resolve("package.sh"), image, service, workspaceVersion, output)
+        }
+        pkg.configure {
+            enabled = false
+            dependsOn(macInstaller)
+        }
+        tasks.named("packageDistributionForCurrentOS") { dependsOn(macInstaller) }
+    }
+
     val onWindows = System.getProperty("os.name").startsWith("Windows")
     val packageMsi = tasks.named<AbstractJPackageTask>("packageMsi") { enabled = false }
     val packageWindowsInstaller = tasks.register<WindowsInstaller>("packageWindowsInstaller") {

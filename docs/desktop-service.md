@@ -114,15 +114,15 @@ sc.exe stop ProtocolAlpha                         # остановить (тун
 
 ### macOS
 
+Если вы ставите приложение из [PKG](desktop-app.md#установка-и-восстановление-на-mac), установщик сам запускает службу. Команды ниже нужны только для установки вручную из исходников или старого выпуска с DMG. Для DMG распакуйте архив `alpha-vX.Y.Z-aarch64-apple-darwin.tar.gz` той же версии и замените `target/release/alpha` на путь к файлу `alpha`.
+
 ```bash
 sudo mkdir -p "/Library/Application Support/ProtocolAlpha/bin"
 sudo install -m 0755 -o root -g wheel target/release/alpha "/Library/Application Support/ProtocolAlpha/bin/alpha"
-cd "/Library/Application Support/ProtocolAlpha/bin"
-
-sudo ./alpha service install                      # группа admin
-sudo ./alpha service install --group staff        # другая группа
-sudo ./alpha service uninstall                    # профили остаются
+sudo "/Library/Application Support/ProtocolAlpha/bin/alpha" service install
 ```
+
+По умолчанию доступ есть у группы `admin`. Чтобы выбрать другую группу, добавьте к команде `service install` параметр `--group` с именем уже созданной группы. Для удаления выполните `sudo "/Library/Application Support/ProtocolAlpha/bin/alpha" service uninstall`. Профили останутся на месте.
 
 `install` пишет `/Library/LaunchDaemons/io.github.asofwar.protocolalpha.plist` (запуск при загрузке, перезапуск после выхода) и загружает его через `launchctl bootstrap system`. `uninstall` выполняет `launchctl bootout`: служба получает SIGTERM, туннель снимает маршруты, затем файл удаляется. Лог пишется в `/var/log/alpha-service.log`; сам он не обрезается.
 

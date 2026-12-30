@@ -190,7 +190,7 @@ jobs:
       - name: Checksums
         run: |
           cd dist
-          sha256sum * > SHA256SUMS
+          sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
       - name: Check the archives and installers
         run: |
@@ -212,7 +212,7 @@ jobs:
           done
           n() { compgen -G "$1" | wc -l; }
           for pattern in 'alpha-*-x86_64-unknown-linux-gnu.tar.gz' 'alpha-*-x86_64-pc-windows-msvc.zip' \
-                         'alpha-*-aarch64-apple-darwin.tar.gz' '*.msi' '*.dmg' '*.deb' '*.rpm' '*.apk'; do
+                         'alpha-*-aarch64-apple-darwin.tar.gz' '*.msi' 'ProtocolAlpha-*-macos-arm64.pkg' '*.deb' '*.rpm' '*.apk'; do
             [[ "$(n "$pattern")" -eq 1 ]] || { echo "expected one $pattern" >&2; ls -l; exit 1; }
           done
           ls -l
@@ -287,7 +287,7 @@ jobs:
       - name: Checksums
         run: |
           cd dist
-          sha256sum * > SHA256SUMS
+          sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
       - name: Sign the update file
         env:
@@ -363,7 +363,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             "${kind[@]}" \
             --title "Protocol Alpha $GITHUB_REF_NAME" \
-            --notes "${about}Архив alpha: Linux x86_64, Windows x86_64 (к нему нужен wintun.dll, см. docs/windows.md) и macOS на Apple silicon. Настольное приложение: MSI для Windows ставит и службу с wintun.dll, больше ничего не нужно. Для DMG, DEB и RPM службу alpha service ставят отдельно, см. docs/desktop-app.md. Сервер с панелью ставится отдельно, см. docs/console.md. Приложение для Android: APK, подписан ключом владельца, см. docs/android.md. Установщики для компьютеров не подписаны. Контрольные суммы в SHA256SUMS. Лицензия: MIT или Apache-2.0 на выбор." \
+            --notes "${about}Архив alpha: Linux x86_64, Windows x86_64 (к нему нужен wintun.dll, см. docs/windows.md) и macOS на Apple silicon. MSI для Windows и PKG для Mac с Apple silicon ставят приложение и службу вместе. Для DEB и RPM установите службу отдельно по инструкции в docs/desktop-app.md. Сервер с панелью ставится отдельно, см. docs/console.md. Приложение для Android: APK, подписан ключом владельца, см. docs/android.md. Установщики для компьютеров не подписаны. Контрольные суммы в SHA256SUMS. Лицензия: MIT или Apache-2.0 на выбор." \
             --verify-tag
 
   # From here on the installed clients update. A job of its own, so that it can
