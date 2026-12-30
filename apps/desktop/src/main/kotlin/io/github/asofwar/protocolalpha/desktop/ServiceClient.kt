@@ -74,13 +74,14 @@ object DesktopStrings {
     fun autoFailed(reason: String?): String =
         "Служба не приняла настройки автовключения" + (reason?.let { ": $it" } ?: "") + ". Действуют прежние."
 
-    /** How to get the service that is not installed: the MSI brings it, the other packages do not. */
-    fun installHint(os: String = System.getProperty("os.name").orEmpty()): String =
-        if (os.lowercase().startsWith("windows")) {
+    /** How to install or repair the service on this OS. */
+    fun installHint(os: String = System.getProperty("os.name").orEmpty()): String = when {
+        os.startsWith("windows", ignoreCase = true) ->
             "Запустите установщик Protocol Alpha ещё раз и нажмите Repair: он поставит службу."
-        } else {
-            "Установка службы описана в docs/desktop-service.md."
-        }
+        os.startsWith("mac", ignoreCase = true) ->
+            "Откройте установщик Protocol Alpha (.pkg) и подтвердите установку службы паролем администратора Mac."
+        else -> "Установка службы описана в docs/desktop-service.md."
+    }
 
     /** What [reason] means for the user. */
     fun unavailable(reason: Unavailability): String = when (reason) {

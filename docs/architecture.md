@@ -23,7 +23,7 @@
 
 | Путь | Что там |
 |---|---|
-| `Cargo.toml` | Workspace: `alpha-core`, `alpha-cli`, `alpha-android`. Общие версия (`0.1.3`), редакция Rust и лицензия `MIT OR Apache-2.0`, общие предупреждения (`missing_docs`, все предупреждения clippy). |
+| `Cargo.toml` | Workspace: `alpha-core`, `alpha-cli`, `alpha-android`. Общие версия (`0.1.4`), редакция Rust и лицензия `MIT OR Apache-2.0`, общие предупреждения (`missing_docs`, все предупреждения clippy). |
 | `rust-toolchain.toml` | Закреплённая версия Rust (1.100.1) с `rustfmt` и `clippy`. |
 | `.cargo/config.toml` | Флаг сборки `--cfg poly1305_force_soft`: переносимая реализация Poly1305 быстрее для пакетов размером до MTU (см. [Производительность](benchmarks.md)). |
 | `crates/alpha-core/` | Ядро протокола: рукопожатие, сеансы, шифрование, обфускация, `Endpoint`. Библиотека без сети и TUN. |
@@ -325,7 +325,7 @@ Gradle-проект `apps/` сейчас содержит три модуля. �
 - `:app`: приложение для Android поверх `:tunnel`: хранилище профилей с ключом Android Keystore, импорт и экспорт файлом и QR-кодом, автовключение в фоне, плитка, запуск при загрузке ([android.md](android.md#7-приложение-app)).
 - `:desktop`: настольное приложение для Windows, macOS и Linux ([desktop-app.md](desktop-app.md)). Туннелю на компьютере нужны права администратора, поэтому его держит служба `alpha service` (`crates/alpha-cli/src/service*`), а приложение без прав управляет ею по локальному каналу: named pipe на Windows, Unix-сокет на macOS и Linux. Служба хранит профили и запускает туннель на переносимом цикле клиента (`client::run_threaded`); ключи и разбор профилей для приложения тоже делает она ([desktop-service.md](desktop-service.md)).
 
-Установщики приложения (MSI, DMG, DEB, RPM) собирает `.github/workflows/desktop-packages.yml`, на PR и для релиза.
+Установщики приложения (MSI, PKG, DEB, RPM) собирает `.github/workflows/desktop-packages.yml`, на PR и для релиза.
 
 ## Чего ещё нет
 

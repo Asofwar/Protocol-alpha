@@ -271,7 +271,7 @@ cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warn
 | `supply-chain.yml` | PR, меняющий `Cargo.toml`, `Cargo.lock`, `deny.toml`, `.cargo/audit.toml` или сам workflow; push в `main`; каждый понедельник в 04:17 UTC; вручную | `cargo-deny` (уязвимости RustSec, лицензии, источники, запреты по `deny.toml`) и `cargo audit --deny warnings`. Еженедельный запуск ловит новые уязвимости в старых зависимостях. |
 | `fuzz-nightly.yml` | Каждую ночь в 02:23 UTC; вручную | Каждая fuzz-цель по 10 минут, падения выкладываются артефактами. На PR не запускается. |
 | `release.yml` | Push тега `v*`; PR, меняющий сам workflow или скрипты подписи и публикации в `.github/scripts/`; вручную | Сборка и публикация релиза, см. ниже. Без тега это пробный прогон: всё то же, но вместо публикации job `dry-run` проверяет архивы, запускает собранный `alpha` и подписывает APK и файл обновления одноразовыми ключами. |
-| `desktop-packages.yml` | PR, меняющий `apps/**`, корневой `Cargo.toml`, код службы или обновления, `scripts/windows/**`, `scripts/msi-test.ps1` или сам workflow; вызывается из `release.yml` | Установщики настольного приложения на трёх ОС: MSI со службой (Windows, его проверяет `scripts/msi-test.ps1`), DMG (macOS на Apple silicon, на PR только по запросу), DEB и RPM (Linux). На Linux ставит DEB и запускает приложение на 20 с под `xvfb`. Пакеты выкладываются артефактами `desktop-*`. |
+| `desktop-packages.yml` | PR, меняющий `apps/**`, корневой `Cargo.toml`, код службы или обновления, `scripts/windows/**`, `scripts/macos/**`, `scripts/msi-test.ps1` или сам workflow; вызывается из `release.yml` | Установщики настольного приложения на трёх ОС: MSI со службой (Windows, его проверяет `scripts/msi-test.ps1`), PKG со службой (macOS на Apple silicon, проверяет `scripts/macos/installer.test.sh` при сборке для Mac), DEB и RPM (Linux). На Linux ставит DEB и запускает приложение на 20 с под `xvfb`. Пакеты выкладываются артефактами `desktop-*`. |
 | `claude-review.yml` | PR открыт, получил коммит, переведён из черновика или открыт заново (кроме черновиков) | Снимает метку `ready-to-merge`, затем Claude проверяет PR по CLAUDE.md, SPEC.md и ROADMAP.md и ставит метку слияния. Без настроенного ключа Claude пропускается. |
 | `claude.yml` | Комментарий с `@claude` в issue или PR, новое или назначенное issue с `@claude` | Передаёт просьбу Claude, например «возьми следующую задачу из ROADMAP.md». Срабатывает только на текст владельца репозитория. |
 | `ci-autofix.yml` | Workflow CI упал на PR | Пишет в PR комментарий с упавшим шагом и строками ошибки. Если настроен ключ Claude, делает одну попытку исправить сбой коммитом `[autofix]` в ту же ветку. |
@@ -279,7 +279,7 @@ cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warn
 
 ### Проверки на macOS
 
-Машин macOS у GitHub мало, и лимит на них общий для всех репозиториев аккаунта. Поэтому job `macos` (`ci.yml`), job `iphone` (`ios.yml`) и сборка DMG на PR (`desktop-packages.yml`) сами не запускаются: в PR они отмечены как пропущенные и слиянию не мешают. Код только для macOS и iPhone при этом попадает в `main` без проверки на Mac.
+Машин macOS у GitHub мало, и лимит на них общий для всех репозиториев аккаунта. Поэтому job `macos` (`ci.yml`), job `iphone` (`ios.yml`) и сборка PKG на PR (`desktop-packages.yml`) сами не запускаются: в PR они отмечены как пропущенные и слиянию не мешают. Код только для macOS и iPhone при этом попадает в `main` без проверки на Mac.
 
 - **Один раз для ветки:** Actions → CI или iOS → Run workflow → выбрать ветку. То же из терминала: `gh workflow run ci.yml --ref <ветка>`.
 - **Снова на каждом PR:** Settings → Secrets and variables → Actions → Variables → `MACOS_CHECKS` со значением `on`. Удалите переменную, чтобы вернуть запуск по запросу.
@@ -377,6 +377,16 @@ Android ставит обновление, только если оно подп
 ### Установщики настольного приложения
 
 Их собирает плагин Compose (`jpackage` из JDK 21 runner'а) задачей `./gradlew :desktop:packageDistributionForCurrentOS`, каждый на своей ОС: настройки лежат в `compose.desktop.application.nativeDistributions` в `apps/desktop/build.gradle.kts`. Для MSI нужен WiX 3: workflow скачивает выпуск `wix3112rtm`, сверяет его SHA-256 и передаёт плагину через переменную `WIX_PATH`, а скачивание WiX самим плагином (без проверки суммы) выключено флагом `-Pcompose.desktop.application.downloadWix=false`. У MSI постоянный `upgradeUuid`: новая версия заменяет установленную, менять его нельзя. Windows Installer отказывается ставить другую сборку той же версии, поэтому перед проверкой обновления версию нужно поднять.
+
+На Mac с Apple silicon соберите службу и запустите упаковку в корне репозитория.
+
+```bash
+cargo build --release --locked --bin alpha
+cd apps
+./gradlew :desktop:packageDistributionForCurrentOS
+```
+
+Задача `packageMacInstaller` передаёт образ приложения и службу в `scripts/macos/package.sh`. Системные утилиты `pkgbuild` и `productbuild` создают один PKG в `apps/desktop/build/compose/binaries/main/pkg/`. На чистом раннере macOS тест проверяет установку, обновление и восстановление службы. Он запрашивает `hello` от имени пользователя приложения и сверяет версию с проектом.
 
 MSI собирает своя задача `packageWindowsInstaller` в том же файле: плагин Compose не даёт добавить в MSI службу. Задача берёт у `jpackage` его шаблон `main.wxs` и подключает к нему `apps/desktop/windows/alpha-service.wxi`, где описана служба. Имя, описание и параметры запуска службы должны совпадать с `alpha service install`, за этим следит тест в `crates/alpha-cli/src/service/scm.rs`. Файлы службы задача ждёт в `target/windows-service` (другую папку задаёт `-PalphaServiceDir`). Сборка MSI на Windows из корня репозитория, в PowerShell 7:
 

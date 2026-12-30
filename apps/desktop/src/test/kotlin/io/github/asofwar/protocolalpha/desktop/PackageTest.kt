@@ -13,10 +13,11 @@ class PackageTest {
     }
 
     @Test
-    fun aMissingServiceIsRepairedByTheInstallerOnlyOnWindows() {
+    fun aMissingServicePointsToTheInstallerThatCanRepairIt() {
         assertContains(DesktopStrings.installHint("Windows 11"), "Repair")
-        for (os in listOf("Linux", "Mac OS X")) {
-            assertContains(DesktopStrings.installHint(os), "docs/desktop-service.md")
+        for (os in listOf("Mac OS X", "macOS")) {
+            assertContains(DesktopStrings.installHint(os), ".pkg")
         }
+        assertContains(DesktopStrings.installHint("Linux"), "docs/desktop-service.md")
     }
 }
