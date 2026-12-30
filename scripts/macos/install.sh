@@ -56,7 +56,7 @@ fi
 for ((attempt=0; attempt<20; attempt++)); do
     if [[ -S $socket ]]; then
         reply=$(printf '%s\n' '{"id":1,"method":"hello"}' | nc -w 1 -U "$socket" 2>/dev/null || true)
-        if [[ $reply == *'"protocol":1,'* && $reply == *"\"version\":\"$version\""* ]]; then
+        if [[ -n $reply ]] && /bin/bash "$(dirname "$0")/check-hello.sh" "$version" <<< "$reply"; then
             exit 0
         fi
     fi

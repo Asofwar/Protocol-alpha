@@ -18,6 +18,7 @@ trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/app" "$stage/service/bin" "$stage/scripts" "$(dirname "$output")"
 /usr/bin/ditto "$app" "$stage/app/ProtocolAlpha.app"
 /usr/bin/install -m 0755 "$service" "$stage/service/bin/alpha"
+/usr/bin/install -m 0755 "$here/check-hello.sh" "$stage/scripts/check-hello.sh"
 for phase in preinstall postinstall; do
     /usr/bin/install -m 0755 "$here/install.sh" "$stage/scripts/$phase"
 done
@@ -44,5 +45,11 @@ PLIST
 /usr/bin/pkgbuild --root "$stage/service" --install-location "/Library/Application Support/ProtocolAlpha" \
     --ownership recommended --identifier io.github.asofwar.protocolalpha.installer.service \
     --version "$version" --scripts "$stage/scripts" "$stage/Service.pkg"
-/usr/bin/productbuild --package "$stage/App.pkg" --package "$stage/Service.pkg" "$stage/ProtocolAlpha.pkg"
+# By default productbuild leaves the title blank and advertises Intel too.
+/usr/bin/productbuild --synthesize --package "$stage/App.pkg" --package "$stage/Service.pkg" "$stage/default.xml"
+/usr/bin/sed -e 's|<installer-gui-script [^>]*>|&<title>Protocol Alpha</title>|' \
+    -e 's|hostArchitectures="[^"]*"|hostArchitectures="arm64"|' "$stage/default.xml" > "$stage/Distribution"
+test "$(/usr/bin/xmllint --xpath 'string(/installer-gui-script/title)' "$stage/Distribution")" = "Protocol Alpha"
+test "$(/usr/bin/xmllint --xpath 'string(/installer-gui-script/options/@hostArchitectures)' "$stage/Distribution")" = arm64
+/usr/bin/productbuild --distribution "$stage/Distribution" --package-path "$stage" "$stage/ProtocolAlpha.pkg"
 mv -f "$stage/ProtocolAlpha.pkg" "$output"

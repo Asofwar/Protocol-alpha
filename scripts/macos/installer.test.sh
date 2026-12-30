@@ -20,6 +20,19 @@ for item in "$app" "$base" "$plist" /var/run/alpha; do
     fi
 done
 
+# Exercise the installer's reply check independently of the real daemon.
+check="$(dirname "$0")/check-hello.sh"
+bash "$check" 0.1.4 <<< '{"result": {"version": "0.1.4", "protocol": 1}, "id": 1}'
+for reply in 'not JSON' '{"id":1,"result":{"protocol":1,"version":"0.1.3"}}' \
+             '{"id":2,"result":{"protocol":1,"version":"0.1.4"}}' \
+             '{"id":1,"result":{"protocol":2,"version":"0.1.4"}}' \
+             '{"id":1,"error":{"protocol":1,"version":"0.1.4"}}'; do
+    if bash "$check" 0.1.4 <<< "$reply"; then
+        echo "Accepted an invalid service response" >&2
+        exit 1
+    fi
+done
+
 install_and_check() {
     sudo /usr/sbin/installer -pkg "$pkg" -target /
     test -x "$app/Contents/MacOS/ProtocolAlpha"
@@ -27,10 +40,9 @@ install_and_check() {
     test "$(stat -f '%u:%Lp' "$daemon")" = 0:755
     test "$(stat -f '%u' "$plist")" = 0
     sudo /bin/launchctl print "system/$label" >/dev/null
-    # The same first request and permissions as the non-root app.
+    # Run the packaged app's client from its installed JARs, without sudo.
     test -S "$socket" && test -w "$socket" || return 1
-    printf '%s\n' '{"id":1,"method":"hello"}' | /usr/bin/nc -w 2 -U "$socket" |
-        jq -e --arg v "$version" '.id == 1 and .result.protocol == 1 and .result.version == $v' >/dev/null
+    "$JAVA_HOME/bin/java" -cp "$app/Contents/app/*" "$(dirname "$0")/ServiceProbe.java" "$version"
 }
 
 install_and_check
