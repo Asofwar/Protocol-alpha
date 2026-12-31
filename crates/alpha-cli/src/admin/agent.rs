@@ -709,17 +709,20 @@ fn connection(
     state: &mut Registry,
     meter: &mut Meter,
     mut conn: UnixStream,
-    job: &mut super::measure::Job,
+    jobs: &mut super::links::Jobs,
 ) -> Result<()> {
     conn.set_read_timeout(Some(Duration::from_secs(2)))?;
     conn.set_write_timeout(Some(Duration::from_secs(3)))?;
     let bytes = bounded(&conn, request::LIMIT)?;
     let cmd = request::parse(&bytes);
+    if let Some(Request::ReleaseStatus { hop }) = cmd {
+        return jobs.release(dir, node, 0, hop, conn);
+    }
     if let Some(Request::Speedtest { hop }) = cmd {
-        return job.start(dir, 0, hop, conn);
+        return jobs.measurement.start(dir, 0, hop, conn);
     }
     if let Some(Request::SpeedtestChain { hops }) = cmd {
-        return job.start_chain(dir, hops, conn);
+        return jobs.measurement.start_chain(dir, hops, conn);
     }
     let result = cmd
         .ok_or("invalid")
@@ -780,7 +783,7 @@ pub(super) fn serve(dir: &Path) -> Result<()> {
     if path.try_exists()? {
         fs::remove_file(path)?;
     }
-    let mut job = super::measure::Job::default();
+    let mut jobs = super::links::Jobs::default();
     let listener = UnixListener::bind(path)?;
     fs::set_permissions(path, Permissions::from_mode(0o660))?;
     listener.set_nonblocking(true)?;
@@ -802,7 +805,7 @@ pub(super) fn serve(dir: &Path) -> Result<()> {
         }
         match listener.accept() {
             Ok((conn, _)) => {
-                if connection(dir, &node, &mut state, &mut meter, conn, &mut job).is_err() {
+                if connection(dir, &node, &mut state, &mut meter, conn, &mut jobs).is_err() {
                     eprintln!("admin RPC interrupted");
                 }
             }
@@ -832,6 +835,26 @@ mod tests {
             term: Term::Unlimited,
             name: "Телефон".into(),
         }
+    }
+
+    #[test]
+    fn release_status_returns_no_data_without_a_downstream_node() {
+        let (tmp, node, mut state) = fixture();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .write_all(br#"{"action":"release_status","hop":2}"#)
+            .unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut meter = Meter::new();
+        let mut jobs = Default::default();
+        connection(&tmp.0, &node, &mut state, &mut meter, server, &mut jobs).unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, "null");
+        assert_eq!(state.revision, 0);
     }
 
     #[test]

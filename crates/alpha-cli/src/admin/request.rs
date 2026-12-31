@@ -139,6 +139,8 @@ pub enum Request {
     History { id: u64 },
     /// Read only the numeric monitoring series.
     Metrics {},
+    /// Read the installed version of one delegated primary node.
+    ReleaseStatus { hop: u8 },
     /// Internal RPC after a delivery code is checked by the web service.
     TakeInvite { hop: u8 },
     /// A name stored on this entry only. Empty clears the previous name.
@@ -342,6 +344,9 @@ pub fn parse(input: &[u8]) -> Option<Request> {
     if matches!(cmd, Request::SpeedtestChain { hops: 0 | 9.. }) {
         return None;
     }
+    if matches!(cmd, Request::ReleaseStatus { hop: 0 | 9.. }) {
+        return None;
+    }
     if matches!(cmd, Request::Transport { hop: 8.., .. }) {
         return None;
     }
@@ -533,6 +538,22 @@ mod tests {
             r#"{"action":"speedtest_chain","hops":2,"host":"example.org"}"#,
             r#"{"action":"speedtest_chain","hops":2,"port":80}"#,
             r#"{"action":"speedtest_chain","hops":2,"bytes":65536}"#,
+        ] {
+            assert!(parse(invalid.as_bytes()).is_none());
+        }
+    }
+
+    #[test]
+    fn release_status_is_a_read_of_one_remote_primary_hop() {
+        for hop in 0..=9 {
+            let action = format!(r#"{{"action":"release_status","hop":{hop}}}"#);
+            assert_eq!(parse(action.as_bytes()).is_some(), (1..=8).contains(&hop));
+        }
+        for invalid in [
+            r#"{"action":"release_status"}"#,
+            r#"{"action":"release_status","hop":"2"}"#,
+            r#"{"action":"release_status","hop":1,"target":8}"#,
+            r#"{"action":"release_status","hop":1,"command":"update"}"#,
         ] {
             assert!(parse(invalid.as_bytes()).is_none());
         }

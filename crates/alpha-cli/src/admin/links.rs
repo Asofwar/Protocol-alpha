@@ -13,7 +13,9 @@ use std::{
 use zeroize::Zeroizing;
 
 use super::{
-    node, observer, read_json,
+    node,
+    observation::Hop,
+    observer, read_json,
     request::{self, LinkOp},
     Result,
 };
@@ -24,6 +26,7 @@ pub(super) fn forward(here: u8, op: u8, target: u8) -> Result<Zeroizing<Vec<u8>>
     if here >= 8 || request::decode_link(here + 1, &[op, target]).is_none() {
         return Err("invalid hop".into());
     }
+    let started = Instant::now();
     let next = SocketAddr::from(([10, 253, here + 1, 2], PORT));
     let socket = observer::socket(b"pa-down")?;
     socket.connect_timeout(&next.into(), Duration::from_secs(3))?;
@@ -31,10 +34,15 @@ pub(super) fn forward(here: u8, op: u8, target: u8) -> Result<Zeroizing<Vec<u8>>
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     stream.write_all(&[op, target])?;
     stream.shutdown(Shutdown::Write)?;
-    read_reply(stream, here, op)
+    read_reply(stream, here, op, started)
 }
 
-fn read_reply(mut stream: TcpStream, here: u8, op: u8) -> Result<Zeroizing<Vec<u8>>> {
+fn read_reply(
+    mut stream: TcpStream,
+    here: u8,
+    op: u8,
+    started: Instant,
+) -> Result<Zeroizing<Vec<u8>>> {
     let limit = if op == request::RELEASE_OP {
         request::RELEASE_LIMIT
     } else {
@@ -43,7 +51,11 @@ fn read_reply(mut stream: TcpStream, here: u8, op: u8) -> Result<Zeroizing<Vec<u
     let mut reply = Zeroizing::new(Vec::with_capacity(limit));
     let mut chunk = Zeroizing::new([0; 1024]);
     let budget = u64::from(9 - here) * 3 + if op == 8 { 15 } else { 0 };
-    let end = Instant::now() + Duration::from_secs(budget);
+    let end = if op == request::RELEASE_OP {
+        started + Duration::from_secs(8)
+    } else {
+        Instant::now() + Duration::from_secs(budget)
+    };
     loop {
         stream.set_read_timeout(Some(
             end.checked_duration_since(Instant::now())
@@ -117,9 +129,41 @@ pub(super) fn switch(node: &node::Node, here: u8, target: u8, tcp: bool) -> Resu
 }
 
 #[derive(Default)]
-struct Jobs {
-    measurement: super::measure::Job,
+pub(super) struct Jobs {
+    pub(super) measurement: super::measure::Job,
     release: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Jobs {
+    // A slow downstream must not stall the registry or queue more workers.
+    pub(super) fn release(
+        &mut self,
+        dir: &Path,
+        node: &node::Node,
+        here: u8,
+        target: u8,
+        mut stream: impl Write + Send + 'static,
+    ) -> Result<()> {
+        if self.release.as_ref().is_some_and(|job| !job.is_finished()) {
+            if here == 0 {
+                stream.write_all(br#"{"error":"release_busy"}"#)?;
+            }
+            return Ok(());
+        }
+        let dir = dir.to_owned();
+        let downstream = node.role.downstream() && node.next.is_some();
+        self.release = Some(std::thread::Builder::new().spawn(move || {
+            if let Some(bytes) = release(&dir, here, target, downstream)
+                .and_then(|reply| serde_json::to_vec(&reply).ok())
+                .filter(|bytes| bytes.len() <= request::RELEASE_LIMIT)
+            {
+                let _ = stream.write_all(&bytes);
+            } else if here == 0 {
+                let _ = stream.write_all(b"null");
+            }
+        })?);
+        Ok(())
+    }
 }
 
 fn answer(
@@ -138,22 +182,7 @@ fn answer(
     }
     match request::decode_link(here, &frame[..2]).ok_or("invalid operation")? {
         LinkOp::Take(target) => stream.write_all(&collect(dir, node, here, target)?)?,
-        LinkOp::Release(target) => {
-            // A slow downstream must not stall link changes or queue workers.
-            if jobs.release.as_ref().is_some_and(|job| !job.is_finished()) {
-                return Ok(());
-            }
-            let dir = dir.to_owned();
-            let downstream = node.role.downstream() && node.next.is_some();
-            jobs.release = Some(std::thread::Builder::new().spawn(move || {
-                if let Some(bytes) = release(&dir, here, target, downstream)
-                    .and_then(|reply| serde_json::to_vec(&reply).ok())
-                    .filter(|bytes| bytes.len() <= request::RELEASE_LIMIT)
-                {
-                    let _ = stream.write_all(&bytes);
-                }
-            })?);
-        }
+        LinkOp::Release(target) => return jobs.release(dir, node, here, target, stream),
         LinkOp::Speedtest(target) => return jobs.measurement.start(dir, here, target, stream),
         LinkOp::Switch { target, tcp } => {
             switch(node, here, target, tcp)?;
@@ -179,7 +208,7 @@ fn answer(
     Ok(())
 }
 
-fn release_path(here: u8, target: u8, route: &[super::observation::Hop]) -> bool {
+fn release_path(here: u8, target: u8, route: &[Hop]) -> bool {
     let Some(last) = target.checked_sub(here).filter(|_| target <= 8) else {
         return false;
     };
@@ -192,21 +221,40 @@ fn release_path(here: u8, target: u8, route: &[super::observation::Hop]) -> bool
     })
 }
 
+// Compare just the requested path. New samples and changes beyond it are fine.
+fn same_release_path(here: u8, target: u8, before: &[Hop], after: &[Hop]) -> bool {
+    let generation = |hop: &Hop, name: &str| {
+        hop.alpha
+            .iter()
+            .find(|p| p.name == name)
+            .and_then(|p| p.generation)
+    };
+    let tcp = |hop: &Hop| hop.next.as_ref().map(|link| link.tcp);
+    release_path(here, target, after)
+        && before
+            .iter()
+            .zip(after)
+            .take_while(|(a, _)| a.index <= target)
+            .all(|(a, b)| {
+                a.index == b.index
+                    && b.at >= a.at
+                    && generation(a, "pa-up") == generation(b, "pa-up")
+                    && (a.index == target
+                        || (tcp(a) == tcp(b)
+                            && generation(a, "pa-down") == generation(b, "pa-down")))
+            })
+}
+
 /// Return no data for old peers, gaps in delegation or an invalid reply.
-pub(super) fn release(
-    dir: &Path,
-    here: u8,
-    target: u8,
-    downstream: bool,
-) -> Option<request::ReleaseReply> {
-    if !(1..=8).contains(&target)
-        || here > target
-        || (here != 0
-            && !dir
+fn release(dir: &Path, here: u8, target: u8, downstream: bool) -> Option<request::ReleaseReply> {
+    let delegated = || {
+        here == 0
+            || dir
                 .join("delegated")
                 .symlink_metadata()
-                .is_ok_and(|md| md.is_file()))
-    {
+                .is_ok_and(|md| md.is_file())
+    };
+    if !(1..=8).contains(&target) || here > target || !delegated() {
         return None;
     }
     if here == target {
@@ -215,11 +263,17 @@ pub(super) fn release(
             release: super::release::local(dir),
         });
     }
-    if !downstream || !release_path(here, target, &observer::local(here)?) {
+    if !downstream {
+        return None;
+    }
+    let route = observer::local(here)?;
+    if !release_path(here, target, &route) {
         return None;
     }
     let reply = forward(here, request::RELEASE_OP, target).ok()?;
-    request::release_reply(&reply, target)
+    let status = request::release_reply(&reply, target)?;
+    (delegated() && same_release_path(here, target, &route, &observer::local(here)?))
+        .then_some(status)
 }
 
 // Accept a repeated confirmation after a lost reply. A pending switch may
@@ -314,7 +368,7 @@ mod tests {
 
     #[test]
     fn release_requires_a_contiguous_managed_path_to_the_requested_node() {
-        let mut route: Vec<super::super::observation::Hop> = serde_json::from_str(
+        let mut route: Vec<Hop> = serde_json::from_str(
             r#"[{"index":0,"at":90,"next":{"tcp":true,"reached":true,"attempts":1,"missed":0}},
                 {"index":1,"at":90,"managed":true,"next":{"tcp":true,"reached":true,"attempts":1,"missed":0}},
                 {"index":2,"at":90,"managed":true}]"#,
@@ -323,6 +377,21 @@ mod tests {
         assert!(release_path(1, 2, &route[1..]));
         assert!(!release_path(1, 2, &route));
         assert!(!release_path(0, 3, &route));
+        let mut current = route.clone();
+        current[2].at += 1;
+        assert!(same_release_path(0, 2, &route, &current));
+        assert!(!same_release_path(0, 2, &current, &route));
+        current[1].next.as_mut().unwrap().tcp = false;
+        assert!(!same_release_path(0, 2, &route, &current));
+        assert!(same_release_path(0, 1, &route, &current));
+        current = route.clone();
+        current[2]
+            .alpha
+            .push(serde_json::from_str(r#"{"name":"pa-up","at":90,"generation":2}"#).unwrap());
+        assert!(!same_release_path(0, 2, &route, &current));
+        current[2].alpha.clear();
+        current[2].managed = false;
+        assert!(!same_release_path(0, 2, &route, &current));
         route[2].managed = false;
         assert!(release_path(0, 1, &route));
         assert!(!release_path(0, 2, &route));
@@ -343,9 +412,55 @@ mod tests {
                 let mut server = listener.accept().unwrap().0;
                 server.write_all(&vec![0; size]).unwrap();
                 server.shutdown(Shutdown::Write).unwrap();
-                assert_eq!(read_reply(client, 0, op).is_ok(), size == limit);
+                assert_eq!(
+                    read_reply(client, 0, op, Instant::now()).is_ok(),
+                    size == limit
+                );
             }
         }
+    }
+
+    #[test]
+    fn release_deadline_includes_connection_time_and_spares_invitations() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        for op in [request::RELEASE_OP, 1] {
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            drop(listener.accept().unwrap());
+            let started = Instant::now() - Duration::from_secs(9);
+            assert_eq!(
+                read_reply(client, 0, op, started).is_err(),
+                op == request::RELEASE_OP
+            );
+        }
+    }
+
+    #[test]
+    fn release_status_never_queues_a_second_worker() {
+        use std::os::unix::net::UnixStream;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut jobs = Jobs {
+            release: Some(std::thread::spawn(move || {
+                let _ = rx.recv();
+            })),
+            ..Jobs::default()
+        };
+        for here in [0, 1] {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            jobs.release(Path::new("."), &exit(), here, 2, server)
+                .unwrap();
+            let mut result = String::new();
+            client.read_to_string(&mut result).unwrap();
+            assert_eq!(
+                result,
+                if here == 0 {
+                    r#"{"error":"release_busy"}"#
+                } else {
+                    ""
+                }
+            );
+        }
+        tx.send(()).unwrap();
+        jobs.release.unwrap().join().unwrap();
     }
 
     #[test]

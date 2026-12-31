@@ -1,4 +1,4 @@
-//! Exercise the HTTP handlers with in-memory request bodies, without a listener or agent.
+//! Exercise HTTP handlers with in-memory request bodies and no live service.
 use super::*;
 use crate::system::{
     tests::Temp,
@@ -63,6 +63,57 @@ async fn events(app: &State, key: &str) -> Vec<String> {
             format!("{action} {result}")
         })
         .collect()
+}
+
+#[tokio::test]
+async fn release_status_is_private_and_never_reuses_another_nodes_reply() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let tmp = Temp::new();
+    let app = fixture_in(DOMAIN, &tmp.0);
+    let listener = tokio::net::UnixListener::bind(&app.agent_socket).unwrap();
+    let action = r#"{"action":"release_status","hop":2}"#;
+    assert_eq!(
+        send(&app, "", "/api", Some(action)).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let key = cookie(send(&app, "", "/login", Some(&app.admin)).await);
+    let before = events(&app, &key).await;
+    let valid = r#"{"target":2,"release":{"version":"0.1.6","revision":null,"rollback":"none","previous":null}}"#;
+    for (data, status) in [
+        (valid.to_owned(), StatusCode::OK),
+        ("null".into(), StatusCode::OK),
+        (r#"{"error":"invalid"}"#.into(), StatusCode::OK),
+        (r#"{"error":"release_busy"}"#.into(), StatusCode::CONFLICT),
+        (
+            valid.replace("target\":2", "target\":1"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        ("x".repeat(175), StatusCode::SERVICE_UNAVAILABLE),
+        (valid.to_owned(), StatusCode::UNAUTHORIZED),
+    ] {
+        let agent = async {
+            let (mut stream, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let mut cmd = String::new();
+            stream.read_to_string(&mut cmd).await.unwrap();
+            assert_eq!(cmd, action);
+            if status == StatusCode::UNAUTHORIZED {
+                assert_eq!(events(&app, &key).await, before);
+                read(send(&app, &key, "/logout", Some("{}")).await).await;
+            }
+            stream.write_all(data.as_bytes()).await.unwrap();
+        };
+        let (response, ()) = tokio::join!(send(&app, &key, "/api", Some(action)), agent);
+        assert_eq!(response.status(), status);
+        if status == StatusCode::OK {
+            let result = read(response).await;
+            assert_eq!(result["target"], 2);
+            assert_eq!(result["release"].is_null(), data != valid);
+        }
+    }
 }
 
 #[tokio::test]

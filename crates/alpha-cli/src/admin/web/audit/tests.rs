@@ -28,6 +28,7 @@ fn map_only_mutations_without_request_payloads() {
     for action in [
         Action::Snapshot {},
         Action::History { id: 7 },
+        Action::ReleaseStatus { hop: 1 },
         Action::Metrics {},
     ] {
         assert!(Event::request(&action).is_none());
