@@ -78,6 +78,9 @@ enum Command {
     /// KeeneticOS integration for Entware.
     #[cfg(all(target_os = "linux", feature = "keenetic"))]
     Keenetic {
+        /// Private directory of saved router profiles.
+        #[arg(long, default_value = "/opt/etc/alpha-keenetic", global = true)]
+        root: std::path::PathBuf,
         #[command(subcommand)]
         action: platform::keenetic::Action,
     },
@@ -213,9 +216,9 @@ fn init_logging() {
 fn run(cmd: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
     match cmd {
         #[cfg(all(target_os = "linux", feature = "keenetic"))]
-        Command::Keenetic { action } => {
+        Command::Keenetic { root, action } => {
             init_logging();
-            platform::keenetic::run(action)?;
+            platform::keenetic::run(&root, action)?;
         }
         #[cfg(all(target_os = "linux", feature = "openwrt"))]
         Command::Openwrt { action } => platform::openwrt::run(action)?,
