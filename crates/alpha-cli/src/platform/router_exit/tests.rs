@@ -89,6 +89,38 @@ fn never_check_a_listener_or_select_a_peer_implicitly() {
 }
 
 #[tokio::test]
+async fn panel_queries_only_the_selected_worker() {
+    let pid = std::process::id();
+    let name = format!("pa{pid}");
+    let listener = UnixListener::bind(channel("test", &name)).unwrap();
+    if !geteuid().is_root() {
+        assert!(check("test", &name, Family::V6, Some(pid)).await.is_none());
+        return;
+    }
+    for expected in [pid + 1, pid] {
+        let worker = async {
+            let (mut peer, _) = timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let request = read_family(&mut peer).await;
+            if expected == pid {
+                assert_eq!(request, Some(Family::V6));
+                peer.write_all(b"ip=2001:db8::4\nloc=GB\n").await.unwrap();
+            } else {
+                assert_eq!(request, None);
+            }
+        };
+        let (exit, ()) = tokio::join!(check("test", &name, Family::V6, Some(expected)), worker);
+        assert_eq!(exit.is_some(), expected == pid);
+        if let Some(exit) = exit {
+            assert_eq!(exit.ip.to_string(), "2001:db8::4");
+            assert_eq!(exit.country, "GB");
+        }
+    }
+}
+
+#[tokio::test]
 async fn accept_only_a_single_family_byte_and_no_arguments() {
     for (data, expected) in [
         (&[4][..], Some(Family::V4)),
@@ -133,7 +165,7 @@ async fn replies_must_match_the_requested_family_and_disclose_only_the_result() 
 }
 
 #[test]
-fn root_is_required_at_both_ends_and_regular_linux_is_excluded() {
+fn only_root_at_both_ends_and_an_active_client_may_probe() {
     assert!(permitted(0, Some(0)));
     assert!(!permitted(0, None));
     assert!(!permitted(0, Some(1000)));

@@ -28,6 +28,13 @@ test ! -e store/slot-5
 ip addr add 10.71.1.2/32 dev lo
 slot=0
 id=$(jq -er '.links[0].id' state)
+change '{"kind":"check_exit","family":"v4","url":"https://example.invalid"}' 400
+change '{"kind":"check_exit","family":"v4"}' 409
+jq -e '.error=="exit_unavailable"' result >/dev/null
+slot=1
+change '{"kind":"check_exit","family":"v6"}' 409
+jq -e '.error=="stale"' result >/dev/null
+slot=0
 change '{"kind":"set","enabled":true}' 409
 jq -e '.error=="overlap"' result >/dev/null
 state
@@ -35,6 +42,8 @@ jq -e '.links[0].enabled==false' state >/dev/null
 ip addr del 10.71.1.2/32 dev lo
 slot=1
 id=$(jq -r '.links[1].id' state)
+change '{"kind":"check_exit","family":"v6"}' 409
+jq -e '.error=="exit_unavailable"' result >/dev/null
 change '{"kind":"remove"}' 409
 change '{"kind":"register"}' 409
 change '{"kind":"plan","policy":true}' 409

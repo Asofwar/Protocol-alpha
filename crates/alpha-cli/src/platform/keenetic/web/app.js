@@ -27,6 +27,7 @@ const errors = {
   401:'Проверьте ключ администратора.', 403:'Откройте панель по адресу, заданному на роутере.',
   503:'Роутер занят. Повторите позже.', stale:'Список изменился. Проверьте выбранный профиль.',
   storage:'Проверьте свободное место и права на каталог Alpha.', occupied:'Этот номер уже занят.',
+  exit_unavailable:'Не удалось определить адрес. Проверьте подключение и поддержку выбранной версии IP в туннеле.',
   overlap:'Проверьте адреса интерфейсов. Подсеть туннеля может пересекаться с сетью роутера.',
   profile:'Проверьте профиль и файлы ключей.', active:'Сначала выключите подключение.'
 };
@@ -52,7 +53,8 @@ function logout() {
 }
 async function api(change) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), change ? 44000 : 9000);
+  const checking = change?.action?.kind === 'check_exit';
+  const timer = setTimeout(() => controller.abort(), checking ? 20000 : change ? 44000 : 9000);
   const headers = {Authorization:'Bearer ' + key};
   if (change) headers['Content-Type'] = 'application/json';
   try {
@@ -66,6 +68,7 @@ async function api(change) {
     return result;
   } catch (error) {
     if (error instanceof TypeError || controller.signal.aborted) {
+      if (checking) throw new Error('Роутер не ответил. Повторите проверку позже.');
       throw new Error(change ? 'Ответ потерян. Проверьте результат перед повтором.' : 'Нет связи с роутером. Повторяем запрос…');
     }
     if (error instanceof SyntaxError) throw new Error('Роутер вернул неполный ответ. Обновите страницу.');
@@ -155,6 +158,7 @@ function openDetail(id) {
 }
 $('journal').onclick = () => openDetail(null);
 $('return').onclick = () => {
+  $('exitCheck')?.remove();
   $('panel').classList.remove('open');
   ($('links').querySelector('.active .pick') || $('journal')).focus();
 };
@@ -233,7 +237,7 @@ function render() {
   $('journal').setAttribute('aria-current',selected === null ? 'true' : 'false');
   const current = links.find(l => l.id === selected);
   $('title').textContent = selected === null ? 'Журнал событий' : current?.name || 'Первое подключение';
-  $('detail').replaceChildren(...(current ? [...detail(current), ...controls(current)] :
+  $('detail').replaceChildren(...(current ? [...detail(current), ...exitPanel(current,$('exitCheck')), ...controls(current)] :
     selected === null ? journal() : firstSteps()));
   if (focus) $(focus)?.focus({preventScroll:true});
 }

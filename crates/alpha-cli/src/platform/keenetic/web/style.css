@@ -108,6 +108,11 @@ body:has(dialog[open]) { overflow:hidden }
 .actions button { width:100%; text-align:left; padding:13px 16px; display:block }
 .actions button+button { border-top:1px solid var(--line) }
 .hint { margin:8px 14px }
+.exit-actions { display:flex; flex-wrap:wrap }
+.exit-actions button { flex:1 1 8rem; padding:10px 6px; border-radius:16px }
+.exit-actions button[aria-disabled=true] { opacity:.52; cursor:default }
+.exit-actions button:hover:not([aria-disabled=true]) { color:var(--ink) }
+#exitCheck [role=status]:not(.danger) { color:var(--ink); user-select:all }
 #sheet .actions { background:var(--bg) }
 #detail>.primary { margin:16px 8px 0 0 }
 @media (max-width:560px) {

@@ -17,6 +17,25 @@ pub struct Change {
 }
 
 #[derive(Deserialize)]
+#[serde(try_from = "String")]
+pub enum ExitFamily {
+    V4,
+    V6,
+}
+
+impl TryFrom<String> for ExitFamily {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "v4" => Ok(Self::V4),
+            "v6" => Ok(Self::V6),
+            _ => Err("invalid address family"),
+        }
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Import {
@@ -32,6 +51,9 @@ pub enum Action {
     },
     Set {
         enabled: bool,
+    },
+    CheckExit {
+        family: ExitFamily,
     },
     Rename {
         name: String,
@@ -78,6 +100,31 @@ pub fn parse(input: &[u8]) -> Option<Change> {
 #[cfg(test)]
 mod tests {
     use super::parse;
+
+    #[test]
+    fn exit_requires_exactly_one_family_and_an_existing_profile() {
+        let accepts = |action: &str| {
+            let body = format!(r#"{{"slot":2,"id":"0123456789abcdef","action":{action}}}"#);
+            parse(body.as_bytes()).is_some()
+        };
+        for family in ["v4", "v6"] {
+            assert!(accepts(&format!(
+                r#"{{"kind":"check_exit","family":"{family}"}}"#
+            )));
+        }
+        for action in [
+            r#"{"kind":"check_exit"}"#,
+            r#"{"kind":"check_exit","family":"both"}"#,
+            r#"{"kind":"check_exit","family":4}"#,
+            r#"{"kind":"check_exit","family":{"v4":null}}"#,
+            r#"{"kind":"check_exit","family":"v6","url":"https://example.invalid"}"#,
+            r#"{"kind":"check_exit","family":"v4","interface":"opkgtun1"}"#,
+            r#"{"kind":"check_exit","family":"v4","family":"v6"}"#,
+        ] {
+            assert!(!accepts(action), "{action}");
+        }
+        assert!(parse(br#"{"slot":2,"action":{"kind":"check_exit","family":"v4"}}"#).is_none());
+    }
 
     #[test]
     fn mutations_need_an_id_and_never_accept_shell_or_file_fields() {

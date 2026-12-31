@@ -13,12 +13,13 @@ use super::{
     super::{
         ndm, prepare, register,
         server::{self, Settings},
-        store::{self, Entry},
+        store::{self, Entry, Source},
     },
     error, reply,
-    request::{self, Action, Change},
+    request::{self, Action, Change, ExitFamily},
     Reply, Service, Web,
 };
+use crate::platform::router_exit::{self, Family};
 
 #[derive(Default, Serialize)]
 struct Outcome {
@@ -33,6 +34,40 @@ struct Outcome {
 }
 
 type ChangeResult<T> = Result<T, &'static str>;
+
+fn success(result: &impl Serialize) -> Reply {
+    match serde_json::to_vec(result) {
+        Ok(body) => reply(
+            StatusCode::OK,
+            "application/json",
+            Bytes::from_owner(Zeroizing::new(body)),
+        ),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+fn conflict(code: &'static str) -> Reply {
+    reply(
+        StatusCode::CONFLICT,
+        "application/json",
+        format!(r#"{{"error":"{code}"}}"#),
+    )
+}
+
+fn exit_worker(service: &Service, slot: u8, id: Option<&str>) -> ChangeResult<u32> {
+    let entry = service.entries.get(&slot).ok_or("stale")?;
+    if Some(entry.id.as_str()) != id {
+        return Err("stale");
+    }
+    if !entry.enabled || !matches!(entry.source, Source::Client { .. }) {
+        return Err("exit_unavailable");
+    }
+    service
+        .workers
+        .get(&slot)
+        .and_then(|worker| worker.connected_client_pid())
+        .ok_or("exit_unavailable")
+}
 
 pub(super) async fn handle(app: &Web, req: Request<Incoming>) -> Reply {
     if !req.headers().contains_key(header::ORIGIN) {
@@ -57,6 +92,33 @@ pub(super) async fn handle(app: &Web, req: Request<Incoming>) -> Reply {
     else {
         return error(StatusCode::SERVICE_UNAVAILABLE);
     };
+    if let Action::CheckExit { family } = change.action {
+        let slot = change.slot;
+        let id = change.id.as_deref();
+        let pid = match exit_worker(&service, slot, id) {
+            Ok(pid) => pid,
+            Err(code) => return conflict(code),
+        };
+        // Keep status updates and stop requests available during the network round trip.
+        drop(service);
+        let family = match family {
+            ExitFamily::V4 => Family::V4,
+            ExitFamily::V6 => Family::V6,
+        };
+        let name = format!("opkgtun{slot}");
+        let result = router_exit::check("keenetic", &name, family, Some(pid)).await;
+        let Ok(service) = tokio::time::timeout(Duration::from_secs(3), app.service.lock()).await
+        else {
+            return error(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        if exit_worker(&service, slot, id) != Ok(pid) {
+            return conflict("stale");
+        }
+        return match result {
+            Some(exit) => success(&exit),
+            None => conflict("exit_unavailable"),
+        };
+    }
     let result = tokio::task::spawn_blocking(move || {
         let mut output = apply(&mut service, change)?;
         drop(service);
@@ -72,19 +134,8 @@ pub(super) async fn handle(app: &Web, req: Request<Incoming>) -> Reply {
     })
     .await;
     match result {
-        Ok(Ok(out)) => match serde_json::to_vec(&out) {
-            Ok(body) => reply(
-                StatusCode::OK,
-                "application/json",
-                Bytes::from_owner(Zeroizing::new(body)),
-            ),
-            Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
-        },
-        Ok(Err(code)) => reply(
-            StatusCode::CONFLICT,
-            "application/json",
-            format!(r#"{{"error":"{code}"}}"#),
-        ),
+        Ok(Ok(out)) => success(&out),
+        Ok(Err(code)) => conflict(code),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
@@ -242,7 +293,9 @@ fn apply(service: &mut Service, change: Change) -> ChangeResult<Outcome> {
             service.record(slot, "removed");
             return Ok(out);
         }
-        Action::Import { .. } | Action::Server { .. } => return Err("stale"),
+        Action::Import { .. } | Action::Server { .. } | Action::CheckExit { .. } => {
+            return Err("stale")
+        }
     };
     // Publish before signalling. A failed reload must start from the new keys.
     let enabled = entry.enabled;

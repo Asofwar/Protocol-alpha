@@ -112,11 +112,13 @@ async fn query(stream: &mut UnixStream, family: Family) -> Option<trace::Exit> {
 }
 
 // Linux abstract sockets have no file permissions. Check both endpoints.
-fn trusted(stream: &UnixStream) -> bool {
-    permitted(
-        geteuid().as_raw(),
-        stream.peer_cred().ok().map(|cred| cred.uid()),
-    )
+fn trusted(stream: &UnixStream, expected_pid: Option<u32>) -> bool {
+    let Ok(peer) = stream.peer_cred() else {
+        return false;
+    };
+    permitted(geteuid().as_raw(), Some(peer.uid()))
+        && expected_pid
+            .is_none_or(|pid| peer.pid().and_then(|v| u32::try_from(v).ok()) == Some(pid))
 }
 
 fn channel(platform: &str, name: &str) -> String {
@@ -162,7 +164,7 @@ impl Service {
             return;
         };
         while let Ok((mut stream, _)) = listener.accept().await {
-            if !trusted(&stream) {
+            if !trusted(&stream, None) {
                 continue;
             }
             // Refuse overlapping checks instead of queuing stale requests.
@@ -216,6 +218,28 @@ impl Service {
     }
 }
 
+// A supervised panel request must reach the exact child that owns the slot.
+pub(super) async fn check(
+    platform: &str,
+    name: &str,
+    family: Family,
+    expected_pid: Option<u32>,
+) -> Option<trace::Exit> {
+    super::linux::validate_ifname(name).ok()?;
+    if !geteuid().is_root() {
+        return None;
+    }
+    timeout(Duration::from_secs(12), async {
+        let mut stream = UnixStream::connect(channel(platform, name)).await.ok()?;
+        if !trusted(&stream, expected_pid) {
+            return None;
+        }
+        query(&mut stream, family).await
+    })
+    .await
+    .ok()?
+}
+
 pub(super) fn run(
     platform: &str,
     name: &str,
@@ -229,17 +253,7 @@ pub(super) fn run(
         .enable_all()
         .build()?;
     let exit = runtime
-        .block_on(async {
-            timeout(Duration::from_secs(12), async {
-                let mut stream = UnixStream::connect(channel(platform, name)).await.ok()?;
-                if !trusted(&stream) {
-                    return None;
-                }
-                query(&mut stream, family).await
-            })
-            .await
-            .ok()?
-        })
+        .block_on(check(platform, name, family, None))
         .ok_or("client exit check unavailable")?;
     println!("{}", serde_json::to_string(&exit)?);
     Ok(())
