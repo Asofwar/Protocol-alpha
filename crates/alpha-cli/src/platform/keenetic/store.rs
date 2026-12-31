@@ -34,6 +34,7 @@ pub(super) struct Entry {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) enum Source {
+    Server(super::server::Server),
     Client {
         view: Box<ProfileView>,
         psk: bool,
@@ -56,7 +57,7 @@ pub(super) fn label(value: &str) -> Result<String> {
     Ok(name.to_owned())
 }
 
-fn check_private(path: &Path, dir: bool) -> Result<()> {
+pub(super) fn check_private(path: &Path, dir: bool) -> Result<()> {
     let m = path.symlink_metadata()?;
     let regular = if dir {
         m.is_dir()
@@ -69,7 +70,7 @@ fn check_private(path: &Path, dir: bool) -> Result<()> {
     Ok(())
 }
 
-fn read_key(dir: &Path, name: &str) -> Result<Zeroizing<Vec<u8>>> {
+pub(super) fn read_key(dir: &Path, name: &str) -> Result<Zeroizing<Vec<u8>>> {
     let path = dir.join(name);
     check_private(&path, false)?;
     let b64 = Zeroizing::new(fs::read_to_string(path)?);
@@ -167,6 +168,9 @@ impl Entry {
     pub fn save(&self, dir: &Path) -> Result<()> {
         let tmp = dir.join(format!(".write-{:016x}", OsRng.next_u64()));
         let data = Zeroizing::new(serde_json::to_string(self)?);
+        if data.len() >= 512 * 1024 {
+            return Err("profile storage limit reached".into());
+        }
         keys::write_secret_file(&tmp, &data)?;
         if let Err(error) = fs::rename(&tmp, dir.join("profile.json")) {
             let _ = fs::remove_file(tmp);
@@ -177,6 +181,7 @@ impl Entry {
 
     pub fn config(&self, dir: &Path) -> Result<Config> {
         match &self.source {
+            Source::Server(server) => server.config(dir),
             Source::Client { view, psk, pq } => {
                 let key = read_key(dir, "key")?;
                 let shared = psk.then(|| read_key(dir, "psk")).transpose()?;
