@@ -110,6 +110,18 @@ for role in home guest; do
 	echo "PASS $role live issue and revoke"
 done
 
+# A slow netifd startup must not roll back a valid profile. Keep the
+# delay local to this disposable VM and the server under test.
+handler=/lib/netifd/proto/alpha.sh
+slow=$(mktemp)
+sed "/^proto_alpha_setup() {/a\\
+	if [ \"\$1\" = livesrv ]; then sleep 4; fi
+" "$handler" >"$slow"
+grep -q 'sleep 4' "$slow"
+chmod 700 "$slow"
+mount -o bind "$slow" "$handler"
+trap 'umount "$handler"; rm -f "$slow"' EXIT
+
 # Simulate the old service without a reload socket, only in this VM.
 rm /var/run/alpha-netifd/.reload-livesrv
 alpha openwrt issue livesrv Fallback udp >/dev/null
