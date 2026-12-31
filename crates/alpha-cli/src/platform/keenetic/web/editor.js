@@ -8,6 +8,10 @@ Object.assign(errors, {
   server:'Проверьте адрес сервера, частную подсеть, DNS и свободный порт.',
   unknown_files:'В папке есть посторонние файлы. Проверьте её по SSH перед удалением.'
 });
+Object.assign(errors,{
+  issue:'Проверьте, свободны ли имя и адрес, и включён ли выбранный транспорт.',
+  tls:'Проверьте адрес HTTPS, файлы сертификатов, ключ и права на каталог.'
+});
 let created;
 const sheet = $('sheet');
 const fields = $('body');
@@ -16,6 +20,8 @@ function problem(message = '') {
   $('problem').hidden = !message;
 }
 function closeSheet() {
+  const canvas = fields.querySelector('canvas');
+  if (canvas) canvas.width = 0;
   sheet.close();
   fields.replaceChildren();
   $('edit').onsubmit = null;
@@ -162,5 +168,6 @@ function controls(link) {
   actions.append(button('rename','Переименовать',() => rename(link)),del);
   const hint = el('p','hint',del.disabled ? 'Перед удалением выключите подключение.' :
     'Включите подключение в списке, чтобы запускать его вместе с роутером.');
-  return [...keenetic(link), actions, hint];
+  const clients = link.role === 'server' ? devices(link) : [];
+  return [...clients, ...keenetic(link), actions, hint];
 }
