@@ -599,6 +599,59 @@ fn reload_clients(dir: &Path) -> Result<()> {
     super::policy::sync(dir, &node, &registry.clients)
 }
 
+// Local evidence only. A later update or rollback can change the installed
+// revision without invalidating the record of the last attempt.
+fn last_update(store: &Path, role: node::Role, owner: u32) -> Option<serde_json::Value> {
+    use nix::{
+        fcntl::{open, openat, OFlag},
+        sys::stat::Mode,
+    };
+    use std::os::unix::fs::MetadataExt;
+
+    if !role.users() {
+        return None;
+    }
+    let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK;
+    let dir = fs::File::from(open(store, flags | OFlag::O_DIRECTORY, Mode::empty()).ok()?);
+    let md = dir.metadata().ok()?;
+    if md.uid() != owner || md.mode() & 0o7777 != 0o700 {
+        return None;
+    }
+    let file = fs::File::from(openat(&dir, "last-update", flags, Mode::empty()).ok()?);
+    let md = file.metadata().ok()?;
+    if !md.is_file() || md.uid() != owner || md.mode() & 0o7777 != 0o600 {
+        return None;
+    }
+    // 64 + 40 + 40 + 10 digits, longest outcome (rolled_back), four spaces and LF.
+    let bytes = bounded(file, 170).ok()?;
+    let line = std::str::from_utf8(&bytes).ok()?.strip_suffix('\n')?;
+    let mut fields = line.split(' ');
+    let id = fields.next()?;
+    let base = fields.next()?;
+    let target = fields.next()?;
+    let at = fields.next()?;
+    let outcome = fields.next()?;
+    if fields.next().is_some()
+        || !request::valid_package_id(id)
+        || !request::valid_revision(base)
+        || !request::valid_revision(target)
+        || base == target
+        || at.len() != 10
+        || at.starts_with('0')
+        || !at.bytes().all(|c| c.is_ascii_digit())
+        || !matches!(
+            outcome,
+            "started" | "installed" | "rolled_back" | "rejected" | "recovery"
+        )
+    {
+        return None;
+    }
+    let at = at.parse::<u64>().ok()?;
+    Some(serde_json::json!({
+        "id": id, "base": base, "target": target, "at": at, "outcome": outcome
+    }))
+}
+
 fn handle(
     dir: &Path,
     node: &Node,
@@ -662,11 +715,13 @@ fn handle(
                 snapshot: super::metrics::Snapshot<'a>,
                 release: super::release::Release,
                 prepared: Option<super::prepared::Prepared>,
+                last_update: Option<serde_json::Value>,
             }
             serde_json::to_vec(&PanelSnapshot {
                 snapshot: meter.snapshot(node, &state.clients, state.revision),
                 release: super::release::local(dir),
                 prepared: super::prepared::local(dir, node.role),
+                last_update: last_update(Path::new(super::release::STORE), node.role, 0),
             })
         }
         Request::Metrics {} => serde_json::to_vec(
@@ -864,6 +919,98 @@ mod tests {
     }
 
     #[test]
+    fn last_update_requires_exact_local_evidence_but_may_be_historical() {
+        let tmp = Temp::new();
+        let path = tmp.0.join("last-update");
+        let owner = nix::unistd::Uid::effective().as_raw();
+        let id = "a".repeat(64);
+        let base = "b".repeat(40);
+        let target = "c".repeat(40);
+        let record = format!("{id} {base} {target} 1730000000");
+        let write = |text: &str| super::super::atomic(&path, text.as_bytes()).unwrap();
+        let read = |role| last_update(&tmp.0, role, owner);
+        assert!(read(Role::Entry).is_none());
+        for outcome in [
+            "started",
+            "installed",
+            "rolled_back",
+            "rejected",
+            "recovery",
+        ] {
+            write(&format!("{record} {outcome}\n"));
+            for role in [Role::Entry, Role::Server] {
+                assert_eq!(
+                    read(role),
+                    Some(serde_json::json!({
+                        "id": id, "base": base, "target": target, "at": 1730000000, "outcome": outcome
+                    }))
+                );
+            }
+        }
+        assert!(read(Role::Exit).is_none() && read(Role::Relay).is_none());
+        assert!(last_update(&tmp.0, Role::Server, owner ^ 1).is_none());
+        let text = format!("{record} started\n");
+        for invalid in [
+            text.replace(&id, &id.to_uppercase()),
+            text.replace(&base, "b"),
+            text.replace(&target, &base),
+            text.replace(&target, &"g".repeat(40)),
+            text.replace("started", "done"),
+            text.replace("started", "started extra"),
+            text.replace(' ', "\t"),
+            text.trim().to_owned(),
+            text.repeat(2),
+        ] {
+            write(&invalid);
+            assert!(read(Role::Server).is_none());
+        }
+        for bad in [
+            "173000000",
+            "17300000000",
+            "0730000000",
+            "+730000000",
+            "17300000x0",
+        ] {
+            write(&text.replace("1730000000", bad));
+            assert!(read(Role::Entry).is_none());
+        }
+    }
+
+    #[test]
+    fn last_update_rejects_links_fifos_and_loose_permissions() {
+        use std::os::unix::fs::symlink;
+        let store = Temp::new();
+        let file = store.0.join("last-update");
+        let read =
+            |dir: &Path| last_update(dir, Role::Server, nix::unistd::Uid::effective().as_raw());
+        let data = format!(
+            "{} {} {} 9999999999 rolled_back\n",
+            "a".repeat(64),
+            "b".repeat(40),
+            "c".repeat(40)
+        );
+        super::super::atomic(&file, data.as_bytes()).unwrap();
+        assert!(read(&store.0).is_some());
+        let other = Temp::new();
+        symlink(&store.0, other.0.join("linked")).unwrap();
+        assert!(read(&other.0.join("linked")).is_none());
+        symlink(&file, other.0.join("last-update")).unwrap();
+        assert!(read(&other.0).is_none());
+        fs::set_permissions(&store.0, Permissions::from_mode(0o750)).unwrap();
+        assert!(read(&store.0).is_none());
+        fs::set_permissions(&store.0, Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&file, Permissions::from_mode(0o640)).unwrap();
+        assert!(read(&store.0).is_none());
+        fs::remove_file(&file).unwrap();
+        nix::unistd::mkfifo(
+            &file,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+        assert!(read(&store.0).is_none());
+    }
+
+    #[test]
     fn snapshot_adds_release_without_changing_the_legacy_fields_or_metrics() {
         let (tmp, node, mut state) = fixture();
         let revision = "a".repeat(40);
@@ -881,6 +1028,8 @@ mod tests {
         assert_eq!(snapshot["release"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(snapshot["release"]["revision"], revision);
         assert_eq!(snapshot.get("prepared"), Some(&serde_json::Value::Null));
+        assert!(snapshot.get("last_update").is_some());
+        assert!(snapshot["release"].get("last_update").is_none());
         let metrics = request(Request::Metrics {});
         assert!(!metrics.as_str().unwrap().contains(&revision));
     }
