@@ -26,6 +26,13 @@ pub(super) struct Worker {
 }
 
 impl Worker {
+    pub(super) fn connected_client_pid(&self) -> Option<u32> {
+        match self.stats.sessions.as_slice() {
+            [session] if session.connected => Some(self.child.id()),
+            _ => None,
+        }
+    }
+
     fn start(root: &Path, slot: u8, registered: bool) -> Result<Self> {
         let mut cmd = Command::new(std::env::current_exe()?);
         cmd.arg("keenetic")
