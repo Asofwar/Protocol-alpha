@@ -9,7 +9,7 @@ import {clientPath, clientsAtHop, fieldsFor, limitSummary, limitView} from "./li
 import {active, activity, exhausted, matching, groups, termNote, platforms, platformOf, escape as esc, initials, size, total, transfer, date, csv, profileFiles, shareProfile} from "./model.mjs";
 
 import {speedTarget, sameSpeedTarget, speedCommand, speedView, speedHistory, exitNames, selectAllowed, exitRows, pathChange, canSwitch, switchResult, commandFor,
-  pendingLink, checkRoute, routeMap, exits, hopDetails, releaseView, releaseTarget, changes, sampleLinks, linkReadings, slowLinks, exitComparison} from "./topology.mjs";
+  pendingLink, checkRoute, routeMap, exits, hopDetails, releaseView, releaseTarget, preparedUpdate, sameUpdate, updateProgress, changes, sampleLinks, linkReadings, slowLinks, exitComparison} from "./topology.mjs";
 
 import {summarize, dailyCsv, historyView} from "./history.mjs";
 
@@ -130,6 +130,7 @@ function showLoginCode(visible) {
 }
 
 function clearSheet() {
+  reviewedPackage = null;
   releaseRequest = null;
   auditReport = null;
   currentKeys = null;
@@ -146,7 +147,9 @@ function clearSheet() {
   message($("sheet-error"),"");
 }
 
-function locked(reason = "") {
+function locked(reason = "",resume = false) {
+  returnToServer = resume;
+  installJob = null;
   measuring = null;
   transportJob = null;
   message($("transport-state"),"");
@@ -197,7 +200,10 @@ async function request(url, data) {
     });
     const result = await response.json();
     if (response.status === 401 && !login && url !== "/methods") {
-      locked(state ? "Сеанс завершён. Войдите ещё раз." : "");
+      const resume = url === "/api" && data === undefined && installJob?.until > Date.now() &&
+        state?.endpoint === installJob.endpoint && state.release?.revision !== installJob.target;
+      if (resume) locked("Войдите ещё раз, чтобы сверить сборку после обновления.",true);
+      else locked(state ? "Сеанс завершён. Войдите ещё раз." : "");
       return null;
     }
     if (!response.ok) {
@@ -243,7 +249,8 @@ async function refresh() {
     if (warning) announce(warning,"alpha-speed");
     if (opening) {
       discoverKeys(true);
-      navigate("clients",false);
+      navigate(returnToServer ? "host" : "clients",false);
+      returnToServer = false;
     }
     else render();
   } catch (e) {
@@ -382,6 +389,15 @@ function host() {
   ];
   for (const iface of state.interfaces) info.push([iface.name,iface.up ? "Запущен" : "Остановлен",iface.up]);
   let html = values(info) + releaseView(state.release,values,verified);
+  const focused = document.activeElement?.id === "review-package";
+  const item = preparedUpdate(state,verified);
+  if (item && item.id !== installJob?.id) {
+    html += values([["Подготовлена сборка",item.target.slice(0,12)]]) +
+      '<button id="review-package" class="wide soft"' + (measuring || transportJob ? " disabled" : "") +
+      '>Посмотреть обновление</button>';
+  }
+  const progress = updateProgress(installJob,state,verified);
+  if (progress) html += '<p class="foot" role="status">' + esc(progress) + '</p>';
   if (next) {
     const reach = state.reachable;
     html += "<h2>Каскад</h2>" + values([
@@ -395,6 +411,71 @@ function host() {
     ["Начало сбора",date(state.since)],["Prometheus","/metrics"]]) +
     '<p class="foot">Для Prometheus нужен отдельный ключ. Выполните на сервере <code>sudo alphactl metrics-key</code>.</p>';
   $("details").innerHTML = html;
+  if (focused) $("review-package")?.focus({preventScroll:true});
+}
+
+let reviewedPackage = null;
+let installJob = null;
+let returnToServer = false;
+const changedPackage = "Пакет или версия сервера изменились. Откройте сведения об обновлении заново.";
+
+function reviewPackage() {
+  const item = preparedUpdate(state,verified);
+  if (!item || item.id === installJob?.id || measuring || transportJob) return;
+  openSheet("Установить обновление?",
+    values([["Сервер",item.endpoint],["Сейчас",item.base],["После обновления",item.target]]) +
+    '<p class="foot">Установится только пакет, подготовленный на этом сервере. Перед установкой сервер ещё раз проверит файлы. Если службы не запустятся, он попробует вернуть прежнюю сборку.</p>' +
+    '<p class="foot">Связь с панелью и у клиентов может ненадолго прерваться. После входа сверьте сборку в разделе «Сервер».</p>' +
+    '<button class="wide primary" id="install-package">Установить на сервере</button>' +
+    '<button class="wide plain" id="cancel">Отмена</button>');
+  reviewedPackage = item;
+}
+
+function checkPackage() {
+  if (!reviewedPackage || pending) return;
+  if (!sameUpdate(reviewedPackage,state,verified) || measuring || transportJob) {
+    reviewedPackage = null;
+    const button = $("install-package");
+    if (button) button.disabled = true;
+    message($("sheet-error"),verified ? changedPackage : messages.network);
+  }
+}
+
+async function installPackage() {
+  checkPackage();
+  const item = reviewedPackage;
+  if (!item || pending || !sheet.open) return;
+  const scope = ++generation;
+  const until = Date.now()+300000;
+  pending = true;
+  reviewedPackage = null;
+  const button = $("install-package");
+  button.disabled = true;
+  button.textContent = "Отправляем запрос…";
+  try {
+    const result = await request("/api",{action:"apply_prepared",id:item.id});
+    if (scope !== generation) return;
+    installJob = {...item,until,queued:result?.queued === true};
+  } catch (error) {
+    if (scope !== generation) return;
+    if (error.code === "prepared_changed") {
+      button.hidden = true;
+      message($("sheet-error"),changedPackage);
+      return;
+    }
+    // A restart can close the connection before the response arrives.
+    // Never repeat this operation automatically.
+    installJob = {...item,until,queued:false};
+  } finally {
+    pending = false;
+    if (scope === generation) {
+      if (installJob?.id === item.id) {
+        sheet.close();
+        host();
+      }
+      refresh();
+    }
+  }
 }
 
 let alerts = false;
@@ -714,6 +795,7 @@ function render() {
   if (page === "usage") usage();
   if (page === "host") host();
   checkReleaseView();
+  checkPackage();
   updateComparison();
   const stats = $("client-stats");
   if (stats) {
@@ -781,6 +863,7 @@ function usage() {
 }
 
 function openSheet(title,html) {
+  reviewedPackage = null;
   releaseRequest = null;
   clearProfile();
   $("sheet-title").textContent = title;
@@ -1442,6 +1525,8 @@ document.addEventListener("click",event => {
   if (key.end) { sessions(key.end); return; }
   if (key.copy) { copy(key.copy,button); return; }
   if (!state) return;
+  if (button.id === "review-package") { reviewPackage(); return; }
+  if (button.id === "install-package") { installPackage(); return; }
   if (button.id === "compare-exit") { showComparison(); return; }
   if (button.id === "show-client-path") { showClientPath(); return; }
   if (button.id === "chain-test") { testLink("chain"); return; }
