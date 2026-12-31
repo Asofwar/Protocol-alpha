@@ -607,6 +607,10 @@ fn handle(
     cmd: Request,
 ) -> Outcome<Zeroizing<Vec<u8>>> {
     let result = match cmd {
+        Request::ApplyPrepared { id } => {
+            super::prepared::apply(dir, node.role, &id)?;
+            serde_json::to_vec(&serde_json::json!({"queued": true}))
+        }
         Request::LabelNode {
             hop,
             name,

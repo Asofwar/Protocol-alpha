@@ -4,6 +4,7 @@ use std::{
     io::ErrorKind,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
+    process::{Command, Stdio},
 };
 
 use ring::digest;
@@ -11,7 +12,7 @@ use serde::Serialize;
 
 use super::{bounded, node::Role, release};
 
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq)]
 pub(super) struct Prepared {
     id: String,
     base: String,
@@ -20,6 +21,47 @@ pub(super) struct Prepared {
 
 pub(super) fn local(dir: &Path, role: Role) -> Option<Prepared> {
     read(dir, Path::new(release::STORE), role, 0)
+}
+
+type Outcome = std::result::Result<(), &'static str>;
+
+pub(super) fn apply(dir: &Path, role: Role, id: &str) -> Outcome {
+    let outcome = submit(id, || local(dir, role), super::checked);
+    match outcome {
+        Ok(()) => eprintln!("local prepared update queued"),
+        Err("prepared_changed") => eprintln!("local prepared update declined"),
+        Err(_) => eprintln!("local prepared update queue failed"),
+    }
+    outcome
+}
+
+fn submit(
+    expected: &str,
+    mut current: impl FnMut() -> Option<Prepared>,
+    run: impl FnOnce(&mut Command) -> super::Result<()>,
+) -> Outcome {
+    let approved = current()
+        .filter(|p| p.id == expected)
+        .ok_or("prepared_changed")?;
+    let mut cmd = Command::new("/usr/bin/systemd-run");
+    cmd.args([
+        "--quiet",
+        "--collect",
+        "--no-block",
+        "--unit=alpha-upgrade",
+        "/usr/local/lib/alpha-console/upgrade.sh",
+        "apply-prepared",
+        &approved.id,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    // A restage invalidates the operator's approval even for the same build.
+    // upgrade.sh claims this exact ID under the node lock after dispatch.
+    if current().as_ref() != Some(&approved) {
+        return Err("prepared_changed");
+    }
+    run(&mut cmd).map_err(|_| "unavailable")
 }
 
 // The staged manifest is a digest of a fixed file list. Do not follow its
@@ -66,8 +108,7 @@ fn read(dir: &Path, store: &Path, role: Role, owner: u32) -> Option<Prepared> {
         fields.next()?,
     );
     if fields.next().is_some()
-        || id.len() != 64
-        || !id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        || !super::request::valid_package_id(id)
         || base == target
         || release::revision(dir)? != base
         || release::revision(&pkg)? != target
@@ -126,6 +167,69 @@ mod tests {
 
     fn inspect(tmp: &Temp, role: Role) -> Option<Prepared> {
         read(&tmp.0, &tmp.0, role, nix::unistd::Uid::effective().as_raw())
+    }
+
+    #[test]
+    fn apply_prepared_queues_only_the_local_id_with_fixed_arguments() {
+        let tmp = fixture();
+        let id = "c".repeat(64);
+        let current = || inspect(&tmp, Role::Server);
+        let mut calls = 0;
+        submit(&id, current, |cmd| {
+            calls += 1;
+            assert_eq!(cmd.get_program(), "/usr/bin/systemd-run");
+            assert!(cmd.get_args().eq([
+                "--quiet",
+                "--collect",
+                "--no-block",
+                "--unit=alpha-upgrade",
+                "/usr/local/lib/alpha-console/upgrade.sh",
+                "apply-prepared",
+                &id
+            ]));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(
+            submit(&id, current, |_| Err("failed".into())),
+            Err("unavailable")
+        );
+        assert_eq!(
+            submit(&"a".repeat(64), current, |_| panic!()),
+            Err("prepared_changed")
+        );
+        assert_eq!(
+            submit(&id, || inspect(&tmp, Role::Relay), |_| panic!()),
+            Err("prepared_changed")
+        );
+    }
+
+    #[test]
+    fn apply_prepared_refuses_a_package_replaced_before_dispatch() {
+        let tmp = fixture();
+        let id = inspect(&tmp, Role::Entry).unwrap().id;
+        let next = fixture();
+        let file = next.0.join("prepared/metadata");
+        let changed = fs::read_to_string(&file)
+            .unwrap()
+            .replacen(&id, &"d".repeat(64), 1);
+        atomic(&file, changed.as_bytes()).unwrap();
+        let mut seen = false;
+        let current = || {
+            if seen {
+                fs::rename(tmp.0.join("prepared"), tmp.0.join("retired")).unwrap();
+                fs::rename(next.0.join("prepared"), tmp.0.join("prepared")).unwrap();
+            }
+            seen = true;
+            inspect(&tmp, Role::Entry)
+        };
+        assert_eq!(submit(&id, current, |_| panic!()), Err("prepared_changed"));
+        assert_ne!(inspect(&tmp, Role::Entry).unwrap().id, id);
+        assert_eq!(
+            submit(&id, || inspect(&tmp, Role::Entry), |_| panic!()),
+            Err("prepared_changed")
+        );
     }
 
     #[test]

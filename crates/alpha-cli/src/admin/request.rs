@@ -141,6 +141,8 @@ pub enum Request {
     Metrics {},
     /// Read the installed version of one delegated primary node.
     ReleaseStatus { hop: u8 },
+    /// Queue a local package already approved by root on the panel node.
+    ApplyPrepared { id: String },
     /// Internal RPC after a delivery code is checked by the web service.
     TakeInvite { hop: u8 },
     /// A name stored on this entry only. Empty clears the previous name.
@@ -297,6 +299,10 @@ pub(super) fn valid_revision(sha: &str) -> bool {
     sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+pub(super) fn valid_package_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Every relay accepts only the canonical representation. In particular,
 /// optional keys must be present and enum variants must be plain strings.
 pub fn release_reply(bytes: &[u8], target: u8) -> Option<ReleaseReply> {
@@ -332,6 +338,9 @@ pub fn parse(input: &[u8]) -> Option<Request> {
         return None;
     }
     let mut cmd = serde_json::from_slice(input).ok()?;
+    if matches!(&cmd, Request::ApplyPrepared { id } if !valid_package_id(id)) {
+        return None;
+    }
     if matches!(cmd, Request::Rate {up_mbps,down_mbps,..} if up_mbps.max(down_mbps)>MAX_RATE) {
         return None;
     }
@@ -538,6 +547,35 @@ mod tests {
             r#"{"action":"speedtest_chain","hops":2,"host":"example.org"}"#,
             r#"{"action":"speedtest_chain","hops":2,"port":80}"#,
             r#"{"action":"speedtest_chain","hops":2,"bytes":65536}"#,
+        ] {
+            assert!(parse(invalid.as_bytes()).is_none());
+        }
+    }
+
+    #[test]
+    fn apply_prepared_accepts_only_one_canonical_package_id() {
+        let id = "0123456789abcdef".repeat(4);
+        let cmd = format!(r#"{{"action":"apply_prepared","id":"{id}"}}"#);
+        assert!(parse(cmd.as_bytes()).is_some());
+        for wrong in [
+            "a".repeat(63),
+            "a".repeat(65),
+            id.to_uppercase(),
+            "g".repeat(64),
+            "/".repeat(64),
+            String::new(),
+        ] {
+            assert!(parse(cmd.replace(&id, &wrong).as_bytes()).is_none());
+        }
+        for field in [
+            "role", "path", "host", "hop", "command", "args", "url", "id",
+        ] {
+            let extra = format!(r#","{field}":"{id}"}}"#);
+            assert!(parse(cmd.replace('}', &extra).as_bytes()).is_none());
+        }
+        for invalid in [
+            r#"{"action":"apply_prepared"}"#,
+            r#"{"action":"apply_prepared","id":2}"#,
         ] {
             assert!(parse(invalid.as_bytes()).is_none());
         }
