@@ -22,6 +22,17 @@ printf '%s' '{"slot":1,"action":{"kind":"remove"}}' | post 400
 head -c 160000 /dev/zero | post 413
 state
 jq -e '(.ndmc|type)=="boolean" and .links[1].present and (.links[0].present|not)' state >/dev/null
+printf '%s' '{"slot":5,"action":{"kind":"server","name":"Collision","address":"192.168.90.2/25","endpoint":"192.0.2.1:29000"}}' | post 409
+jq -e '.error=="overlap"' result >/dev/null
+test ! -e store/slot-5
+ip addr add 10.71.1.2/32 dev lo
+slot=0
+id=$(jq -er '.links[0].id' state)
+change '{"kind":"set","enabled":true}' 409
+jq -e '.error=="overlap"' result >/dev/null
+state
+jq -e '.links[0].enabled==false' state >/dev/null
+ip addr del 10.71.1.2/32 dev lo
 slot=1
 id=$(jq -r '.links[1].id' state)
 change '{"kind":"remove"}' 409

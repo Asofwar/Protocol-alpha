@@ -49,6 +49,19 @@ routes() {
     # IPv6 can publish the TUN's own /128 and a link-local route in main.
     ip -6 route show | sed '/^fe80:.* dev opkgtun0 /d; /^fd77:71::2 dev opkgtun0 /d'
 }
+ip addr add 10.71.9.100/23 dev wan0
+ip -6 addr add fd77:71::100/64 dev wan0 nodad
+ip route get 10.71.9.20 >lan
+if timeout 3 "$alpha" keenetic run server.toml --slot 1 2>conflict; then exit 1; fi
+grep -q 'overlap' conflict
+if "$alpha" keenetic ndm server.toml --slot 1 >plan 2>conflict; then exit 1; fi
+grep -q 'overlap' conflict
+test ! -s plan
+ip route get 10.71.9.20 | cmp - lan
+ip addr del 10.71.9.100/23 dev wan0
+if timeout 3 "$alpha" keenetic run client.toml --slot 0 2>conflict; then exit 1; fi
+grep -q 'overlap' conflict
+ip -6 addr del fd77:71::100/64 dev wan0
 routes >before
 "$alpha" keenetic run client.toml --slot 0 >client.log 2>&1 &
 pids=$!

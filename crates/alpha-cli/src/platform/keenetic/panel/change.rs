@@ -131,8 +131,10 @@ fn apply(service: &mut Service, change: Change) -> ChangeResult<Outcome> {
                 port,
                 dns,
             } => {
+                let address = address.parse().map_err(|_| "subnet")?;
+                ndm::check_addresses(&[ipnet::IpNet::V4(address)], slot).map_err(|_| "overlap")?;
                 Settings {
-                    address: address.parse().map_err(|_| "subnet")?,
+                    address,
                     endpoint,
                     port,
                     dns,
@@ -161,6 +163,9 @@ fn apply(service: &mut Service, change: Change) -> ChangeResult<Outcome> {
     let mut restart = false;
     let event = match action {
         Action::Set { enabled } => {
+            if enabled && !active {
+                entry.check_addresses(slot).map_err(|_| "overlap")?;
+            }
             entry.enabled = enabled;
             if enabled {
                 "enabled"
@@ -192,6 +197,7 @@ fn apply(service: &mut Service, change: Change) -> ChangeResult<Outcome> {
             "revoked"
         }
         Action::Plan { policy } => {
+            entry.check_addresses(slot).map_err(|_| "overlap")?;
             let mut cfg = entry.config(&dir).map_err(|_| "profile")?;
             prepare(&mut cfg).map_err(|_| "profile")?;
             out.commands = Some(ndm::commands(&cfg, slot, policy).map_err(|_| "policy")?);
@@ -217,6 +223,7 @@ fn apply(service: &mut Service, change: Change) -> ChangeResult<Outcome> {
             "https"
         }
         Action::Register {} => {
+            entry.check_addresses(slot).map_err(|_| "overlap")?;
             let mut cfg = entry.config(&dir).map_err(|_| "profile")?;
             prepare(&mut cfg).map_err(|_| "profile")?;
             register::create(&cfg, slot).map_err(|_| "ndm")?;

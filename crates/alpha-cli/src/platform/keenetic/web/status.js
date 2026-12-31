@@ -13,6 +13,7 @@ function explanation(link, events) {
   if (!link.stats) {
     const last = events.find(e => e.slot === link.slot);
     const why = {
+      overlap:'Проверьте адреса туннеля. Подсеть может пересекаться с другой сетью роутера.',
       occupied:'Интерфейс уже занят. Проверьте его номер и режим постоянного TUN.',
       missing_device:'KeeneticOS ещё не создала интерфейс. Проверьте его номер и режим.',
       start_failed:'Проверьте поддержку TUN, адрес, MTU и свободные порты.',

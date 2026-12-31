@@ -162,6 +162,18 @@ impl Store {
 }
 
 impl Entry {
+    pub fn check_addresses(&self, slot: u8) -> Result<()> {
+        match &self.source {
+            Source::Client { view, .. } => {
+                let hosts: Vec<_> = view.addresses.iter().map(|a| a.addr().into()).collect();
+                super::ndm::check_addresses(&hosts, slot)
+            }
+            Source::Server(server) => {
+                super::ndm::check_addresses(&[server.settings.address.into()], slot)
+            }
+        }
+    }
+
     pub fn load(dir: &Path) -> Result<Self> {
         check_private(dir.parent().ok_or("missing store")?, true)?;
         check_private(dir, true)?;
