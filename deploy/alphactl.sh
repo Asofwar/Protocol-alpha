@@ -8,7 +8,7 @@ lib=/usr/local/lib/alpha-console
 fail() { echo "$*" >&2; exit 1; }
 ((EUID==0)) || fail 'Запустите через sudo.'
 case ${1:-status} in
-    status|doctor|login|metrics-key|restore|update|rollback|https) ;;
+    status|doctor|login|metrics-key|restore|update|rollback|stage-package|unstage-package|apply-prepared|https) ;;
     *)
         exec 7>/run/lock/alpha-console.lock
         if [[ $1 == remove || $1 == reset-access || $1 == update-caddy ]]; then flock -n 7; else flock -sn 7; fi || fail 'Узел уже обновляется.'
@@ -453,7 +453,16 @@ case "${1:-status}" in
         rm -f "$file"
         ;;
     routes) routes "${2:-}" ;;
-    update|rollback)
+    stage-package)
+        [[ $# == 2 && $2 == /* ]] || fail 'Укажите полный путь к доверенному локальному пакету.'
+        confirm 'Проверить пакет и разрешить его однократное применение на этом узле? Прежняя подготовка будет отменена.'
+        exec "$lib/upgrade.sh" "$@"
+        ;;
+    unstage-package)
+        [[ $# == 1 ]] || fail 'Команда unstage-package не принимает параметры.'
+        exec "$lib/upgrade.sh" "$@"
+        ;;
+    update|rollback|apply-prepared)
         if [[ $1 == update && $# == 2 && $2 =~ ^[a-f0-9]{40}$ ]]; then
             [[ -x $lib/install.sh ]] || fail 'Для этой установки используйте deploy/install.sh с полным SHA и параметром --update.'
             if [[ $(<"$conf/version") == "$2" ]]; then echo 'Эта версия уже установлена.'; exit 0; fi
@@ -461,8 +470,9 @@ case "${1:-status}" in
             systemd-run --quiet --wait --pipe --collect --unit=alpha-build "$lib/install.sh" "$2" --update
             exit
         fi
-        [[ ( $1 == rollback && $# == 1 ) || ( $1 == update && $# == 2 && $2 == /* ) ]] ||
-            fail 'Укажите полный SHA, путь к доверенному пакету или выполните rollback без параметров.'
+        [[ ( $1 == rollback && $# == 1 ) || ( $1 == update && $# == 2 && $2 == /* ) ||
+           ( $1 == apply-prepared && $# == 2 && $2 =~ ^[0-9a-f]{64}$ ) ]] ||
+            fail 'Укажите полный SHA, путь к пакету, идентификатор для apply-prepared или выполните rollback без параметров.'
         confirm 'Сохранить копию и сменить версию Alpha? При обновлении туннеля связь ненадолго прервётся.'
         systemd-run --quiet --wait --pipe --collect --unit=alpha-upgrade "$lib/upgrade.sh" "$@"
         ;;
@@ -538,5 +548,5 @@ case "${1:-status}" in
         rm -f /usr/local/sbin/alphactl
         echo "Управляемые службы удалены."
         ;;
-    *) fail 'Команды — status, doctor, speedtest, exit, transport, affinity, probe, login, metrics-key, reset-tokens, reset-access, invite, forget-invite, routes, backup, verify, restore, https, update, update-caddy, rollback, backup-recipient, remove.' ;;
+    *) fail 'Команды — status, doctor, speedtest, exit, transport, affinity, probe, login, metrics-key, reset-tokens, reset-access, invite, forget-invite, routes, backup, verify, restore, https, stage-package, unstage-package, apply-prepared, update, update-caddy, rollback, backup-recipient, remove.' ;;
 esac
