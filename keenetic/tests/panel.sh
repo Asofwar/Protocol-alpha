@@ -16,6 +16,13 @@ cleanup() {
 }
 trap cleanup EXIT
 mount -t sysfs sysfs /sys
+# The mount belongs only to this test's private mount namespace.
+if [ -n "${QR_TOOL:-}" ]; then
+    cp "$QR_TOOL" ./encoder
+    mount -t tmpfs tmpfs /opt
+    mkdir /opt/bin
+    cp ./encoder /opt/bin/qrencode
+fi
 ip link set lo up
 ip addr add 192.168.90.1/24 dev lo
 manage() { "$alpha" keenetic --root "$d/store" "$@"; }

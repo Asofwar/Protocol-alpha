@@ -8,7 +8,6 @@ mod register;
 mod server;
 mod store;
 mod supervisor;
-mod tool;
 
 use std::{
     io::Read,

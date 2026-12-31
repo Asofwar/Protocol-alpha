@@ -1,7 +1,7 @@
 //! Encode locally. The ASCII grid and packed bits contain the client's keys.
 
-use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use zeroize::Zeroizing;
@@ -12,38 +12,21 @@ const MAX_ASCII: usize = MAX_SIDE * (2 * MAX_SIDE + 2); // Allow CRLF.
 
 /// Return the base64 bitmap and side length. The TOML remains usable
 /// when the encoder is missing or the profile cannot fit in a single QR.
-pub(super) fn encode(profile: &str) -> Option<(Zeroizing<String>, usize)> {
+pub(super) fn encode(program: &'static str, profile: &str) -> Option<(Zeroizing<String>, usize)> {
     if profile.is_empty() || profile.len() > MAX_PROFILE {
         return None;
     }
-    let mut child = Command::new("/usr/bin/qrencode")
-        .args([
-            "-8", "-t", "ASCII", "-l", "L", "-s", "1", "-m", "0", "-o", "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    // Closing stdin signals EOF. Preserve every byte, including the final LF.
-    let sent = child
-        .stdin
-        .take()
-        .is_some_and(|mut stdin| stdin.write_all(profile.as_bytes()).is_ok());
-    let mut ascii = Zeroizing::new(Vec::with_capacity(MAX_ASCII + 2));
-    let read = child.stdout.take().and_then(|out| {
-        out.take((MAX_ASCII + 1) as u64)
-            .read_to_end(&mut ascii)
-            .ok()
-    });
-    if !sent || read.is_none_or(|n| n > MAX_ASCII) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    }
-    if !child.wait().ok()?.success() {
-        return None;
-    }
+    let mut command = Command::new(program);
+    command.args([
+        "-8", "-t", "ASCII", "-l", "L", "-s", "1", "-m", "0", "-o", "-",
+    ]);
+    let ascii = super::router_tool::capture(
+        &mut command,
+        profile.as_bytes(),
+        MAX_ASCII,
+        Instant::now() + Duration::from_secs(4),
+    )
+    .ok()?;
     pack(&ascii)
 }
 
@@ -106,7 +89,8 @@ mod tests {
         ascii[0] = b' ';
         ascii.remove(10);
         assert!(pack(&ascii).is_none());
-        assert!(encode("").is_none());
-        assert!(encode(&"x".repeat(2954)).is_none());
+        assert!(encode("/missing", "test").is_none());
+        assert!(encode("/missing", "").is_none());
+        assert!(encode("/missing", &"x".repeat(2954)).is_none());
     }
 }
