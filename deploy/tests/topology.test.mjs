@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {speedTarget, speedCommand, speedView, speedHistory, exitRows, pathChange, selectAllowed, canSwitch, switchResult, bits, commandFor,
-  pendingLink, checkRoute, routeMap, exits, hopDetails, changes, sampleLinks, linkReadings} from "../../crates/alpha-cli/src/admin/web/topology.mjs";
+  pendingLink, checkRoute, routeMap, exits, hopDetails, changes, sampleLinks, linkReadings, slowLinks} from "../../crates/alpha-cli/src/admin/web/topology.mjs";
 
 const node = {index:0, at:99, next:{tcp:true,reached:true,rtt_us:2300,attempts:10,missed:1,tx_bps:1200000,rx_bps:null}};
 const exit = {index:1,at:93,next:null,internet:{check6:true,ipv6:"2001:db8::80",at:87}};
@@ -471,4 +471,82 @@ test("router counts follow the assigned path and do not imply connected devices"
   assert.match(body(1,switched),/OpenWrt · 1/);
   assert.doesNotMatch(body(9,switched,false),/OpenWrt/);
   assert.doesNotMatch(body(0,{...live,clients:[clients[4]]}),/OpenWrt|Профили роутеров/);
+});
+
+function followRates() {
+  let history = [];
+  const check = slowLinks();
+  return (hop,now = hop?.at) => {
+    history = sampleLinks(history,hop ? [hop] : []);
+    return check(history,now);
+  };
+}
+
+test("a slowdown alert needs a fresh confirmation in the same direction", () => {
+  for (const signal of [{missed:2},{rtt_us:15000},{tcp_retrans:5},{queue_drops:21}]) {
+    const step = followRates();
+    assert.equal(step(reading(100)),"");
+    const dip = reading(104,{tx_bps:600000,...signal},signal);
+    assert.equal(step(dip),"");
+    assert.equal(step(dip),"");
+    const slow = reading(108,{tx_bps:580000},signal);
+    assert.equal(step(slow),"Снизилась скорость на участке 1 → 2. Проверьте замеры в разделе «Сеть».");
+    assert.equal(step(slow),"");
+    assert.equal(step(reading(112)),"");
+    assert.equal(step(reading(116,{tx_bps:30000,missed:5})),"");
+    assert.equal(step(reading(120,{tx_bps:80000})),"");
+  }
+});
+
+test("an isolated dip, finished transfer, gap, reboot or outage cannot confirm a slowdown", () => {
+  for (const current of [reading(108,{tx_bps:600001}),reading(108,{tx_bps:0}),
+    reading(108,{rx_bps:20,tx_bps:null}),reading(108,{tx_bps:3000,reached:false}),
+    reading(108,{tx_bps:3000,tcp:false}),reading(117,{tx_bps:3000}),
+    host(reading(108,{tx_bps:3000}),108,10,1),reading(108,{tx_bps:3000},{generation:5}),null]) {
+    const step = followRates();
+    step(reading(100));
+    step(reading(104,{tx_bps:600000,missed:3}));
+    assert.equal(step(current),"");
+  }
+  for (const [link,at] of [[{tx_bps:2000},104],[{tx_bps:3000,missed:2},119]]) {
+    const step = followRates();
+    step(reading(100));
+    step(reading(104,link),at);
+    assert.equal(step(reading(108,{tx_bps:8000})),"");
+  }
+});
+
+test("alerts track each link, expire after a minute and forget the previous session", () => {
+  let history = [];
+  const check = slowLinks();
+  function report(at,rx_bps,missed) {
+    const hop = reading(at,{rx_bps,missed});
+    history = sampleLinks(history,[hop,{...hop,index:1}]);
+    return check(history,at);
+  }
+  for (const first of [100,160]) {
+    assert.equal(report(first,1500000,0),"");
+    assert.equal(report(first+4,120000,1),"");
+    assert.equal(slowLinks()(history,first+4),"");
+    const text = report(first+8,100000,2);
+    assert.match(text,/участках 1 → 2, 2 → 3/);
+    assert.doesNotMatch(text,/Мбит|Кбит|CPU|pa-down/);
+    assert.equal(slowLinks()(history,first+8),"");
+    for (let at=first+12;at<first+60;at+=4) assert.equal(report(at,500000,2),"");
+  }
+});
+
+test("a missing report or long pause cancels confirmation without lifting the minute limit", () => {
+  for (const pause of [true,false]) {
+    const step = followRates();
+    const episode = at => {
+      step(reading(at));
+      step(reading(at+4,{tx_bps:400000,missed:2}));
+      return step(reading(at+8,{tx_bps:420000}));
+    };
+    assert.match(episode(100),/Снизилась/);
+    if (!pause) step(null,112);
+    assert.equal(episode(pause ? 124 : 116),"");
+    assert.match(episode(160),/Снизилась/);
+  }
 });
