@@ -109,7 +109,7 @@ test("local node names, resource samples and the separate backup card", () => {
   const [title,card] = hopDetails(view,1,JSON.stringify);
   assert.equal(title,"2. Стокгольм");
   assert.match(card,/1 дн. 2 ч 1 мин/);
-  assert.match(card,/Процессор","0 %/);
+  assert.match(card,/CPU узла.*?<strong>0\s%<\/strong>/s);
   assert.match(card,/Занято памяти","33 %/);
   assert.match(hopDetails(view,9,JSON.stringify)[1],/Изменить название/);
   assert.equal(hopDetails(state,9,JSON.stringify),null);
@@ -245,6 +245,73 @@ test("link charts use a distinct, bounded series per segment and transport", () 
   assert.equal(sampleLinks(log,[node])[0].length,1);
   assert.equal(sampleLinks(log,[{...node,at:424,next:{...node.next,tcp:false}}])[0].length,1);
   assert.deepEqual(sampleLinks(log,[]),[]);
+});
+
+function host(hop,at,cpu,uptime=at+120) {
+  return {...hop,at,managed:hop.index > 0,resources:{uptime,cpu,memory:33}};
+}
+
+test("host CPU uses all cores and a fixed scale, including the last hop", () => {
+  const first = [host(node,100,47),host(exit,96,50)];
+  const second = [host(node,104,63),host(exit,100,0)];
+  second[0].alpha = [{name:"pa-down",at:104,cpu:177}];
+  const log = sampleLinks(sampleLinks([],first),second);
+  const view = {...state,at:104,network:second};
+  const entry = hopDetails(view,0,JSON.stringify,log)[1];
+  assert.match(entry,/CPU узла.*?63\s%.*?Пик 63\s%/s);
+  assert.match(entry,/Процессы Alpha.*?177\s%.*?одному логическому ядру/s);
+  assert.match(linkReadings(log[0],0),/CPU узла 63\s%.*?177\s% CPU/s);
+  const last = hopDetails(view,1,JSON.stringify,log)[1];
+  assert.match(last,/CPU узла.*?0\s%.*?Пик 50\s%/s);
+  // Half of the machine's capacity must sit on the middle gridline.
+  assert.match(last,/M0\.0 22\.0h0L200\.0 40\.0/);
+  assert.doesNotMatch(last,/link-readings|До узла|Процессы Alpha|177\s%/);
+});
+
+test("a standalone CPU chart breaks on missing values and long intervals", () => {
+  const server = {...node,next:null};
+  const reports = [host(server,100,80),host(server,104,null),host(server,108,27),host(server,121,35)];
+  const log = reports.reduce((history,hop) => sampleLinks(history,[hop]),[]);
+  const show = hop => hopDetails({...state,at:hop.at,network:[hop]},0,JSON.stringify,
+    sampleLinks(log,[hop]))[1];
+  const html = show(reports.at(-1));
+  assert.match(html,/Пик 80\s%/);
+  const path = html.match(/<path d="([^"]+)"/)[1];
+  assert.equal(path.match(/M/g).length,3);
+  assert.doesNotMatch(path,/L|NaN|Infinity/);
+  assert.doesNotMatch(show(server),/CPU узла|Пик|NaN|undefined/);
+  for (const missing of [null,undefined,"9",-1,101]) {
+    const card = show(host(server,125,missing));
+    assert.match(card,/CPU узла.*?<strong>—<\/strong>/s);
+    assert.doesNotMatch(card,/NaN|undefined|null|Пик 101/);
+  }
+});
+
+test("host history follows report timestamps, five minutes and machine uptime", () => {
+  const server = {...node,next:null};
+  const before = host(server,100,95), latest = host(server,400,9);
+  const log = sampleLinks(sampleLinks([],[before]),[latest]);
+  assert.equal(sampleLinks(log,[latest])[0].length,2);
+  const chart = (history,hop) => hopDetails({...state,at:hop.at,network:[hop]},0,JSON.stringify,
+    sampleLinks(history,[hop]))[1];
+  assert.match(chart(log,latest),/Пик 95\s%/);
+  assert.match(chart(log,host(server,404,11)),/Пик 11\s%/);
+  for (const fresh of [host(server,404,7,1),host(server,390,7)]) {
+    assert.doesNotMatch(chart(log,fresh),/Пик|class="trend"/);
+  }
+  assert.doesNotMatch(chart([],latest),/Пик|class="trend"/);
+  assert.doesNotMatch(chart(sampleLinks(log,[]),latest),/Пик|class="trend"/);
+});
+
+test("a reboot restarts the host chart without erasing link diagnostics", () => {
+  const before = host(reading(100),100,99);
+  const reboot = host(reading(104),104,null,1);
+  const log = sampleLinks(sampleLinks([],[before]),[reboot]);
+  const card = hopDetails({...state,at:104,network:[reboot,exit]},0,JSON.stringify,log)[1];
+  assert.match(card,/CPU узла.*?<strong>—<\/strong>.*?Нет замеров/s);
+  assert.doesNotMatch(card,/Пик 99\s%/);
+  assert.match(card,/id="link-readings"/);
+  assert.match(linkReadings(log[0],0),/Новая серия счётчиков.*?CPU узла 99\s%/s);
 });
 
 test("plots break across missing readings and long pauses without inventing zeros", () => {

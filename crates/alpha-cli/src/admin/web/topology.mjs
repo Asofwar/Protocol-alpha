@@ -244,21 +244,24 @@ export function speedHistory() {
 
 // Three four-second observer intervals, also the lifetime of a process sample.
 const maxGap = 12;
+const hostCpu = cpu => Number.isInteger(cpu) && cpu >= 0 && cpu <= 100 ? cpu : null;
+const percent = value => value == null ? "—" : number.format(value)+"\u00a0%";
 
 // Reports arrive independently at each hop. Never stitch two transports
-// together or retain a missing segment, even if its index is reused.
+// together. A terminal server can still report its own CPU utilization.
 export function sampleLinks(previous, route = []) {
   return route.map(({index,at,next,alpha,resources}) => {
-    if (!next) return [];
+    if (!next && !resources) return [];
     const history = previous[index] || [], last = history.at(-1);
-    const {tcp,reached,rx_bps,tx_bps,rtt_us,missed,attempts} = next;
-    const sample = {at,tcp,reached,rx_bps,tx_bps,rtt_us,missed,attempts,uptime:resources?.uptime};
+    const {tcp,reached,rx_bps,tx_bps,rtt_us,missed,attempts} = next || {};
+    const sample = {at,tcp,reached,rx_bps,tx_bps,rtt_us,missed,attempts,
+      uptime:resources?.uptime,cpu:hostCpu(resources?.cpu)};
     const proc = alpha?.find(p => p.name === "pa-down");
     if (proc && proc.at <= at && at-proc.at <= maxGap) {
       const {cpu,rss_bytes,generation,tcp_retrans,queue_drops} = proc;
       sample.proc = {at:proc.at,cpu,rss_bytes,generation,tcp_retrans,queue_drops};
     }
-    if (!last || at < last.at || last.tcp !== next.tcp) return [sample];
+    if (!last || at < last.at || last.tcp !== tcp) return [sample];
     if (at === last.at) return history;
     return [...history.filter(p => at-p.at <= 300).slice(-99),sample];
   });
@@ -267,7 +270,7 @@ export function sampleLinks(previous, route = []) {
 const clock = new Intl.DateTimeFormat("ru-RU",{hour:"2-digit",minute:"2-digit",second:"2-digit"});
 const stamp = seconds => clock.format(seconds*1000);
 
-function trend(points,key,format) {
+function trend(points,key,format,ceiling) {
   const start = points[0].at, duration = points.at(-1).at-start;
   const valid = points.filter(p => Number.isFinite(p[key]));
   if (!valid.length) return "<small>Нет замеров</small>";
@@ -277,13 +280,22 @@ function trend(points,key,format) {
   for (const p of points) {
     if (!Number.isFinite(p[key])) { previous = null; continue; }
     const x = (200*(p.at-start)/duration).toFixed(1);
-    const y = (40-36*p[key]/(peak || 1)).toFixed(1);
+    const y = (40-36*p[key]/(ceiling || peak || 1)).toFixed(1);
     path += previous && p.at-previous.at <= maxGap ? `L${x} ${y}` : `M${x} ${y}h0`;
     previous = p;
   }
   return `<div class="trend"><svg aria-hidden="true" viewBox="0 0 200 44" preserveAspectRatio="none">
     <path class="gridline" d="M0 4h200M0 22h200M0 40h200"/><path d="${path}"/></svg>
     <small>Пик ${format(peak)}</small></div>`;
+}
+
+function cpuView(points) {
+  // Keep the link's diagnostics across a reboot, but start a new host chart.
+  let start = points.length-1;
+  while (start > 0 && points[start].uptime >= points[start-1].uptime) start--;
+  return `<div class="group link-stats"><div class="line">
+    <div class="rate"><span>CPU узла</span><strong>${percent(points.at(-1).cpu)}</strong><small>Все ядра</small></div>
+    ${trend(points.slice(start),"cpu",percent,100)}</div></div>`;
 }
 
 function linkView(index,link,points) {
@@ -314,6 +326,7 @@ function diagnose(p,i,points) {
   const stats = [], signs = [], changes = [];
   const now = p.proc, old = before?.proc;
   let increased = false;
+  if (p.cpu != null) stats.push("CPU узла "+percent(p.cpu));
   if (now) {
     stats.push("Alpha в "+stamp(now.at));
     if (now.cpu != null) stats.push(number.format(now.cpu)+" % CPU");
@@ -396,15 +409,17 @@ export function hopDetails(state, index, values, history = []) {
   if (hop.at) info.push(["Данные получены",Math.max(0,state.at-hop.at)+" с назад"]);
   if (spare) info.push(exitRows(state).at(-1));
   if (hop.resources) {
-    const {cpu,memory,uptime:seconds} = hop.resources;
-    info.push(["Время работы",uptime(seconds)],["Процессор",cpu == null ? "Первый замер" : cpu+" %"],["Занято памяти",memory+" %"]);
+    const {memory,uptime:seconds} = hop.resources;
+    info.push(["Время работы",uptime(seconds)],["Занято памяти",memory+" %"]);
   }
   if (!index) info.push(["Для клиентов",state.endpoint]);
   const link = hop.next;
   if (link) info.push(["Транспорт",link.tcp ? "HTTP/2 · TLS · TCP" : "UDP"]);
-  const chart = link ? linkView(index,link,history[index]?.length ? history[index] : [{...link,at:hop.at}]) : "";
+  const points = history[index]?.length ? history[index] : [{...link,at:hop.at,cpu:hostCpu(hop.resources?.cpu)}];
+  const chart = link ? linkView(index,link,points) : "";
   const ips = checks(hop.internet);
-  const html = (link ? "<h2>Сервер</h2>" : "") + values(info) + processes(hop) +
+  const html = (link ? "<h2>Сервер</h2>" : "") + (hop.resources ? cpuView(points) : "") +
+    values(info) + processes(hop) +
     (ips.length ? "<h2>Внешний адрес узла</h2>"+values(ips) : "") +
     '<p class="foot">Для диагностики на сервере выполните <code>sudo alphactl doctor</code>.</p>';
   const control = canSwitch(state,index)

@@ -216,6 +216,7 @@ async function refresh() {
     const opening = !state;
     const notice = pathChange(state?.exits,next.exits);
     if (notice) announce(notice,"alpha-path");
+    if (state && (state.endpoint !== next.endpoint || state.next !== next.next)) linkHistory = [];
     state = next;
     if (measuring && !sameSpeedTarget(state,measuring.target)) measuring.changed = true;
     linkHistory = sampleLinks(linkHistory,next.network);
