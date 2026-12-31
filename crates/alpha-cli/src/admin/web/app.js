@@ -616,7 +616,7 @@ function render() {
   if (stats) {
     const current = state.clients.find(c => c.id === selected?.id);
     stats.innerHTML = clientStats(current);
-    const route = $("client-route");
+    const route = $("show-client-path");
     if (route) {
       const path = clientPath(current,state,verified);
       route.hidden = !path;
@@ -718,8 +718,8 @@ function details(c) {
     ["Профиль выдан",date(c.issued)]
   ];
   const path = clientPath(c,state,verified);
-  const route = path ? `<div class="group"><button class="line setting" id="client-route">
-    ${icon("network")}<span>${path.summary}</span>${icon("right","chev")}</button></div>` : "";
+  const route = path ? `<div class="group"><button class="line setting" id="show-client-path">
+    ${icon("network")}<span>${path.summary}</span><span class="sr">Показать на схеме</span>${icon("right","chev")}</button></div>` : "";
   openSheet(c.name,values(rows) + route + `<h2>Трафик</h2><div id="client-stats">${clientStats(c)}</div><div class="group">` +
     button("limits",state.role === "entry" ? "Маршрут и лимиты" : "Лимиты","network") +
     button("history","История трафика","traffic") +
@@ -1295,7 +1295,7 @@ document.addEventListener("click",event => {
   if (key.end) { sessions(key.end); return; }
   if (key.copy) { copy(key.copy,button); return; }
   if (!state) return;
-  if (button.id === "client-route") { showClientPath(); return; }
+  if (button.id === "show-client-path") { showClientPath(); return; }
   if (button.id === "chain-test") { testLink("chain"); return; }
   if (button.id === "speed-test") { testLink(Number(sheet.dataset.hop)); return; }
   if (button.id === "link-readings") {

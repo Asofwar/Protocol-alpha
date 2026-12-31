@@ -75,7 +75,7 @@ button { display: inline-flex; justify-content: center; align-items: center; gap
   cursor: pointer; font-weight: 560; -webkit-tap-highlight-color: transparent; transition: background .18s,opacity .18s; }
 button:active { opacity: .65; }
 button:disabled { opacity: .52; cursor: progress; }
-:focus-visible { outline: 3px solid var(--accent); outline-offset: -3px; }
+:focus-visible, #stations button:focus { outline: 3px solid var(--accent); outline-offset: -3px; }
 input { width: 100%; min-width: 0; caret-color: var(--accent); }
 input::placeholder { color: var(--muted); opacity: 1; }
 .field { display: flex; align-items: center; padding-inline: 14px; gap: 9px; background: var(--control); border-radius: 13px; color: var(--muted); }
