@@ -35,7 +35,7 @@ const actions = {
   rate:["clients","Изменение лимита скорости",profile],
   quota:["clients","Изменение лимита трафика",profile],
   client_path:["clients","Изменение маршрута",profile],
-  terms:["clients","Изменение группы или срока",profile],
+  terms:["clients","Изменение группы, срока или платформы",profile],
   rename:["clients","Переименование клиента",profile],
   resume:["clients","Возобновление доступа",profile],
   pause:["clients","Приостановка доступа",profile],

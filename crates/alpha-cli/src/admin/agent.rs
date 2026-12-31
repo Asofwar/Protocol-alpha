@@ -25,7 +25,7 @@ use super::{
     metrics::Meter,
     node::{self, Node, Public},
     now, read_json,
-    request::{self, Request, Route, Term},
+    request::{self, Platform, Request, Route, Term},
     save_json, Result, SOCKET, USERS,
 };
 
@@ -57,6 +57,8 @@ pub(super) struct Client {
     pub(super) route: Route,
     #[serde(default)]
     pub(super) group: String,
+    #[serde(default)]
+    pub(super) platform: Platform,
     #[serde(default)]
     pub(super) expires_at: Option<u64>,
     #[serde(default)]
@@ -111,6 +113,10 @@ impl Registry {
 
     fn has_paths(&self) -> bool {
         self.clients.iter().any(|c| c.route != Route::Default)
+    }
+
+    fn has_platforms(&self) -> bool {
+        self.clients.iter().any(|c| c.platform != Platform::Unknown)
     }
 
     fn valid_policy(&self, dir: &Path, node: &Node) -> bool {
@@ -250,6 +256,9 @@ fn config_text(dir: &Path, node: &Node, registry: &Registry) -> Result<String> {
     if registry.has_terms() {
         body.push_str("# client-terms-v1\n");
     }
+    if registry.has_platforms() {
+        body.push_str("# client-platform-v1\n");
+    }
     for c in registry.clients.iter().filter(|c| c.active()) {
         body += &node::peer(
             &c.keys,
@@ -361,6 +370,7 @@ fn apply(
                 offer: None,
                 quota: None,
                 route: Route::Default,
+                platform: Platform::Unknown,
                 created: timestamp,
                 expires_at: deadline(term, None, timestamp)?,
                 expired: false,
@@ -433,6 +443,17 @@ fn apply(
             valid(rev)?;
             let client = clients.iter_mut().find(|c| c.id == id).ok_or("conflict")?;
             client.name = name;
+            change.id = id;
+            restart = false;
+        }
+        Request::ClientPlatform {
+            revision: rev,
+            id,
+            platform,
+        } => {
+            valid(rev)?;
+            let client = clients.iter_mut().find(|c| c.id == id).ok_or("conflict")?;
+            client.platform = platform;
             change.id = id;
             restart = false;
         }
@@ -534,16 +555,29 @@ fn commit(
     if !candidate.valid_policy(dir, node) {
         return Err("invalid");
     }
-    config_text(dir, node, &candidate).map_err(|_| "invalid")?;
+    let body = config_text(dir, node, &candidate).map_err(|_| "invalid")?;
     save_json(&path, &candidate).map_err(|_| "storage")?;
-    if (restart
+    if restart
         || previous.has_terms() != candidate.has_terms()
-        || previous.has_paths() != candidate.has_paths())
-        && reload().is_err()
+        || previous.has_paths() != candidate.has_paths()
     {
-        save_json(&path, previous).map_err(|_| "rollback")?;
-        reload().map_err(|_| "rollback")?;
-        return Err("reload");
+        if reload().is_err() {
+            save_json(&path, previous).map_err(|_| "rollback")?;
+            reload().map_err(|_| "rollback")?;
+            return Err("reload");
+        }
+    } else if previous.has_platforms() != candidate.has_platforms() {
+        // Only the rollback guard changes. No tunnel or policy reload is needed.
+        let config = dir.join("pa-users.toml");
+        if super::atomic(&config, body.as_bytes()).is_err() {
+            save_json(&path, previous).map_err(|_| "rollback")?;
+            // The directory sync can fail after the replacement succeeded.
+            if fs::read_to_string(&config).is_ok_and(|stored| stored == body) {
+                let old = config_text(dir, node, previous).map_err(|_| "rollback")?;
+                super::atomic(&config, old.as_bytes()).map_err(|_| "rollback")?;
+            }
+            return Err("storage");
+        }
     }
     Ok((candidate, changed))
 }
@@ -973,6 +1007,154 @@ mod tests {
         assert_eq!(state.clients[0].quota.unwrap().serial, 7);
         apply(&node, &mut state, quota(7, 0)).unwrap();
         assert!(state.clients[0].quota.is_none());
+    }
+
+    #[test]
+    fn client_platform_defaults_to_unknown_in_legacy_registries() {
+        let (_, node, mut state) = fixture();
+        apply(&node, &mut state, add()).unwrap();
+        let mut legacy = serde_json::json!(state);
+        let client = &mut legacy["clients"][0];
+        client.as_object_mut().unwrap().remove("platform");
+        client["name"] = "Keenetic".into();
+        client["group"] = "OpenWrt".into();
+        let restored: Registry = serde_json::from_value(legacy.clone()).unwrap();
+        let meter = Meter::new();
+        let view = meter.snapshot(&node, &restored.clients, restored.revision);
+        assert_eq!(serde_json::json!(view)["clients"][0]["platform"], "unknown");
+        for invalid in [
+            serde_json::json!("other"),
+            serde_json::json!({"openwrt":null}),
+        ] {
+            legacy["clients"][0]["platform"] = invalid;
+            assert!(serde_json::from_value::<Registry>(legacy.clone()).is_err());
+        }
+    }
+
+    #[test]
+    fn client_platform_changes_only_metadata_and_follows_the_profile() {
+        let (tmp, node, state) = fixture();
+        let dir = &tmp.0;
+        let reload = || restore(dir);
+        let (state, _) = commit(dir, &node, &state, add(), reload).unwrap();
+        let before = config_text(dir, &node, &state).unwrap();
+        let command = |id, revision| Request::ClientPlatform {
+            id,
+            revision,
+            platform: Platform::RouterOs,
+        };
+        let no_restart = || panic!("metadata must not restart the tunnel");
+        for stale in [command(1, 0), command(2, 1)] {
+            assert_eq!(
+                commit(dir, &node, &state, stale, no_restart).err(),
+                Some("conflict")
+            );
+        }
+        let (_, reply) = commit(dir, &node, &state, command(1, 1), no_restart).unwrap();
+        assert!(reply.profile.is_none() && reply.qr.is_none());
+        assert_eq!((reply.id, reply.revision), (1, 2));
+        let saved: Registry = read_json(&dir.join(REGISTRY)).unwrap();
+        let marked = fs::read_to_string(dir.join("pa-users.toml")).unwrap();
+        assert!(marked.contains("# client-platform-v1\n"));
+        assert!(marked.replace("# client-platform-v1\n", "") == before);
+        let mut expected = serde_json::json!(state);
+        expected["revision"] = 2.into();
+        expected["clients"][0]["platform"] = "routeros".into();
+        assert!(serde_json::json!(saved) == expected);
+
+        let terms = Request::Terms {
+            revision: 2,
+            id: 1,
+            group: "OpenWrt".into(),
+            term: Term::Keep,
+        };
+        let (state, _) = commit(dir, &node, &saved, terms, reload).unwrap();
+        let reissue = Request::Reissue { revision: 3, id: 1 };
+        let (state, _) = commit(dir, &node, &state, reissue, reload).unwrap();
+        let meter = Meter::new();
+        let view = meter.snapshot(&node, &state.clients, state.revision);
+        assert_eq!(
+            serde_json::json!(view)["clients"][0]["platform"],
+            "routeros"
+        );
+        let delete = Request::Delete { revision: 4, id: 1 };
+        let (state, _) = commit(dir, &node, &state, delete, reload).unwrap();
+        let create = Request::Create {
+            revision: 5,
+            name: "New owner".into(),
+            group: String::new(),
+            term: Term::Unlimited,
+        };
+        let (state, _) = commit(dir, &node, &state, create, reload).unwrap();
+        assert_eq!(state.clients[0].slot, 2);
+        let view = meter.snapshot(&node, &state.clients, state.revision);
+        assert_eq!(serde_json::json!(view)["clients"][0]["platform"], "unknown");
+    }
+
+    #[test]
+    fn client_platform_guard_changes_only_at_the_first_and_last_label() {
+        use std::os::unix::fs::MetadataExt;
+        let (tmp, node, state) = fixture();
+        let dir = &tmp.0;
+        let config = dir.join("pa-users.toml");
+        let reload = || restore(dir);
+        let (state, _) = commit(dir, &node, &state, add(), reload).unwrap();
+        let original = fs::read(&config).unwrap();
+        let set = |state: &Registry, platform| {
+            let cmd = Request::ClientPlatform {
+                revision: state.revision,
+                id: 1,
+                platform,
+            };
+            commit(dir, &node, state, cmd, || panic!("unnecessary restart"))
+                .unwrap()
+                .0
+        };
+        let state = set(&state, Platform::OpenWrt);
+        let marked = fs::metadata(&config).unwrap().ino();
+        assert!(fs::read_to_string(&config)
+            .unwrap()
+            .contains("# client-platform-v1\n"));
+        let state = set(&state, Platform::Keenetic);
+        assert_eq!(fs::metadata(&config).unwrap().ino(), marked);
+        assert_eq!(state.clients[0].platform, Platform::Keenetic);
+        let state = set(&state, Platform::Unknown);
+        assert!(fs::read(&config).unwrap() == original);
+
+        let pause = Request::Access {
+            revision: 4,
+            id: 1,
+            enabled: false,
+        };
+        let (state, _) = commit(dir, &node, &state, pause, reload).unwrap();
+        let disabled = fs::read(&config).unwrap();
+        let state = set(&state, Platform::RouterOs);
+        assert!(fs::read_to_string(&config)
+            .unwrap()
+            .contains("# client-platform-v1\n"));
+        let delete = Request::Delete { revision: 6, id: 1 };
+        let (state, _) = commit(dir, &node, &state, delete, || panic!("inactive client")).unwrap();
+        assert!(state.clients.is_empty());
+        assert!(fs::read(&config).unwrap() == disabled);
+    }
+
+    #[test]
+    fn client_platform_guard_write_failure_rolls_back_the_registry() {
+        let (tmp, node, state) = fixture();
+        let dir = &tmp.0;
+        let (state, _) = commit(dir, &node, &state, add(), || restore(dir)).unwrap();
+        let before = fs::read(dir.join(REGISTRY)).unwrap();
+        let config = dir.join("pa-users.toml");
+        fs::rename(&config, dir.join("original.toml")).unwrap();
+        fs::create_dir(&config).unwrap();
+        let cmd = Request::ClientPlatform {
+            revision: 1,
+            id: 1,
+            platform: Platform::OpenWrt,
+        };
+        let result = commit(dir, &node, &state, cmd, || panic!("unnecessary restart"));
+        assert_eq!(result.err(), Some("storage"));
+        assert!(fs::read(dir.join(REGISTRY)).unwrap() == before);
     }
 
     #[test]

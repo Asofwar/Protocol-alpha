@@ -75,6 +75,36 @@ pub enum Route {
     Local,
 }
 
+/// Router platform recorded by the operator, independent of tunnel settings.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase", try_from = "String")]
+pub enum Platform {
+    /// Unclassified or created before platforms were recorded.
+    #[default]
+    Unknown,
+    /// OpenWrt router.
+    OpenWrt,
+    /// Keenetic router.
+    Keenetic,
+    /// MikroTik RouterOS router.
+    RouterOs,
+}
+
+// Serde's default enum decoder also accepts objects such as {"openwrt":null}.
+impl TryFrom<String> for Platform {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "unknown" => Ok(Self::Unknown),
+            "openwrt" => Ok(Self::OpenWrt),
+            "keenetic" => Ok(Self::Keenetic),
+            "routeros" => Ok(Self::RouterOs),
+            _ => Err("invalid platform"),
+        }
+    }
+}
+
 /// Subscription changes are relative to the server clock or a later deadline.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -161,6 +191,12 @@ pub enum Request {
         revision: u64,
         id: u64,
         name: String,
+    },
+    /// Change only the router platform displayed for an existing profile.
+    ClientPlatform {
+        revision: u64,
+        id: u64,
+        platform: Platform,
     },
     /// Allow or suspend a peer without rotating keys.
     Access {
@@ -353,6 +389,38 @@ mod tests {
         for route in ["", "pa-users", "auto", "10.0.0.1", "wan"] {
             assert!(parse(request(route).as_bytes()).is_none());
         }
+    }
+
+    #[test]
+    fn client_platform_requires_an_explicit_known_string() {
+        use serde_json::json;
+        let command =
+            |platform| json!({"action":"client_platform","id":2,"revision":5,"platform":platform});
+        for platform in ["unknown", "openwrt", "keenetic", "routeros"] {
+            let body = command(json!(platform));
+            let parsed = parse(body.to_string().as_bytes()).unwrap();
+            let wire = serde_json::to_vec(&parsed).unwrap();
+            assert_eq!(json!(parse(&wire).unwrap()), body);
+        }
+        for invalid in [
+            json!(""),
+            json!("OpenWrt"),
+            json!("routeros "),
+            json!("linux"),
+            json!(null),
+            json!(0),
+            json!({"openwrt":null}),
+        ] {
+            assert!(parse(command(invalid).to_string().as_bytes()).is_none());
+        }
+        for missing in ["revision", "id", "platform"] {
+            let mut body = command(json!("openwrt"));
+            body.as_object_mut().unwrap().remove(missing);
+            assert!(parse(body.to_string().as_bytes()).is_none());
+        }
+        let mut mixed = command(json!("openwrt"));
+        mixed["group"] = "Home".into();
+        assert!(parse(mixed.to_string().as_bytes()).is_none());
     }
 
     #[test]
