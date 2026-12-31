@@ -123,3 +123,10 @@ h2+.actions { margin-top:0 }
   overflow-wrap:anywhere; user-select:all; font-size:.86rem }
 .actions button:hover:enabled { color:var(--ink) }
 .switch[aria-busy=true] { opacity:.62 }
+.devices { margin:16px 14px 0 }
+.devices h2 { margin:0 }
+.actions .line+button { border-top:1px solid var(--line) }
+#download { width:100% }
+canvas { display:block; margin:14px auto; width:min(100%,384px); height:auto; image-rendering:pixelated; border-radius:9px }
+.line button { min-width:72px }
+.line .grow { overflow-wrap:anywhere }

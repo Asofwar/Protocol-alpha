@@ -49,7 +49,7 @@ open_panel() {
 }
 stop_panel() { kill "$pid"; wait "$pid"; pid=; }
 open_panel
-for page in / /style.css /app.js /editor.js /native.js /icon.svg; do
+for page in / /style.css /app.js /editor.js /native.js /devices.js /icon.svg; do
     test "$(code "$base$page")" = 200
     grep -iq 'frame-ancestors' headers
     grep -iq 'no-store' headers

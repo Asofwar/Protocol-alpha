@@ -181,6 +181,10 @@ impl Web {
                 "text/javascript; charset=utf-8",
                 include_str!("web/native.js"),
             )),
+            (&Method::GET, "/devices.js") => Some((
+                "text/javascript; charset=utf-8",
+                include_str!("web/devices.js"),
+            )),
             (&Method::GET, "/icon.svg") => Some((
                 "image/svg+xml",
                 include_str!("../../../../../apps/desktop/icons/protocol-alpha.svg"),
