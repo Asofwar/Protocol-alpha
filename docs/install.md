@@ -13,6 +13,8 @@
 | Linux x86_64 | да | да | да | готово, входит в релизный workflow |
 | Linux на других архитектурах | да | да | да | только сборка из исходников, в CI не проверяется |
 | [OpenWrt 24.10 и 25.12 с LuCI](openwrt.md) | да | да | да | `alpha-openwrt` для архитектуры роутера и общий модуль `luci-proto-alpha`, форматы IPK и APK |
+| [Keenetic с Entware](keenetic.md) | да | да | да | комплект для MIPS, MIPSel и ARM64 с установщиком и веб-панелью |
+| [MikroTik ARM64](routeros.md) | да | да | да | Linux CLI в контейнере RouterOS 7, нужен TUN. Запуск на оборудовании пока не проверен |
 | Windows 10 и 11, x86_64 | да, через Wintun; транспорт `udp`, `https`, `auto` | нет | нет | готово, входит в релизный workflow |
 | macOS | да, через `utun`, запуск `sudo alpha up`; транспорт `udp`, `https`, `auto` | нет | нет | готово, архив для Apple silicon входит в релизный workflow; для Mac на Intel только сборка из исходников: [macOS](macos.md) |
 | Android 8.0 и новее, ARM64 или x86-64 | да, приложение ([Android](android.md#7-приложение-app)) | нет | нет | готово, подписанный APK входит в релизы после v0.1.0 |
@@ -38,6 +40,8 @@
 | `ProtocolAlpha-X.Y.Z-macos-arm64.pkg` | Приложение и служба для Mac с Apple silicon. В старых выпусках DMG содержит только приложение. |
 | `protocol-alpha_X.Y.Z-1_amd64.deb`, `protocol-alpha-X.Y.Z-1.x86_64.rpm` | Настольное приложение для Linux x86_64 (Debian и Ubuntu; Fedora, RHEL и openSUSE) |
 | `ProtocolAlpha-X.Y.Z-android.apk` | Приложение для Android 8.0 и новее, ARM64 и x86-64, начиная с релиза после v0.1.0 ([установка](android.md#установка-из-релиза)) |
+| `alpha-openwrt-*`, `alpha-keenetic-*`, `alpha-client-arm64.tar`, `alpha-server-arm64.tar` | [Пакеты для роутеров и проверка подписи](routers.md), начиная с 0.1.5 |
+| `clients-v1` | подписанный список установщиков Windows и Android и пакетов для роутеров |
 | `SHA256SUMS` | контрольные суммы SHA-256 всех файлов |
 
 Приложение и служба `alpha service` нужны одной версии. В Windows их устанавливает MSI, на Mac — PKG. Если вы скачали старый DMG или ставите приложение на Linux, установите службу отдельно из архива того же выпуска. [Инструкция для настольного приложения](desktop-app.md#установка).

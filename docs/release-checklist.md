@@ -89,7 +89,9 @@
 - [ ] Версия в `[workspace.package]` корневого `Cargo.toml` равна `X.Y.Z`. Настольное приложение и приложение для Android берут версию оттуда же.
 - [ ] Если версия несовместима со старыми серверами, в `release.yml` стоит `UPDATE_AUTOMATIC: "false"`, иначе `"true"` ([Обновления клиентов](updates.md#как-выходит-файл-обновления)).
 - [ ] Тег на свежей `main`: `git tag vX.Y.Z && git push origin vX.Y.Z`. Workflow Release проверяет, что тег совпадает с версией, прогоняет тесты, собирает всё и публикует релиз.
-- [ ] На странице релиза три архива `alpha`, MSI, PKG, DEB, RPM, APK и `SHA256SUMS`; сумма скачанного файла совпадает.
+- [ ] На странице выпуска есть три архива CLI, MSI, PKG, DEB, RPM, APK для Android, `clients-v1` и `SHA256SUMS`. Контрольные суммы скачанных файлов совпадают.
+- [ ] В каталоге роутеров есть [комплекты для OpenWrt, Keenetic и MikroTik](routers.md). Из корня репозитория выполнены `sh scripts/routers/catalog.sh dist` и `alpha update verify dist/clients-v1 --packages dist`. В `dist` лежат все файлы выпуска.
+- [ ] На OpenWrt и Keenetic при выдаче и отзыве второго профиля сохраняется первое подключение. Отозванный профиль больше не работает. В образах ARM64 для MikroTik проверены обе роли и передача данных в обе стороны.
 - [ ] Job `announce` зелёная, `alpha update check` из этого релиза отвечает `this is the newest version`.
 - [ ] APK из релиза ставится на телефон поверх APK прошлого релиза, профили на месте.
 
