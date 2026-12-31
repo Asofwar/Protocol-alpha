@@ -22,7 +22,7 @@ if [ -n "${ALPHA_ROUTER_CACHE:-}" ]; then
     [ -f "$src" ] || { echo "Missing cached file: ${path##*/}" >&2; exit 1; }
     cp "$src" "$file"
 else
-    curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 20 \
+    curl --proto '=https' --proto-redir '=https' -fsSL --retry 5 --retry-all-errors --connect-timeout 20 \
         --max-time 1200 "https://downloads.openwrt.org/releases/$path" -o "$file"
 fi
 (cd "$dest" && printf '%s  archive.tar.zst\n' "$sha" | sha256sum -c -)

@@ -39,6 +39,7 @@ jobs:
           sh scripts/routers/tests/build.sh
           sh scripts/routers/tests/assemble.sh
           sh scripts/routers/tests/openwrt-kit.sh
+          sh scripts/routers/tests/unpack.sh
       - id: list
         run: |
           arches="$(sh scripts/routers/build.sh list)"

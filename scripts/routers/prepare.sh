@@ -16,7 +16,7 @@ while read -r digest path; do
     if [ -n "${ALPHA_ROUTER_CACHE:-}" ]; then
         cp "$ALPHA_ROUTER_CACHE/luci/$(basename "$path")" "$src/$path"
     else
-        curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 120 \
+        curl --proto '=https' --proto-redir '=https' -fsSL --retry 5 --retry-all-errors --max-time 120 \
             "https://raw.githubusercontent.com/openwrt/luci/$rev/modules/luci-base/src/$path" \
             -o "$src/$path"
     fi
