@@ -5,7 +5,7 @@ import {securityView, enrollmentView, factorRequest, loginBody, pauseText, codeN
 import {sessionsView, confirmRevoke} from "./access.mjs";
 import {installPanel, instructions} from "./install.mjs";
 import {clientLink} from "./invite.mjs";
-import {clientPath, fieldsFor, limitSummary, limitView} from "./limits.mjs";
+import {clientPath, clientsAtHop, fieldsFor, limitSummary, limitView} from "./limits.mjs";
 import {active, activity, exhausted, matching, groups, termNote, escape as esc, initials, size, total, transfer, date, csv, profileFiles, shareProfile} from "./model.mjs";
 
 import {speedTarget, speedCommand, speedView, exitNames, selectAllowed, exitRows, pathChange, canSwitch, switchResult, commandFor,
@@ -52,6 +52,7 @@ let state = null;
 let linkHistory = [];
 let page = "clients";
 let filter = "all";
+let nodeFilter = null;
 let pending = false;
 let updating = false;
 let generation = 0;
@@ -164,6 +165,9 @@ function locked(reason = "") {
   $("reveal").setAttribute("aria-label","Показать ключ");
   $("query").value = "";
   filter = "all";
+  nodeFilter = null;
+  $("node-scope").hidden = true;
+  $("scope-name").textContent = "";
   $("groups").replaceChildren(new Option("Все группы",""));
   $("groups").hidden = true;
   page = "clients";
@@ -256,8 +260,22 @@ function person(c) {
   </span>`;
 }
 
+function resetFilters(node = null) {
+  nodeFilter = node;
+  filter = "all";
+  $("groups").value = "";
+  $("query").value = "";
+}
+
 function list() {
-  const all = state.clients;
+  const scope = nodeFilter === null ? null : clientsAtHop(state,nodeFilter,verified);
+  const all = nodeFilter === null ? state.clients : scope?.clients || [];
+  $("node-scope").hidden = nodeFilter === null;
+  if (nodeFilter !== null) {
+    const name = state.labels?.[nodeFilter] || (nodeFilter === 9 ? "Резервный выход" : "Узел "+(nodeFilter+1));
+    const note = !scope ? "Нет отчёта об узле" : scope.unknown ? "Маршрут неизвестен для "+scope.unknown : "";
+    $("scope-name").textContent = [name,note].filter(Boolean).join(" · ");
+  }
   const group = $("groups");
   const names = groups(all);
   if (JSON.stringify([...group.options].slice(1).map(o => o.value)) !== JSON.stringify(names)) {
@@ -266,7 +284,7 @@ function list() {
     if (names.includes(prev)) group.value = prev;
   }
   group.hidden = !names.length;
-  const items = matching(state,filter,$("query").value,group.value);
+  const items = matching({...state,clients:all},filter,$("query").value,group.value);
   for (const item of document.querySelectorAll("[data-filter]")) {
     item.setAttribute("aria-pressed",String(item.dataset.filter === filter));
   }
@@ -308,7 +326,7 @@ function list() {
   $("client-list").hidden = !items.length;
   $("empty").hidden = !!items.length;
   if (!items.length) {
-    const empty = !all.length;
+    const empty = !state.clients.length;
     $("empty").querySelector("h2").textContent = empty ? "Пока нет клиентов" : "Нет совпадений";
     $("empty").querySelector("p").textContent = empty ? "Создайте профиль и передайте его владельцу устройства файлом или через QR-код." : "Измените запрос или сбросьте фильтр.";
     $("empty-action").textContent = empty ? "Создать профиль" : "Показать всех";
@@ -545,7 +563,7 @@ function network() {
   if (sheet.open && sheet.dataset.hop != null) {
     const [title, html] = hopDetails(state,Number(sheet.dataset.hop),values,linkHistory) ||
       ["Узел недоступен",'<p>Нет свежего отчёта об этом узле.</p>'];
-    const restore = ["change-link","name-node","speed-test","link-readings"].find(id => document.activeElement?.id === id);
+    const restore = ["change-link","name-node","speed-test","link-readings","node-clients"].find(id => document.activeElement?.id === id);
     $("sheet-title").textContent = title;
     $("sheet-inner").innerHTML = html;
     if (restore) ($(restore) || $("close-sheet")).focus({preventScroll:true});
@@ -901,7 +919,7 @@ async function submit(form) {
       return;
     }
     if (result.profile) {
-      if (action === "create") { $("groups").value = ""; filter = "all"; $("query").value = ""; }
+      if (action === "create") resetFilters();
       newProfile(result,data.name || selected.name);
     } else {
       sheet.close();
@@ -1248,10 +1266,13 @@ $("reveal").onclick = () => {
 $("add").onclick = create;
 $("empty-action").onclick = () => {
   if (!state.clients.length) { create(); return; }
-  $("groups").value = "";
-  $("query").value = "";
-  filter = "all";
+  resetFilters();
   list();
+};
+$("clear-node").onclick = () => {
+  nodeFilter = null;
+  list();
+  $("query").focus();
 };
 $("groups").onchange = list;
 $("query").oninput = list;
@@ -1302,6 +1323,14 @@ document.addEventListener("click",event => {
     const index = Number(sheet.dataset.hop);
     delete sheet.dataset.hop;
     openSheet("Замеры на участке",linkReadings(linkHistory[index],index));
+    return;
+  }
+  if (button.id === "node-clients") {
+    const index = Number(sheet.dataset.hop);
+    if (!Number.isInteger(index)) return;
+    sheet.close();
+    resetFilters(index);
+    navigate("clients");
     return;
   }
   if (button.id === "name-node") { editNode(); return; }

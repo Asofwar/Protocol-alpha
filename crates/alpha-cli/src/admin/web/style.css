@@ -132,6 +132,9 @@ nav button[aria-current=page] svg { color: inherit; }
 header,.toolbar,.sheet-head { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
 header { margin-bottom: 28px; min-height: 44px; }
 .toolbar { margin-bottom: 19px; }
+#node-scope { display:flex; flex-wrap:wrap; gap:0 12px; align-items:center; justify-content:space-between; margin:-6px 0 10px; }
+#scope-name { overflow-wrap:anywhere; font-weight:570; }
+#clear-node { padding-inline:0; font-size:.94rem; }
 .client-search { display:flex; align-items:center; min-width:0; flex:1; gap:10px; }
 .client-search .search { min-width:0; }
 #groups,#client-term,#client-route { min-width:0; border:0; border-radius:13px; color:var(--accent); background:var(--control); font:inherit; padding:0 10px; min-height:41px; }
