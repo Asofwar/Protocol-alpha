@@ -6,7 +6,7 @@ import {sessionsView, confirmRevoke} from "./access.mjs";
 import {installPanel, instructions} from "./install.mjs";
 import {clientLink} from "./invite.mjs";
 import {clientPath, clientsAtHop, fieldsFor, limitSummary, limitView} from "./limits.mjs";
-import {active, activity, exhausted, matching, groups, termNote, platforms, platformOf, escape as esc, initials, size, total, transfer, date, csv, profileFiles, shareProfile} from "./model.mjs";
+import {active, activity, exhausted, matching, groups, termNote, platforms, platformOf, exitGuide, escape as esc, initials, size, total, transfer, date, csv, profileFiles, shareProfile} from "./model.mjs";
 
 import {speedTarget, sameSpeedTarget, speedCommand, speedView, speedHistory, exitNames, selectAllowed, exitRows, pathChange, canSwitch, switchResult, commandFor,
   pendingLink, checkRoute, routeMap, exits, hopDetails, releaseView, releaseTarget, preparedUpdate, sameUpdate, updateReceipt, updateProgress, changes, sampleLinks, linkReadings, slowLinks, exitComparison} from "./topology.mjs";
@@ -903,11 +903,11 @@ function showClientPath() {
 
 function showComparison(client) {
   openSheet("Сверить внешний IP",`
-    <p>Подключите устройство к Alpha и проверьте его внешний адрес. На Android откройте «Выход в интернет» в подключённом профиле.</p>
+    <p id="exit-guide">${esc(exitGuide(client))}</p>
     ${client ? '<div class="group" id="assigned-exit"></div>' : ""}
     <form id="compare-address" autocomplete="off">
       <label for="observed-ip">Внешний IP устройства</label>
-      <div class="field"><input id="observed-ip" placeholder="2001:db8::1" autocapitalize="none" spellcheck="false" dir="ltr" required></div>
+      <div class="field"><input id="observed-ip" aria-describedby="exit-guide" placeholder="2001:db8::1" autocapitalize="none" spellcheck="false" dir="ltr" required></div>
       <button class="wide primary">Сверить с узлами</button>
     </form>
     <p id="comparison-result" class="foot" role="status"></p>
@@ -923,6 +923,8 @@ function updateComparison(submitted = false) {
   const assigned = $("assigned-exit");
   if (assigned) {
     const client = state.clients.find(c => c.id === selected?.id);
+    const guide = $("exit-guide"), text = exitGuide(client);
+    if (guide.textContent !== text) guide.textContent = text;
     const path = clientPath(client,state,verified);
     assigned.innerHTML = client ? `<div class="line setting"><span>${esc(client.name)}<small>${path?.summary || "Отдельный сервер"}</small></span></div>`
       : '<div class="line">Профиль удалён.</div>';

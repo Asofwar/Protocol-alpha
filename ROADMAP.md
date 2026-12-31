@@ -841,7 +841,7 @@ keepalive = 25
 | ID | Задача | Зависит от | Файлы | Статус |
 |---|---|---|---|---|
 | T-40.1 | Проверить внешний IPv4 или IPv6 из клиентского контейнера RouterOS ARM64 | T-36.2 | `alpha-cli`, `openwrt/compile.sh`, `routeros`, `docs/routeros.md` | done (PR #483) |
-| T-40.2 | В карточке профиля подсказать, где проверить внешний IP роутера | T-36.1, T-36.3, T-36.4, T-40.1 | `admin/web`, `deploy/tests`, `docs/console.md` | todo |
+| T-40.2 | В карточке профиля подсказать, где проверить внешний IP роутера | T-36.1, T-36.3, T-36.4, T-40.1 | `admin/web`, `deploy/tests`, `docs/console.md` | done (PR #484) |
 
 ## После версии 0.1
 
