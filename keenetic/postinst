@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+case ${IPKG_INSTROOT:-} in ''|/) ;; *) exit 0 ;; esac
+if ! /opt/etc/init.d/S99protocol-alpha start; then
+    echo 'Package installed. Check the settings and start the service manually.' >&2
+fi

@@ -48,7 +48,10 @@ open_panel() {
     exit 1
 }
 stop_panel() { kill "$pid"; wait "$pid"; pid=; }
-open_panel
+printf '123\n' >store/service.pid
+open_panel --managed
+test "$(cat store/service.pid)" = "$pid"
+test "$(stat -c %a store/service.pid)" = 600
 for page in / /style.css /app.js /editor.js /native.js /devices.js /icon.svg; do
     test "$(code "$base$page")" = 200
     grep -iq 'frame-ancestors' headers
@@ -84,10 +87,12 @@ openssl req -newkey rsa:2048 -x509 -nodes -days 1 -subj '/CN=router.test' \
     -addext 'subjectAltName=DNS:router.test' -keyout tls.key -out cert.pem 2>ssl.log
 sh "$tests/actions.sh" "$base"
 stop_panel
+test ! -e store/service.pid
 base=https://router.test:9473
 export CURL_CA_BUNDLE="$d/cert.pem"
 open_panel --listen 192.168.90.1:9473 --cert cert.pem --key tls.key --domain router.test
 test "$(code -H @auth -H "Origin: $base" "$base/api/status")" = 200
 test "$(code -H @auth -H 'Origin: http://router.test:9473' "$base/api/status")" = 403
+test ! -e store/service.pid
 stop_panel
 echo "Keenetic: local-only default, restricted LAN TLS, authentication, origin and redaction OK"

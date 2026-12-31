@@ -23,6 +23,11 @@ test "$(tar -xOzf "$1" ./debian-binary)" = 2.0
 tar -xOzf "$1" ./control.tar.gz >"$d/control"
 tar -xOzf "$1" ./data.tar.gz >"$d/data"
 tar -xOzf "$d/control" ./control >"$d/metadata"
+tar -xOzf "$d/data" ./opt/etc/init.d/S99protocol-alpha | cmp - keenetic/S99protocol-alpha
+for hook in postinst prerm; do
+    tar -xOzf "$d/control" "./$hook" | cmp - "keenetic/$hook"
+    IPKG_INSTROOT=/offline sh "keenetic/$hook"
+done
 grep -Fxq "Architecture: $feed" "$d/metadata"
 grep -Fxq 'Package: protocol-alpha' "$d/metadata"
 tar -xOzf "$d/data" ./opt/bin/alpha | cmp - "$build/alpha"

@@ -1,0 +1,63 @@
+#!/bin/sh
+# Entware rc.unslung calls this file with start, stop or check.
+set -eu
+umask 077
+export PATH=/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin
+unset LD_LIBRARY_PATH LD_PRELOAD
+bin=/opt/bin/alpha
+root=/opt/etc/alpha-keenetic
+pidfile=$root/service.pid
+same_panel() {
+    case "$1" in ''|0*|1|*[!0-9]*) return 1 ;; esac
+    test -r "/proc/$1/cmdline" || return 1
+    test "$(readlink "/proc/$1/exe")" = "$(readlink -f "$bin")" || return 1
+    test "$(tr '\000' '\n' 2>/dev/null <"/proc/$1/cmdline" | sed -n '2,4p')" = "$(printf 'keenetic\npanel\n--managed')"
+}
+running() {
+    [ -f "$pidfile" ] || return 1
+    pid=$(cat "$pidfile") || return 1
+    same_panel "$pid"
+}
+start() {
+    if [ -e "$root/disabled" ]; then echo 'Protocol Alpha disabled'; return 0; fi
+    if running; then echo 'Protocol Alpha already running'; return 0; fi
+    set -- keenetic panel --managed
+    # The optional file contains a socket address and a DNS name. Never source it.
+    if [ -f "$root/panel.https" ]; then
+        listen=$(sed -n '1p' "$root/panel.https")
+        host=$(sed -n '2p' "$root/panel.https")
+        set -- "$@" --listen "$listen" --cert "$root/fullchain.pem" --key "$root/tls.key"
+        if [ -n "$host" ]; then set -- "$@" --domain "$host"; fi
+    fi
+    (trap '' HUP; exec "$bin" "$@") </dev/null >/dev/null 2>&1 &
+    child=$!
+    n=0
+    while [ "$n" -lt 15 ]; do
+        if running && [ "$pid" = "$child" ]; then echo 'Protocol Alpha started'; return 0; fi
+        if ! kill -0 "$child" 2>/dev/null; then break; fi
+        n=$((n + 1))
+        sleep 1
+    done
+    echo 'Protocol Alpha failed to start. Check panel.https, the port and private file permissions.' >&2
+    return 1
+}
+stop() {
+    if ! running; then echo 'Protocol Alpha not running'; return 0; fi
+    kill -TERM "$pid"
+    n=0
+    while same_panel "$pid"; do
+        if [ "$n" -ge 30 ]; then echo 'Protocol Alpha is still stopping' >&2; return 1; fi
+        n=$((n + 1))
+        sleep 1
+    done
+    echo 'Protocol Alpha stopped'
+}
+case ${1:-} in
+    start) start ;;
+    stop|kill) stop ;;
+    restart|reconfigure) stop; start ;;
+    status|check)
+        if running; then echo "Protocol Alpha running (PID $pid)"
+        else echo 'Protocol Alpha stopped'; exit 1; fi ;;
+    *) echo "Usage: $0 {start|stop|restart|status}" >&2; exit 2 ;;
+esac
