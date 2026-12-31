@@ -30,6 +30,10 @@ struct Args {
     /// Validate the route, keys and TLS certificate without binding sockets.
     #[arg(long)]
     check: bool,
+
+    #[cfg(target_os = "linux")]
+    #[command(flatten)]
+    buffers: alpha_cli::udp_family::TransitBuffers,
 }
 
 fn main() -> Result<(), Error> {
@@ -46,7 +50,12 @@ fn main() -> Result<(), Error> {
     {
         let port = udp.interface.listen_port.ok_or("missing UDP port")?;
         let (udp, https, settings) = responders;
-        runtime::run(port, settings, bridge::Bridge::new(udp, https, policy))
+        runtime::run(
+            port,
+            args.buffers,
+            settings,
+            bridge::Bridge::new(udp, https, policy),
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {

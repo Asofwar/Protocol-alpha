@@ -21,6 +21,8 @@ use zeroize::Zeroizing;
 #[derive(Parser)]
 #[command(name = "alpha-relay", version)]
 pub(super) struct Args {
+    #[command(flatten)]
+    pub buffers: alpha_cli::udp_family::TransitBuffers,
     /// Specific local UDP address and port.
     #[arg(long)]
     pub udp_bind: SocketAddr,

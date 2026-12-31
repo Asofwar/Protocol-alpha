@@ -98,7 +98,7 @@ async fn next<T>(mut poll: impl FnMut() -> Option<T>) -> T {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn carries_packets_over_real_sockets_and_stops_on_request() {
     let (bridge, router, exit) = hosts();
-    let udp = bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let udp = bind("127.0.0.1:0".parse().unwrap(), Default::default()).unwrap();
     let entry = udp.local_addr().unwrap();
     let cert = Cert::new();
     let (tx, rx) = mpsc::sync_channel(HTTPS_INBOUND_DEPTH);

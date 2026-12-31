@@ -15,16 +15,14 @@ pub(super) async fn forward(
     udp: UdpSocket,
     peer: SocketAddr,
     settings: HttpsClientSettings,
+    buffers: alpha_cli::udp_family::TransitBuffers,
 ) -> Result<(), ClientError> {
     let &[exit] = settings.addrs.as_slice() else {
         return Err("expected one fixed HTTPS address".into());
     };
     udp.connect(peer)?;
     udp.set_nonblocking(true)?;
-    let socket = socket2::SockRef::from(&udp);
-    // Request the usual Alpha buffers, subject to the host's unprivileged limits.
-    let _ = socket.set_recv_buffer_size(4 << 20);
-    let _ = socket.set_send_buffer_size(4 << 20);
+    buffers.apply(&udp);
     let reader = tokio::net::UdpSocket::from_std(udp.try_clone()?)?;
     // The descriptors share a receive queue. Tokio handles readiness while
     // recv_coalesced reads the kernel's UDP_GRO control message.

@@ -19,7 +19,7 @@ async fn main() -> Result<(), alpha_cli::client::ClientError> {
     let args = settings::Args::parse();
     let https = args.settings()?;
     let udp = std::net::UdpSocket::bind(args.udp_bind)?;
-    relay::forward(udp, args.udp_peer, https).await
+    relay::forward(udp, args.udp_peer, https, args.buffers).await
 }
 
 #[cfg(not(target_os = "linux"))]
