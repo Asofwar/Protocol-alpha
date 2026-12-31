@@ -232,6 +232,68 @@ test("speed history expires, is capped and cannot cross entries or signed-out se
   assert.equal(history(measured,latest+5000),"");
 });
 
+const paths = {...measured,since:60,exits:{...measured.exits,at:99,since:90,
+  mode:"auto",primary_ok:true,reserve_ok:true}};
+const slow = {bytes:1048576,us:2000000}, fast = {bytes:1048576,us:1000000};
+const primaryTest = {hops:1,up:slow,down:fast}, reserveTest = {hop:9,up:fast,down:slow};
+const difference = /Резерв относительно основного/;
+
+function measure(history,ms,report,view=paths) {
+  return history(view,measuredAt+ms,speedTarget(view,report.hop ?? "chain"),report);
+}
+
+test("compare the latest independent whole routes in each direction before rounding", () => {
+  const history = speedHistory();
+  measure(history,0,{hop:0,...transfer});
+  assert.doesNotMatch(measure(history,1000,reserveTest),difference);
+  measure(history,2000,{hops:1,...transfer});
+  measure(history,62000,primaryTest);
+  const html = measure(history,63000,{hop:0,...transfer});
+  const first = html.split("</tr>")[0];
+  assert.match(first,difference);
+  assert.match(first,/Независимые замеры.*Основной.*18:04:04.*Резерв.*18:03:03/s);
+  // 8.388608 - 4.194304 rounds to 4.19, whereas 8.39 - 4.19 gives 4.20.
+  assert.match(first,/>\+4,19<.*>−4,19</s);
+  assert.doesNotMatch(first,/%|переключ|NaN|Infinity|<in>/);
+  const equal = measure(history,64000,{hop:9,up:slow,down:fast}).split("</tr>")[0];
+  assert.match(equal,/>0<.*>0</s);
+  assert.doesNotMatch(equal,/[+−-]0</);
+  const close = measure(history,65000,{hop:9,up:{...slow,us:1999999},down:{...fast,us:1000001}});
+  assert.match(close.split("</tr>")[0],/>≈0<.*>≈0</s);
+});
+
+test("losing verification or either path drops the comparison without losing history", () => {
+  for (const change of [null,{ok:false},{next:"other"},{since:99},{network:[node]},
+      {network:[{...node,next:{...node.next,tcp:false}},exit]},
+      {network:[node,{...exit,at:54}]},{labels:["Other"]},{exits:null},
+      ...[{primary_ok:false},{reserve_ok:false},{reserve_connected:false},{at:79},{at:121},
+        {active:"primary"},{mode:"reserve"},{since:91},{active:"unknown"},{reserve_exit:{ipv4:"192.0.2.1"}}
+      ].map(x => ({exits:{...paths.exits,...x}}))]) {
+    const history = speedHistory();
+    measure(history,0,primaryTest);
+    assert.match(measure(history,1000,reserveTest),difference);
+    const html = history({...paths,...change},measuredAt+2000,null,null,change !== null);
+    assert.doesNotMatch(html,difference);
+    assert.match(html,/Резерв.*Каскад/s);
+    assert.doesNotMatch(measure(history,61000,primaryTest),difference);
+    assert.match(measure(history,62000,reserveTest),difference);
+  }
+});
+
+test("a comparison cannot outlive either observation or use an invalid report", () => {
+  const history = speedHistory();
+  measure(history,0,primaryTest);
+  assert.doesNotMatch(measure(history,1000,{...reserveTest,down:null}),difference);
+  assert.match(measure(history,2000,reserveTest),difference);
+  assert.doesNotMatch(history(paths,measuredAt+3600000),difference);
+  measure(history,3601000,primaryTest);
+  assert.match(measure(history,3602000,reserveTest),difference);
+  for (let i=0; i<11; i++) measure(history,3603000+i,{hop:0,...transfer});
+  const html = history(paths,measuredAt+3604000);
+  assert.doesNotMatch(html,difference);
+  assert.equal(html.match(/<tr>/g).length,12);
+});
+
 test("link charts use a distinct, bounded series per segment and transport", () => {
   const relay = {...node,index:1,at:100};
   let log = sampleLinks([], [node,relay,exit]);
