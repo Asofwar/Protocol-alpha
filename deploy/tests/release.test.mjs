@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {releaseView, hopDetails, releaseTarget} from "../../crates/alpha-cli/src/admin/web/topology.mjs";
+import {releaseView, hopDetails, releaseTarget, preparedUpdate, sameUpdate, updateProgress} from "../../crates/alpha-cli/src/admin/web/topology.mjs";
 
 const release = {version:"0.1.6",revision:"a".repeat(40),rollback:"copy",previous:"b".repeat(40)};
 const show = (data,live = true) => releaseView(data,JSON.stringify,live);
@@ -84,4 +84,38 @@ test("a remote release is scoped to the current connection, node and report gene
   now.network.pop();
   now.network[1].next = null;
   assert.ok(near(now));
+});
+
+test("only a package prepared on this server for this active revision is eligible", () => {
+  const version = release.revision;
+  const prepared = {base:version,target:"c".repeat(40),id:"d".repeat(64)};
+  const state = {endpoint:"host",release,prepared};
+  const item = preparedUpdate(state,true);
+  assert.deepEqual(item,{endpoint:"host",...prepared});
+  for (const invalid of [null,{}, {...state,release:null}, {...state,endpoint:""},
+    {...state,release:{...release,rollback:"pending"}}, {...state,prepared:null}])
+    assert.equal(preparedUpdate(invalid,true),null);
+  assert.equal(preparedUpdate(state,false),null);
+  for (const patch of [{base:prepared.target},{target:version},{target:""},
+    {id:"D".repeat(64)},{id:prepared.id.slice(1)},{target:"<img>"},{base:null},{id:[prepared.id]}])
+    assert.equal(preparedUpdate({...state,prepared:{...prepared,...patch}},true),null);
+  assert.equal(sameUpdate(item,{...state,clients:[1,2]},true),true);
+  assert.equal(sameUpdate(item,state,false),false);
+  assert.equal(sameUpdate(item,{...state,endpoint:"other"},true),false);
+  for (const patch of [{id:"f".repeat(64)},{target:"e".repeat(40)}])
+    assert.equal(sameUpdate(item,{...state,prepared:{...prepared,...patch}},true),false);
+});
+
+test("a queued update and a lost answer never count as a completed installation", () => {
+  const item = {endpoint:"host",base:release.revision,target:"e".repeat(40),id:"d".repeat(64)};
+  const state = {endpoint:"host",release};
+  assert.match(updateProgress(item,state,true),/подтвердить/i);
+  assert.match(updateProgress({...item,queued:true},state,true),/принят/i);
+  assert.match(updateProgress(item,{...state,release:{...release,revision:item.target,rollback:"pending"}},true),/заверш/i);
+  const installed = {...state,release:{...release,revision:item.target,previous:item.base}};
+  assert.match(updateProgress(item,installed,true),/установлена/i);
+  assert.doesNotMatch(updateProgress(item,installed,false),/установлена/i);
+  assert.doesNotMatch(updateProgress(item,{...state,release:{...release,revision:item.target}},true),/установлена/i);
+  assert.equal(updateProgress(item,{...installed,endpoint:"other"},true),"");
+  assert.equal(updateProgress(null,state,true),"");
 });

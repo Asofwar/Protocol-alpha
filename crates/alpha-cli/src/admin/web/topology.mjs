@@ -618,3 +618,31 @@ export function releaseTarget(state,index) {
           generation(current,"pa-down") === generation(hop,"pa-down")));
     });
 }
+
+// One local approval per package. Never put its ID in HTML or persistent storage.
+export function preparedUpdate(state,live) {
+  const pack = state?.prepared;
+  const data = state?.release;
+  const valid = sha => typeof sha === "string" && /^[a-f0-9]{40}$/.test(sha);
+  if (!live || !pack || !data || !state.endpoint || data.rollback === "pending" ||
+      !valid(pack.base) || data.revision !== pack.base || !valid(pack.target) ||
+      pack.base === pack.target || typeof pack.id !== "string" || !/^[a-f0-9]{64}$/.test(pack.id)) return null;
+  return {endpoint:state.endpoint,id:pack.id,base:pack.base,target:pack.target};
+}
+
+export function sameUpdate(item,state,live) {
+  const current = preparedUpdate(state,live);
+  return !!item && !!current && current.endpoint === item.endpoint && current.id === item.id &&
+    current.base === item.base && current.target === item.target;
+}
+
+export function updateProgress(item,state,live) {
+  if (!item || state?.endpoint !== item.endpoint) return "";
+  const data = state.release;
+  if (!live || !data) return "Связь с панелью прервалась. После входа сверьте сборку на сервере.";
+  if (data.rollback === "pending") return "Обновление ещё не завершено.";
+  if (data.revision === item.target && data.rollback === "copy" && data.previous === item.base)
+    return "Установлена сборка " + item.target.slice(0,12) + ". Предыдущая сохранена для отката.";
+  return (item.queued ? "Запрос принят." : "Не удалось подтвердить запуск.") +
+    " Целевая сборка " + item.target.slice(0,12) + ". Если версия не меняется, проверьте sudo journalctl -u alpha-upgrade на сервере.";
+}
