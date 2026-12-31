@@ -1,5 +1,7 @@
-//! KeeneticOS assigns policies to OpkgTun<N>. Alpha owns the Linux TUN
-//! for the lifetime of its foreground process, never the router's default route.
+//! KeeneticOS assigns policies to OpkgTun<N>. The Linux TUN can be
+//! ephemeral (owned by Alpha) or persistent (owned by KeeneticOS).
+
+mod ndm;
 
 use std::path::PathBuf;
 
@@ -18,23 +20,49 @@ pub(crate) enum Action {
         /// N in OpkgTunN. Pick an unused interface number.
         #[arg(long, value_parser = clap::value_parser!(u8).range(0..=15))]
         slot: u8,
+        /// Attach to an existing persistent OpkgTun configured in KeeneticOS.
+        #[arg(long)]
+        registered: bool,
+    },
+    /// Print KeeneticOS CLI commands for the given configuration. No changes.
+    Ndm {
+        file: PathBuf,
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=15))]
+        slot: u8,
+        /// Include client Internet access commands. Check the WAN route first.
+        #[arg(long)]
+        policy: bool,
     },
 }
 
 pub(crate) fn run(action: Action) -> Result<()> {
     match action {
-        Action::Run { file, slot } => {
+        Action::Run {
+            file,
+            slot,
+            registered,
+        } => {
             let mut cfg = load_and_check_config(&file)?;
             prepare(&mut cfg)?;
             let name = format!("opkgtun{slot}");
             // A second multiqueue opener must not join another application's TUN.
-            if nix::net::if_::if_nametoindex(name.as_str()).is_ok() {
+            if !registered && nix::net::if_::if_nametoindex(name.as_str()).is_ok() {
                 return Err(format!("{name} already exists").into());
             }
-            run_up(cfg, &name, Network::Keenetic)
+            run_up(cfg, &name, Network::Keenetic { registered })
+        }
+        Action::Ndm { file, slot, policy } => {
+            let mut cfg = load_and_check_config(&file)?;
+            prepare(&mut cfg)?;
+            for command in ndm::commands(&cfg, slot, policy)? {
+                println!("{command}");
+            }
+            Ok(())
         }
     }
 }
+
+pub(super) use ndm::attach;
 
 fn prepare(cfg: &mut Config) -> Result<()> {
     if cfg.interface.listen_port.is_none() {

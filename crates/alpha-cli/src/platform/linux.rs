@@ -364,7 +364,9 @@ pub(super) enum Network {
     Standalone,
     Managed(super::managed::Pool),
     #[cfg(feature = "keenetic")]
-    Keenetic,
+    Keenetic {
+        registered: bool,
+    },
     #[cfg(feature = "openwrt")]
     Netifd(super::openwrt::Link),
 }
@@ -511,7 +513,7 @@ fn run_link(
     let udps = match role {
         // The small devices that run Entware share memory with the router OS.
         #[cfg(feature = "keenetic")]
-        EndpointRole::Responder if matches!(network, Network::Keenetic) => {
+        EndpointRole::Responder if matches!(network, Network::Keenetic { .. }) => {
             bind_udp_group(bind_addr, 1)
         }
         EndpointRole::Initiator => {
@@ -561,15 +563,23 @@ fn run_link(
         (None, None) => (None, None, None),
     };
 
-    let devs = build_tun_queues(ifname, mtu, udps.len())?;
+    let devs = match &network {
+        #[cfg(feature = "keenetic")]
+        Network::Keenetic { registered: true } => {
+            vec![super::keenetic::attach(&config, ifname, mtu)?]
+        }
+        _ => build_tun_queues(ifname, mtu, udps.len())?,
+    };
 
     let _pid_guard;
     let installed = Arc::new(Mutex::new(InstalledRoutes::new()));
     match &network {
         #[cfg(feature = "keenetic")]
-        Network::Keenetic => {
+        Network::Keenetic { registered } => {
             // NDM owns policies. In particular a peer's /0 never installs /1 routes.
-            configure_interface(&config, ifname)?;
+            if !registered {
+                configure_interface(&config, ifname)?;
+            }
         }
         Network::Standalone | Network::Managed(_) => {
             configure_interface(&config, ifname)?;
