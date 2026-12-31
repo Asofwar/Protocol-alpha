@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {releaseView, hopDetails} from "../../crates/alpha-cli/src/admin/web/topology.mjs";
+import {releaseView, hopDetails, releaseTarget} from "../../crates/alpha-cli/src/admin/web/topology.mjs";
 
 const release = {version:"0.1.6",revision:"a".repeat(40),rollback:"copy",previous:"b".repeat(40)};
 const show = (data,live = true) => releaseView(data,JSON.stringify,live);
@@ -34,4 +34,54 @@ test("the server build only belongs to the first node", () => {
   const details = index => hopDetails(state,index,JSON.stringify)[1];
   assert.match(details(0),/0\.1\.6/);
   for (const index of [1,9]) assert.doesNotMatch(details(index),/0\.1\.6|aaaa|bbbb/);
+});
+
+const managed = {
+  at:200, endpoint:"192.0.2.1:2443", next:"[2001:db8::1]:2443", clients:[],
+  network:[
+    {index:0,at:199,next:{reached:true,tcp:true},alpha:[{name:"pa-down",generation:2}]},
+    {index:1,managed:true,at:197,next:{reached:true,tcp:false},alpha:[{name:"pa-down",generation:7}]},
+    {index:2,managed:true,at:193,next:null,resources:{uptime:500}}
+  ]
+};
+
+test("only an unbroken delegated path has a release action", () => {
+  const show = (view,index,live = true) => hopDetails(view,index,JSON.stringify,[],live)[1];
+  for (const index of [1,2]) assert.match(show(managed,index),/id="inspect-release"/);
+  for (const index of [0,9])
+    assert.doesNotMatch(show({...managed,reserve:true},index),/id="inspect-release"/);
+  assert.doesNotMatch(show(managed,1,false),/id="inspect-release"/);
+  for (const index of [-1,0,3,9,1.5]) assert.equal(releaseTarget(managed,index),null);
+  for (const off of [1,2]) {
+    const view = structuredClone(managed);
+    view.network[off].managed = false;
+    assert.equal(releaseTarget(view,2),null);
+    assert.doesNotMatch(show(view,2),/id="inspect-release"/);
+  }
+});
+
+test("a remote release is scoped to the current connection, node and report generation", () => {
+  const valid = releaseTarget(managed,2);
+  assert.ok(valid(managed));
+  const now = structuredClone(managed);
+  now.at++;
+  now.network[1].at++;
+  now.network[1].next.rx_bps = 1234;
+  assert.ok(valid(now));
+  for (const change of [
+    s => {s.next = "192.0.2.9:2443";}, s => {s.endpoint = "192.0.2.8:2443";},
+    s => {s.network.pop();}, s => {s.network[0].next.reached = false;},
+    s => {s.network[1].managed = false;}, s => {s.network[1].at--;},
+    s => {s.network[0].next.tcp = false;}, s => {s.network[1].alpha[0].generation++;},
+    s => {s.network[2].resources.uptime = 3;}, s => {s.network[2].index = 8;}
+  ]) {
+    const other = structuredClone(managed);
+    change(other);
+    assert.equal(valid(other),false);
+  }
+  assert.equal(valid(null),false);
+  const near = releaseTarget(managed,1);
+  now.network.pop();
+  now.network[1].next = null;
+  assert.ok(near(now));
 });

@@ -476,7 +476,9 @@ export function hopDetails(state, index, values, history = [], live = true) {
   const speed = speedTarget(state,index)
     ? '<button class="wide soft" id="speed-test">'+symbol("traffic")+'Измерить скорость</button>' : "";
   const body = link ? chart+speed+control+html : html+speed;
-  return [label(state,hop),body+routerProfiles(state,index,live)+
+  const inspect = live && index > 0 && index <= 8 && canSwitch(state,index-1)
+    ? '<button class="wide soft" id="inspect-release">Проверить версию и копию для отката</button>' : "";
+  return [label(state,hop),body+inspect+routerProfiles(state,index,live)+
     '<button class="wide soft" id="node-clients">'+symbol("people")+'Профили на маршруте</button>'+
     '<button class="plain wide" id="name-node">Изменить название</button>'];
 }
@@ -598,4 +600,21 @@ export function releaseView(data,values,live = true) {
   const note = copy ? "Проверим совместимость копии перед откатом." :
     data.rollback === "pending" ? "Проверьте ход обновления на сервере. Если оно прервалось, выполните sudo alphactl rollback." : "";
   return title + values(info) + (note ? '<p class="foot">'+note+'</p>' : "");
+}
+
+// A slot number alone does not identify a live server. Match the delegated
+// prefix and ignore traffic counters and changes beyond the requested node.
+export function releaseTarget(state,index) {
+  if (!canSwitch(state,index-1)) return null;
+  const generation = (hop,name) => hop.alpha?.find(p => p.name === name)?.generation;
+  const path = state.network.slice(0,index+1);
+  return next => !!next && state.endpoint === next.endpoint && state.next === next.next &&
+    canSwitch(next,index-1) && path.every((hop,i) => {
+      const current = next.network[i];
+      return current.index === i && hop.index === i && current.at >= hop.at &&
+        !(current.resources?.uptime < hop.resources?.uptime) &&
+        generation(current,"pa-up") === generation(hop,"pa-up") &&
+        (i === index || (current.next?.tcp === hop.next?.tcp &&
+          generation(current,"pa-down") === generation(hop,"pa-down")));
+    });
 }
