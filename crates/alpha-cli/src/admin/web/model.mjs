@@ -51,6 +51,20 @@ export function platformOf(c) {
   return typeof c.platform === "string" && Object.hasOwn(platforms,c.platform) ? c.platform : "unknown";
 }
 
+export function exitGuide(client) {
+  const platform = client && platformOf(client);
+  if (platform === "routeros")
+    return "В оболочке клиентского контейнера MikroTik выполните «alpha routeros check-exit v4» или «alpha routeros check-exit v6». " +
+      "Вставьте адрес из поля ip. Для старого образа проверьте IP на устройстве, которое выходит через туннель Alpha.";
+  if (platform === "openwrt" || platform === "keenetic") {
+    const path = platform === "openwrt"
+      ? "В LuCI на OpenWrt откройте «Состояние → Protocol Alpha». У клиента, подключённого к одному серверу, нажмите"
+      : "В панели Alpha на Keenetic выберите подключённый клиент. В разделе «Выход роутера» нажмите";
+    return path + " «Проверить IPv4» или «Проверить IPv6». Вставьте сюда только IP. У устройств за роутером внешний адрес может отличаться.";
+  }
+  return "Подключите устройство к Alpha и проверьте его внешний адрес. На Android откройте «Выход в интернет» в подключённом профиле.";
+}
+
 function platformLabel(c) {
   const key = platformOf(c);
   return key === "unknown" ? "" : platforms[key];

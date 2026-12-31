@@ -2,7 +2,7 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 import { File } from "node:buffer";
 import assert from "node:assert/strict";
-import { activity, active, matching, groups, termNote, escape, initials, size, total, transfer, csv, profileFiles, shareProfile } from "../../crates/alpha-cli/src/admin/web/model.mjs";
+import { activity, active, matching, groups, termNote, exitGuide, escape, initials, size, total, transfer, csv, profileFiles, shareProfile } from "../../crates/alpha-cli/src/admin/web/model.mjs";
 
 test("each panel control has a unique target, distinct from SVG symbols", () => {
   const html = readFileSync(new URL("../../crates/alpha-cli/src/admin/web/index.html",import.meta.url),"utf8");
@@ -154,6 +154,24 @@ test("router labels are explicit and intersect group, search and access filters"
   assert.equal(termNote(home),"OpenWrt · Дом");
   assert.match(termNote(paused),/MikroTik/);
   assert.match(termNote(other),/Keenetic/);
+});
+
+test("exit instructions follow the explicit router label and its available checks", () => {
+  const openwrt = exitGuide({platform:"openwrt"});
+  const keenetic = exitGuide({platform:"keenetic"});
+  assert.match(openwrt,/LuCI.*Состояние → Protocol Alpha.*одному серверу/);
+  assert.match(keenetic,/Keenetic.*Выход роутера/);
+  for (const text of [openwrt,keenetic]) {
+    assert.match(text,/Проверить IPv4.*Проверить IPv6.*за роутером/);
+    assert.doesNotMatch(text,/Android/);
+  }
+  const routeros = exitGuide({platform:"routeros"});
+  assert.match(routeros,/MikroTik.*alpha routeros check-exit v4.*alpha routeros check-exit v6.*ip/);
+  assert.match(routeros,/устройств.*туннель/);
+  assert.doesNotMatch(routeros,/Проверить IPv|Android/);
+  assert.match(exitGuide(),/На Android/);
+  for (const platform of [undefined,"unknown","toString",["openwrt"]])
+    assert.equal(exitGuide({platform,name:"Keenetic",group:"OpenWrt"}),exitGuide());
 });
 
 test("only recognized platforms appear in rows and traffic exports", () => {
