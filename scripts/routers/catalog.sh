@@ -22,6 +22,7 @@ while read -r arch ext; do
 done <<EOF
 $pairs
 EOF
+item openwrt-all "alpha-openwrt-$version-all.zip"
 item keenetic "alpha-keenetic-$version-3.tar.gz"
 item routeros-arm64-client alpha-client-arm64.tar
 item routeros-arm64-server alpha-server-arm64.tar

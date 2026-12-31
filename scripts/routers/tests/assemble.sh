@@ -9,7 +9,7 @@ r=scripts/routers
 sh "$r/catalog.sh" >"$tmp/list"
 for col in 1 2; do
     cut -f"$col" "$tmp/list" | sort -u >"$tmp/col"
-    [ "$(wc -l <"$tmp/col")" -eq 70 ]
+    [ "$(wc -l <"$tmp/col")" -eq 71 ]
 done
 mkdir "$tmp/in"
 while read -r target file; do
