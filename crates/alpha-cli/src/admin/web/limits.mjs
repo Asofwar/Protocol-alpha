@@ -9,6 +9,45 @@ export function clientLinks(state) {
 
 const quotaText = c => c.quota_mib ? `${mib.format(c.used_bytes / 1048576)} из ${mib.format(c.quota_mib)} МиБ` : "Без лимита";
 const routeName = (c,state) => clientLinks(state)[c.route || "default"] || "Проверьте выход";
+// The assigned path and its health are independent of recent client traffic.
+export function clientPath(c,state,live = true) {
+  if (!c || state.role !== "entry") return null;
+  const choices = clientLinks(state);
+  const choice = c.route || "default";
+  const policy = Object.hasOwn(choices,choice) ? choices[choice] : null;
+  const follow = choice === "default";
+  const selected = follow && state.reserve ? state.exits?.active : follow ? "primary" : choice;
+  const exit = policy && ["primary","reserve","local"].includes(selected) ? selected : null;
+  const route = state.network || [];
+  let hop = null, ok, broken = false;
+  if (live && exit) {
+    if (exit === "reserve") {
+      hop = 9;
+      ok = state.exits?.reserve_ok;
+    } else if (exit === "local") {
+      if (route[0]) hop = 0;
+    } else {
+      const last = route.at(-1);
+      if (last?.index > 0 && !last.next) hop = last.index;
+      if (state.reserve) ok = state.exits?.primary_ok;
+      else if (route.some(h => h.next && !h.next.reached)) broken = true;
+      else if (hop !== null) {
+        const probe = last.internet;
+        ok = !((probe?.check4 && !probe.ipv4) || (probe?.check6 && !probe.ipv6));
+      }
+    }
+  }
+  const labels = [];
+  if (follow && exit) labels.push(choices[exit]);
+  if (hop !== null && state.labels?.[hop]) labels.push(state.labels[hop]);
+  if (broken) labels.push("Нет связи");
+  else if (ok != null) labels.push(ok ? "Доступен" : "Недоступен");
+  else if (exit !== "local" || hop === null) labels.push("Нет свежих данных");
+  const note = state.direct && exit !== "local" ? "<small>Прямые сети идут через вход.</small>" : "";
+  const detail = labels.length ? `<small>${esc(labels.join(" · "))}</small>` : "";
+  return {exit,hop,summary:esc(policy || "Проверьте маршрут") + detail + note};
+}
+
 const speed = n => n ? n + " Мбит/с" : "Без лимита";
 
 export function limitSummary(c,state) {

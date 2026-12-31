@@ -75,7 +75,7 @@ button { display: inline-flex; justify-content: center; align-items: center; gap
   cursor: pointer; font-weight: 560; -webkit-tap-highlight-color: transparent; transition: background .18s,opacity .18s; }
 button:active { opacity: .65; }
 button:disabled { opacity: .52; cursor: progress; }
-:focus-visible { outline: 3px solid var(--accent); outline-offset: -3px; }
+:focus-visible, #stations button:focus { outline: 3px solid var(--accent); outline-offset: -3px; }
 input { width: 100%; min-width: 0; caret-color: var(--accent); }
 input::placeholder { color: var(--muted); opacity: 1; }
 .field { display: flex; align-items: center; padding-inline: 14px; gap: 9px; background: var(--control); border-radius: 13px; color: var(--muted); }
@@ -252,7 +252,7 @@ body:has(dialog[open]) { overflow:hidden; }
 #sheet-inner .line { padding:12px 16px; }
 #sheet-inner label { display:block; font-size:.9rem; color:var(--muted); margin:0 0 7px 5px; }
 #sheet-inner .setting { align-items:center; min-height:72px; }
-.setting>span { flex:1; min-width:0; font-weight:570; }
+.setting>span { flex:1; min-width:0; font-weight:570; overflow-wrap:anywhere; }
 .setting small { display:block; color:var(--muted); font-size:.89rem; margin-top:4px; font-weight:420; }
 .quota-bar { display:flex; align-items:center; gap:10px; color:var(--muted); font-size:.8rem; font-variant-numeric:tabular-nums; margin-top:8px; }
 .quota-bar progress { flex:1; min-width:0; height:8px; accent-color:var(--accent); }

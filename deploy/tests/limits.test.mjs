@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {active, activity, csv} from "../../crates/alpha-cli/src/admin/web/model.mjs";
-import {clientLinks, limitSummary, limitView, fieldsFor} from "../../crates/alpha-cli/src/admin/web/limits.mjs";
+import {clientPath, clientLinks, limitSummary, limitView, fieldsFor} from "../../crates/alpha-cli/src/admin/web/limits.mjs";
 
 const entry = {role:"entry",reserve:true,ok:true};
 const client = {route:"primary",down_mbps:12,up_mbps:0,quota_mib:2,used_bytes:2*1048576,enabled:true,traffic:{last:8}};
@@ -35,4 +35,42 @@ test("changing the rate cannot reset a grant",()=>{
   assert.throws(()=>fieldsFor("quota",{mib:"104857601"},entry));
   assert.match(limitView("quota",client,entry),/заменит/);
   assert.doesNotMatch(limitView("rate",client,entry),/name="mib"/);
+});
+
+test("client follows the selected exit unless pinned, regardless of the other exit's status",()=>{
+  const network = [{index:0,next:{reached:true}}, {index:1,next:null}];
+  const live = {...entry,network,labels:{1:"Север",9:"Юг"},direct:1,
+    exits:{active:"reserve",reserve_connected:true,reserve_ok:true,primary_ok:false}};
+  const follow = clientPath({route:"default"},live);
+  assert.equal(follow.exit,"reserve");
+  assert.equal(follow.hop,9);
+  assert.match(follow.summary,/Как у сервера.*Юг.*[Дд]оступен/);
+  assert.match(follow.summary,/прямы.*вход/i);
+  const pinned = clientPath({route:"primary"},live);
+  assert.equal(pinned.hop,1);
+  assert.match(pinned.summary,/Север.*[Нн]едоступен/);
+  const local = clientPath({route:"local"},live);
+  assert.equal(local.hop,0);
+  assert.doesNotMatch(local.summary,/Юг|Север|[Нн]едоступен|прямы/i);
+  assert.equal(clientPath({}, {...live,reserve:false,exits:null}).exit,"primary");
+  assert.equal(clientPath({}, {role:"server"}),null);
+});
+
+test("incomplete or stale observations cannot promise a working client exit",()=>{
+  const partial = {...entry,reserve:false,network:[{index:0,next:{reached:true}}]};
+  assert.equal(clientPath({},partial).hop,null);
+  assert.match(clientPath({},partial).summary,/Нет свежих данных/);
+  assert.match(clientPath({}, {...partial,network:[{index:0,next:{reached:false}}]}).summary,/Нет связи/);
+  const probe = {index:1,next:null,internet:{check6:true,ipv6:null}};
+  const complete = {...partial,network:[...partial.network,probe],labels:{1:"<b>Узел</b>"}};
+  const broken = clientPath({},complete);
+  assert.match(broken.summary,/Недоступен/);
+  assert.doesNotMatch(broken.summary,/<b>/);
+  assert.match(broken.summary,/&lt;b&gt;/);
+  assert.match(clientPath({}, {...complete,reserve:true}).summary,/Нет свежих данных/);
+  assert.match(clientPath({},complete,false).summary,/Нет свежих данных/);
+  assert.equal(clientPath({},complete,false).hop,null);
+  assert.equal(clientPath({route:"reserve"},partial).exit,null);
+  assert.equal(clientPath({route:"constructor"},entry).exit,null);
+  assert.equal(clientPath(undefined,complete),null);
 });
