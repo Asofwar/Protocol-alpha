@@ -83,6 +83,8 @@ grep -Fxq 'interface OpkgTun0 ipv6 address fd77:71::2/128' commands
 if grep -Eq 'default|global|configuration|key' commands; then exit 1; fi
 "$alpha" keenetic ndm client.toml --slot 0 --policy | grep -Fxq 'ip route default OpkgTun0'
 if "$alpha" keenetic ndm server.toml --slot 1 --policy 2>error; then exit 1; fi
+if "$alpha" keenetic ndm client.toml --slot 0 --policy --apply 2>error; then exit 1; fi
+grep -Fq 'cannot be used with' error
 "$alpha" keenetic ndm server.toml --slot 1 | grep -Fxq 'interface OpkgTun1 ip address 10.71.9.1 255.255.255.0'
 
 refuse() {

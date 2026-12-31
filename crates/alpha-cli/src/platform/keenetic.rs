@@ -2,6 +2,8 @@
 //! ephemeral (owned by Alpha) or persistent (owned by KeeneticOS).
 
 mod ndm;
+mod register;
+mod tool;
 
 use std::path::PathBuf;
 
@@ -24,7 +26,7 @@ pub(crate) enum Action {
         #[arg(long)]
         registered: bool,
     },
-    /// Print KeeneticOS CLI commands for the given configuration. No changes.
+    /// Preview commands, or create a new OpkgTun via ndmc with --apply.
     Ndm {
         file: PathBuf,
         #[arg(long, value_parser = clap::value_parser!(u8).range(0..=15))]
@@ -32,6 +34,9 @@ pub(crate) enum Action {
         /// Include client Internet access commands. Check the WAN route first.
         #[arg(long)]
         policy: bool,
+        /// Create an unused interface. No default route or persistent save.
+        #[arg(long, conflicts_with = "policy")]
+        apply: bool,
     },
 }
 
@@ -51,9 +56,19 @@ pub(crate) fn run(action: Action) -> Result<()> {
             }
             run_up(cfg, &name, Network::Keenetic { registered })
         }
-        Action::Ndm { file, slot, policy } => {
+        Action::Ndm {
+            file,
+            slot,
+            policy,
+            apply,
+        } => {
             let mut cfg = load_and_check_config(&file)?;
             prepare(&mut cfg)?;
+            if apply {
+                register::create(&cfg, slot)?;
+                println!("Created OpkgTun{slot} in the running configuration");
+                return Ok(());
+            }
             for command in ndm::commands(&cfg, slot, policy)? {
                 println!("{command}");
             }
