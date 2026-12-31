@@ -31,6 +31,7 @@ install -m644 "$work/entware/"alpha-keenetic-*.tar.gz "$work/dist/"
 for role in client server; do
     install -m644 "$arm/routeros/alpha-$role-arm64.tar" "$work/dist/"
 done
+sh scripts/routers/openwrt-kit.sh "$work/dist"
 sh scripts/routers/catalog.sh "$work/dist" >"$work/catalog"
 cut -f2 "$work/catalog" | sort >"$work/expected"
 (cd "$work/dist" && ls -1A) | sort >"$work/actual"
