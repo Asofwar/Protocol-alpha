@@ -21,6 +21,7 @@ test "$(curl -q -s --noproxy '*' -H @auth -H 'Content-Type: application/json' \
 printf '%s' '{"slot":1,"action":{"kind":"remove"}}' | post 400
 head -c 160000 /dev/zero | post 413
 state
+jq -e '(.ndmc|type)=="boolean" and .links[1].present and (.links[0].present|not)' state >/dev/null
 slot=1
 id=$(jq -r '.links[1].id' state)
 change '{"kind":"remove"}' 409
@@ -50,6 +51,9 @@ state
 jq -e '(.links[1].peers|length)==1 and (.links[1].stats.sessions|length)==1' state >/dev/null
 slot=2
 id=$(jq -er '.links[2].id' state)
+change '{"kind":"plan","policy":true}'
+jq -e '.commands[-1]=="ip route default OpkgTun2"' result >/dev/null
+if ip route show default | grep -q opkgtun2; then exit 1; fi
 change '{"kind":"rename","name":"Мой планшет"}'
 change '{"kind":"set","enabled":true}'
 ip addr show opkgtun2 | grep -Fq 10.71.1.3/32

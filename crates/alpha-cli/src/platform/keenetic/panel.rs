@@ -122,6 +122,7 @@ fn state(service: &Service) -> Value {
         let mut item = json!({
             "slot": slot, "id": entry.id, "name": entry.name,
             "enabled": entry.enabled, "registered": entry.registered,
+            "present": nix::net::if_::if_nametoindex(format!("opkgtun{slot}").as_str()).is_ok(),
             "stats": service.workers.get(&slot).map(|worker| &worker.stats),
         });
         match &entry.source {
@@ -157,7 +158,7 @@ fn state(service: &Service) -> Value {
         }
         links.push(item);
     }
-    json!({"links": links, "events": service.events, "version": env!("CARGO_PKG_VERSION")})
+    json!({"links": links, "events": service.events, "ndmc": super::register::tool().is_some(), "version": env!("CARGO_PKG_VERSION")})
 }
 
 impl Web {
@@ -175,6 +176,10 @@ impl Web {
             (&Method::GET, "/editor.js") => Some((
                 "text/javascript; charset=utf-8",
                 include_str!("web/editor.js"),
+            )),
+            (&Method::GET, "/native.js") => Some((
+                "text/javascript; charset=utf-8",
+                include_str!("web/native.js"),
             )),
             (&Method::GET, "/icon.svg") => Some((
                 "image/svg+xml",

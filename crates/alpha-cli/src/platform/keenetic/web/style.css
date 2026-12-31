@@ -118,3 +118,8 @@ body:has(dialog[open]) { overflow:hidden }
   #sheet[open] { animation:appear .19s cubic-bezier(.22,1,.36,1) }
   @keyframes appear { from { opacity:.3; transform:translateY(14px) } }
 }
+h2+.actions { margin-top:0 }
+.commands { background:var(--bg); padding:12px; border-radius:12px; white-space:pre-wrap;
+  overflow-wrap:anywhere; user-select:all; font-size:.86rem }
+.actions button:hover:enabled { color:var(--ink) }
+.switch[aria-busy=true] { opacity:.62 }

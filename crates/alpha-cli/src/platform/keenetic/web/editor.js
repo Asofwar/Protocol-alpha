@@ -162,5 +162,5 @@ function controls(link) {
   actions.append(button('rename','Переименовать',() => rename(link)),del);
   const hint = el('p','hint',del.disabled ? 'Перед удалением выключите подключение.' :
     'Включите подключение в списке, чтобы запускать его вместе с роутером.');
-  return [actions,hint];
+  return [...keenetic(link), actions, hint];
 }
