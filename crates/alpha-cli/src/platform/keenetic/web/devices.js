@@ -1,6 +1,6 @@
 'use strict';
-function reconnect(link) {
-  if (link.enabled) note('Сервер перезапустится. Подключённые устройства ненадолго потеряют связь.');
+function liveChange(link) {
+  if (link.enabled) note('Остальные устройства сохранят связь. Если сервер не примет изменения, он перезапустится.');
 }
 function issue(link) {
   show('Новый профиль','Выдать профиль',() => change(link,
@@ -15,7 +15,7 @@ function issue(link) {
   }
   transport.add(new Option('Только UDP','udp'));
   note('Профиль направляет весь IPv4-трафик устройства через сервер. Настройте выход в интернет в KeeneticOS.');
-  reconnect(link);
+  liveChange(link);
   name.focus();
 }
 // The encoder packs bits continuously, without padding at the end of each row.
@@ -70,7 +70,7 @@ function deliver(name, result) {
 function revoke(link, peer) {
   show('Отозвать доступ?', 'Отозвать доступ',() => change(link,{kind:'revoke',peer:peer.id},closeSheet),true);
   note('Устройство «' + peer.name + '» (' + peer.ip + ') больше не сможет подключаться по этому профилю.');
-  reconnect(link);
+  liveChange(link);
   $('close').focus();
 }
 function https(link) {

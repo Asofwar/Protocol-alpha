@@ -187,7 +187,7 @@ impl HttpsFileConfig {
 }
 
 /// `[interface]` section of the configuration file.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InterfaceConfig {
     /// Path to the file holding the base64-encoded private X25519 key.

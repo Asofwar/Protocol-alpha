@@ -196,13 +196,13 @@ pub(crate) fn run(root: &Path, action: Action) -> Result<()> {
             let dir = store::directory(root, slot)?;
             let _lease = server::lease(&dir)?;
             let cfg = store::Entry::load(&dir)?.config(&dir)?;
-            start(cfg, slot, registered, monitor)
+            start(cfg, slot, registered, monitor.then_some(dir))
         }
         Action::Run {
             file,
             slot,
             registered,
-        } => start(load_and_check_config(&file)?, slot, registered, false),
+        } => start(load_and_check_config(&file)?, slot, registered, None),
         Action::Ndm {
             file,
             slot,
@@ -227,7 +227,7 @@ pub(crate) fn run(root: &Path, action: Action) -> Result<()> {
 pub(super) use monitor::{watch, Session};
 pub(super) use ndm::attach;
 
-fn start(mut cfg: Config, slot: u8, registered: bool, monitor: bool) -> Result<()> {
+fn start(mut cfg: Config, slot: u8, registered: bool, monitor: Option<PathBuf>) -> Result<()> {
     prepare(&mut cfg)?;
     let name = format!("opkgtun{slot}");
     // A second multiqueue opener must not join another application's TUN.
