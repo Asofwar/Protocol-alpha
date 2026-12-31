@@ -46,6 +46,8 @@ mod passkeys;
 mod policy;
 #[path = "recovery.rs"]
 mod recovery;
+#[path = "release.rs"]
+mod release;
 #[path = "request.rs"]
 mod request;
 #[path = "speed.rs"]

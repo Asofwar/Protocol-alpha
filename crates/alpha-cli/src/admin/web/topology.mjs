@@ -468,6 +468,7 @@ export function hopDetails(state, index, values, history = [], live = true) {
   const ips = checks(hop.internet);
   const html = (link ? "<h2>Сервер</h2>" : "") + (hop.resources ? cpuView(points) : "") +
     values(info) + processes(hop) +
+    (index === 0 ? releaseView(state.release,values,live) : "") +
     (ips.length ? "<h2>Внешний адрес узла</h2>"+values(ips) : "") +
     '<p class="foot">Для диагностики на сервере выполните <code>sudo alphactl doctor</code>.</p>';
   const control = canSwitch(state,index)
@@ -581,4 +582,20 @@ export function exitComparison(state,input) {
   const names = matches.map(({index}) => label(state,index === 9 ? {index} : state.network[index]));
   return names.length === 1 ? `IP совпадает с адресом узла «${names[0]}».` :
     `IP совпадает у нескольких узлов — ${names.join(", ")}. По общему адресу нельзя определить выход.`;
+}
+
+export function releaseView(data,values,live = true) {
+  if (!data) return "";
+  const title = "<h2>Версия и откат</h2>";
+  if (!live) return title + '<div class="group line">Нет свежих данных о сборке.</div>';
+  const short = sha => typeof sha === "string" && /^[a-f0-9]{40}$/.test(sha) ? sha.slice(0,12) : null;
+  const version = typeof data.version === "string" && /^\d+\.\d+\.\d+$/.test(data.version) ? data.version : null;
+  const copy = data.rollback === "copy" && short(data.previous);
+  const status = data.rollback === "pending" ? "Обновление не завершено" :
+    data.rollback === "none" ? "Нет копии" : copy || "Нет данных";
+  const info = [["Программа",version || "Нет данных"],["Сборка",short(data.revision) || "Нет данных"],
+    ["Для отката",status]];
+  const note = copy ? "Проверим совместимость копии перед откатом." :
+    data.rollback === "pending" ? "Проверьте ход обновления на сервере. Если оно прервалось, выполните sudo alphactl rollback." : "";
+  return title + values(info) + (note ? '<p class="foot">'+note+'</p>' : "");
 }
