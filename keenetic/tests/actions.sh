@@ -60,5 +60,19 @@ printf '%s' '{"slot":2,"action":{"kind":"server","name":"Lab","address":"10.80.0
 change '{"kind":"remove"}' 409
 state
 jq -e '.links[2].name=="Lab" and .links[2].enabled==false' state >/dev/null
+id=$(jq -er '.links[2].id' state)
+change '{"kind":"https","endpoint":"router.test:28443","private_ca":true}' 409
+mkdir -m 700 store/tls-2
+cp tls.key store/tls-2/
+cp cert.pem store/tls-2/fullchain.pem
+openssl x509 -in cert.pem -outform DER -out store/tls-2/ca.der
+change '{"kind":"https","endpoint":"router.test:28443","private_ca":true}'
+state
+jq -e '.links[2].custom_ca==true and .links[2].https=="router.test:28443"' state >/dev/null
+if grep -E 'private|public_key|https_path|https_ca|psk' state >/dev/null || grep -qFf store/tls-2/tls.key state; then exit 1; fi
+change '{"kind":"issue","name":"Guest","transport":"auto"}'
+jq -er '.profile' result | grep -q '^https_ca_der ='
+change '{"kind":"https","endpoint":null,"private_ca":false}'
+change '{"kind":"issue","name":"Phone","transport":"https"}' 409
 if grep -qE 'private_key|public_key|https_path' state log; then exit 1; fi
 echo "Keenetic: authenticated changes, active server, stale tabs and request limits OK"

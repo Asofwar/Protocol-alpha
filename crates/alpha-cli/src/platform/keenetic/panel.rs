@@ -147,7 +147,9 @@ fn state(service: &Service) -> Value {
                     .map(|p| json!({"name": p.name, "id": p.id, "ip": p.ip}));
                 item["role"] = json!("server");
                 item["addresses"] = json!([s.address]);
-                item["transport"] = json!("udp");
+                item["transport"] = json!(if server.tls.is_some() { "auto" } else { "udp" });
+                item["https"] = json!(server.tls.as_ref().map(|t| &t.endpoint));
+                item["custom_ca"] = json!(server.tls.as_ref().is_some_and(|t| t.private_ca));
                 item["endpoint"] = json!(s.endpoint);
                 item["port"] = json!(s.port.unwrap_or_else(|| s.endpoint.port()));
                 item["peers"] = Value::Array(peers.collect());
