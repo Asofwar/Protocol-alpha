@@ -10,7 +10,8 @@ use std::{
 use rand_core::{OsRng, RngCore};
 use zeroize::Zeroizing;
 
-use super::{ndm, tool, Config, Result};
+use super::{ndm, Config, Result};
+use crate::platform::router_tool;
 
 const SHOW: &str = "show running-config";
 type Reply = Zeroizing<Vec<u8>>;
@@ -35,7 +36,7 @@ pub(super) fn create(cfg: &Config, slot: u8) -> Result<()> {
         } else {
             deadline
         };
-        tool::capture(&mut cmd, 512 * 1024, until)
+        router_tool::capture(&mut cmd, b"", 512 * 1024, until)
     })
 }
 

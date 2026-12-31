@@ -26,6 +26,9 @@ struct Outcome {
     profile: Option<Zeroizing<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     commands: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    qr: Option<Zeroizing<String>>,
+    size: usize,
     pending: bool,
 }
 
@@ -54,7 +57,20 @@ pub(super) async fn handle(app: &Web, req: Request<Incoming>) -> Reply {
     else {
         return error(StatusCode::SERVICE_UNAVAILABLE);
     };
-    let result = tokio::task::spawn_blocking(move || apply(&mut service, change)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        let mut output = apply(&mut service, change)?;
+        drop(service);
+        if let Some((bits, size)) = output
+            .profile
+            .as_deref()
+            .and_then(|p| crate::platform::qr::encode("/opt/bin/qrencode", p))
+        {
+            output.qr = Some(bits);
+            output.size = size;
+        }
+        Ok::<_, &'static str>(output)
+    })
+    .await;
     match result {
         Ok(Ok(out)) => match serde_json::to_vec(&out) {
             Ok(body) => reply(

@@ -31,6 +31,15 @@ jq -e '.commands|index("interface OpkgTun1 up")!=null' result >/dev/null
 if grep -Eq 'private|public_key|global auto|route default' result; then exit 1; fi
 change '{"kind":"issue","name":"Tablet"}'
 jq -jer '.profile' result >tablet
+if [ -n "${QR_TOOL:-}" ]; then
+    jq -e '.size>=21 and .size<=177 and (.qr|length)>0' result >/dev/null
+    if [ -n "${QR_DECODER:-}" ]; then
+        "$QR_DECODER" result >decoded
+        cmp decoded tablet
+    fi
+elif [ ! -x /opt/bin/qrencode ]; then
+    jq -e '.size==0 and .qr==null' result >/dev/null
+fi
 if grep -qFf store/admin.key result; then exit 1; fi
 jq -nc --rawfile profile tablet '{slot:2,action:{kind:"import",name:"Tablet",profile:$profile}}' | post 200
 state

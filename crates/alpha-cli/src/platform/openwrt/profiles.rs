@@ -11,7 +11,7 @@ use super::{enroll, json, linux, settings::prefixes, ubus, Result, Value, Vault}
 mod access;
 mod inventory;
 mod manage;
-mod qr;
+use crate::platform::qr;
 mod reload;
 mod stage;
 pub(super) use inventory::list;
@@ -29,7 +29,7 @@ pub(super) fn reply(delivery: manage::Delivery) -> Result<()> {
         size: usize,
     }
 
-    let (qr, size) = match qr::encode(&delivery.profile) {
+    let (qr, size) = match qr::encode("/usr/bin/qrencode", &delivery.profile) {
         Some((data, size)) => (Some(data), size),
         None => (None, 0),
     };
