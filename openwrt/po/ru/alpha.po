@@ -319,8 +319,8 @@ msgstr "Не удалось передать файл. Скачайте TOML."
 msgid "Create profile"
 msgstr "Создать профиль"
 
-msgid "Creating or revoking a profile will briefly reconnect clients on this Alpha server."
-msgstr "При создании или отзыве профиля связь у клиентов этого сервера Alpha ненадолго прервётся."
+msgid "If the client list cannot be updated in place, this Alpha server will restart."
+msgstr "Если список клиентов не удастся обновить на ходу, этот сервер Alpha перезапустится."
 
 msgid "Download QR (PNG)"
 msgstr "Скачать QR-код (PNG)"

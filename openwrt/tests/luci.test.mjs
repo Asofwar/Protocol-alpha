@@ -384,7 +384,7 @@ test('a name must include a letter or digit before asking the server to write', 
 test('HTTPS is preferred, access is opt-in and only one RPC runs per submission', async () => {
 	let complete;
 	const p = await profilePage({ issue: () => new Promise(resolve => { complete = resolve; }), window: { location: new URL('http://[::1]:8080') } });
-	assert.match(p.text(), /briefly reconnect/);
+	assert.match(p.text(), /If the client list cannot be updated in place, this Alpha server will restart/);
 	assert.equal(p.find('alpha-transport').value, 'https');
 	assert.ok(!p.find('alpha-home').checked);
 	await p.submit('bad/name');
@@ -467,7 +467,10 @@ test('file sharing requires a real click, a malformed QR or cancelled share keep
 test('only a confirmed revoke removes a client and failed RPCs reveal no server text', async () => {
 	let confirmed = false;
 	const p = await profilePage({
-		window: { confirm: () => confirmed }, revoke: () => ({ ok: true }),
+		window: { confirm: message => {
+			assert.match(message, /If the client list cannot be updated in place, this Alpha server will restart/);
+			return confirmed;
+		} }, revoke: () => ({ ok: true }),
 		issue: () => { throw Error('secret TOML'); }
 	});
 	const revoke = p.find('button', 'Revoke');

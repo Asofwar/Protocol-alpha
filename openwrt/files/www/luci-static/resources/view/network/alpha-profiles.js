@@ -6,7 +6,7 @@ const profiles = rpc.declare({ object: 'luci.alpha', method: 'profiles', reject:
 const issue = rpc.declare({ object: 'luci.alpha', method: 'issue', params: ['interface', 'name', 'transport', 'access'], reject: true });
 const revoke = rpc.declare({ object: 'luci.alpha', method: 'revoke', params: ['interface', 'id'], reject: true });
 const transports = { https: _('HTTPS'), udp: _('UDP'), auto: _('Automatic') };
-const reconnect = _('Creating or revoking a profile will briefly reconnect clients on this Alpha server.');
+const reconnect = _('If the client list cannot be updated in place, this Alpha server will restart.');
 const checkList = _('Refresh this page and check the list before retrying. If you lost the file, revoke the profile and create another one.');
 const errors = {
 	BAD_REQUEST: _('Check the profile settings.'),

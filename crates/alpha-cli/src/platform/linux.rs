@@ -495,8 +495,13 @@ fn run_link(
     if pq_peers > 0 {
         info!(peers = pq_peers, "post-quantum handshake v0.2 enabled");
     }
-    #[cfg(feature = "keenetic")]
+    #[cfg(any(feature = "keenetic", feature = "openwrt"))]
     let router_pool = match (&network, config.interface.address.as_slice()) {
+        #[cfg(feature = "openwrt")]
+        (Network::Netifd(_), _) if role == EndpointRole::Responder => {
+            super::openwrt::pool(ifname, &config)
+        }
+        #[cfg(feature = "keenetic")]
         (
             Network::Keenetic {
                 monitor: Some(_), ..
@@ -511,11 +516,11 @@ fn run_link(
         }
         RoutingTable::new(pool.routes())
     } else {
-        #[cfg(feature = "keenetic")]
+        #[cfg(any(feature = "keenetic", feature = "openwrt"))]
         let allowed_lists = router_pool
             .as_ref()
             .map_or_else(|| allowed_lists.clone(), |pool| pool.routes());
-        #[cfg(not(feature = "keenetic"))]
+        #[cfg(not(any(feature = "keenetic", feature = "openwrt")))]
         let allowed_lists = allowed_lists.clone();
         RoutingTable::new(allowed_lists)
     };
@@ -664,16 +669,20 @@ fn run_link(
             ifname,
             Arc::clone(&shared),
             dir.clone(),
-            router_pool,
+            router_pool.clone(),
         )?)
     } else {
         None
     };
     #[cfg(feature = "openwrt")]
     let _status = match network {
-        Network::Netifd(link) => {
-            Some(link.ready(ifname, &config, &server_endpoints, Arc::clone(&shared))?)
-        }
+        Network::Netifd(link) => Some(link.ready(
+            ifname,
+            &config,
+            &server_endpoints,
+            Arc::clone(&shared),
+            router_pool,
+        )?),
         _ => None,
     };
     // Dropped before the routes, which it may be replacing.
