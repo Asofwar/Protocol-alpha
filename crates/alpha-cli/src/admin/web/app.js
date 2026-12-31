@@ -9,7 +9,7 @@ import {clientPath, clientsAtHop, fieldsFor, limitSummary, limitView} from "./li
 import {active, activity, exhausted, matching, groups, termNote, platforms, platformOf, escape as esc, initials, size, total, transfer, date, csv, profileFiles, shareProfile} from "./model.mjs";
 
 import {speedTarget, sameSpeedTarget, speedCommand, speedView, speedHistory, exitNames, selectAllowed, exitRows, pathChange, canSwitch, switchResult, commandFor,
-  pendingLink, checkRoute, routeMap, exits, hopDetails, changes, sampleLinks, linkReadings, slowLinks, exitComparison} from "./topology.mjs";
+  pendingLink, checkRoute, routeMap, exits, hopDetails, releaseView, changes, sampleLinks, linkReadings, slowLinks, exitComparison} from "./topology.mjs";
 
 import {summarize, dailyCsv, historyView} from "./history.mjs";
 
@@ -380,7 +380,7 @@ function host() {
     ["Панель",state.domain || "Через SSH"],
   ];
   for (const iface of state.interfaces) info.push([iface.name,iface.up ? "Запущен" : "Остановлен",iface.up]);
-  let html = values(info);
+  let html = values(info) + releaseView(state.release,values,verified);
   if (next) {
     const reach = state.reachable;
     html += "<h2>Каскад</h2>" + values([

@@ -652,7 +652,16 @@ fn handle(
             return meter.days(c).map(Zeroizing::new).map_err(|_| "storage");
         }
         Request::Snapshot {} => {
-            serde_json::to_vec(&meter.snapshot(node, &state.clients, state.revision))
+            #[derive(Serialize)]
+            struct PanelSnapshot<'a> {
+                #[serde(flatten)]
+                snapshot: super::metrics::Snapshot<'a>,
+                release: super::release::Release,
+            }
+            serde_json::to_vec(&PanelSnapshot {
+                snapshot: meter.snapshot(node, &state.clients, state.revision),
+                release: super::release::local(dir),
+            })
         }
         Request::Metrics {} => serde_json::to_vec(
             &meter
@@ -823,6 +832,27 @@ mod tests {
             term: Term::Unlimited,
             name: "Телефон".into(),
         }
+    }
+
+    #[test]
+    fn snapshot_adds_release_without_changing_the_legacy_fields_or_metrics() {
+        let (tmp, node, mut state) = fixture();
+        let revision = "a".repeat(40);
+        super::super::atomic(&tmp.0.join("version"), revision.as_bytes()).unwrap();
+        let mut meter = Meter::new();
+        let mut request = |cmd| {
+            let bytes = handle(&tmp.0, &node, &mut state, &mut meter, cmd).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+        let snapshot = request(Request::Snapshot {});
+        assert!(snapshot["version"].is_string());
+        assert_eq!(snapshot["revision"], 0);
+        assert!(snapshot["clients"].is_array());
+        assert!(snapshot["network"].is_array());
+        assert_eq!(snapshot["release"]["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(snapshot["release"]["revision"], revision);
+        let metrics = request(Request::Metrics {});
+        assert!(!metrics.as_str().unwrap().contains(&revision));
     }
 
     #[test]
