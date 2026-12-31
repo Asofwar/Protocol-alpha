@@ -6,25 +6,8 @@ use std::{
     path::Path,
 };
 
-use serde::Serialize;
-
-/// Program version and local installation metadata, without paths or credentials.
-#[derive(Serialize)]
-pub(super) struct Release {
-    version: &'static str,
-    revision: Option<String>,
-    rollback: Rollback,
-    previous: Option<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Rollback {
-    None,
-    Copy,
-    Pending,
-    Unknown,
-}
+pub(super) use super::request::Release;
+use super::request::{valid_revision, Rollback};
 
 /// Describe the installed revision and any saved copy without executing it.
 pub(super) fn local(dir: &Path) -> Release {
@@ -34,7 +17,7 @@ pub(super) fn local(dir: &Path) -> Release {
 fn read(dir: &Path, store: &Path) -> Release {
     let (rollback, previous) = backup(store).unwrap_or((Rollback::Unknown, None));
     Release {
-        version: env!("CARGO_PKG_VERSION"),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
         revision: revision(dir),
         rollback,
         previous,
@@ -60,11 +43,8 @@ fn revision(dir: &Path) -> Option<String> {
         return None;
     }
     let bytes = super::bounded(file, 41).ok()?;
-    let sha = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
-    if sha.len() != 40 || !sha.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return None;
-    }
-    Some(std::str::from_utf8(sha).ok()?.to_owned())
+    let sha = std::str::from_utf8(bytes.strip_suffix(b"\n").unwrap_or(&bytes)).ok()?;
+    valid_revision(sha).then(|| sha.to_owned())
 }
 
 // Only a missing store or previous directory means no copy. An unreadable
