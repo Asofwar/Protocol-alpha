@@ -39,4 +39,7 @@ while ip -6 -o address show scope global tentative | grep -q ' tentative '; do
     tries=$((tries + 1))
 done
 printf 'Alpha: %s, forwarding=%s\n' "$config" "${ALPHA_FORWARD:-off}"
+if [ "$1" = client ]; then
+    exec alpha routeros client
+fi
 exec alpha up "$config" --interface alpha0

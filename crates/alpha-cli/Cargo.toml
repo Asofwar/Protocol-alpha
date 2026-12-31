@@ -24,6 +24,8 @@ test = true
 openwrt = []
 # Entware on KeeneticOS, with routing owned by the router.
 keenetic = []
+# RouterOS ARM64 containers. Only the dedicated client entry point opts in.
+routeros = []
 # WebAuthn is isolated from the default CLI, OpenWrt and mobile builds.
 panel-passkeys = ["dep:webauthn-rs"]
 panel-passkeys-tests = ["panel-passkeys", "dep:webauthn-authenticator-rs"]

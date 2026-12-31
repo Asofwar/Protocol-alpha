@@ -446,7 +446,7 @@ impl Shared {
     }
 
     /// Identify the actual open TUN only while its sole peer has a session.
-    #[cfg(any(feature = "openwrt", feature = "keenetic"))]
+    #[cfg(any(feature = "openwrt", feature = "keenetic", feature = "routeros"))]
     pub(super) fn active_client_tun(&self) -> Option<u32> {
         if !self
             .endpoint()

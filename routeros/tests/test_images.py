@@ -211,14 +211,21 @@ image(Path(value("--output").split("dest=")[1]), role,
 
 
 class Build(Scratch):
-    def build(self, binary=None, reported=VERSION, role='value("--target")'):
+    def build(self, binary=None, reported=VERSION, role='value("--target")', routeros=True):
         source = self.dir / "alpha"
         source.write_bytes(binary or elf())
         tests = str(Path(__file__).parent)
         self.tool(
             "docker", DOCKER.format(python=sys.executable, tests=tests, role=role)
         )
-        qemu = self.tool("qemu", f"#!/bin/sh\necho 'alpha {reported}'\n")
+        qemu = self.tool("qemu", f"""#!/bin/sh
+shift
+case "$*" in
+    --version) echo 'alpha {reported}' ;;
+    "routeros client --help"|"routeros check-exit --help") exit {0 if routeros else 1} ;;
+    *) exit 1 ;;
+esac
+""")
         self.out = self.dir / "out"
         return self.run_tool(
             "sh",
@@ -252,6 +259,21 @@ class Build(Scratch):
         self.assertIn("Expected a static ARM64 binary", wrong_arch.stderr)
         self.rejected(self.build(reported="0.0.0"))
         self.assertFalse((self.dir / "packed").exists(), "stop before Docker")
+
+    def test_a_plain_linux_binary_cannot_be_packaged_as_a_router_client(self):
+        self.rejected(self.build(routeros=False))
+        self.assertFalse((self.dir / "packed").exists(), "stop before Docker")
+
+    def test_routeros_toolchain_requests_the_client_integration(self):
+        sdk = self.dir / "toolchain-aarch64_generic_gcc-test" / "bin"
+        sdk.mkdir(parents=True)
+        self.tool("cc", "#!/bin/sh\n").rename(sdk / "aarch64-openwrt-linux-musl-gcc")
+        self.tool("cargo", '#!/bin/sh\necho "$@"\nexit 42\n')
+        result = self.run_tool(
+            "sh", "openwrt/compile.sh", self.dir, "routeros", OPENWRT_TOOLCHAIN=self.dir
+        )
+        self.assertEqual(result.returncode, 42, result.stderr)
+        self.assertIn("--features routeros", result.stdout)
 
     def test_an_image_with_the_wrong_role_is_not_published(self):
         self.rejected(self.build(role='"client"'))
@@ -304,18 +326,23 @@ class Start(Scratch):
     def refused(self, message, result):
         self.assertEqual(result.returncode, 1)
         self.assertIn(message, result.stderr)
-        started = self.log.exists() and "up " in self.log.read_text()
+        started = self.log.exists() and any(
+            line.startswith(("up ", "routeros client")) for line in self.log.read_text().splitlines()
+        )
         self.assertFalse(started)
 
-    def test_each_role_checks_and_runs_its_own_profile(self):
-        for role in ("client", "server"):
+    def test_only_the_client_starts_with_exit_checks(self):
+        for role, command in (
+            ("client", "routeros client"),
+            ("server", "up server.toml --interface alpha0"),
+        ):
             (self.etc / f"{role}.toml").write_text("x")
             self.log.unlink(missing_ok=True)
             result = self.start(role)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(
                 self.log.read_text().splitlines(),
-                [f"check-config {role}.toml", f"up {role}.toml --interface alpha0"],
+                [f"check-config {role}.toml", command],
             )
 
     def test_bad_input_never_starts_the_tunnel(self):
