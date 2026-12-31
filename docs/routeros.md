@@ -41,6 +41,18 @@ sh routeros/build.sh target/aarch64-unknown-linux-musl/release/alpha target/rout
 (cd target/routeros && sha256sum -c SHA256SUMS)
 ```
 
+Если Buildx сообщает `Docker exporter is not supported for the docker driver`, повторите упаковку с отдельным сборщиком. Команды ниже используют уже собранный бинарный файл и удаляют временный сборщик при выходе.
+
+```sh
+(
+    set -eu
+    builder=$(docker buildx create --driver docker-container --bootstrap)
+    trap 'docker buildx rm "$builder"' EXIT
+    BUILDX_BUILDER="$builder" sh routeros/build.sh target/aarch64-unknown-linux-musl/release/alpha target/routeros
+    (cd target/routeros && sha256sum -c SHA256SUMS)
+)
+```
+
 Если в системе есть только `qemu-aarch64`, перед сборкой задайте `export QEMU_AARCH64=qemu-aarch64`. Скрипт запускает переданный бинарный файл для проверки версии. Используйте только свою сборку. Каталог результата должен быть новым.
 
 Docker получает только бинарный файл, скрипт запуска, Dockerfile и лицензии. Проверка читает оба архива без распаковки на диск, сверяет роль, версию, ревизию и SHA-256 бинарного файла, ищет случайно вложенные профили и ключи. Сборка завершается ошибкой при несовпадении.
