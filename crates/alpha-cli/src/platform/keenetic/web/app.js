@@ -36,6 +36,8 @@ function alertText(message = '') {
 }
 function logout() {
   generation++;
+  closeSheet();
+  created = undefined;
   key = '';
   data = {links:[], events:[]};
   selected = undefined;
@@ -93,7 +95,11 @@ async function change(link, action, done) {
     const result = await api({slot:link.slot, id:link.id, action});
     if (at === generation) done?.(result);
   } catch (error) {
-    if (at === generation) alertText(error.message);
+    if (at === generation) {
+      if (error.message === errors[401]) logout();
+      if ($('sheet').open) problem(error.message);
+      else alertText(error.message);
+    }
     return;
   } finally { writing = false; }
   await refresh();
@@ -102,6 +108,7 @@ $('signIn').onsubmit = async event => {
   event.preventDefault();
   if (reading) return;
   key = $('secret').value.trim();
+  if (!key) return alertText(errors[401]);
   $('secret').value = '';
   const submit = $('signIn').querySelector('button');
   submit.disabled = true;
@@ -132,7 +139,11 @@ function row(link) {
   node.querySelector('use').setAttribute('href', '#' + link.role);
   node.querySelector('.switch').onclick = () => {
     const current = data.links.find(x => x.id === link.id);
-    if (current) change(current, {kind:'set', enabled:!current.enabled});
+    if (current && !writing) {
+      const toggle = node.querySelector('.switch');
+      toggle.setAttribute('aria-busy','true');
+      change(current, {kind:'set', enabled:!current.enabled}).finally(() => toggle.removeAttribute('aria-busy'));
+    }
   };
   return node;
 }
@@ -185,7 +196,16 @@ function detail(link) {
   return [el('p',live ? 'live' : '',state(link)), totals, group];
 }
 function render() {
+  const focus = $('detail').contains(document.activeElement) && document.activeElement.id;
   const links = data.links;
+  if (created != null) {
+    const fresh = links.find(l => l.slot === created);
+    if (fresh) {
+      selected = fresh.id;
+      $('panel').classList.add('open');
+    }
+    created = undefined;
+  }
   if (selected !== null && !links.some(link => link.id === selected)) selected = links[0]?.id;
   const list = $('links');
   if (list.dataset.order !== links.map(l => l.id).join() || !list.childElementCount) {
@@ -209,6 +229,7 @@ function render() {
   }
   const current = links.find(l => l.id === selected);
   $('title').textContent = selected === null ? 'Журнал событий' : current?.name || 'Первое подключение';
-  $('detail').replaceChildren(...(current ? detail(current) : selected === null ? journal() :
-    [el('p','','Импортируйте профиль клиента или создайте сервер на роутере.')]));
+  $('detail').replaceChildren(...(current ? [...detail(current), ...controls(current)] :
+    selected === null ? journal() : firstSteps()));
+  if (focus) $(focus)?.focus({preventScroll:true});
 }
