@@ -65,10 +65,10 @@ jq -e '.links[0].stats==null and .links[1].peers[0].name=="Phone" and .links[1].
 grep -iq 'cache-control: no-store' headers
 grep -iq 'frame-ancestors' headers
 if grep -qE 'private|public_key|https_path|https_ca|psk' answer || grep -qFf store/admin.key log answer; then exit 1; fi
-sh "$tests/actions.sh" "$base"
-stop_panel
 openssl req -newkey rsa:2048 -x509 -nodes -days 1 -subj '/CN=router.test' \
     -addext 'subjectAltName=DNS:router.test' -keyout tls.key -out cert.pem 2>ssl.log
+sh "$tests/actions.sh" "$base"
+stop_panel
 base=https://router.test:9473
 export CURL_CA_BUNDLE="$d/cert.pem"
 open_panel --listen 192.168.90.1:9473 --cert cert.pem --key tls.key --domain router.test

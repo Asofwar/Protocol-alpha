@@ -172,9 +172,13 @@ fn apply(service: &mut Service, change: Change) -> ChangeResult<Outcome> {
             entry.name = store::label(&name).map_err(|_| "name")?;
             "renamed"
         }
-        Action::Issue { name } => {
+        Action::Issue { name, transport } => {
             let server = entry.server().map_err(|_| "role")?;
-            out.profile = Some(server.issue(&dir, &name).map_err(|_| "issue")?);
+            out.profile = Some(
+                server
+                    .issue(&dir, &name, transport.as_deref().unwrap_or("udp"))
+                    .map_err(|_| "issue")?,
+            );
             restart = true;
             "issued"
         }
@@ -193,10 +197,24 @@ fn apply(service: &mut Service, change: Change) -> ChangeResult<Outcome> {
             out.commands = Some(ndm::commands(&cfg, slot, policy).map_err(|_| "policy")?);
             return Ok(out);
         }
-        Action::Register {} | Action::Persistent { .. } | Action::Remove {}
+        Action::Register {}
+        | Action::Persistent { .. }
+        | Action::Remove {}
+        | Action::Https { .. }
             if active || entry.enabled =>
         {
             return Err("active")
+        }
+        Action::Https {
+            endpoint,
+            private_ca,
+        } => {
+            entry.server().map_err(|_| "role")?.tls = endpoint.map(|endpoint| server::Tls {
+                endpoint,
+                private_ca,
+            });
+            entry.config(&dir).map_err(|_| "tls")?;
+            "https"
         }
         Action::Register {} => {
             let mut cfg = entry.config(&dir).map_err(|_| "profile")?;

@@ -39,6 +39,11 @@ pub enum Action {
     Remove {},
     Issue {
         name: String,
+        transport: Option<String>,
+    },
+    Https {
+        endpoint: Option<String>,
+        private_ca: bool,
     },
     Revoke {
         peer: String,

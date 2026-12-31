@@ -48,6 +48,20 @@ pub(crate) enum Action {
         #[command(flatten)]
         settings: server::Settings,
     },
+    /// Configure HTTPS for a stopped server, using the files in tls-N/.
+    Https {
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=15))]
+        slot: u8,
+        /// Name or IP and external TCP port, e.g. alpha.example.org:8443.
+        #[arg(long, required_unless_present = "disable", conflicts_with = "disable")]
+        endpoint: Option<String>,
+        /// Embed ca.der as the sole trust anchor in issued HTTPS profiles.
+        #[arg(long, requires = "endpoint")]
+        private_ca: bool,
+        /// Stop offering HTTPS. Existing UDP access remains available.
+        #[arg(long)]
+        disable: bool,
+    },
     /// Issue a new client profile. The output file must not already exist.
     Issue {
         #[arg(long, value_parser = clap::value_parser!(u8).range(0..=15))]
@@ -56,6 +70,8 @@ pub(crate) enum Action {
         name: String,
         #[arg(short, long)]
         output: PathBuf,
+        #[arg(long, default_value="udp",value_parser=["udp","https","auto"])]
+        transport: String,
     },
     /// List client IDs, names and addresses without keys.
     Peers {
@@ -133,8 +149,25 @@ pub(crate) fn run(root: &Path, action: Action) -> Result<()> {
             name,
             settings,
         } => settings.create(&store::Store::open(root)?, slot, &name),
-        Action::Issue { slot, name, output } => server::change(root, slot, |server, dir| {
-            let profile = server.issue(dir, &name)?;
+        Action::Https {
+            slot,
+            endpoint,
+            private_ca,
+            ..
+        } => server::change(root, slot, |server, _| {
+            server.tls = endpoint.map(|endpoint| server::Tls {
+                endpoint,
+                private_ca,
+            });
+            Ok(())
+        }),
+        Action::Issue {
+            slot,
+            name,
+            output,
+            transport,
+        } => server::change(root, slot, |server, dir| {
+            let profile = server.issue(dir, &name, &transport)?;
             alpha_cli::keys::write_secret_file(&output, profile.trim_end())?;
             Ok(())
         }),

@@ -12,6 +12,7 @@ use alpha_cli::{
     keys,
     profile::{self, PeerView, Profile, ProfileView},
 };
+use base64::{engine::general_purpose::STANDARD, Engine};
 use ipnet::Ipv4Net;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,71 @@ pub(crate) struct Settings {
 pub(super) struct Server {
     pub settings: Settings,
     pub peers: Vec<Peer>,
+    #[serde(default)]
+    pub tls: Option<Tls>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Tls {
+    pub endpoint: String,
+    pub private_ca: bool,
+}
+
+impl Tls {
+    // The caller selects only a numbered profile, never a certificate path.
+    fn files(dir: &Path) -> Result<std::path::PathBuf> {
+        let slot = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix("slot-"))
+            .ok_or("missing server slot")?
+            .parse::<u8>()?;
+        let base = dir
+            .parent()
+            .ok_or("missing store")?
+            .join(format!("tls-{slot}"));
+        store::check_private(&base, true)?;
+        Ok(base)
+    }
+
+    fn root(&self, dir: &Path) -> Result<Option<String>> {
+        if !self.private_ca {
+            return Ok(None);
+        }
+        let path = Self::files(dir)?.join("ca.der");
+        store::check_private(&path, false)?;
+        let cert = std::fs::read(path)?;
+        if cert.len() > 12 * 1024 {
+            return Err("CA too large".into());
+        }
+        let b64 = STANDARD.encode(&cert);
+        rustls::RootCertStore::empty().add(cert.into())?;
+        Ok(Some(b64))
+    }
+
+    fn config(&self, dir: &Path) -> Result<config::HttpsFileConfig> {
+        let ep = config::HttpsEndpoint::try_from(self.endpoint.clone())?;
+        let base = Self::files(dir)?;
+        let cert_file = base.join("fullchain.pem");
+        let key_file = base.join("tls.key");
+        store::check_private(&cert_file, false)?;
+        store::check_private(&key_file, false)?;
+        self.root(dir)?;
+        let ip = if ep.host.contains(':') {
+            IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        };
+        Ok(config::HttpsFileConfig {
+            listen: Some(SocketAddr::new(ip, ep.port)),
+            cert_file,
+            key_file,
+            site_dir: None,
+            path: None,
+            http2: Some(true),
+            tcp_bbr: false,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -88,6 +154,7 @@ impl Settings {
         let server = Server {
             settings: self,
             peers: Vec::new(),
+            tls: None,
         };
         store.create(slot, name, Source::Server(server), |dir| {
             keys::write_secret_file(&dir.join("key"), &keys::generate_private_key_b64())?;
@@ -164,14 +231,19 @@ impl Server {
                     https_tcp_bbr: None,
                 })
                 .collect(),
-            https: None,
+            https: self.tls.as_ref().map(|tls| tls.config(dir)).transpose()?,
         };
         config::validate_config(&config)?;
         config::check_config_files(&config)?;
         Ok(config)
     }
 
-    pub fn issue(&mut self, dir: &Path, name: &str) -> Result<Zeroizing<String>> {
+    pub fn issue(&mut self, dir: &Path, name: &str, transport: &str) -> Result<Zeroizing<String>> {
+        let tls = match transport {
+            "udp" => None,
+            "auto" | "https" => Some(self.tls.as_ref().ok_or("enable HTTPS first")?),
+            _ => return Err("invalid transport".into()),
+        };
         let name = store::label(name)?;
         if self.peers.iter().any(|p| p.name == name) {
             return Err("client name is already in use".into());
@@ -194,13 +266,17 @@ impl Server {
             peer: PeerView {
                 public_key: profile::public_key_of(&store::read_key(dir, "key")?)?,
                 pq_public_key: Some(profile::pq_public_key_of(&store::read_key(dir, "pq")?)?),
-                endpoint: Some(s.endpoint),
+                endpoint: (transport != "https").then_some(s.endpoint),
                 allowed_ips: vec!["0.0.0.0/0".parse()?],
-                transport: Some("udp".into()),
+                transport: Some(transport.into()),
                 keepalive: Some(25),
                 https_path: None,
-                https_ca_der: None,
-                https_endpoint: None,
+                https_ca_der: if let Some(tls) = tls {
+                    tls.root(dir)?
+                } else {
+                    None
+                },
+                https_endpoint: tls.map(|t| t.endpoint.clone()),
             },
         };
         let toml = Profile::new(view, &*key, None, Some(pq.as_bytes()))?.to_toml()?;

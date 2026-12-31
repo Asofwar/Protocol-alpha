@@ -31,6 +31,26 @@ alpha keenetic revoke --slot 1 --id ID
 alpha keenetic start --slot 1
 ```
 
+### HTTPS для входящих подключений Alpha
+
+Этот порт обслуживает туннель. Для панели ниже используется отдельный порт. Сервер продолжает принимать UDP. Подготовьте сертификат для имени или IP, по которому будут подключаться устройства. Укажите свободный TCP-порт. Для номера 1 положите цепочку в `/opt/etc/alpha-keenetic/tls-1/fullchain.pem`, её закрытый ключ в `tls.key`. Для собственного центра сертификации в тот же каталог положите один открытый корневой сертификат `ca.der` в формате DER. Каталог должен принадлежать владельцу службы с правами 0700, файлы — 0600.
+
+Остановите сервер. В примере внешний и локальный TCP-порты совпадают. Подставьте своё имя или IP. При публичном сертификате уберите `--private-ca`.
+
+```sh
+alpha keenetic https --slot 1 --endpoint alpha.example.org:8443 --private-ca
+alpha keenetic issue --slot 1 --name 'Планшет' --transport auto -o /opt/etc/tablet.toml
+alpha keenetic start --slot 1
+```
+
+Разрешите входящий TCP на указанный порт. Для IPv4 или домена служба слушает IPv4. Для IPv6 укажите адрес со скобками и сертификат, подходящий этому адресу. С `--private-ca` выданный профиль будет доверять только указанному центру при проверке этого сервера. Проверка имени остаётся включённой. Смена центра требует новых профилей.
+
+* `udp` использует только UDP. Это режим по умолчанию.
+* `https` использует только HTTPS с HTTP/2 или резервным WebSocket.
+* `auto` начинает с UDP и может переключиться на HTTPS.
+
+Чтобы отключить HTTPS у остановленного сервера, выполните `alpha keenetic https --slot 1 --disable`. Сертификаты в `tls-1` остаются на диске и после удаления профиля. Перед повторным использованием номера проверьте их.
+
 ### Импорт профиля из приложения
 
 Получите отдельный профиль TOML для роутера. Если на телефоне уже запущена Alpha, повторное использование его ключей на роутере будет переключать сессию между устройствами. Сохраните файл в закрытом каталоге. В Entware выполните команды ниже.
@@ -117,6 +137,7 @@ alpha keenetic panel --listen 192.168.1.1:9473 --domain alpha.example.org \
 | `import`, `server` | Создаёт выключенное подключение из TOML или новый сервер |
 | `set` | Меняет состояние и автозапуск выбранного профиля |
 | `plan`, `register`, `persistent` | Показывает команды, регистрирует свободный интерфейс или выбирает режим постоянного TUN |
+| `https` | Включает или выключает HTTPS на остановленном сервере |
 | `issue`, `revoke` | Выдаёт профиль один раз или удаляет доступ по идентификатору клиента |
 | `rename`, `remove` | Переименовывает профиль или удаляет выключенный профиль вместе с ключами Alpha |
 
@@ -158,6 +179,7 @@ sudo sh keenetic/tests/link.sh target/debug/alpha
 sudo sh keenetic/tests/import.sh target/debug/alpha
 sudo sh keenetic/tests/peers.sh target/debug/alpha
 sudo env FAMILY=6 sh keenetic/tests/peers.sh target/debug/alpha
+sudo env FAMILY=6 HTTPS=1 sh keenetic/tests/peers.sh target/debug/alpha
 sudo env RECOVERY=1 sh keenetic/tests/service.sh target/debug/alpha
 sudo sh keenetic/tests/panel.sh target/debug/alpha
 ```

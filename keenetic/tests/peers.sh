@@ -40,7 +40,35 @@ if [ "${FAMILY:-4}" = 6 ]; then
 fi
 manage() { "$alpha" keenetic --root "$d/store" "$@"; }
 manage server --slot 1 --name Home --endpoint "$endpoint" --address 10.76.0.1/30
-manage issue --slot 1 --name Phone -o phone.toml
+transport=udp
+if [ "${HTTPS:-0}" = 1 ]; then
+    transport=https
+    tls_endpoint=192.0.2.1:27443
+    if [ "${FAMILY:-4}" = 6 ]; then tls_endpoint='[2001:db8::1]:27443'; fi
+    if manage issue --slot 1 --name Early --transport https -o early.toml 2>err; then exit 1; fi
+    test ! -e early.toml
+    if manage https --slot 1 --endpoint "$tls_endpoint" --private-ca 2>err; then exit 1; fi
+    mkdir -m 700 store/tls-1
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+        -subj '/CN=Lab CA' -addext 'basicConstraints=critical,CA:TRUE' \
+        -keyout ca.key -out ca.pem 2>openssl.log
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj '/CN=lab.test' \
+        -keyout store/tls-1/tls.key -out lab.csr 2>>openssl.log
+    echo 'subjectAltName=IP:192.0.2.1,IP:2001:db8::1' >lab.ext
+    openssl x509 -req -in lab.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+        -days 1 -extfile lab.ext -out store/tls-1/fullchain.pem 2>>openssl.log
+    openssl x509 -in ca.pem -outform DER -out store/tls-1/ca.der
+    manage https --slot 1 --endpoint "$tls_endpoint" --private-ca
+    manage issue --slot 1 --name Both --transport auto -o both.toml
+    grep -q '^endpoint =' both.toml
+    grep -q '^https_endpoint =' both.toml
+    manage revoke --slot 1 --id "$(manage peers --slot 1 | cut -f1)"
+fi
+manage issue --slot 1 --name Phone --transport "$transport" -o phone.toml
+if [ "$transport" = https ]; then
+    if grep -q '^endpoint =' phone.toml; then exit 1; fi
+    grep -q '^https_ca_der =' phone.toml
+fi
 test "$(stat -c %a phone.toml)" = 600
 if manage issue --slot 1 --name Extra -o extra.toml 2>err; then exit 1; fi
 test ! -e extra.toml
@@ -122,7 +150,7 @@ grep -Fq '"sessions":[]' latest
 stop_server
 if manage issue --slot 1 --name Replacement -o phone.toml 2>err; then exit 1; fi
 test -z "$(manage peers --slot 1)"
-manage issue --slot 1 --name Replacement -o new.toml
+manage issue --slot 1 --name Replacement --transport "$transport" -o new.toml
 if manage revoke --slot 1 --id "$id" 2>err; then exit 1; fi
 manage import --slot 2 --name Replacement <new.toml
 up
@@ -136,4 +164,4 @@ stop "$client"
 client=
 connect_client 2
 check
-echo "Keenetic: IPv${FAMILY:-4} uplink, real TUN traffic, revocation and replacement at the same IP OK"
+echo "Keenetic: IPv${FAMILY:-4} uplink, $transport, real TUN traffic, revocation and replacement at the same IP OK"
