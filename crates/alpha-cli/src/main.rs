@@ -75,6 +75,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// KeeneticOS integration for Entware.
+    #[cfg(all(target_os = "linux", feature = "keenetic"))]
+    Keenetic {
+        #[command(subcommand)]
+        action: platform::keenetic::Action,
+    },
     /// OpenWrt integration for netifd and rpcd.
     #[cfg(all(target_os = "linux", feature = "openwrt"))]
     Openwrt {
@@ -206,6 +212,11 @@ fn init_logging() {
 
 fn run(cmd: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
     match cmd {
+        #[cfg(all(target_os = "linux", feature = "keenetic"))]
+        Command::Keenetic { action } => {
+            init_logging();
+            platform::keenetic::run(action)?;
+        }
         #[cfg(all(target_os = "linux", feature = "openwrt"))]
         Command::Openwrt { action } => platform::openwrt::run(action)?,
         Command::Genkey { output } => {

@@ -236,16 +236,7 @@ pub fn run(
     let dev = Arc::new(InterruptibleTun::new(
         DeviceBuilder::new().name(ifname).mtu(mtu).build_sync()?,
     )?);
-    for addr in &config.interface.address {
-        run_ip_cmd(
-            &["addr".to_owned(), "add".to_owned()],
-            &[addr.to_string(), "dev".to_owned(), ifname.to_owned()],
-        )?;
-    }
-    run_ip_cmd(
-        &["link".to_owned(), "set".to_owned()],
-        &["dev".to_owned(), ifname.to_owned(), "up".to_owned()],
-    )?;
+    configure_interface(config, ifname)?;
     // Declared after `dev`, so dropped first: the routes and the DNS
     // settings go while the interface still exists.
     let installed = Arc::new(Mutex::new(InstalledRoutes::new()));
@@ -372,8 +363,20 @@ pub fn down(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
 pub(super) enum Network {
     Standalone,
     Managed(super::managed::Pool),
+    #[cfg(feature = "keenetic")]
+    Keenetic,
     #[cfg(feature = "openwrt")]
     Netifd(super::openwrt::Link),
+}
+
+impl Network {
+    fn https_addresses(&self, addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        #[cfg(feature = "openwrt")]
+        if let Self::Netifd(link) = self {
+            return link.https_addresses(addrs);
+        }
+        client::standalone_https_addresses(addrs)
+    }
 }
 
 pub(super) fn run_up(
@@ -426,13 +429,7 @@ fn run_link(
             }
         }
         if let Some(mut settings) = https_client_settings(peer, &public_key)? {
-            settings.addrs = match &network {
-                Network::Standalone | Network::Managed(_) => {
-                    client::standalone_https_addresses(settings.addrs)
-                }
-                #[cfg(feature = "openwrt")]
-                Network::Netifd(link) => link.https_addresses(settings.addrs),
-            };
+            settings.addrs = network.https_addresses(settings.addrs);
             server_endpoints.extend(settings.addrs.iter().map(SocketAddr::ip));
             if matches!(&network, Network::Standalone) {
                 late = settings.wait_for_addrs();
@@ -512,6 +509,11 @@ fn run_link(
 
     let bind_addr = alpha_cli::client::udp_bind_addr(&config);
     let udps = match role {
+        // The small devices that run Entware share memory with the router OS.
+        #[cfg(feature = "keenetic")]
+        EndpointRole::Responder if matches!(network, Network::Keenetic) => {
+            bind_udp_group(bind_addr, 1)
+        }
         EndpointRole::Initiator => {
             alpha_cli::udp_family::bind_tunnel_udp(bind_addr, role).map(|socket| vec![socket])
         }
@@ -564,17 +566,13 @@ fn run_link(
     let _pid_guard;
     let installed = Arc::new(Mutex::new(InstalledRoutes::new()));
     match &network {
+        #[cfg(feature = "keenetic")]
+        Network::Keenetic => {
+            // NDM owns policies. In particular a peer's /0 never installs /1 routes.
+            configure_interface(&config, ifname)?;
+        }
         Network::Standalone | Network::Managed(_) => {
-            for addr in &config.interface.address {
-                run_ip_cmd(
-                    &["addr".to_owned(), "add".to_owned()],
-                    &[addr.to_string(), "dev".to_owned(), ifname.to_owned()],
-                )?;
-            }
-            run_ip_cmd(
-                &["link".to_owned(), "set".to_owned()],
-                &["dev".to_owned(), ifname.to_owned(), "up".to_owned()],
-            )?;
+            configure_interface(&config, ifname)?;
             _pid_guard = PidFile::acquire(pid_file_path(ifname))?;
             install_client_routes(routes, &mut lock_routes(&installed))?;
         }
@@ -630,10 +628,10 @@ fn run_link(
     )?;
     #[cfg(feature = "openwrt")]
     let _status = match network {
-        Network::Standalone | Network::Managed(_) => None,
         Network::Netifd(link) => {
             Some(link.ready(ifname, &config, &server_endpoints, Arc::clone(&shared))?)
         }
+        _ => None,
     };
     // Dropped before the routes, which it may be replacing.
     let _uplink = if follow_network {
@@ -1024,6 +1022,20 @@ fn build_tun(
             Ok(build(false, false)?)
         }
     }
+}
+
+fn configure_interface(config: &Config, ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
+    for addr in &config.interface.address {
+        run_ip_cmd(
+            &["addr".to_owned(), "add".to_owned()],
+            &[addr.to_string(), "dev".to_owned(), ifname.to_owned()],
+        )?;
+    }
+    run_ip_cmd(
+        &["link".to_owned(), "set".to_owned()],
+        &["dev".to_owned(), ifname.to_owned(), "up".to_owned()],
+    )?;
+    Ok(())
 }
 
 pub(super) fn validate_ifname(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {

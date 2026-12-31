@@ -1,0 +1,99 @@
+//! KeeneticOS assigns policies to OpkgTun<N>. Alpha owns the Linux TUN
+//! for the lifetime of its foreground process, never the router's default route.
+
+use std::path::PathBuf;
+
+use crate::config::{load_and_check_config, Config};
+
+use super::linux::{run_up, Network};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Debug, clap::Subcommand)]
+pub(crate) enum Action {
+    /// Run a client or server in the foreground without installing peer routes.
+    Run {
+        /// CLI configuration with keys in separate files.
+        file: PathBuf,
+        /// N in OpkgTunN. Pick an unused interface number.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=15))]
+        slot: u8,
+    },
+}
+
+pub(crate) fn run(action: Action) -> Result<()> {
+    match action {
+        Action::Run { file, slot } => {
+            let mut cfg = load_and_check_config(&file)?;
+            prepare(&mut cfg)?;
+            let name = format!("opkgtun{slot}");
+            // A second multiqueue opener must not join another application's TUN.
+            if nix::net::if_::if_nametoindex(name.as_str()).is_ok() {
+                return Err(format!("{name} already exists").into());
+            }
+            run_up(cfg, &name, Network::Keenetic)
+        }
+    }
+}
+
+fn prepare(cfg: &mut Config) -> Result<()> {
+    if cfg.interface.listen_port.is_none() {
+        if cfg.peers.len() != 1 {
+            return Err("a Keenetic client needs one server".into());
+        }
+        // A client address must not introduce a connected route to the LAN,
+        // the uplink or the remote endpoint. Keep prefixes in allowed_ips only.
+        for address in &mut cfg.interface.address {
+            *address = address.addr().into();
+        }
+    } else if cfg.interface.address.iter().any(|a| a.prefix_len() == 0) {
+        return Err("a server address must not install a default route".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(port: &str) -> Config {
+        let key = alpha_cli::keys::generate_private_key_b64();
+        let public = alpha_cli::keys::derive_public_key_b64(&key).unwrap();
+        let endpoint = if port.is_empty() {
+            r#"endpoint = "192.0.2.1:51720""#
+        } else {
+            ""
+        };
+        crate::config::parse_and_validate_config(&format!(
+            r#"[interface]
+private_key_file = "unused"
+address = ["10.71.9.2/24", "fd77:71::2/64"]
+{port}
+[[peer]]
+public_key = "{public}"
+allowed_ips = ["0.0.0.0/0", "::/0"]
+{endpoint}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn client_takes_only_host_addresses_and_keeps_peer_prefixes() {
+        let mut cfg = config("");
+        prepare(&mut cfg).unwrap();
+        assert_eq!(cfg.interface.address[0].prefix_len(), 32);
+        assert_eq!(cfg.interface.address[1].prefix_len(), 128);
+        assert!(cfg.peers[0].allowed_ips.iter().all(|a| a.prefix_len() == 0));
+        cfg.peers.clear();
+        assert!(prepare(&mut cfg).is_err());
+    }
+
+    #[test]
+    fn server_retains_its_subnet_but_never_a_default_route() {
+        let mut cfg = config("listen_port = 51720");
+        prepare(&mut cfg).unwrap();
+        assert_eq!(cfg.interface.address[0].prefix_len(), 24);
+        cfg.interface.address.push("::/0".parse().unwrap());
+        assert!(prepare(&mut cfg).is_err());
+    }
+}
