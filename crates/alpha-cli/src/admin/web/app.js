@@ -9,7 +9,7 @@ import {clientPath, clientsAtHop, fieldsFor, limitSummary, limitView} from "./li
 import {active, activity, exhausted, matching, groups, termNote, platforms, platformOf, escape as esc, initials, size, total, transfer, date, csv, profileFiles, shareProfile} from "./model.mjs";
 
 import {speedTarget, sameSpeedTarget, speedCommand, speedView, speedHistory, exitNames, selectAllowed, exitRows, pathChange, canSwitch, switchResult, commandFor,
-  pendingLink, checkRoute, routeMap, exits, hopDetails, changes, sampleLinks, linkReadings, slowLinks} from "./topology.mjs";
+  pendingLink, checkRoute, routeMap, exits, hopDetails, changes, sampleLinks, linkReadings, slowLinks, exitComparison} from "./topology.mjs";
 
 import {summarize, dailyCsv, historyView} from "./history.mjs";
 
@@ -676,6 +676,7 @@ function render() {
   if (page === "path") network();
   if (page === "usage") usage();
   if (page === "host") host();
+  updateComparison();
   const stats = $("client-stats");
   if (stats) {
     const current = state.clients.find(c => c.id === selected?.id);
@@ -772,6 +773,39 @@ function showClientPath() {
   if (path.hop !== null) $("stations").querySelector(`[data-hop="${path.hop}"]`)?.focus();
 }
 
+function showComparison(client) {
+  openSheet("Сверить внешний IP",`
+    <p>Подключите устройство к Alpha и проверьте его внешний адрес. На Android откройте «Выход в интернет» в подключённом профиле.</p>
+    ${client ? '<div class="group" id="assigned-exit"></div>' : ""}
+    <form id="compare-address" autocomplete="off">
+      <label for="observed-ip">Внешний IP устройства</label>
+      <div class="field"><input id="observed-ip" placeholder="2001:db8::1" autocapitalize="none" spellcheck="false" dir="ltr" required></div>
+      <button class="wide primary">Сверить с узлами</button>
+    </form>
+    <p id="comparison-result" class="foot" role="status"></p>
+    <p class="foot">Введённый IP остаётся в этой вкладке. Сравнение относится только к проверенному адресу. Для разных сайтов маршруты могут отличаться.</p>
+    ${client ? '<button class="wide plain" id="back-client">К профилю</button>' : ""}`);
+  $("observed-ip").oninput = () => { $("comparison-result").textContent = ""; };
+  updateComparison();
+}
+
+function updateComparison(submitted = false) {
+  const field = $("observed-ip");
+  if (!field) return;
+  const assigned = $("assigned-exit");
+  if (assigned) {
+    const client = state.clients.find(c => c.id === selected?.id);
+    const path = clientPath(client,state,verified);
+    assigned.innerHTML = client ? `<div class="line setting"><span>${esc(client.name)}<small>${path?.summary || "Отдельный сервер"}</small></span></div>`
+      : '<div class="line">Профиль удалён.</div>';
+  }
+  const result = $("comparison-result");
+  if (submitted || result.textContent) {
+    const text = exitComparison(verified ? state : null,field.value);
+    if (text !== result.textContent) result.textContent = text;
+  }
+}
+
 function details(c) {
   selected = {...c, revision:state.revision};
   const rows = [
@@ -787,6 +821,7 @@ function details(c) {
   openSheet(c.name,values(rows) + route + `<h2>Трафик</h2><div id="client-stats">${clientStats(c)}</div><div class="group">` +
     `<button class="line setting" data-edit="client_platform">${icon("devices")}<span>Платформа роутера<small>${platforms[platformOf(c)]}</small></span>${icon("right","chev")}</button>` +
     button("limits",state.role === "entry" ? "Маршрут и лимиты" : "Лимиты","network") +
+    button("compare","Сверить внешний IP","network") +
     button("history","История трафика","traffic") +
     (state.domain && c.enabled ? button("offer",c.offered_until ? "Управлять ссылкой" : "Пригласить по ссылке","key") : "") +
     button("rename","Переименовать","edit") +
@@ -877,6 +912,7 @@ function edit(action) {
   if (action === "offer") { offer(c); return; }
   if (action === "limits") { openSheet(c.name, limitSummary(c,state)); return; }
   if (Object.hasOwn(policy,action)) { openSheet(policy[action],limitView(action,c,state)); return; }
+  if (action === "compare") { showComparison(c); return; }
   if (action === "history") { historyPage(c); return; }
   const name = esc(c?.name || "");
   if (action === "terms") {
@@ -1341,7 +1377,8 @@ sheet.addEventListener("cancel",event => {
 sheet.addEventListener("close",clearSheet);
 sheet.addEventListener("submit",event => {
   event.preventDefault();
-  if (event.target.dataset.security) manageCodes(event.target);
+  if (event.target.id === "compare-address") updateComparison(true);
+  else if (event.target.dataset.security) manageCodes(event.target);
   else if (event.target.dataset.passkey) manageKeys(event.target);
   else submit(event.target);
 });
@@ -1366,6 +1403,7 @@ document.addEventListener("click",event => {
   if (key.end) { sessions(key.end); return; }
   if (key.copy) { copy(key.copy,button); return; }
   if (!state) return;
+  if (button.id === "compare-exit") { showComparison(); return; }
   if (button.id === "show-client-path") { showClientPath(); return; }
   if (button.id === "chain-test") { testLink("chain"); return; }
   if (button.id === "speed-test") { testLink(Number(sheet.dataset.hop)); return; }
@@ -1384,7 +1422,7 @@ document.addEventListener("click",event => {
     return;
   }
   if (button.id === "name-node") { editNode(); return; }
-  if (button.id === "daily-back") {
+  if (button.id === "daily-back" || button.id === "back-client") {
     const latest = state.clients.find(item => item.id === selected?.id);
     if (latest) details(latest);
     else sheet.close();
@@ -1444,7 +1482,7 @@ window.addEventListener("resize",() => {
 window.addEventListener("pagehide",() => {
   devicePrompt?.abort();
   const issuing = pending && sheet.querySelector('form[data-action="create"],form[data-action="reissue"]');
-  if (issued || issuing || auditReport || currentKeys || sheet.dataset.nodeCode || sheet.querySelector("[data-security]")) {
+  if (issued || issuing || auditReport || currentKeys || $("observed-ip") || sheet.dataset.nodeCode || sheet.querySelector("[data-security]")) {
     sheet.close();
     clearSheet();
   }

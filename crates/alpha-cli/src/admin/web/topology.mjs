@@ -518,3 +518,67 @@ export function commandFor(state, role, address = "", link = "https", reserve = 
   }
   return command;
 }
+
+function ipLiteral(value,family) {
+  if (typeof value !== "string" || value.length > 45) return null;
+  if (family === 4) {
+    // URL parsing alone accepts shorthand, octal and hexadecimal IPv4.
+    const parts = value.split(".");
+    return parts.length === 4 && parts.every(p => /^(0|[1-9]\d{0,2})$/.test(p) && +p <= 255) ? value : null;
+  }
+  if (/[^a-f0-9:.]/i.test(value)) return null;
+  try { return new URL("http://["+value+"]").hostname; }
+  catch { return null; }
+}
+
+/** Compare only reported addresses. Shared addresses do not establish a client's route.
+ * @returns {{status:"invalid"|"unavailable"|"unchecked"|"different"|"match", family:4|6|null,
+ *   compared:number, matches:Array<{index:number,role:"entry"|"direct"|"relay"|"primary"|"reserve"}>}}
+ */
+export function matchExit(state,input) {
+  const text = typeof input === "string" ? input.trim() : "";
+  const family = text.includes(":") ? 6 : 4;
+  const address = ipLiteral(text,family);
+  if (!address) return {status:"invalid",family:null,compared:0,matches:[]};
+
+  const matches = [];
+  let compared = 0, fresh = false;
+  const now = state?.at;
+  // Match observation.rs and failover.rs against the server clock.
+  const timestamp = t => Number.isSafeInteger(t) && t >= 0;
+  const recent = (t,age,skew = age) => timestamp(t) && now-t <= age && t-now <= skew;
+  function compare(index,role,probe) {
+    if (probe && !recent(probe.at,90)) return;
+    fresh = true;
+    if (probe?.["check"+family] !== true) return;
+    const reported = ipLiteral(probe["ipv"+family],family);
+    if (!reported) return;
+    compared++;
+    if (reported === address) matches.push({index,role});
+  }
+  if (timestamp(now)) {
+    const route = Array.isArray(state.network) ? state.network : [];
+    for (const [index,hop] of route.entries()) {
+      if (index > 8 || hop?.index !== index || !recent(hop.at,45,5)) continue;
+      const role = hop.next === null ? "primary" : index ? "relay" : state.direct ? "direct" : "entry";
+      compare(index,role,hop.internet);
+    }
+    const exits = state.exits;
+    if (state.reserve && exits?.reserve_connected && recent(exits.at,20))
+      compare(9,"reserve",exits.reserve_exit);
+  }
+  const status = matches.length ? "match" : compared ? "different" : fresh ? "unchecked" : "unavailable";
+  return {status,family,compared,matches};
+}
+
+// Plain text only. The address stays in the local input.
+export function exitComparison(state,input) {
+  const {status,family,matches} = matchExit(state,input);
+  if (status === "invalid") return "Введите один IPv4 или IPv6 без порта и длины префикса.";
+  if (status === "unavailable") return "Нет свежих отчётов. Проверьте связь с узлами.";
+  if (status === "unchecked") return `Нет результатов проверки IPv${family}. На нужном сервере выполните sudo alphactl probe v${family}.`;
+  if (status === "different") return `Адрес не совпал ни с одним проверенным IPv${family}. Проверьте, какие сети идут напрямую.`;
+  const names = matches.map(({index}) => label(state,index === 9 ? {index} : state.network[index]));
+  return names.length === 1 ? `IP совпадает с адресом узла «${names[0]}».` :
+    `IP совпадает у нескольких узлов — ${names.join(", ")}. По общему адресу нельзя определить выход.`;
+}

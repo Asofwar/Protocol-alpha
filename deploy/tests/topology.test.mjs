@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {speedTarget, speedCommand, speedView, speedHistory, exitRows, pathChange, selectAllowed, canSwitch, switchResult, bits, commandFor,
-  pendingLink, checkRoute, routeMap, exits, hopDetails, changes, sampleLinks, linkReadings, slowLinks} from "../../crates/alpha-cli/src/admin/web/topology.mjs";
+  pendingLink, checkRoute, routeMap, exits, hopDetails, changes, sampleLinks, linkReadings, slowLinks, matchExit, exitComparison} from "../../crates/alpha-cli/src/admin/web/topology.mjs";
 
 const node = {index:0, at:99, next:{tcp:true,reached:true,rtt_us:2300,attempts:10,missed:1,tx_bps:1200000,rx_bps:null}};
 const exit = {index:1,at:93,next:null,internet:{check6:true,ipv6:"2001:db8::80",at:87}};
@@ -549,4 +549,74 @@ test("a missing report or long pause cancels confirmation without lifting the mi
     assert.equal(episode(pause ? 124 : 116),"");
     assert.match(episode(160),/Снизилась/);
   }
+});
+
+test("compare an IPv6 address by value and return only the matching node", () => {
+  assert.deepEqual(matchExit(state," 2001:0DB8:0000:0000:0000:0000:0000:0080 "),{
+    status:"match",family:6,compared:1,matches:[{index:1,role:"primary"}]
+  });
+  assert.deepEqual(matchExit(state,"2001:db8::1"),{status:"different",family:6,compared:1,matches:[]});
+  const mapped = {...exit.internet,ipv6:"::ffff:192.0.2.1"};
+  const single = {at:100,network:[{...exit,index:0,internet:mapped}]};
+  assert.deepEqual(matchExit(single,"::FFFF:c000:201").matches,[{index:0,role:"primary"}]);
+  assert.deepEqual(matchExit(single,"192.0.2.1"),{status:"unchecked",family:4,compared:0,matches:[]});
+});
+
+test("reject non-literal input, ports and non-decimal or abbreviated IPv4 spellings", () => {
+  for (const input of [null,123,"","host","0x7f.0.0.1","0177.0.0.1","127.0.0.01","127.1","2130706433",
+    "1.2.3.256","1.2.3.4.","-1.2.3.4","1.2.3.4:80","https://1.2.3.4","id@1.2.3.4","1.2.3.4/32",
+    "1::2::3","fe80::1%eth0","[::1]","[::1]:80","2001:db8::1/64","::ffff:192.0.2.01",
+    "2001:db8::\t80","2001:db8::80\n::1","1:2:3:4:5:6:7:8:9","aaaaa::1"]) {
+    assert.deepEqual(matchExit(state,input),{status:"invalid",family:null,compared:0,matches:[]},String(input));
+  }
+});
+
+const probe4 = {at:100,check4:true,ipv4:"192.0.2.255"};
+const spare = {at:100,reserve_connected:true,reserve_exit:probe4};
+
+test("shared public addresses keep all matches including relays and the inactive reserve", () => {
+  const entry = {...node,internet:probe4};
+  const relay = {...entry,index:1};
+  const network = [entry,relay,{...exit,index:2,internet:{...probe4,ipv4:"192.0.2.2"}}];
+  const view = {...state,network,reserve:true,exits:{...spare,active:"primary"}};
+  assert.deepEqual(matchExit(view,probe4.ipv4),{status:"match",family:4,compared:4,
+    matches:[{index:0,role:"direct"},{index:1,role:"relay"},{index:9,role:"reserve"}]});
+  assert.deepEqual(matchExit({...view,direct:0,reserve:false,network:[entry,relay]},probe4.ipv4).matches,
+    [{index:0,role:"entry"},{index:1,role:"relay"}]);
+});
+
+test("distinguish missing or expired reports from a fresh node without a usable family check", () => {
+  const single = (at,internet) => ({at:100,network:[{index:0,next:null,at,internet}]});
+  for (const view of [null,{}, {at:100,network:[]}, single(54,probe4),single(106,probe4),
+    single(99,{...probe4,at:9}),single(99,{...probe4,at:191}),single(null,probe4),
+    single(99,{...probe4,at:null}),{...single(99,probe4),at:undefined}])
+    assert.deepEqual(matchExit(view,probe4.ipv4),{status:"unavailable",family:4,compared:0,matches:[]});
+  for (const internet of [null,exit.internet,{...probe4,check4:false},{...probe4,ipv4:null},
+    {...probe4,ipv4:"192.0.2.0255"},{...probe4,ipv4:"::1"}])
+    assert.equal(matchExit(single(99,internet),probe4.ipv4).status,"unchecked");
+  for (const view of [single(55,{...probe4,at:10}),single(105,{...probe4,at:190})])
+    assert.equal(matchExit(view,probe4.ipv4).status,"match");
+});
+
+test("the reserve requires a separate fresh controller status and address probe", () => {
+  const check = overrides => matchExit({at:100,reserve:true,network:[],exits:{...spare,...overrides}},probe4.ipv4);
+  for (const overrides of [{at:79},{at:121},{at:null},{reserve_connected:false},{reserve_exit:{...probe4,at:9}}])
+    assert.equal(check(overrides).status,"unavailable");
+  for (const at of [80,120])
+    assert.deepEqual(check({at}),{status:"match",family:4,compared:1,matches:[{index:9,role:"reserve"}]});
+});
+
+test("exit comparison labels every match as text without repeating the address", () => {
+  const where = (view,ip = probe4.ipv4) => exitComparison(view,ip);
+  const entry = {...node,internet:probe4};
+  const view = {...state,reserve:true,exits:spare,network:[entry,exit],labels:["Офис"]};
+  const text = where(view);
+  assert.match(text,/совпадает.*1\. Офис.*Резервный выход/i);
+  assert.match(text,/нескольк|общий/i);
+  assert.ok(!text.includes(probe4.ipv4));
+  assert.match(where(state,exit.internet.ipv6),/2\. Выход/);
+  assert.match(where(state,"::1"),/не совпал/i);
+  assert.match(where(state),/нет.*IPv4/i);
+  assert.match(where(null),/свеж/i);
+  assert.match(where(view,"192.0.2.1:42"),/порт/i);
 });
