@@ -30,7 +30,7 @@ if printf '%s\n' "$headers" | grep -Eq 'INTERP|NEEDED'; then
 fi
 version=$(cargo metadata --locked --no-deps --format-version 1 |
     jq -er '.packages[] | select(.name=="alpha-cli") | .version')
-release=${KEENETIC_REVISION:-2}
+release=${KEENETIC_REVISION:-3}
 case $release in *[!0-9]*|'') echo 'Invalid package revision' >&2; exit 1 ;; esac
 version=$version-$release
 pkg="protocol-alpha_${version}_${feed}.ipk"

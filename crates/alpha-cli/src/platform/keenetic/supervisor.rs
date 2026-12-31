@@ -170,6 +170,11 @@ impl Service {
             );
             return Err("check the OpkgTun registration".into());
         }
+        if let Some(entry) = self.entries.get(&slot) {
+            entry
+                .check_addresses(slot)
+                .inspect_err(|_| self.record(slot, "overlap"))?;
+        }
         let worker = Worker::start(&self.store.root, slot, registered).inspect_err(|_| {
             self.record(slot, "start_failed");
         })?;

@@ -234,6 +234,7 @@ fn start(mut cfg: Config, slot: u8, registered: bool, monitor: bool) -> Result<(
     if !registered && nix::net::if_::if_nametoindex(name.as_str()).is_ok() {
         return Err(format!("{name} already exists").into());
     }
+    ndm::check_addresses(&cfg.interface.address, slot)?;
     run_up(
         cfg,
         &name,

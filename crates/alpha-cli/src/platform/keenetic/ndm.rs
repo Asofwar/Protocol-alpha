@@ -10,6 +10,7 @@ use tun_rs::{DeviceBuilder, SyncDevice};
 use super::{Config, Result};
 
 pub(super) fn commands(cfg: &Config, slot: u8, policy: bool) -> Result<Vec<String>> {
+    check_addresses(&cfg.interface.address, slot)?;
     let server = cfg.interface.listen_port.is_some();
     if policy && server {
         return Err("only a client can serve as an Internet uplink".into());
@@ -64,6 +65,47 @@ fn addr(storage: &SockaddrStorage) -> Option<IpAddr> {
     storage.as_sockaddr_in6().map(|v6| v6.ip().into())
 }
 
+// Even without installing a default route, adding a /24 (or a host /32)
+// can redirect LAN traffic. Inspect the kernel immediately before use.
+pub(super) fn check_addresses(requested: &[IpNet], slot: u8) -> Result<()> {
+    let own = format!("opkgtun{slot}");
+    for row in getifaddrs()?.filter(|r| r.interface_name != own) {
+        let Some(ip) = row.address.as_ref().and_then(addr) else {
+            continue;
+        };
+        let current = row
+            .netmask
+            .as_ref()
+            .and_then(addr)
+            .and_then(|mask| IpNet::with_netmask(ip, mask).ok())
+            .filter(|net| net.prefix_len() != 0)
+            .unwrap_or_else(|| ip.into());
+        let tunnel = row
+            .interface_name
+            .strip_prefix("opkgtun")
+            .is_some_and(|n| n.parse::<u8>().is_ok());
+        if requested
+            .iter()
+            .any(|other| overlaps(*other, current, tunnel))
+        {
+            return Err("tunnel overlaps an address or subnet already in use".into());
+        }
+    }
+    Ok(())
+}
+
+fn overlaps(new: IpNet, existing: IpNet, tunnel: bool) -> bool {
+    if new.addr() == existing.addr() {
+        return true;
+    }
+    // A local client and server can be on different OpkgTun interfaces
+    // within the same tunnel network, as long as one is just a host.
+    if tunnel && (new == new.addr().into() || existing == existing.addr().into()) {
+        return false;
+    }
+    new.contains(&existing.addr()) || existing.contains(&new.addr())
+}
+
 pub(in crate::platform) fn attach(cfg: &Config, name: &str, mtu: u16) -> Result<SyncDevice> {
     let index = if_nametoindex(name).map_err(|_| "registered OpkgTun not found")?;
     let root = Path::new("/sys/class/net").join(name);
@@ -109,4 +151,26 @@ pub(in crate::platform) fn attach(cfg: &Config, name: &str, mtu: u16) -> Result<
         return Err("OpkgTun changed during attach".into());
     }
     Ok(dev)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::overlaps;
+
+    #[test]
+    fn both_prefix_directions_and_host_collisions_are_blocked() {
+        let lan = "10.77.0.1/24".parse().unwrap();
+        let part = "10.77.0.9/25".parse().unwrap();
+        let host = "10.77.0.2/32".parse().unwrap();
+        assert!(overlaps(lan, part, false));
+        assert!(overlaps(part, lan, false));
+        assert!(overlaps(host, lan, false));
+        assert!(overlaps(lan, part, true));
+        assert!(!overlaps(host, lan, true));
+        assert!(overlaps(host, host, true));
+        let v6 = "fd77::1/64".parse().unwrap();
+        assert!(overlaps("fd77::2/128".parse().unwrap(), v6, false));
+        assert!(!overlaps(host, v6, false));
+        assert!(!overlaps("10.78.0.1/24".parse().unwrap(), lan, false));
+    }
 }
