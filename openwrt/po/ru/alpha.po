@@ -31,6 +31,18 @@ msgstr "Отмена"
 msgid "Cannot import. Use a client app profile with inline keys and no app filters."
 msgstr "Не удалось импортировать профиль. Используйте клиентский профиль с ключами внутри и без фильтров приложений."
 
+msgid "Check IPv4"
+msgstr "Проверить IPv4"
+
+msgid "Check IPv6"
+msgstr "Проверить IPv6"
+
+msgid "Checking…"
+msgstr "Проверка…"
+
+msgid "Check unavailable. Verify the connection, IP family and Alpha version."
+msgstr "Проверка недоступна. Проверьте подключение, поддержку выбранного семейства IP и версию Alpha."
+
 msgid "Check the Protocol Alpha keys, addresses and peers."
 msgstr "Проверьте ключи, адреса и список узлов Protocol Alpha."
 
@@ -51,6 +63,9 @@ msgstr "Клиент"
 
 msgid "Clients"
 msgstr "Клиенты"
+
+msgid "Cloudflare will see the public IP of this tunnel. This checks the router. LAN devices may use a different route."
+msgstr "Cloudflare увидит публичный IP туннеля. Проверка выполняется с роутера. Устройства в локальной сети могут использовать другой маршрут."
 
 msgid "Configure interfaces"
 msgstr "Настроить интерфейсы"
