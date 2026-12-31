@@ -26,6 +26,11 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum Action {
+    /// Check the public IP via this running client only (one HTTPS request to Cloudflare).
+    CheckExit {
+        interface: String,
+        family: super::router_exit::Family,
+    },
     /// Check the saved UCI settings and referenced files without opening a tunnel.
     Check { interface: String },
     /// Run a tunnel as the supervised netifd process.
@@ -175,6 +180,9 @@ fn report_failure(name: &str, code: &str, block_restart: bool) {
 pub(crate) fn run(action: Action) -> Result<()> {
     let vault = Vault(Path::new("/etc/alpha/keys"));
     let name = match &action {
+        Action::CheckExit { interface, family } => {
+            return super::router_exit::run("openwrt", interface, *family);
+        }
         Action::Check { interface } | Action::Run { interface } => interface,
         Action::CheckAccess { interface, home } => return profiles::check_access(interface, *home),
         Action::Prepare {

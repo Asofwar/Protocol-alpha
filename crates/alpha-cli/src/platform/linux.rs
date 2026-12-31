@@ -674,6 +674,8 @@ fn run_link(
     } else {
         None
     };
+    #[cfg(any(feature = "openwrt", feature = "keenetic"))]
+    let exit_check = super::router_exit::Service::new(&network, &config, ifname, &shared);
     #[cfg(feature = "openwrt")]
     let _status = match network {
         Network::Netifd(link) => Some(link.ready(
@@ -719,6 +721,8 @@ fn run_link(
     wait_for_shutdown(
         stopped,
         observer,
+        #[cfg(any(feature = "openwrt", feature = "keenetic"))]
+        exit_check,
         #[cfg(feature = "keenetic")]
         parent,
     )?;
@@ -899,6 +903,9 @@ fn plan_client_routes(
 fn wait_for_shutdown(
     stopped: std::sync::mpsc::Receiver<&'static str>,
     observer: Option<observer::Observer>,
+    #[cfg(any(feature = "openwrt", feature = "keenetic"))] exit_check: Option<
+        super::router_exit::Service,
+    >,
     #[cfg(feature = "keenetic")] parent: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -908,6 +915,10 @@ fn wait_for_shutdown(
         let mut sigterm = signal(SignalKind::terminate())?;
         if let Some(observer) = observer {
             tokio::spawn(observer.run());
+        }
+        #[cfg(any(feature = "openwrt", feature = "keenetic"))]
+        if let Some(probe) = exit_check {
+            tokio::spawn(probe.run());
         }
         let dead = tokio::task::spawn_blocking(move || stopped.recv().ok());
         let detached = async {
