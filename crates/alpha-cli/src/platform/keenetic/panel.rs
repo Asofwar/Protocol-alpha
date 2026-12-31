@@ -2,6 +2,8 @@
 //! only available with TLS. A plain listener is local to the SSH endpoint.
 
 mod auth;
+mod change;
+mod request;
 
 use std::{
     convert::Infallible,
@@ -160,6 +162,9 @@ impl Web {
     async fn answer(&self, req: Request<Incoming>) -> Reply {
         if let Err(e) = self.access.check(&req, true) {
             return error(e);
+        }
+        if req.method() == Method::POST && req.uri().path() == "/api/change" {
+            return change::handle(self, req).await;
         }
         if req.method() == Method::GET && req.uri().path() == "/api/status" {
             let service = self.service.lock().await;

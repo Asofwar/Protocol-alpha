@@ -153,13 +153,13 @@ impl Service {
         self.events.push_front(Event { at, slot, code });
     }
 
-    pub fn start(&mut self, slot: u8, entry: &Entry) -> Result<()> {
+    fn start(&mut self, slot: u8, registered: bool) -> Result<()> {
         if self.workers.contains_key(&slot) {
             return Err("already active".into());
         }
         let name = format!("opkgtun{slot}");
         let present = nix::net::if_::if_nametoindex(name.as_str()).is_ok();
-        if present != entry.registered {
+        if present != registered {
             self.record(
                 slot,
                 if present {
@@ -170,7 +170,7 @@ impl Service {
             );
             return Err("check the OpkgTun registration".into());
         }
-        let worker = Worker::start(&self.store.root, slot, entry.registered).inspect_err(|_| {
+        let worker = Worker::start(&self.store.root, slot, registered).inspect_err(|_| {
             self.record(slot, "start_failed");
         })?;
         self.workers.insert(slot, worker);
@@ -208,12 +208,19 @@ impl Service {
             if self.retry.get(&slot).is_some_and(|at| Instant::now() < *at) {
                 continue;
             }
-            if let Some(entry) = self.entries.remove(&slot) {
-                if entry.enabled && self.start(slot, &entry).is_err() {
-                    self.retry.insert(slot, Instant::now() + RETRY);
-                }
-                self.entries.insert(slot, entry);
-            }
+            self.resume(slot);
+        }
+    }
+
+    pub fn resume(&mut self, slot: u8) {
+        let Some(entry) = self.entries.get(&slot) else {
+            return;
+        };
+        if entry.enabled
+            && !self.workers.contains_key(&slot)
+            && self.start(slot, entry.registered).is_err()
+        {
+            self.retry.insert(slot, Instant::now() + RETRY);
         }
     }
 }

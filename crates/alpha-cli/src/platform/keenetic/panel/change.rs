@@ -1,0 +1,224 @@
+//! Only typed actions reach the supervisor. The store lock serializes all
+//! changes. A stale tab cannot control a profile that reused a slot.
+
+use std::{fs, path::Path, time::Duration};
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Limited};
+use hyper::{body::Incoming, header, Request, StatusCode};
+use serde::Serialize;
+use zeroize::Zeroizing;
+
+use super::{
+    super::{
+        ndm, prepare, register,
+        server::{self, Settings},
+        store::{self, Entry},
+    },
+    error, reply,
+    request::{self, Action, Change},
+    Reply, Service, Web,
+};
+
+#[derive(Default, Serialize)]
+struct Outcome {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<Zeroizing<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commands: Option<Vec<String>>,
+    pending: bool,
+}
+
+type ChangeResult<T> = Result<T, &'static str>;
+
+pub(super) async fn handle(app: &Web, req: Request<Incoming>) -> Reply {
+    if !req.headers().contains_key(header::ORIGIN) {
+        return error(StatusCode::FORBIDDEN);
+    }
+    if req.headers().get_all(header::CONTENT_TYPE).iter().count() != 1
+        || req.headers()[header::CONTENT_TYPE] != "application/json"
+    {
+        return error(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+    let body = Limited::new(req.into_body(), request::LIMIT);
+    let change = match tokio::time::timeout(Duration::from_secs(8), body.collect()).await {
+        Ok(Ok(data)) => request::parse(&data.to_bytes()),
+        Ok(Err(_)) => return error(StatusCode::PAYLOAD_TOO_LARGE),
+        Err(_) => return error(StatusCode::REQUEST_TIMEOUT),
+    };
+    let Some(change) = change else {
+        return error(StatusCode::BAD_REQUEST);
+    };
+    let Ok(mut service) =
+        tokio::time::timeout(Duration::from_secs(3), app.service.clone().lock_owned()).await
+    else {
+        return error(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let result = tokio::task::spawn_blocking(move || apply(&mut service, change)).await;
+    match result {
+        Ok(Ok(out)) => match serde_json::to_vec(&out) {
+            Ok(body) => reply(
+                StatusCode::OK,
+                "application/json",
+                Bytes::from_owner(Zeroizing::new(body)),
+            ),
+            Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
+        },
+        Ok(Err(code)) => reply(
+            StatusCode::CONFLICT,
+            "application/json",
+            format!(r#"{{"error":"{code}"}}"#),
+        ),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+fn remove(dir: &Path) -> ChangeResult<()> {
+    for item in fs::read_dir(dir).map_err(|_| "storage")? {
+        let item = item.map_err(|_| "storage")?;
+        if !matches!(
+            item.file_name().to_str(),
+            Some("profile.json" | "key" | "pq" | "psk")
+        ) {
+            return Err("unknown_files");
+        }
+        store::check_private(&item.path(), false).map_err(|_| "storage")?;
+    }
+    fs::remove_dir_all(dir).map_err(|_| "storage")
+}
+
+fn apply(service: &mut Service, change: Change) -> ChangeResult<Outcome> {
+    let Change { slot, id, action } = change;
+    let dir = store::directory(&service.store.root, slot).map_err(|_| "slot")?;
+    if id.as_ref() != service.entries.get(&slot).map(|e| &e.id) {
+        return Err("stale");
+    }
+    let mut out = Outcome::default();
+    let Some(id) = id else {
+        if dir.try_exists().map_err(|_| "storage")? {
+            return Err("occupied");
+        }
+        match action {
+            Action::Import { name, profile } => {
+                service.store.import(slot, &name, &profile).map_err(|e| {
+                    match e.to_string().as_str() {
+                        "remove app filters before importing on a router" => "app_filters",
+                        "invalid app profile" | "profile too large" => "profile",
+                        _ => "storage",
+                    }
+                })?;
+            }
+            Action::Server {
+                name,
+                address,
+                endpoint,
+                port,
+                dns,
+            } => {
+                Settings {
+                    address: address.parse().map_err(|_| "subnet")?,
+                    endpoint,
+                    port,
+                    dns,
+                }
+                .create(&service.store, slot, &name)
+                .map_err(|_| "server")?;
+            }
+            _ => return Err("stale"),
+        }
+        service
+            .entries
+            .insert(slot, Entry::load(&dir).map_err(|_| "storage")?);
+        service.record(slot, "created");
+        return Ok(out);
+    };
+    let mut entry = Entry::load(&dir).map_err(|_| "storage")?;
+    if entry.id != id {
+        return Err("stale");
+    }
+    let active = service.workers.contains_key(&slot);
+    let lease = if !active {
+        Some(server::lease(&dir).map_err(|_| "occupied")?)
+    } else {
+        None
+    };
+    let mut restart = false;
+    let event = match action {
+        Action::Set { enabled } => {
+            entry.enabled = enabled;
+            if enabled {
+                "enabled"
+            } else {
+                "disabled"
+            }
+        }
+        Action::Rename { name } => {
+            entry.name = store::label(&name).map_err(|_| "name")?;
+            "renamed"
+        }
+        Action::Issue { name } => {
+            let server = entry.server().map_err(|_| "role")?;
+            out.profile = Some(server.issue(&dir, &name).map_err(|_| "issue")?);
+            restart = true;
+            "issued"
+        }
+        Action::Revoke { peer } => {
+            entry
+                .server()
+                .map_err(|_| "role")?
+                .revoke(&peer)
+                .map_err(|_| "stale")?;
+            restart = true;
+            "revoked"
+        }
+        Action::Plan { policy } => {
+            let mut cfg = entry.config(&dir).map_err(|_| "profile")?;
+            prepare(&mut cfg).map_err(|_| "profile")?;
+            out.commands = Some(ndm::commands(&cfg, slot, policy).map_err(|_| "policy")?);
+            return Ok(out);
+        }
+        Action::Register {} | Action::Persistent { .. } | Action::Remove {}
+            if active || entry.enabled =>
+        {
+            return Err("active")
+        }
+        Action::Register {} => {
+            let mut cfg = entry.config(&dir).map_err(|_| "profile")?;
+            prepare(&mut cfg).map_err(|_| "profile")?;
+            register::create(&cfg, slot).map_err(|_| "ndm")?;
+            entry.registered =
+                nix::net::if_::if_nametoindex(format!("opkgtun{slot}").as_str()).is_ok();
+            "registered"
+        }
+        Action::Persistent { registered } => {
+            entry.registered = registered;
+            "mode"
+        }
+        Action::Remove {} => {
+            remove(&dir)?;
+            service.stop(slot);
+            service.entries.remove(&slot);
+            service.record(slot, "removed");
+            return Ok(out);
+        }
+        Action::Import { .. } | Action::Server { .. } => return Err("stale"),
+    };
+    // Publish before stopping. Never restore a revoked client's old key
+    // when a restart has to wait for the uplink or the TUN.
+    let enabled = entry.enabled;
+    if enabled || restart {
+        entry.config(&dir).map_err(|_| "profile")?;
+    }
+    entry.save(&dir).map_err(|_| "storage")?;
+    drop(lease);
+    service.entries.insert(slot, entry);
+    service.record(slot, event);
+    if !enabled || restart {
+        service.stop(slot);
+    }
+    if enabled {
+        service.resume(slot);
+        out.pending = !service.workers.contains_key(&slot);
+    }
+    Ok(out)
+}
