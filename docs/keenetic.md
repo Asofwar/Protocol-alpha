@@ -1,5 +1,34 @@
 # Protocol Alpha на Keenetic
 
+## Пакеты Entware
+
+Проверьте вывод `opkg print-architecture`. Платформы перечислены в [руководстве Keenetic по Entware](https://support.keenetic.com/hero/kn-1012/en/20980-installing-the-entware-repository-on-a-usb-drive.html). Пакет нужен один. В нём есть клиент, сервер и встроенная панель.
+
+| Строка архитектуры opkg | Процессор | Набор инструментов для сборки |
+| --- | --- | --- |
+| `mips-3.4` | MIPS32r2, big endian | ath79/generic, mips_24kc |
+| `mipsel-3.4` | MIPS32r2, little endian | ramips/mt7621, mipsel_24kc |
+| `aarch64-3.10` | ARM64 | mediatek/filogic, aarch64_cortex-a53 |
+
+Скопируйте пакет для своего процессора и файл `.sha256` в отдельный каталог Entware. Проверьте сумму и установите пакет из этого каталога. Для выдачи QR-кодов дополнительно установите `qrencode` из репозитория Entware.
+
+```sh
+sha256sum -c protocol-alpha_*.ipk.sha256 && opkg install ./protocol-alpha_*.ipk
+alpha keenetic --help
+```
+
+### Сборка на Linux
+
+Используйте Rust из проекта, Cargo, GNU tar, binutils, gzip, jq и musl toolchain OpenWrt. Корневая система OpenWrt на роутере не нужна. Для MIPS также нужны `nightly-2026-09-01` и компонент `rust-src`. Для ARM64 добавьте цель `aarch64-unknown-linux-musl`. Запускайте из корня проекта, указав путь к распакованному комплекту инструментов для своей архитектуры.
+
+```sh
+export OPENWRT_TOOLCHAIN=/path/to/toolchain
+export CARGO_TARGET_DIR="$PWD/target/keenetic"
+sh keenetic/build.sh "$PWD/target/keenetic-ipk"
+```
+
+В каталоге результата появятся статический исполняемый файл, пакет `.ipk` и контрольная сумма. Пересобрать только пакет из уже собранного файла можно командой `sh keenetic/ipk.sh "$PWD/target/keenetic-ipk"`. При изменении пакета в пределах версии проекта увеличьте числовой суффикс через `KEENETIC_REVISION`. Команда `sh keenetic/tests/package.sh "$PWD/target/keenetic-ipk"` сверит итоговый файл, проверит повторяемость упаковки и отказ при несовместимой архитектуре.
+
 ## Как работает туннель
 
 Клиент и сервер запускаются отдельно. У каждого свой интерфейс. Например, `opkgtun0` для подключения к VPS и `opkgtun1` для входящих подключений. Обе роли поддерживают [UDP и HTTPS](configuration.md). Нужны Entware, работающий TUN (`/dev/net/tun`) и команда `ip`.
