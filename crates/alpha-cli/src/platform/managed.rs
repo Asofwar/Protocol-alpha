@@ -18,7 +18,7 @@ use super::{
     linux::{run_up, Network},
 };
 use crate::{
-    config::{load_and_check_config, Config, HttpsFileConfig},
+    config::{load_and_check_config, Config, HttpsFileConfig, InterfaceConfig},
     keys::{parse_pq_public_key_b64, parse_public_key_b64},
 };
 use alpha_core::endpoint::ResponderPeer;
@@ -27,6 +27,7 @@ use ipnet::IpNet;
 const CONFIG: &str = "/etc/alpha-console/pa-users.toml";
 const SOCKET: &str = "/run/alpha-network/clients.sock";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Registry = (Vec<Option<ResponderPeer>>, Vec<usize>);
 
 pub(crate) fn run() -> Result<()> {
     let config = load_and_check_config(Path::new(CONFIG))?;
@@ -38,15 +39,14 @@ pub(crate) fn run() -> Result<()> {
 // a reload, so a slot must always map to the same /32 and /128.
 #[derive(Clone)]
 pub(super) struct Pool {
-    addresses: Vec<IpNet>,
-    port: u16,
+    interface: Box<InterfaceConfig>,
     https: Option<HttpsFileConfig>,
     routes: Vec<Vec<IpNet>>,
 }
 
 impl Pool {
     fn new(cfg: &Config) -> Result<Self> {
-        let port = cfg.interface.listen_port.ok_or("missing listener")?;
+        cfg.interface.listen_port.ok_or("missing listener")?;
         let [IpNet::V4(v4), IpNet::V6(v6)] = cfg.interface.address.as_slice() else {
             return Err("expected the managed IPv4 and IPv6 networks".into());
         };
@@ -67,8 +67,7 @@ impl Pool {
             })
             .collect();
         Ok(Self {
-            addresses: cfg.interface.address.clone(),
-            port,
+            interface: Box::new(cfg.interface.clone()),
             https: cfg.https.clone(),
             routes,
         })
@@ -79,8 +78,11 @@ impl Pool {
     }
 
     pub(super) fn slots(&self, cfg: &Config) -> Result<Vec<Option<ResponderPeer>>> {
-        if cfg.interface.address != self.addresses
-            || cfg.interface.listen_port != Some(self.port)
+        self.registry(cfg, None).map(|(slots, _)| slots)
+    }
+
+    fn registry(&self, cfg: &Config, keepalive: Option<u64>) -> Result<Registry> {
+        if cfg.interface != *self.interface
             || cfg.interface.pq_private_key_file.is_none()
             || cfg.https != self.https
         {
@@ -89,10 +91,11 @@ impl Pool {
         let mut slots: Vec<_> = std::iter::repeat_with(|| None)
             .take(self.routes.len())
             .collect();
+        let mut order = Vec::with_capacity(cfg.peers.len());
         for peer in &cfg.peers {
             if peer.endpoint.is_some()
                 || peer.https_endpoint.is_some()
-                || peer.keepalive.is_some()
+                || (peer.keepalive.is_some() && peer.keepalive != keepalive)
                 || peer.psk_file.is_some()
             {
                 return Err("expected managed public credentials".into());
@@ -106,6 +109,7 @@ impl Pool {
             if slot.is_some() {
                 return Err("duplicate client address".into());
             }
+            order.push(index);
             *slot = Some(ResponderPeer {
                 public_key: parse_public_key_b64(&peer.public_key)?,
                 pq_public_key: parse_pq_public_key_b64(
@@ -113,7 +117,7 @@ impl Pool {
                 )?,
             });
         }
-        Ok(slots)
+        Ok((slots, order))
     }
 
     fn reload(&self, shared: &Shared) -> Result<()> {
@@ -152,6 +156,61 @@ impl Pool {
         Ok(())
     }
 }
+#[cfg(feature = "keenetic")]
+impl Pool {
+    // Preserve every initial PeerId. Reserve only host routes, never shadow a
+    // manual subnet. Bound the number of future addresses even on a /8.
+    pub(super) fn router(cfg: &Config, range: ipnet::Ipv4Net) -> Option<Self> {
+        cfg.interface.listen_port?;
+        if !cfg
+            .interface
+            .address
+            .iter()
+            .any(|a| a.contains(&IpNet::V4(range)))
+        {
+            return None;
+        }
+        let mut used = std::collections::HashSet::new();
+        for addr in &cfg.interface.address {
+            used.insert(addr.addr());
+        }
+        let mut routes = Vec::new();
+        for peer in &cfg.peers {
+            if peer.allowed_ips.is_empty()
+                || peer
+                    .allowed_ips
+                    .iter()
+                    .any(|net| *net != IpNet::from(net.addr()) || !used.insert(net.addr()))
+            {
+                return None;
+            }
+            routes.push(peer.allowed_ips.clone());
+        }
+        routes.extend(
+            range
+                .hosts()
+                .map(IpAddr::V4)
+                .filter(|addr| !used.contains(addr))
+                .take(256)
+                .map(|addr| vec![IpNet::from(addr)]),
+        );
+        let pool = Self {
+            interface: Box::new(cfg.interface.clone()),
+            https: cfg.https.clone(),
+            routes,
+        };
+        pool.router_slots(cfg).ok()?;
+        Some(pool)
+    }
+
+    // Do not allocate timers, queues or peer state for unused tail addresses.
+    pub(super) fn router_slots(&self, cfg: &Config) -> Result<Registry> {
+        let (mut slots, order) = self.registry(cfg, Some(alpha_core::constants::KEEPALIVE_SECS))?;
+        slots.truncate(order.iter().max().map_or(0, |i| i + 1));
+        Ok((slots, order))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,6 +263,51 @@ mod tests {
         assert!(pool.slots(&cfg).is_err());
         cfg.interface.address[0] = "10.84.0.1/16".parse().unwrap();
         assert!(Pool::new(&cfg).is_err());
+    }
+
+    #[cfg(feature = "keenetic")]
+    #[test]
+    fn router_reuses_routes_not_list_positions() {
+        let mut cfg = config();
+        cfg.interface.address.truncate(1);
+        cfg.peers[0].allowed_ips.truncate(1);
+        let mut extra = config().peers.remove(0);
+        extra.allowed_ips = vec!["10.84.0.2/32".parse().unwrap()];
+        cfg.peers.push(extra);
+        let pool = Pool::router(&cfg, "10.84.0.0/24".parse().unwrap()).unwrap();
+        assert_eq!(pool.routes().len(), 253);
+        let first = cfg.peers.remove(0);
+        let (slots, order) = pool.router_slots(&cfg).unwrap();
+        assert!(slots[0].is_none() && slots[1].is_some());
+        assert_eq!(order, [1]);
+        cfg.peers.push(first);
+        let (_, order) = pool.router_slots(&cfg).unwrap();
+        assert_eq!(order, [1, 0]);
+        cfg.peers[0].allowed_ips = vec!["10.84.0.3/32".parse().unwrap()];
+        let (slots, order) = pool.router_slots(&cfg).unwrap();
+        assert_eq!(order, [2, 0]);
+        assert_eq!(slots.len(), 3);
+        cfg.peers[0].keepalive = Some(9);
+        assert!(pool.router_slots(&cfg).is_err());
+        cfg.peers.clear();
+        assert!(pool.router_slots(&cfg).unwrap().0.is_empty());
+        cfg.interface.mtu = Some(1200);
+        assert!(pool.router_slots(&cfg).is_err());
+    }
+
+    #[cfg(feature = "keenetic")]
+    #[test]
+    fn router_does_not_override_subnets_or_allocate_a_large_network() {
+        let mut cfg = config();
+        cfg.interface.address = vec!["10.84.0.1/8".parse().unwrap()];
+        let range = "10.0.0.0/8".parse().unwrap();
+        let pool = Pool::router(&cfg, range).unwrap();
+        assert!(pool.routes().len() <= 257);
+        cfg.peers[0].allowed_ips = vec!["10.0.0.0/24".parse().unwrap()];
+        assert!(Pool::router(&cfg, range).is_none());
+        cfg.peers[0].allowed_ips = vec!["10.84.0.2/32".parse().unwrap()];
+        cfg.peers[0].pq_public_key = None;
+        assert!(Pool::router(&cfg, range).is_none());
     }
 
     #[test]

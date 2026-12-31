@@ -366,7 +366,7 @@ pub(super) enum Network {
     #[cfg(feature = "keenetic")]
     Keenetic {
         registered: bool,
-        monitor: bool,
+        monitor: Option<std::path::PathBuf>,
     },
     #[cfg(feature = "openwrt")]
     Netifd(super::openwrt::Link),
@@ -495,13 +495,29 @@ fn run_link(
     if pq_peers > 0 {
         info!(peers = pq_peers, "post-quantum handshake v0.2 enabled");
     }
+    #[cfg(feature = "keenetic")]
+    let router_pool = match (&network, config.interface.address.as_slice()) {
+        (
+            Network::Keenetic {
+                monitor: Some(_), ..
+            },
+            [ipnet::IpNet::V4(net)],
+        ) => super::managed::Pool::router(&config, net.trunc()),
+        _ => None,
+    };
     let routing = if let Network::Managed(pool) = &network {
         if !endpoint.replace_responder_peers(pool.slots(&config)?) {
             return Err("invalid managed client registry".into());
         }
         RoutingTable::new(pool.routes())
     } else {
-        RoutingTable::new(allowed_lists.clone())
+        #[cfg(feature = "keenetic")]
+        let allowed_lists = router_pool
+            .as_ref()
+            .map_or_else(|| allowed_lists.clone(), |pool| pool.routes());
+        #[cfg(not(feature = "keenetic"))]
+        let allowed_lists = allowed_lists.clone();
+        RoutingTable::new(allowed_lists)
     };
 
     #[cfg(feature = "openwrt")]
@@ -640,8 +656,16 @@ fn run_link(
         additional,
     )?;
     #[cfg(feature = "keenetic")]
-    let parent = if matches!(&network, Network::Keenetic { monitor: true, .. }) {
-        Some(super::keenetic::watch(ifname, Arc::clone(&shared))?)
+    let parent = if let Network::Keenetic {
+        monitor: Some(dir), ..
+    } = &network
+    {
+        Some(super::keenetic::watch(
+            ifname,
+            Arc::clone(&shared),
+            dir.clone(),
+            router_pool,
+        )?)
     } else {
         None
     };

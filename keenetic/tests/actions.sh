@@ -41,7 +41,15 @@ change '{"kind":"plan","policy":true}' 409
 change '{"kind":"plan","policy":false}'
 jq -e '.commands|index("interface OpkgTun1 up")!=null' result >/dev/null
 if grep -Eq 'private|public_key|global auto|route default' result; then exit 1; fi
+server_index=$(cat /sys/class/net/opkgtun1/ifindex)
+check_live() {
+    if [ "$(cat /sys/class/net/opkgtun1/ifindex)" != "$server_index" ]; then
+        echo "Editing clients restarted the active server" >&2
+        exit 1
+    fi
+}
 change '{"kind":"issue","name":"Tablet"}'
+check_live
 jq -jer '.profile' result >tablet
 if [ -n "${QR_TOOL:-}" ]; then
     jq -e '.size>=21 and .size<=177 and (.qr|length)>0' result >/dev/null
@@ -57,6 +65,7 @@ jq -nc --rawfile profile tablet '{slot:2,action:{kind:"import",name:"Tablet",pro
 state
 peer=$(jq -er '.links[1].peers[1].id' state)
 change "{\"kind\":\"revoke\",\"peer\":\"$peer\"}"
+check_live
 change "{\"kind\":\"revoke\",\"peer\":\"$peer\"}" 409
 state
 jq -e '(.links[1].peers|length)==1 and (.links[1].stats.sessions|length)==1' state >/dev/null

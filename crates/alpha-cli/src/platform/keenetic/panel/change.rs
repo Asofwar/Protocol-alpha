@@ -160,7 +160,7 @@ fn apply(service: &mut Service, change: Change) -> ChangeResult<Outcome> {
     } else {
         None
     };
-    let mut restart = false;
+    let mut peers_changed = false;
     let event = match action {
         Action::Set { enabled } => {
             if enabled && !active {
@@ -184,7 +184,7 @@ fn apply(service: &mut Service, change: Change) -> ChangeResult<Outcome> {
                     .issue(&dir, &name, transport.as_deref().unwrap_or("udp"))
                     .map_err(|_| "issue")?,
             );
-            restart = true;
+            peers_changed = true;
             "issued"
         }
         Action::Revoke { peer } => {
@@ -193,7 +193,7 @@ fn apply(service: &mut Service, change: Change) -> ChangeResult<Outcome> {
                 .map_err(|_| "role")?
                 .revoke(&peer)
                 .map_err(|_| "stale")?;
-            restart = true;
+            peers_changed = true;
             "revoked"
         }
         Action::Plan { policy } => {
@@ -244,17 +244,22 @@ fn apply(service: &mut Service, change: Change) -> ChangeResult<Outcome> {
         }
         Action::Import { .. } | Action::Server { .. } => return Err("stale"),
     };
-    // Publish before stopping. Never restore a revoked client's old key
-    // when a restart has to wait for the uplink or the TUN.
+    // Publish before signalling. A failed reload must start from the new keys.
     let enabled = entry.enabled;
-    if enabled || restart {
+    if enabled || peers_changed {
         entry.config(&dir).map_err(|_| "profile")?;
     }
     entry.save(&dir).map_err(|_| "storage")?;
     drop(lease);
     service.entries.insert(slot, entry);
     service.record(slot, event);
-    if !enabled || restart {
+    if !enabled
+        || (peers_changed
+            && service
+                .workers
+                .get_mut(&slot)
+                .is_some_and(|w| w.reload().is_err()))
+    {
         service.stop(slot);
     }
     if enabled {

@@ -56,11 +56,19 @@ impl Worker {
     }
 
     fn update(&mut self, timeout: Duration) -> Result<()> {
+        self.request(b'?', timeout)
+    }
+
+    pub(super) fn reload(&mut self) -> Result<()> {
+        self.request(b'!', Duration::from_secs(5))
+    }
+
+    fn request(&mut self, command: u8, timeout: Duration) -> Result<()> {
         self.child
             .stdin
             .as_mut()
             .ok_or("missing controller input")?
-            .write_all(b"?")?;
+            .write_all(&[command])?;
         let pipe = self
             .child
             .stdout
