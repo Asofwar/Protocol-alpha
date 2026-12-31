@@ -104,6 +104,7 @@
 | T-29.28d | Запускать транзит UDP и HTTP/2 в одном процессе Linux без промежуточных TUN | T-29.28c | `alpha-bridge/{main,runtime}.rs` | done |
 | T-29.28f | Восстанавливать порядок подтверждённых пакетов UDP перед пересылкой на мосту | T-29.28d | `bin/alpha-bridge/bridge.rs`, `bridge/tests.rs` | done |
 | T-29.31 | Настраивать очередь приёма UDP для транзита в Linux без изменения системных лимитов | T-29.28d, T-29.27a | `bin/alpha-bridge`, `bin/alpha-relay`, `udp_family`, `docs/transit.md` | done (PR #448) |
+| T-29.32 | Замерять скорость обоих направлений транзита, задержку и потери в очереди UDP | T-29.31 | `scripts/transit-smoke.sh`, `scripts/transit-smoke.test.sh`, `docs/transit.md` | done (PR #449) |
 | T-29.22b | Настройка BBR для клиента HTTPS в LuCI | T-29.22a | `openwrt/files/www`, `openwrt/po`, `openwrt/tests` | done (PR #304) |
 | T-29.27b | Закреплять исходящий UDP-порт клиента без смены его роли | T-10 | `client`, `config`, `profile`, `openwrt/settings`, `docs/configuration.md` | done |
 | T-29.27c | Передавать исходящий UDP-порт из UCI в клиент OpenWrt | T-29.27b | `platform/openwrt`, `netifd`, `openwrt/tests`, `docs/openwrt.md` | done |
