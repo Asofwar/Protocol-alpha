@@ -248,7 +248,7 @@
 | T-32.3 | Готовить пакеты для обоих менеджеров OpenWrt, комплект Entware и два образа RouterOS | T-32.2 | `scripts/routers` | done (PR #446) |
 | T-32.4 | Собирать 33 пакета для apk и 34 для opkg с проверкой архитектуры | T-32.3 | `scripts/routers`, `routeros/build.sh`, `routeros/tests/test_images.py` | done (PR #451) |
 | T-32.5 | Подбирать пакет OpenWrt из общего архива без подключения к интернету | T-32.4 | `scripts/routers` | done (PR #453) |
-| T-32.6 | Проверять комплекты для роутеров в GitHub Actions | T-32.5 | `.github/workflows/routers.yml`, `.github/workflows/auto-merge.yml`, `scripts/routers/` | done (PR #454) |
+| T-32.6 | Проверять комплекты для роутеров в GitHub Actions | T-32.5 | `.github/workflows/routers.yml`, `.github/workflows/auto-merge.yml`, `scripts/routers/`, `docs/routeros.md` | done (PR #454) |
 
 ## Задачи
 

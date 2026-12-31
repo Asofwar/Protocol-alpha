@@ -20,9 +20,11 @@ file=$dest/archive.tar.zst
 verify() {
     (cd "$dest" && printf '%s  archive.tar.zst\n' "$sha" | sha256sum -c -)
 }
+# 320 MiB covers the pinned SDKs (largest is 272 MiB). Recheck when upgrading.
+max_bytes=335544320
 fetch() {
     curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 20 \
-        --max-filesize 335544320 -o "$file" "$@" && verify
+        --max-filesize "$max_bytes" -o "$file" "$@" && verify
 }
 if [ -n "${ALPHA_ROUTER_CACHE:-}" ]; then
     src=$ALPHA_ROUTER_CACHE/${path##*/}
