@@ -303,6 +303,8 @@ impl Server {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     /// A private store that exists only during the test.
@@ -340,7 +342,7 @@ mod tests {
     }
 
     fn issue(entry: &mut Entry, dir: &Path, name: &str) -> Result<Zeroizing<String>> {
-        entry.server()?.issue(dir, name)
+        entry.server()?.issue(dir, name, "udp")
     }
 
     fn addresses(entry: &mut Entry) -> Vec<String> {
@@ -439,5 +441,37 @@ mod tests {
         let peers = &Entry::load(&dir).unwrap().config(&dir).unwrap().peers;
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].allowed_ips[0].to_string(), "10.76.0.2/32");
+    }
+
+    #[test]
+    fn negative_https_needs_private_certificate_files_and_a_known_transport() {
+        let lab = Lab::new();
+        let (dir, mut entry) = lab.server("10.76.0.1/24");
+        for transport in ["https", "auto", "tcp", ""] {
+            let server = entry.server().unwrap();
+            assert!(
+                server.issue(&dir, "Phone", transport).is_err(),
+                "{transport}"
+            );
+        }
+        assert!(addresses(&mut entry).is_empty());
+
+        entry.server().unwrap().tls = Some(Tls {
+            endpoint: "alpha.example.org:8443".into(),
+            private_ca: true,
+        });
+        // Neither the directory nor the files exist yet.
+        assert!(entry.config(&dir).is_err());
+        let files = lab.0.join("tls-1");
+        std::fs::create_dir(&files).unwrap();
+        for (mode, file) in [(0o755, "ca.der"), (0o700, "ca.der")] {
+            std::fs::set_permissions(&files, std::fs::Permissions::from_mode(mode)).unwrap();
+            let _ = keys::write_secret_file(&files.join(file), "not a certificate");
+            let server = entry.server().unwrap();
+            assert!(server.issue(&dir, "Phone", "https").is_err(), "{mode:o}");
+        }
+        assert!(addresses(&mut entry).is_empty());
+        // UDP clients do not depend on the certificate.
+        issue(&mut entry, &dir, "Phone").unwrap();
     }
 }
