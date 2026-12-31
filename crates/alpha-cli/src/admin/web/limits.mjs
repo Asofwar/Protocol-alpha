@@ -9,6 +9,31 @@ export function clientLinks(state) {
 
 const quotaText = c => c.quota_mib ? `${mib.format(c.used_bytes / 1048576)} из ${mib.format(c.quota_mib)} МиБ` : "Без лимита";
 const routeName = (c,state) => clientLinks(state)[c.route || "default"] || "Проверьте выход";
+function selectedExit(choice,state,live) {
+  if (choice === "default") {
+    if (!state.reserve) return "primary";
+    const active = state.exits?.active;
+    return live && (active === "primary" || active === "reserve") ? active : null;
+  }
+  if (choice === "local" || choice === "primary" || (choice === "reserve" && state.reserve)) return choice;
+  return null;
+}
+
+// Every profile uses the entry. Beyond it, follow the configured route,
+// even for paused profiles and for a pinned exit that is currently down.
+export function clientsAtHop(state,index,live = true) {
+  if (index === 0) return {clients:state.clients,unknown:0};
+  if (index === 9 ? !state.reserve : !state.network?.[index]) return null;
+  const target = index === 9 ? "reserve" : "primary";
+  let unknown = 0;
+  const clients = state.clients.filter(client => {
+    const exit = selectedExit(client.route || "default",state,live);
+    if (!exit) unknown++;
+    return exit === target;
+  });
+  return {clients,unknown};
+}
+
 // The assigned path and its health are independent of recent client traffic.
 export function clientPath(c,state,live = true) {
   if (!c || state.role !== "entry") return null;
@@ -16,8 +41,7 @@ export function clientPath(c,state,live = true) {
   const choice = c.route || "default";
   const policy = Object.hasOwn(choices,choice) ? choices[choice] : null;
   const follow = choice === "default";
-  const selected = follow && state.reserve ? state.exits?.active : follow ? "primary" : choice;
-  const exit = policy && ["primary","reserve","local"].includes(selected) ? selected : null;
+  const exit = selectedExit(choice,state,live);
   const route = state.network || [];
   let hop = null, ok, broken = false;
   if (live && exit) {

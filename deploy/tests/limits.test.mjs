@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {active, activity, csv} from "../../crates/alpha-cli/src/admin/web/model.mjs";
-import {clientPath, clientLinks, limitSummary, limitView, fieldsFor} from "../../crates/alpha-cli/src/admin/web/limits.mjs";
+import {clientsAtHop, clientPath, clientLinks, limitSummary, limitView, fieldsFor} from "../../crates/alpha-cli/src/admin/web/limits.mjs";
 
 const entry = {role:"entry",reserve:true,ok:true};
 const client = {route:"primary",down_mbps:12,up_mbps:0,quota_mib:2,used_bytes:2*1048576,enabled:true,traffic:{last:8}};
@@ -73,4 +73,29 @@ test("incomplete or stale observations cannot promise a working client exit",()=
   assert.equal(clientPath({route:"reserve"},partial).exit,null);
   assert.equal(clientPath({route:"constructor"},entry).exit,null);
   assert.equal(clientPath(undefined,complete),null);
+});
+
+test("node scope tracks profile routes through a switch without dropping paused profiles",()=>{
+  const clients = [
+    {id:1,route:"local"}, {id:2,route:"primary",enabled:false}, {id:3,route:"reserve"},
+    {id:4,route:"default"}, {id:5}, {id:6,route:"obsolete"}
+  ];
+  const state = {...entry,clients,network:[{index:0},{index:1},{index:2}],exits:{active:"reserve"}};
+  const at = (index,live) => clientsAtHop(state,index,live).clients.map(c=>c.id);
+  assert.deepEqual(at(0),[1,2,3,4,5,6]);
+  assert.deepEqual(at(1),[2]);
+  assert.deepEqual(at(9),[3,4,5]);
+  state.exits.active = "primary";
+  assert.deepEqual(at(9),[3]);
+  assert.deepEqual(at(2),[2,4,5]);
+  assert.deepEqual(at(2,false),[2]);
+  assert.equal(clientsAtHop(state,2,false).unknown,3);
+  state.exits = null;
+  assert.deepEqual(at(9),[3]);
+  assert.equal(clientsAtHop(state,9).unknown,3);
+  state.reserve = false;
+  assert.deepEqual(at(2),[2,4,5]);
+  assert.equal(clientsAtHop(state,9),null);
+  state.network.pop();
+  assert.equal(clientsAtHop(state,2),null);
 });

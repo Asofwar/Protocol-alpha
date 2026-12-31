@@ -374,7 +374,9 @@ export function hopDetails(state, index, values, history = []) {
   const speed = speedTarget(state,index)
     ? '<button class="wide soft" id="speed-test">'+symbol("traffic")+'Измерить скорость</button>' : "";
   const body = link ? chart+speed+control+html : html+speed;
-  return [label(state,hop),body+'<button class="plain wide" id="name-node">Изменить название</button>'];
+  return [label(state,hop),body+
+    '<button class="wide soft" id="node-clients">'+symbol("people")+'Профили на маршруте</button>'+
+    '<button class="plain wide" id="name-node">Изменить название</button>'];
 }
 
 // One notification per sustained transition, including recovery. A

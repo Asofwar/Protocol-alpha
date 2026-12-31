@@ -21,6 +21,7 @@ test("a diagram and details reflect actual addresses, units, loss and split rout
   const diagram = routeMap(state);
   for (const content of ["TCP","Прямой выход","2,3","Мбит/с","2. Выход"]) assert.ok(diagram.includes(content));
   assert.match(hopDetails(state,0,JSON.stringify)[1],/10.%.+1 из 10/);
+  assert.match(hopDetails(state,1,JSON.stringify)[1],/Профили на маршруте/);
   assert.equal(hopDetails(state,2,JSON.stringify),null);
   assert.match(exits(state,JSON.stringify),/2001:db8::80/);
   assert.equal(bits(null),"—");
