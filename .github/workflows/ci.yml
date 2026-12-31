@@ -83,6 +83,11 @@ jobs:
           pwsh -NoProfile -File openwrt/tests/install.ps1
           sh openwrt/tests/install.sh
           shellcheck openwrt/*.sh openwrt/tests/*.sh openwrt/files/lib/netifd/proto/alpha.sh openwrt/files/usr/libexec/rpcd/luci.alpha
+      - name: Check RouterOS images
+        if: steps.cargo.outputs.present == 'true'
+        run: |
+          shellcheck routeros/*.sh
+          python3 -B -m unittest discover -s routeros/tests
 
   windows:
     runs-on: windows-latest
