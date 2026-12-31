@@ -4,16 +4,39 @@
 set -euo pipefail
 umask 077
 ulimit -c 0
-if [[ $EUID != 0 || $# != 2 || ( $1 != bridge && $1 != relay ) ]]; then
-    echo "Usage: sudo bash $0 bridge|relay BIN_DIR" >&2
+usage() {
+    echo "Usage: sudo bash $0 bridge|relay BIN_DIR [--measure CPU [--udp-receive-mib 1..4] [--rate-mbps TOTAL]]" >&2
     exit 2
-fi
+}
+[[ $# -ge 2 && ( $1 == bridge || $1 == relay ) ]] || usage
 mode=$1
-bin=$(realpath -e -- "$2")
+bin=$2
+shift 2
+cpu='' mib='' rate=0
+if (( $# )); then
+    [[ $# -ge 2 && $1 == --measure && $2 =~ ^(0|[1-9][0-9]{0,4})$ ]] || usage
+    cpu=$2
+    shift 2
+    while (( $# )); do
+        [[ $# -ge 2 ]] || usage
+        case $1 in
+            --udp-receive-mib) [[ -z $mib && $2 =~ ^[1-4]$ ]] || usage; mib=$2 ;;
+            --rate-mbps) [[ $rate == 0 && $2 =~ ^[1-9][0-9]{0,5}$ ]] || usage; rate=$2 ;;
+            *) usage ;;
+        esac
+        shift 2
+    done
+fi
+[[ $EUID == 0 ]] || usage
+if [[ -n $cpu ]]; then
+    # Only measurements go to stdout. Keep setup and child logs on stderr.
+    exec 3>&1 >&2
+fi
+bin=$(realpath -e -- "$bin")
 for program in "$bin/alpha" "$bin/alpha-$mode"; do
     [[ -x $program && -f $program ]] || { echo "Missing $program" >&2; exit 2; }
 done
-export mode bin
+export mode bin cpu mib rate
 
 lab() {
     local n server caller=exit listener=middle server_ip=2001:db8::1 mid path_suffix
@@ -37,6 +60,15 @@ lab() {
     ip -n middle addr add 192.0.2.1/30 dev far
     ip -n middle addr add 2001:db8::1/64 dev near nodad
     ip -n exit addr add 2001:db8::2/64 dev far nodad
+    local -a pin=() queue=()
+    if [[ -n $cpu ]]; then
+        pin=(taskset -c "$cpu")
+        if [[ -n $mib ]]; then queue=(--udp-receive-mib "$mib"); fi
+        ip netns exec router tc qdisc add dev near root netem limit 4096 delay 2ms
+        ip netns exec middle tc qdisc add dev far root netem limit 4096 delay 2ms
+        ip netns exec middle tc qdisc add dev near root netem limit 4096 delay 15ms
+        ip netns exec exit tc qdisc add dev far root netem limit 4096 delay 15ms
+    fi
     # No kernel forwarding or cleartext inner IP on the transit links.
     ip netns exec middle nft -f - <<'NFT'
 table inet check {
@@ -128,10 +160,10 @@ EOF
     }
     start_mid() {
         if [[ $mode == bridge ]]; then
-            ip netns exec middle "$bin/alpha-bridge" \
+            ip netns exec middle "${pin[@]}" "$bin/alpha-bridge" "${queue[@]}" \
                 --udp /run/ingress.toml --https /run/egress.toml &
         else
-            ip netns exec middle "$bin/alpha-relay" \
+            ip netns exec middle "${pin[@]}" "$bin/alpha-relay" "${queue[@]}" \
                 --udp-bind 192.0.2.1:51821 --udp-peer 192.0.2.2:51822 \
                 --https-peer '[2001:db8::2]:18443' --tls-name exit.test \
                 --ca-file /run/ca.pem --path-file /run/path &
@@ -191,6 +223,64 @@ EOF
         echo "$mode: ping, TCP/IPv6, bidirectional TCP payloads and no inner address leakage OK"
     }
     check_path
+    rcv_errors() {
+        ip netns exec middle cat /proc/net/snmp | awk '
+            $1 == "Udp:" && $2 == "InDatagrams" {
+                for (i=2;i<=NF;i++) if ($i=="RcvbufErrors") col=i
+            }
+            $1 == "Udp:" && $2 ~ /^[0-9]/ && col {print $col; found=1}
+            END {if (!found) exit 1}'
+    }
+    measure() {
+        local streams=$1 flow=$2 wire=upstream server_pid ping_pid limit before errors start t0 t1 elapsed
+        local opts=()
+        if [[ $flow == down ]]; then opts+=(-R); wire=downstream; fi
+        if (( rate )); then opts+=(-b "$((rate * 1000000 / streams))"); fi
+        ip netns exec exit iperf3 -s -1 -4 -B 10.93.0.2 -J >server &
+        server_pid=$!
+        ready exit 4lt 5201
+        limit=$(ip netns exec middle ss -4Huanm 'sport = :51821' | sed -nE 's/.*rb([0-9]+),.*/\1/p')
+        before=$(wire_bytes "$wire")
+        errors=$(rcv_errors)
+        ip netns exec router ping -n -i .1 -w 11 -W1 10.93.0.2 >pings &
+        ping_pid=$!
+        start=$(cut -d' ' -f1 /proc/uptime)
+        t0=$(awk '{print $14+$15}' "/proc/$mid/stat")
+        timeout -k 2 20 ip netns exec router iperf3 -c 10.93.0.2 -4 -B 10.92.0.2 \
+            -J -P "$streams" -t 7 -O 1 "${opts[@]}" >client
+        t1=$(awk '{print $14+$15}' "/proc/$mid/stat")
+        elapsed=$(awk -v start="$start" '{print $1-start}' /proc/uptime)
+        kill -INT "$ping_pid" 2>/dev/null || :
+        wait "$ping_pid" || :
+        wait "$server_pid"
+        local lost carried
+        lost=$(rcv_errors)
+        carried=$(wire_bytes "$wire")
+        [[ $(wire_bytes leaks) == 0 && $lost -ge $errors && $carried -gt $before ]]
+        # Ignore the one-second warmup by ICMP sequence, including missed replies.
+        sed -nE 's/.*icmp_seq=([0-9]+).*time[=<]([0-9.]+) ms.*/\1 \2/p' pings |
+            awk '$1>10 {print $2}' | sort -n | jq -s . >rtt
+        jq -ec --arg mode "$mode" --arg flow "$flow" --argjson cpu "$cpu" \
+            --argjson streams "$streams" --argjson rate "$rate" --argjson buf "$limit" \
+            --argjson lost "$((lost-errors))" --argjson bytes "$((carried-before))" \
+            --argjson clock "$(getconf CLK_TCK)" --argjson ticks "$((t1-t0))" \
+            --argjson elapsed "$elapsed" --slurpfile rtt rtt '
+            $rtt[0] as $ping | ($ping|length) as $n |
+            select($n>=10 and .end.sum_received.bytes>0 and $elapsed>0 and $buf>0) |
+            {mode:$mode, flow:$flow, streams:$streams, limit_mbps:$rate,
+             rxbuf:$buf, udp_lost:$lost, transit_bytes:$bytes, cpu_id:$cpu,
+             cpu:($ticks*100/($clock*$elapsed)), samples:$n, p95:$ping[($n*0.95|ceil)-1],
+             mbps:(.end.sum_received.bits_per_second/1e6),
+             retransmits:.end.sum_sent.retransmits}' client >&3
+    }
+    if [[ -n $cpu ]]; then
+        grep -Eq "^Cpus_allowed_list:[[:space:]]+$cpu$" "/proc/$mid/status"
+        for n in 1 4; do
+            measure "$n" up
+            measure "$n" down
+        done
+        return
+    fi
     kill -TERM "$mid"
     wait "$mid" || [[ $? == 143 ]]
     ip -n router route get 10.93.0.2 | grep -q 'dev front '
