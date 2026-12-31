@@ -366,6 +366,7 @@ pub(super) enum Network {
     #[cfg(feature = "keenetic")]
     Keenetic {
         registered: bool,
+        monitor: bool,
     },
     #[cfg(feature = "openwrt")]
     Netifd(super::openwrt::Link),
@@ -565,7 +566,9 @@ fn run_link(
 
     let devs = match &network {
         #[cfg(feature = "keenetic")]
-        Network::Keenetic { registered: true } => {
+        Network::Keenetic {
+            registered: true, ..
+        } => {
             vec![super::keenetic::attach(&config, ifname, mtu)?]
         }
         _ => build_tun_queues(ifname, mtu, udps.len())?,
@@ -575,7 +578,7 @@ fn run_link(
     let installed = Arc::new(Mutex::new(InstalledRoutes::new()));
     match &network {
         #[cfg(feature = "keenetic")]
-        Network::Keenetic { registered } => {
+        Network::Keenetic { registered, .. } => {
             // NDM owns policies. In particular a peer's /0 never installs /1 routes.
             if !registered {
                 configure_interface(&config, ifname)?;
@@ -636,6 +639,12 @@ fn run_link(
         channels,
         additional,
     )?;
+    #[cfg(feature = "keenetic")]
+    let parent = if matches!(&network, Network::Keenetic { monitor: true, .. }) {
+        Some(super::keenetic::watch(ifname, Arc::clone(&shared))?)
+    } else {
+        None
+    };
     #[cfg(feature = "openwrt")]
     let _status = match network {
         Network::Netifd(link) => {
@@ -674,7 +683,12 @@ fn run_link(
         None
     };
     info!(ifname, mtu, offload, pipelines, "tunnel interface is up");
-    wait_for_shutdown(stopped, observer)?;
+    wait_for_shutdown(
+        stopped,
+        observer,
+        #[cfg(feature = "keenetic")]
+        parent,
+    )?;
     shared.log_pending_drops();
     for lane in others {
         lane.log_pending_drops();
@@ -852,6 +866,7 @@ fn plan_client_routes(
 fn wait_for_shutdown(
     stopped: std::sync::mpsc::Receiver<&'static str>,
     observer: Option<observer::Observer>,
+    #[cfg(feature = "keenetic")] parent: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -862,7 +877,16 @@ fn wait_for_shutdown(
             tokio::spawn(observer.run());
         }
         let dead = tokio::task::spawn_blocking(move || stopped.recv().ok());
+        let detached = async {
+            #[cfg(feature = "keenetic")]
+            if let Some(closed) = parent {
+                let _ = closed.await;
+                return;
+            }
+            std::future::pending::<()>().await
+        };
         tokio::select! {
+            _ = detached => info!("local controller closed, shutting down"),
             res = tokio::signal::ctrl_c() => {
                 res?;
                 info!("received Ctrl+C, shutting down");
