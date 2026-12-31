@@ -19,7 +19,11 @@ bad --measure 7 --rate-mbps 40 --rate-mbps 80
 bad --measure 7 --udp-receive-mib 2 --udp-receive-mib 3
 bad --measure 7 --unknown value
 bad --rate-mbps 40
-if [[ $EUID == 0 ]]; then
+if [[ $EUID != 0 ]]; then
+    status=0
+    error=$(bash scripts/transit-smoke.sh relay /no-such-bin --measure 0 --rate-mbps 40 2>&1) || status=$?
+    [[ $status == 2 && $error == 'Root required for network namespaces' ]] || { echo "$error"; exit 1; }
+else
     work=$(mktemp -d)
     trap 'rmdir "$work"' EXIT
     status=0

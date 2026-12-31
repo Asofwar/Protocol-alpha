@@ -27,7 +27,7 @@ if (( $# )); then
         shift 2
     done
 fi
-[[ $EUID == 0 ]] || usage
+[[ $EUID == 0 ]] || { echo 'Root required for network namespaces' >&2; exit 2; }
 if [[ -n $cpu ]]; then
     # Only measurements go to stdout. Keep setup and child logs on stderr.
     exec 3>&1 >&2
@@ -240,6 +240,8 @@ EOF
         server_pid=$!
         ready exit 4lt 5201
         limit=$(ip netns exec middle ss -4Huanm 'sport = :51821' | sed -nE 's/.*rb([0-9]+),.*/\1/p')
+        local label="$mode $flow ($streams TCP streams)"
+        [[ $limit =~ ^[1-9][0-9]*$ ]] || { echo "$label: missing or ambiguous receive buffer size" >&2; return 1; }
         before=$(wire_bytes "$wire")
         errors=$(rcv_errors)
         ip netns exec router ping -n -i .1 -w 11 -W1 10.93.0.2 >pings &
@@ -256,7 +258,9 @@ EOF
         local lost carried
         lost=$(rcv_errors)
         carried=$(wire_bytes "$wire")
-        [[ $(wire_bytes leaks) == 0 && $lost -ge $errors && $carried -gt $before ]]
+        [[ $(wire_bytes leaks) == 0 ]] || { echo "$label: unexpected traffic outside the tunnel" >&2; return 1; }
+        (( lost >= errors )) || { echo "$label: UDP error counter decreased" >&2; return 1; }
+        (( carried > before )) || { echo "$label: IPv6 transit byte count did not increase" >&2; return 1; }
         # Ignore the one-second warmup by ICMP sequence, including missed replies.
         sed -nE 's/.*icmp_seq=([0-9]+).*time[=<]([0-9.]+) ms.*/\1 \2/p' pings |
             awk '$1>10 {print $2}' | sort -n | jq -s . >rtt
@@ -271,7 +275,10 @@ EOF
              rxbuf:$buf, udp_lost:$lost, transit_bytes:$bytes, cpu_id:$cpu,
              cpu:($ticks*100/($clock*$elapsed)), samples:$n, p95:$ping[($n*0.95|ceil)-1],
              mbps:(.end.sum_received.bits_per_second/1e6),
-             retransmits:.end.sum_sent.retransmits}' client >&3
+             retransmits:.end.sum_sent.retransmits}' client >&3 || {
+            echo "$label: incomplete throughput or latency sample" >&2
+            return 1
+        }
     }
     if [[ -n $cpu ]]; then
         grep -Eq "^Cpus_allowed_list:[[:space:]]+$cpu$" "/proc/$mid/status"
