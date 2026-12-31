@@ -46,10 +46,10 @@ touch "$root/install.sh"
 chmod 700 "$root/install.sh"
 sed -e "s|^conf=.*|conf=$root|" -e "s|^lib=.*|lib=$root|" \
     -e "s|/run/lock/alpha-console.lock|$root/lock|g" -e '/^((EUID==0))/d' -e '/^export PATH=/d' \
-    -e '/^confirm() {/,/^}/c confirm() { return 0; }' deploy/alphactl.sh >"$root/cli"
+    -e 's/^terminal() .*/terminal() { :; }/' -e 's| </dev/tty||' deploy/alphactl.sh >"$root/cli"
 printf '#!/bin/sh\necho "$@" >>"%s/build"\n' "$root" >"$root/systemd-run"
 chmod 700 "$root/systemd-run"
-cmd() { PATH="$root:$PATH" bash "$root/cli" "$@"; }
+cmd() { PATH="$root:$PATH" bash "$root/cli" "$@" <<<"${reply-да}"; }
 for arg in latest main 0123456 "$(cat "$root/version")-suffix" '--help'; do
     if cmd update "$arg" >/dev/null 2>&1; then exit 1; fi
 done
@@ -67,6 +67,9 @@ for arg in relative 'https://example.org/build' --help; do
 done
 if cmd unstage-package extra >/dev/null 2>&1; then exit 1; fi
 if cmd apply-prepared "$sha" >/dev/null 2>&1; then exit 1; fi
+test ! -e "$root/stage"
+reply=нет cmd stage-package "$root/new bundle" >"$root/prompt"
+grep -Fq 'с правами root' "$root/prompt"
 test ! -e "$root/stage"
 cmd stage-package "$root/new bundle"
 printf '%s\n' stage-package "$root/new bundle" | cmp - "$root/stage"
