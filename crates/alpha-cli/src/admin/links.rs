@@ -31,7 +31,16 @@ pub(super) fn forward(here: u8, op: u8, target: u8) -> Result<Zeroizing<Vec<u8>>
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     stream.write_all(&[op, target])?;
     stream.shutdown(Shutdown::Write)?;
-    let mut reply = Zeroizing::new(Vec::with_capacity(4002));
+    read_reply(stream, here, op)
+}
+
+fn read_reply(mut stream: TcpStream, here: u8, op: u8) -> Result<Zeroizing<Vec<u8>>> {
+    let limit = if op == request::RELEASE_OP {
+        request::RELEASE_LIMIT
+    } else {
+        4002
+    };
+    let mut reply = Zeroizing::new(Vec::with_capacity(limit));
     let mut chunk = Zeroizing::new([0; 1024]);
     let budget = u64::from(9 - here) * 3 + if op == 8 { 15 } else { 0 };
     let end = Instant::now() + Duration::from_secs(budget);
@@ -40,11 +49,12 @@ pub(super) fn forward(here: u8, op: u8, target: u8) -> Result<Zeroizing<Vec<u8>>
             end.checked_duration_since(Instant::now())
                 .ok_or("timeout")?,
         ))?;
-        let n = stream.read(&mut *chunk)?;
+        let size = (limit + 1 - reply.len()).min(chunk.len());
+        let n = stream.read(&mut chunk[..size])?;
         if n == 0 {
             return Ok(reply);
         }
-        if reply.len() + n > 4002 {
+        if reply.len() + n > limit {
             return Err("oversize reply".into());
         }
         reply.extend_from_slice(&chunk[..n]);
@@ -106,12 +116,18 @@ pub(super) fn switch(node: &node::Node, here: u8, target: u8, tcp: bool) -> Resu
     super::checked(Command::new("systemctl").args(["start", "--no-block", unit]))
 }
 
+#[derive(Default)]
+struct Jobs {
+    measurement: super::measure::Job,
+    release: Option<std::thread::JoinHandle<()>>,
+}
+
 fn answer(
     dir: &Path,
     node: &node::Node,
     here: u8,
     mut stream: TcpStream,
-    job: &mut super::measure::Job,
+    jobs: &mut Jobs,
 ) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -122,7 +138,23 @@ fn answer(
     }
     match request::decode_link(here, &frame[..2]).ok_or("invalid operation")? {
         LinkOp::Take(target) => stream.write_all(&collect(dir, node, here, target)?)?,
-        LinkOp::Speedtest(target) => return job.start(dir, here, target, stream),
+        LinkOp::Release(target) => {
+            // A slow downstream must not stall link changes or queue workers.
+            if jobs.release.as_ref().is_some_and(|job| !job.is_finished()) {
+                return Ok(());
+            }
+            let dir = dir.to_owned();
+            let downstream = node.role.downstream() && node.next.is_some();
+            jobs.release = Some(std::thread::Builder::new().spawn(move || {
+                if let Some(bytes) = release(&dir, here, target, downstream)
+                    .and_then(|reply| serde_json::to_vec(&reply).ok())
+                    .filter(|bytes| bytes.len() <= request::RELEASE_LIMIT)
+                {
+                    let _ = stream.write_all(&bytes);
+                }
+            })?);
+        }
+        LinkOp::Speedtest(target) => return jobs.measurement.start(dir, here, target, stream),
         LinkOp::Switch { target, tcp } => {
             switch(node, here, target, tcp)?;
             stream.write_all(&[1])?;
@@ -145,6 +177,49 @@ fn answer(
         }
     }
     Ok(())
+}
+
+fn release_path(here: u8, target: u8, route: &[super::observation::Hop]) -> bool {
+    let Some(last) = target.checked_sub(here).filter(|_| target <= 8) else {
+        return false;
+    };
+    route.get(..=usize::from(last)).is_some_and(|path| {
+        path.iter().enumerate().all(|(i, hop)| {
+            hop.index == here + i as u8
+                && (hop.index == 0 || hop.managed)
+                && (hop.index == target || hop.next.as_ref().is_some_and(|link| link.reached))
+        })
+    })
+}
+
+/// Return no data for old peers, gaps in delegation or an invalid reply.
+pub(super) fn release(
+    dir: &Path,
+    here: u8,
+    target: u8,
+    downstream: bool,
+) -> Option<request::ReleaseReply> {
+    if !(1..=8).contains(&target)
+        || here > target
+        || (here != 0
+            && !dir
+                .join("delegated")
+                .symlink_metadata()
+                .is_ok_and(|md| md.is_file()))
+    {
+        return None;
+    }
+    if here == target {
+        return Some(request::ReleaseReply {
+            target,
+            release: super::release::local(dir),
+        });
+    }
+    if !downstream || !release_path(here, target, &observer::local(here)?) {
+        return None;
+    }
+    let reply = forward(here, request::RELEASE_OP, target).ok()?;
+    request::release_reply(&reply, target)
 }
 
 // Accept a repeated confirmation after a lost reply. A pending switch may
@@ -219,12 +294,12 @@ pub(super) fn serve(dir: &Path) -> Result<()> {
         fs::write("/run/alpha-links/available", b"")?;
     }
     let listener: TcpListener = sock.into();
-    let mut job = super::measure::Job::default();
+    let mut jobs = Jobs::default();
     for stream in listener.incoming() {
         let stream = stream?;
         if neighbour(here, stream.peer_addr()?.ip()) {
             // Never echo diagnostics or peer-supplied bytes on errors.
-            let _ = answer(dir, &node, here, stream, &mut job);
+            let _ = answer(dir, &node, here, stream, &mut jobs);
         }
     }
     Ok(())
@@ -238,6 +313,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn release_requires_a_contiguous_managed_path_to_the_requested_node() {
+        let mut route: Vec<super::super::observation::Hop> = serde_json::from_str(
+            r#"[{"index":0,"at":90,"next":{"tcp":true,"reached":true,"attempts":1,"missed":0}},
+                {"index":1,"at":90,"managed":true,"next":{"tcp":true,"reached":true,"attempts":1,"missed":0}},
+                {"index":2,"at":90,"managed":true}]"#,
+        ).unwrap();
+        assert!(release_path(0, 2, &route));
+        assert!(release_path(1, 2, &route[1..]));
+        assert!(!release_path(1, 2, &route));
+        assert!(!release_path(0, 3, &route));
+        route[2].managed = false;
+        assert!(release_path(0, 1, &route));
+        assert!(!release_path(0, 2, &route));
+        route[2].managed = true;
+        route[1].managed = false;
+        assert!(!release_path(0, 2, &route));
+        route[1].managed = true;
+        route[0].next.as_mut().unwrap().reached = false;
+        assert!(!release_path(0, 2, &route));
+    }
+
+    #[test]
+    fn release_reply_limit_does_not_shrink_invitations() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        for (op, limit) in [(10, 174), (1, 4002)] {
+            for size in [limit, limit + 1] {
+                let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                let mut server = listener.accept().unwrap().0;
+                server.write_all(&vec![0; size]).unwrap();
+                server.shutdown(Shutdown::Write).unwrap();
+                assert_eq!(read_reply(client, 0, op).is_ok(), size == limit);
+            }
+        }
+    }
+
+    #[test]
+    fn release_handler_only_answers_for_a_delegated_primary_node() {
+        let dir = Temp::new();
+        let node = exit();
+        super::super::atomic(&dir.0.join("version"), &[b'a'; 40]).unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let request = |frame: &[u8]| {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            client.write_all(frame).unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            let server = listener.accept().unwrap().0;
+            let _ = answer(&dir.0, &node, 8, server, &mut Default::default());
+            let mut reply = vec![];
+            client.read_to_end(&mut reply).unwrap();
+            reply
+        };
+        assert!(request(&[10, 8]).is_empty());
+        fs::write(dir.0.join("delegated"), b"").unwrap();
+        let reply = request(&[10, 8]);
+        assert!(request::release_reply(&reply, 8).is_some());
+        let status: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(status["target"], 8);
+        assert_eq!(status["release"]["revision"], "a".repeat(40));
+        assert!(request(&[10, 7]).is_empty());
+        assert!(request(&[10, 8, 0]).is_empty());
+    }
+
+    fn exit() -> Node {
+        Node {
+            role: Role::Exit,
+            pool: "10.84.0.0/24".parse().unwrap(),
+            dns: Ipv4Addr::LOCALHOST,
+            endpoint: None,
+            server: None,
+            next: None,
+            link: Link::Udp,
+            domain: String::new(),
+        }
+    }
+
+    #[test]
     fn only_the_direct_neighbour_can_control_a_link() {
         assert!(neighbour(3, [10, 253, 3, 1].into()));
         for addr in [
@@ -249,16 +403,7 @@ mod tests {
             assert!(!neighbour(3, addr.into()));
         }
         let dir = Temp::new();
-        let mut node = Node {
-            role: Role::Exit,
-            pool: "10.84.0.0/24".parse().unwrap(),
-            dns: Ipv4Addr::LOCALHOST,
-            endpoint: None,
-            server: None,
-            next: None,
-            link: Link::Udp,
-            domain: String::new(),
-        };
+        let mut node = exit();
         fs::write(dir.0.join("next.invite"), b"untouched").unwrap();
         assert!(collect(&dir.0, &node, 2, 2).is_err());
         node.next = Some("192.0.2.2:8443".parse().unwrap());

@@ -232,6 +232,8 @@ pub enum LinkOp {
     Switch { target: u8, tcp: bool },
     /// Run one bounded measurement at a downstream relay.
     Speedtest(u8),
+    /// Read installation metadata from a delegated primary node.
+    Release(u8),
     /// Try the other transport on the directly attached upstream only.
     Prepare { tcp: bool },
     /// Commit only once the new tunnel itself carries this request.
@@ -245,6 +247,7 @@ pub fn decode_link(here: u8, frame: &[u8]) -> Option<LinkOp> {
     }
     match frame {
         [1, target] if valid_target(here, *target) => Some(LinkOp::Take(*target)),
+        [RELEASE_OP, target] if (here..=8).contains(target) => Some(LinkOp::Release(*target)),
         [8, target] if valid_target(here, *target) => Some(LinkOp::Speedtest(*target)),
         [code @ 6..=7, target] if valid_target(here, *target) => Some(LinkOp::Switch {
             target: *target,
@@ -254,6 +257,61 @@ pub fn decode_link(here: u8, frame: &[u8]) -> Option<LinkOp> {
         [code @ 4..=5, target] if *target == here => Some(LinkOp::Confirm { tcp: *code == 4 }),
         _ => None,
     }
+}
+
+/// Read-only operation on the existing delegated link.
+pub const RELEASE_OP: u8 = 10;
+/// Compact response with one target digit, version 999.999.999 and two SHAs.
+pub const RELEASE_LIMIT: usize = 174;
+
+/// A read-only report tied to the node selected by the caller.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseReply {
+    pub(super) target: u8,
+    pub(super) release: Release,
+}
+
+/// Program version and installation metadata, without paths or credentials.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Release {
+    pub(super) version: String,
+    pub(super) revision: Option<String>,
+    pub(super) rollback: Rollback,
+    pub(super) previous: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Rollback {
+    None,
+    Copy,
+    Pending,
+    Unknown,
+}
+
+pub(super) fn valid_revision(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Every relay accepts only the canonical representation. In particular,
+/// optional keys must be present and enum variants must be plain strings.
+pub fn release_reply(bytes: &[u8], target: u8) -> Option<ReleaseReply> {
+    if bytes.len() > RELEASE_LIMIT || !(1..=8).contains(&target) {
+        return None;
+    }
+    let reply: ReleaseReply = serde_json::from_slice(bytes).ok()?;
+    let info = &reply.release;
+    info.version
+        .parse::<alpha_cli::update::manifest::Version>()
+        .ok()?;
+    (reply.target == target
+        && info.revision.as_deref().is_none_or(valid_revision)
+        && info.previous.as_deref().is_none_or(valid_revision)
+        && matches!(info.rollback, Rollback::Copy) == info.previous.is_some()
+        && serde_json::to_vec(&reply).ok()? == bytes)
+        .then_some(reply)
 }
 
 /// The original empty request means the first server.
@@ -477,6 +535,66 @@ mod tests {
             r#"{"action":"speedtest_chain","hops":2,"bytes":65536}"#,
         ] {
             assert!(parse(invalid.as_bytes()).is_none());
+        }
+    }
+
+    #[test]
+    fn release_requests_can_only_advance_to_a_primary_node() {
+        for here in 0..=9 {
+            for target in 0..=9 {
+                assert_eq!(
+                    decode_link(here, &[10, target]).is_some(),
+                    (1..=8).contains(&here) && (here..=8).contains(&target)
+                );
+            }
+        }
+        for invalid in [&[10][..], &[10, 1, 0], &[10, 255]] {
+            assert!(decode_link(1, invalid).is_none());
+        }
+        assert!(parse(br#"{"action":"release","hop":1}"#).is_none());
+    }
+
+    #[test]
+    fn release_replies_are_bounded_and_bound_to_the_requested_node() {
+        let sha = "a".repeat(40);
+        let report = format!(
+            r#"{{"target":8,"release":{{"version":"999.999.999","revision":"{sha}","rollback":"copy","previous":"{sha}"}}}}"#
+        );
+        assert_eq!(report.len(), RELEASE_LIMIT);
+        assert!(release_reply(report.as_bytes(), 8).is_some());
+        assert!(release_reply(report.as_bytes(), 7).is_none());
+        assert!(release_reply(b"", 8).is_none());
+        let minimal = r#"{"target":1,"release":{"version":"0.1.6","revision":null,"rollback":"none","previous":null}}"#;
+        for state in ["none", "pending", "unknown"] {
+            assert!(release_reply(minimal.replace("none", state).as_bytes(), 1).is_some());
+        }
+        for bad in [
+            minimal.replace("none", "copy"),
+            minimal.replace("none", "ready"),
+            minimal.replace(r#""none""#, r#"{"none":null}"#),
+            minimal.replace("0.1.6", "00.1.6"),
+            minimal.replace("0.1.6", "0.1.6-beta"),
+            minimal.replace("0.1.6", "<b>"),
+            minimal.replace("0.1.6", "1000.1.6"),
+            minimal.replace("null", r#""invalid""#),
+            minimal.replace(r#","previous":null"#, ""),
+            minimal.replace(r#""release":"#, r#""extra":1,"release":"#),
+            minimal.replace(r#""version":"#, r#""path":"x","version":"#),
+            format!("{minimal}\n"),
+            format!("{minimal}{minimal}"),
+            report
+                .replace("copy", "none")
+                .replace("999.999.999", "0.1.6"),
+            report.replace(&sha, &"A".repeat(40)),
+            report.replace(&sha, &"a".repeat(39)),
+            format!("{report} "),
+        ] {
+            assert!(release_reply(bad.as_bytes(), 1).is_none());
+            assert!(release_reply(bad.as_bytes(), 8).is_none());
+        }
+        for target in [0, 9] {
+            let bad = minimal.replace("target\":1", &format!("target\":{target}"));
+            assert!(release_reply(bad.as_bytes(), target).is_none());
         }
     }
 

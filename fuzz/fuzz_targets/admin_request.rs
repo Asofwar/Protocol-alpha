@@ -7,6 +7,10 @@ mod request;
 
 fuzz_target!(|data: &[u8]| {
     let _ = request::decode_link(1, data);
+    if let Some(reply) = request::release_reply(data, 1) {
+        assert_eq!(serde_json::to_vec(&reply).unwrap(), data);
+        assert!(request::release_reply(data, 2).is_none());
+    }
     let _ = request::security(data);
     if let Ok(text) = std::str::from_utf8(data) {
         let _ = request::login(text);
