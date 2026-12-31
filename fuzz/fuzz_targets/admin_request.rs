@@ -18,6 +18,9 @@ fuzz_target!(|data: &[u8]| {
     let _ = request::session_target(data);
     let _ = request::delivery_hop(data);
     if let Some(action) = request::parse(data) {
+        if let request::Request::ReleaseStatus { hop } = &action {
+            assert!((1..=8).contains(hop));
+        }
         let canonical = serde_json::to_vec(&action).unwrap();
         assert!(request::parse(&canonical).is_some());
     }

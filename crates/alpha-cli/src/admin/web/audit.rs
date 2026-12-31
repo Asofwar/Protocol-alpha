@@ -99,7 +99,10 @@ impl Event {
     /// Discard names, grants, request bodies and all read-only activity.
     pub(super) fn request(action: &Action) -> Option<Self> {
         Some(match *action {
-            Action::Snapshot {} | Action::History { .. } | Action::Metrics {} => return None,
+            Action::Snapshot {}
+            | Action::History { .. }
+            | Action::Metrics {}
+            | Action::ReleaseStatus { .. } => return None,
             Action::TakeInvite { hop } => Self::TakeInvite(hop),
             Action::LabelNode { hop, .. } => Self::LabelNode(hop),
             Action::SelectExit { mode, .. } => match mode {

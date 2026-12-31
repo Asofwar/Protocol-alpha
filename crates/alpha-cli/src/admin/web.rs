@@ -57,6 +57,7 @@ mod key_request;
 const CONNECTIONS: usize = 512;
 
 struct State {
+    agent_socket: std::path::PathBuf,
     admin: Zeroizing<String>,
     metrics: Zeroizing<String>,
     domain: String,
@@ -179,13 +180,36 @@ fn qr(profile: &str) -> Option<Zeroizing<String>> {
 }
 
 async fn rpc(action: Action, app: &State) -> Result<Reply> {
-    let mut socket = UnixStream::connect(SOCKET).await?;
+    let mut socket = UnixStream::connect(&app.agent_socket).await?;
     socket.write_all(&serde_json::to_vec(&action)?).await?;
     socket.shutdown().await?;
     let mut bytes = Zeroizing::new(Vec::new());
-    socket.take(524289).read_to_end(&mut bytes).await?;
-    if bytes.is_empty() || bytes.len() > 524288 {
+    let limit = if matches!(action, Action::ReleaseStatus { .. }) {
+        request::RELEASE_LIMIT
+    } else {
+        524288
+    };
+    socket
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.is_empty() || bytes.len() > limit {
         return Err("invalid reply".into());
+    }
+    if let Action::ReleaseStatus { hop } = action {
+        return Ok(match bytes.as_slice() {
+            br#"{"error":"release_busy"}"# => fail(StatusCode::CONFLICT, "release_busy"),
+            // An older local agent also has no data for this operation.
+            b"null" | br#"{"error":"invalid"}"# => respond(
+                StatusCode::OK,
+                JSON,
+                serde_json::json!({"target": hop, "release": null}).to_string(),
+            ),
+            _ => {
+                request::release_reply(&bytes, hop).ok_or("invalid release reply")?;
+                respond(StatusCode::OK, JSON, Bytes::from_owner(bytes))
+            }
+        });
     }
     if bytes.starts_with(b"{\"error\":") {
         return Ok(respond(
@@ -584,7 +608,10 @@ where
         _ => return fail(StatusCode::NOT_FOUND, "unknown"),
     };
     let event = Event::request(&action);
-    let reply = match timeout(Duration::from_secs(45), rpc(action, app)).await {
+    let release = matches!(action, Action::ReleaseStatus { .. });
+    let budget = Duration::from_secs(if release { 10 } else { 45 });
+    let reply = match timeout(budget, rpc(action, app)).await {
+        _ if release && !app.authorize(h, false) => return auth(),
         Ok(Ok(reply)) => reply,
         _ => fail(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
     };
@@ -632,6 +659,7 @@ pub(super) async fn serve() -> Result<()> {
     let domain = read("domain")?;
     let access = access::Access::open(&dir, &domain)?;
     let app = Arc::new(State {
+        agent_socket: SOCKET.into(),
         admin: Zeroizing::new(read("admin")?),
         metrics: Zeroizing::new(read("metrics")?),
         domain,
@@ -678,6 +706,7 @@ mod tests {
 
     pub(super) fn fixture_in(domain: &str, dir: &Path) -> State {
         State {
+            agent_socket: dir.join("control.sock"),
             admin: random_token(),
             metrics: random_token(),
             domain: domain.into(),
