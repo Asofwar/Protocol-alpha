@@ -445,6 +445,33 @@ impl Shared {
         }
     }
 
+    /// A local management snapshot, in configuration order. Do not expose
+    /// remote IPs, peer keys or endpoints to the router web application.
+    #[cfg(feature = "keenetic")]
+    pub(super) fn router_sessions(&self) -> Vec<super::keenetic::Session> {
+        let ep = self.endpoint();
+        let now = self.now();
+        (0..ep.peer_count())
+            .map(PeerId)
+            .map(|id| {
+                let hs = ep.handshake_status(now, id);
+                let drops = ep.pending_drops(id).unwrap_or_default();
+                super::keenetic::Session {
+                    connected: hs.is_some_and(|s| s.has_session),
+                    attempts: hs.map_or(0, |s| s.pending_attempts),
+                    age: hs
+                        .and_then(|s| s.session_started_at)
+                        .map(|at| now.saturating_sub(at).as_secs()),
+                    dropped: drops
+                        .full
+                        .saturating_add(drops.expired)
+                        .saturating_add(drops.abandoned)
+                        .saturating_add(drops.no_session),
+                }
+            })
+            .collect()
+    }
+
     /// Copy a small snapshot for LuCI. No I/O while holding the packet lock.
     #[cfg(feature = "openwrt")]
     pub(super) fn sessions(

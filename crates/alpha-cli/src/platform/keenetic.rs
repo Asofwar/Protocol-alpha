@@ -1,6 +1,7 @@
 //! KeeneticOS assigns policies to OpkgTun<N>. The Linux TUN can be
 //! ephemeral (owned by Alpha) or persistent (owned by KeeneticOS).
 
+mod monitor;
 mod ndm;
 mod register;
 mod server;
@@ -66,6 +67,9 @@ pub(crate) enum Action {
         slot: u8,
         #[arg(long)]
         registered: bool,
+        /// Read '?' requests on stdin. Stop on EOF. Used by the local panel.
+        #[arg(long)]
+        monitor: bool,
     },
     /// Run a client or server in the foreground without installing peer routes.
     Run {
@@ -121,17 +125,21 @@ pub(crate) fn run(root: &Path, action: Action) -> Result<()> {
             println!("Saved client for OpkgTun{slot}");
             Ok(())
         }
-        Action::Start { slot, registered } => {
+        Action::Start {
+            slot,
+            registered,
+            monitor,
+        } => {
             let dir = store::directory(root, slot)?;
             let _lease = server::lease(&dir)?;
             let cfg = store::Entry::load(&dir)?.config(&dir)?;
-            start(cfg, slot, registered)
+            start(cfg, slot, registered, monitor)
         }
         Action::Run {
             file,
             slot,
             registered,
-        } => start(load_and_check_config(&file)?, slot, registered),
+        } => start(load_and_check_config(&file)?, slot, registered, false),
         Action::Ndm {
             file,
             slot,
@@ -153,16 +161,24 @@ pub(crate) fn run(root: &Path, action: Action) -> Result<()> {
     }
 }
 
+pub(super) use monitor::{watch, Session};
 pub(super) use ndm::attach;
 
-fn start(mut cfg: Config, slot: u8, registered: bool) -> Result<()> {
+fn start(mut cfg: Config, slot: u8, registered: bool, monitor: bool) -> Result<()> {
     prepare(&mut cfg)?;
     let name = format!("opkgtun{slot}");
     // A second multiqueue opener must not join another application's TUN.
     if !registered && nix::net::if_::if_nametoindex(name.as_str()).is_ok() {
         return Err(format!("{name} already exists").into());
     }
-    run_up(cfg, &name, Network::Keenetic { registered })
+    run_up(
+        cfg,
+        &name,
+        Network::Keenetic {
+            registered,
+            monitor,
+        },
+    )
 }
 
 fn prepare(cfg: &mut Config) -> Result<()> {

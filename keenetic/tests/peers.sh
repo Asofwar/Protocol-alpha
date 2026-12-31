@@ -49,9 +49,11 @@ if grep '_private_key\|^private_key' phone.toml | cut -d '"' -f2 | grep -Ff - st
 manage import --slot 0 --name Phone <phone.toml
 id=$(manage peers --slot 1 | awk '$2=="10.76.0.2" {print $1}')
 test -n "$id"
+mkfifo control
 up() {
-    "$alpha" keenetic --root "$d/store" start --slot 1 >server.log 2>&1 &
+    "$alpha" keenetic --root "$d/store" start --slot 1 --monitor <control >sessions 2>server.log &
     server=$!
+    exec 7>control
     for _ in $(seq 1 100); do
         if ip addr show opkgtun1 2>/dev/null | grep -qF 10.76.0.1/30; then return; fi
         sleep 0.05
@@ -60,7 +62,7 @@ up() {
     exit 1
 }
 connect_client() {
-    nsenter -t "$other" -n "$alpha" keenetic --root "$d/store" start --slot "$1" >client.log 2>&1 &
+    nsenter -t "$other" -n "$alpha" keenetic --root "$d/store" start --slot "$1" >client.log 2>&1 7>&- &
     client=$!
     for _ in $(seq 1 100); do
         if remote ip addr show "opkgtun$1" 2>/dev/null | grep -qF 10.76.0.2/32; then break; fi
@@ -69,6 +71,30 @@ connect_client() {
     remote ip route add 10.76.0.1/32 dev "opkgtun$1"
 }
 stop() { kill "$1"; wait "$1" || :; }
+snapshot() {
+    lines=$(wc -l <sessions)
+    printf '?' >&7
+    for _ in $(seq 1 100); do
+        if [ "$(wc -l <sessions)" -gt "$lines" ]; then
+            tail -1 sessions >latest
+            if grep -Eq 'key|endpoint|192\.0\.2|2001:db8' latest; then exit 1; fi
+            return
+        fi
+        sleep 0.05
+    done
+    echo "Missing control response" >&2
+    exit 1
+}
+stop_server() {
+    exec 7>&-
+    for _ in $(seq 1 100); do
+        if ! ip link show opkgtun1 >/dev/null 2>&1; then break; fi
+        sleep 0.05
+    done
+    if ip link show opkgtun1 >/dev/null 2>&1; then exit 1; fi
+    wait "$server"
+    server=
+}
 check() {
     for _ in 1 2 3 4; do
         if remote ping -n -q -c1 -W1 10.76.0.1 >/dev/null; then return; fi
@@ -77,17 +103,23 @@ check() {
     exit 1
 }
 up
+snapshot
+grep -q '"connected":false' latest
 connect_client 0
 check
+snapshot
+grep -q '"connected":true' latest
+grep -Eq '"rx":[1-9]' latest
+grep -Eq '"tx":[1-9]' latest
 if manage revoke --slot 1 --id "$id" 2>err; then exit 1; fi
 grep -Fq 'stop the saved profile' err
-stop "$server"
-server=
+stop_server
 manage revoke --slot 1 --id "$id"
 test -z "$(manage peers --slot 1)"
 up
-stop "$server"
-server=
+snapshot
+grep -Fq '"sessions":[]' latest
+stop_server
 if manage issue --slot 1 --name Replacement -o phone.toml 2>err; then exit 1; fi
 test -z "$(manage peers --slot 1)"
 manage issue --slot 1 --name Replacement -o new.toml
@@ -98,6 +130,8 @@ stop "$client"
 client=
 connect_client 0
 if remote ping -n -q -c2 -W1 10.76.0.1 >/dev/null; then exit 1; fi
+snapshot
+grep -q '"connected":false' latest
 stop "$client"
 client=
 connect_client 2
