@@ -1,5 +1,5 @@
-//! Only restart the selected Alpha server. A network-wide reload would also
-//! disconnect unrelated clients, uplinks and the management connection.
+//! Replace the live access list after checking firewall rules. Fall back to
+//! restarting only the selected server on unsupported or failed changes.
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -58,6 +58,9 @@ pub(super) fn activate(vault: &Vault<'_>, name: &str, count: usize) -> bool {
         || !firewall("reload")
     {
         return false;
+    }
+    if super::super::status::reload(name) && wait_for(&object, |s| ready(s, count)) {
+        return true;
     }
     ubus(&object, "down", &json!({})).is_ok()
         && wait_for(&object, |s| s["up"] == false && s["pending"] == false)

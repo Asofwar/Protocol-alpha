@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
-use super::{dataplane::Shared, linux};
+use super::{dataplane::Shared, linux, managed::Pool};
 use crate::config::{check_config_files, Config};
 use vault::Vault;
 
@@ -83,6 +83,26 @@ fn notify(message: &Value) -> Result<()> {
     ubus("network.interface", "notify_proto", message).map(|_| ())
 }
 
+// Only opt in servers with a dedicated profile generator and an explicit
+// allocation range. Manual servers and transit links keep their old routing.
+pub(super) fn pool(name: &str, cfg: &Config) -> Option<Pool> {
+    let settings = ubus(
+        "uci",
+        "get",
+        &json!({"config":"alpha_profiles", "section":name}),
+    )
+    .ok()?;
+    let section = &settings["values"];
+    if section[".type"] != "server" || section[".anonymous"] != false {
+        return None;
+    }
+    let range = section["pool"].as_str()?.parse::<ipnet::Ipv4Net>().ok()?;
+    if !(16..=30).contains(&range.prefix_len()) || range.addr() != range.network() {
+        return None;
+    }
+    Pool::router(cfg, range)
+}
+
 impl Link {
     /// netifd requires *all* declared dependencies. Do the same route lookup
     /// before pinning a multi-address HTTPS host, e.g. A + AAAA on IPv4 WAN.
@@ -108,6 +128,7 @@ impl Link {
         cfg: &Config,
         endpoints: &[IpAddr],
         shared: Arc<Shared>,
+        pool: Option<Pool>,
     ) -> Result<status::Socket> {
         for host in endpoints {
             if host.is_loopback() {
@@ -120,7 +141,7 @@ impl Link {
             notify(&dep)?;
         }
         let update = self.update(name, cfg);
-        let socket = status::listen(name, cfg, self.names, shared)?;
+        let socket = status::listen(name, cfg, self.names, shared, pool)?;
         notify(&update)?;
         Ok(socket)
     }

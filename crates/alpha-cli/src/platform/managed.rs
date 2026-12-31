@@ -1,5 +1,5 @@
-//! Local reload for the installed client listener only. No listener, file
-//! watcher or peer reload on a normal "alpha up" or netifd tunnel.
+//! Address-stable access lists. The installed Linux listener and router
+//! integrations own separate local control channels. No reload on "alpha up".
 use std::{
     fs::{self, Permissions},
     io::Write,
@@ -156,7 +156,7 @@ impl Pool {
         Ok(())
     }
 }
-#[cfg(feature = "keenetic")]
+#[cfg(any(feature = "keenetic", feature = "openwrt"))]
 impl Pool {
     // Preserve every initial PeerId. Reserve only host routes, never shadow a
     // manual subnet. Bound the number of future addresses even on a /8.
@@ -265,7 +265,7 @@ mod tests {
         assert!(Pool::new(&cfg).is_err());
     }
 
-    #[cfg(feature = "keenetic")]
+    #[cfg(any(feature = "keenetic", feature = "openwrt"))]
     #[test]
     fn router_reuses_routes_not_list_positions() {
         let mut cfg = config();
@@ -295,7 +295,7 @@ mod tests {
         assert!(pool.router_slots(&cfg).is_err());
     }
 
-    #[cfg(feature = "keenetic")]
+    #[cfg(any(feature = "keenetic", feature = "openwrt"))]
     #[test]
     fn router_does_not_override_subnets_or_allocate_a_large_network() {
         let mut cfg = config();
