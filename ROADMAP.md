@@ -762,6 +762,7 @@ keepalive = 25
 |---|---|---|---|---|
 | T-33.1 | Проверка отдельного файла выпуска по подписанному списку | T-26.1 | `crates/alpha-cli/src/update_cmd.rs`, `crates/alpha-cli/tests/update_verify.rs`, `docs/updates.md` | done (PR #447) |
 | T-33.2 | Установить версию программы 0.1.5 для пакетов и установщиков | T-33.1 | `Cargo.toml`, `Cargo.lock`, `README.md`, `docs` | done (PR #452) |
+| T-33.3 | Пояснить выбор и проверку пакетов для роутеров | T-32.5, T-33.2 | `README.md`, `docs` | done (PR #455) |
 
 ## После версии 0.1
 
