@@ -3,6 +3,7 @@
 
 mod ndm;
 mod register;
+mod server;
 mod store;
 mod tool;
 
@@ -22,6 +23,36 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum Action {
+    /// Create a server with an independent key pair and subnet.
+    Server {
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=15))]
+        slot: u8,
+        #[arg(long)]
+        name: String,
+        #[command(flatten)]
+        settings: server::Settings,
+    },
+    /// Issue a new client profile. The output file must not already exist.
+    Issue {
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=15))]
+        slot: u8,
+        #[arg(long)]
+        name: String,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// List client IDs, names and addresses without keys.
+    Peers {
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=15))]
+        slot: u8,
+    },
+    /// Remove the selected public keys from a stopped server.
+    Revoke {
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=15))]
+        slot: u8,
+        #[arg(long)]
+        id: String,
+    },
     /// Import an app profile from standard input into an empty slot.
     Import {
         #[arg(long, value_parser = clap::value_parser!(u8).range(0..=15))]
@@ -63,6 +94,24 @@ pub(crate) enum Action {
 
 pub(crate) fn run(root: &Path, action: Action) -> Result<()> {
     match action {
+        Action::Server {
+            slot,
+            name,
+            settings,
+        } => settings.create(&store::Store::open(root)?, slot, &name),
+        Action::Issue { slot, name, output } => server::change(root, slot, |server, dir| {
+            let profile = server.issue(dir, &name)?;
+            alpha_cli::keys::write_secret_file(&output, profile.trim_end())?;
+            Ok(())
+        }),
+        Action::Revoke { slot, id } => server::change(root, slot, |server, _| server.revoke(&id)),
+        Action::Peers { slot } => {
+            let mut entry = store::Entry::load(&store::directory(root, slot)?)?;
+            for peer in &entry.server()?.peers {
+                println!("{}\t{}\t{}", peer.id, peer.ip, peer.name);
+            }
+            Ok(())
+        }
         Action::Import { slot, name } => {
             let mut input = Zeroizing::new(String::with_capacity(MAX_PROFILE_LEN + 1));
             std::io::stdin()
@@ -74,6 +123,7 @@ pub(crate) fn run(root: &Path, action: Action) -> Result<()> {
         }
         Action::Start { slot, registered } => {
             let dir = store::directory(root, slot)?;
+            let _lease = server::lease(&dir)?;
             let cfg = store::Entry::load(&dir)?.config(&dir)?;
             start(cfg, slot, registered)
         }
