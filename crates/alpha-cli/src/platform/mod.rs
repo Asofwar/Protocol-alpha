@@ -5,6 +5,8 @@
 pub(crate) mod channels;
 #[cfg(target_os = "linux")]
 mod dataplane;
+#[cfg(all(target_os = "linux", feature = "keenetic"))]
+pub(crate) mod keenetic;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]

@@ -22,6 +22,8 @@ test = true
 [features]
 # The OpenWrt package runs alpha under netifd and exposes a restricted rpcd API.
 openwrt = []
+# Entware on KeeneticOS, with routing owned by the router.
+keenetic = []
 # WebAuthn is isolated from the default CLI, OpenWrt and mobile builds.
 panel-passkeys = ["dep:webauthn-rs"]
 panel-passkeys-tests = ["panel-passkeys", "dep:webauthn-authenticator-rs"]
