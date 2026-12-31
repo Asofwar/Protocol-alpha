@@ -7,7 +7,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use alpha_cli::update::fetch::{Fetcher, PackageCheck};
-use alpha_cli::update::manifest::{Manifest, UpdateKey, Version, MAX_MANIFEST_LEN};
+use alpha_cli::update::manifest::{Manifest, Package, UpdateKey, Version, MAX_MANIFEST_LEN};
 use alpha_cli::update::{self, UPDATE_KEYS, UPDATE_URL};
 
 /// Subcommands of `alpha update`.
@@ -26,6 +26,9 @@ pub enum UpdateCommand {
         /// there with the right length and SHA-256.
         #[arg(long, value_name = "DIR")]
         packages: Option<PathBuf>,
+        /// Verify one downloaded file under its original release name.
+        #[arg(long, value_name = "FILE", conflicts_with = "packages")]
+        package: Option<PathBuf>,
     },
 }
 
@@ -44,6 +47,7 @@ pub fn run(command: UpdateCommand) -> Result<String, Box<dyn Error>> {
             file,
             public_key,
             packages,
+            package,
         } => {
             let manifest = match &public_key {
                 Some(key) => Manifest::open(&read_manifest(&file)?, std::slice::from_ref(key)),
@@ -51,6 +55,10 @@ pub fn run(command: UpdateCommand) -> Result<String, Box<dyn Error>> {
             }?;
             if let Some(dir) = packages {
                 check_packages(&manifest, &dir)?;
+            }
+            if let Some(path) = package {
+                let name = check_download(&manifest, &path)?;
+                return Ok(format!("package OK: {name}, version {}", manifest.version));
             }
             Ok(describe(&manifest))
         }
@@ -104,19 +112,67 @@ fn check_packages(manifest: &Manifest, dir: &Path) -> Result<(), Box<dyn Error>>
         let name = package
             .file_name()
             .ok_or_else(|| format!("no plain file name in {:?}", package.url))?;
-        let mut file = File::open(dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
-        let mut check = PackageCheck::new(package);
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let n = file.read(&mut buf).map_err(|e| format!("{name}: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            check
-                .update(buf.get(..n).unwrap_or_default())
-                .map_err(|e| format!("{name}: {e}"))?;
-        }
-        check.finish().map_err(|e| format!("{name}: {e}"))?;
+        check_package(package, &dir.join(name), name)?;
     }
     Ok(())
+}
+
+/// Match the signed file name before opening the user's download. Never
+/// choose between different targets with an ambiguous name.
+fn check_download<'a>(manifest: &Manifest, path: &'a Path) -> Result<&'a str, Box<dyn Error>> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("invalid package name")?;
+    let mut matches = manifest
+        .packages
+        .values()
+        .filter(|p| p.file_name() == Some(name));
+    let package = matches.next().ok_or("file name not in update file")?;
+    if matches.next().is_some() {
+        return Err("ambiguous package name in update file".into());
+    }
+    check_package(package, path, name)?;
+    Ok(name)
+}
+
+fn check_package(package: &Package, path: &Path, name: &str) -> Result<(), Box<dyn Error>> {
+    let mut file = File::open(path).map_err(|e| format!("{name}: {e}"))?;
+    let mut check = PackageCheck::new(package);
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("{name}: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        check
+            .update(buf.get(..n).unwrap_or_default())
+            .map_err(|e| format!("{name}: {e}"))?;
+    }
+    check.finish().map_err(|e| format!("{name}: {e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_duplicate_base_name_cannot_select_a_target() {
+        let mut manifest = Manifest {
+            version: Version::current(),
+            automatic: false,
+            packages: Default::default(),
+        };
+        for target in ["arm", "mips"] {
+            let package = Package {
+                url: format!("https://example.com/{target}/alpha.tar.gz"),
+                size: 1,
+                sha256: [0; 32],
+            };
+            manifest.packages.insert(target.to_owned(), package);
+        }
+        let result = check_download(&manifest, Path::new("alpha.tar.gz"));
+        assert!(result.unwrap_err().to_string().contains("ambiguous"));
+    }
 }

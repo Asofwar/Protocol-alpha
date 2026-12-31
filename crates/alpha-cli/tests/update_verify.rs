@@ -69,3 +69,42 @@ fn negative_a_wrong_key_file_or_package_fails() {
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains("signature"), "{error}");
 }
+
+#[test]
+fn a_single_download_is_selected_by_its_exact_name() {
+    let dir = dir("one");
+    let manifest = dir.join("clients-v1");
+    fs::write(&manifest, SIGNED).unwrap();
+    let path = manifest.to_str().unwrap();
+    let package = dir.join("a.msi");
+    let file = package.to_str().unwrap();
+    let args = [path, "--public-key", TEST_KEY, "--package", file];
+    assert!(!verify(&args).status.success(), "missing package");
+    for wrong in ["", "ab", "abd", "abcd"] {
+        fs::write(&package, wrong).unwrap();
+        assert!(!verify(&args).status.success(), "{wrong:?}");
+    }
+
+    fs::write(&package, "abc").unwrap();
+    let output = verify(&args);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("a.msi") && text.contains("0.2.0"), "{text}");
+    assert!(!verify(&[path, "--package", file]).status.success());
+    let mut conflicting = args.to_vec();
+    conflicting.extend(["--packages", dir.to_str().unwrap()]);
+    assert!(!verify(&conflicting).status.success());
+
+    let other = dir.join("another-a.msi");
+    fs::write(&other, "abc").unwrap();
+    let renamed = [
+        path,
+        "--public-key",
+        TEST_KEY,
+        "--package",
+        other.to_str().unwrap(),
+    ];
+    assert!(!verify(&renamed).status.success(), "different name");
+    fs::write(&manifest, SIGNED.replace("0.2.0", "0.2.1")).unwrap();
+    assert!(!verify(&args).status.success(), "modified manifest");
+}

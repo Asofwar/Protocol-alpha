@@ -43,8 +43,11 @@ https://github.com/Asofwar/Protocol-alpha/releases/download/updates/clients-v1
 ```bash
 alpha update check                       # есть ли версия новее этой
 alpha update verify clients-v1           # проверить подпись файла ключом из программы
-alpha update verify clients-v1 --packages dist   # и сверить пакеты в папке dist
+alpha update verify clients-v1 --package dist/ProtocolAlpha-0.1.4-windows-x64.msi  # один файл
+alpha update verify clients-v1 --packages dist   # все пакеты из списка
 ```
+
+Для `--package` скачайте файл под исходным именем и возьмите `clients-v1` того же выпуска. Команда сверит подпись списка, имя, размер и SHA-256 выбранного файла. Остальные пакеты скачивать не нужно. Флаги `--package` и `--packages` нельзя использовать вместе.
 
 Команда ничего не ставит. Флаг `--public-key <BASE64>` у `verify` проверяет подпись другим ключом, он нужен для пробных выпусков.
 
