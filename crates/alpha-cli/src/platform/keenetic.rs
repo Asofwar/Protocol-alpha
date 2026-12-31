@@ -3,6 +3,7 @@
 
 mod monitor;
 mod ndm;
+mod panel;
 mod register;
 mod server;
 mod store;
@@ -25,6 +26,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum Action {
+    /// Run the profile supervisor and authenticated local control panel.
+    Panel(panel::Options),
     /// Supervise enabled profiles, without any HTTP listener.
     Service,
     /// Configure startup for a saved link while the service is stopped.
@@ -111,6 +114,7 @@ pub(crate) enum Action {
 
 pub(crate) fn run(root: &Path, action: Action) -> Result<()> {
     match action {
+        Action::Panel(options) => panel::run(root, options),
         Action::Service => supervisor::run(root),
         Action::Autostart {
             slot,
