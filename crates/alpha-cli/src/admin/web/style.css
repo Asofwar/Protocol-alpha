@@ -447,6 +447,9 @@ header:has(#add:not([hidden])) { flex-wrap:wrap; }
 #speed-history tbody th { width:52%; overflow-wrap:anywhere; }
 #speed-history small { display:block; margin-top:3px; color:var(--muted); font-size:.8rem; }
 #speed-history td { font-weight:600; overflow-wrap:anywhere; }
+#speed-history .speed-delta { background:var(--tint); }
+#speed-history .speed-delta th { font-weight:600; }
+#speed-history .speed-delta small { font-weight:460; }
 .link-stats .line { flex-wrap:wrap; }
 .link-stats .rate { min-width:min-content; width:41%; }
 .link-stats .rate strong { font-size:1.06rem; color:var(--ink); }

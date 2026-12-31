@@ -224,24 +224,55 @@ export function speedView(report,target) {
         "Результат одного TCP-потока внутри туннеля.")+" Повторить проверку можно через минуту.</p>";
 }
 
-// Keep completed manual tests separate from observer traffic. Only the
-// rendered values survive a refresh, never the entire reply or snapshot.
+// A complete primary route and a connected reserve must both be healthy.
+// Apply failover.rs's freshness window against the server's clock.
+function speedContext(state) {
+  const exits = state?.exits;
+  if (state?.ok !== true || exits?.primary_ok !== true || exits.reserve_ok !== true ||
+      !["primary","reserve"].includes(exits.active) || !Number.isSafeInteger(exits.at) ||
+      Math.abs(state.at-exits.at) > 20) return null;
+  const primary = speedTarget(state,"chain"), reserve = speedTarget(state,9);
+  if (!primary || !reserve) return null;
+  const ips = probe => [probe?.ipv4,probe?.ipv6];
+  return JSON.stringify([state.since,state.domain,state.labels,primary,reserve,exits.mode,exits.active,exits.since,
+    ips(state.network.at(-1).internet),ips(exits.reserve_exit)]);
+}
+
+function speedDifference(rows) {
+  const main = rows.find(row => row.path === "primary"), spare = rows.find(row => row.path === "reserve");
+  if (!main || !spare) return "";
+  const delta = i => {
+    const value = spare.rates[i]-main.rates[i];
+    if (value && Math.abs(value) < 0.005) return "≈0";
+    return (value < 0 ? "−" : value > 0 ? "+" : "") + number.format(Math.abs(value));
+  };
+  return `<tr class="speed-delta"><th scope="row">Резерв относительно основного
+    <small>Независимые замеры<br>Основной · ${clock.format(main.at)}<br>Резерв · ${clock.format(spare.at)}</small></th>
+    <td>${delta(0)}</td><td>${delta(1)}</td></tr>`;
+}
+
+// Preserve the history after an outage, but never revive an old pair.
 export function speedHistory() {
-  let entry, rows = [];
-  return (state,now,target,report) => {
+  let entry, context, rows = [];
+  return (state,now,target,report,live=true) => {
     if (!state?.endpoint || state.endpoint !== entry) rows = [];
     entry = state?.endpoint;
     rows = rows.filter(row => row.at <= now && now-row.at < 3600000);
-    const samples = speedSamples(report,target);
+    const samples = live && speedSamples(report,target);
+    const current = live && (rows.length || samples) ? speedContext(state) : null;
+    if (current !== context) for (const row of rows) row.path = null;
+    context = current;
     if (entry && samples && sameSpeedTarget(state,target)) {
-      const kind = target.hops ? "Каскад" : target.hop === 9 ? "Резерв" : "Участок";
+      const path = target.hops ? "primary" : target.hop === 9 ? "reserve" : null;
+      const kind = path === "primary" ? "Каскад" : path === "reserve" ? "Резерв" : "Участок";
+      const rates = samples.map(s => rate(s)/1e6);
       const html = `<tr><th scope="row">${kind} · ${clock.format(now)}
         <small>${esc(target.title)} · ${esc(target.transport)}</small></th>
-        <td class="tx">${number.format(rate(samples[0])/1e6)}</td>
-        <td class="rx">${number.format(rate(samples[1])/1e6)}</td></tr>`;
-      rows = [{at:now,html},...rows.slice(0,11)];
+        <td class="tx">${number.format(rates[0])}</td>
+        <td class="rx">${number.format(rates[1])}</td></tr>`;
+      rows = [{at:now,html,rates,path:context && path},...rows.slice(0,11)];
     }
-    return rows.map(row => row.html).join("");
+    return speedDifference(rows) + rows.map(row => row.html).join("");
   };
 }
 

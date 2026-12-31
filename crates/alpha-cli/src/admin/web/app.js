@@ -518,8 +518,8 @@ function refreshLinkButtons() {
   }
 }
 
-function renderSpeeds(target,report) {
-  const html = manualSpeeds(state,Date.now(),target,report);
+function renderSpeeds(target,report,live = verified && !transportJob) {
+  const html = manualSpeeds(state,Date.now(),target,report,live);
   const rows = $("speed-rows");
   if (rows.innerHTML !== html) rows.innerHTML = html;
   $("speed-history").hidden = !html;
@@ -604,6 +604,7 @@ function chooseLink(target) {
       const reply = await request("/api",{action:"transport",hop,tcp});
       if (!reply?.queued || generation !== scope) return;
       transportJob = {hop,tcp,until:Date.now()+45000};
+      renderSpeeds();
       message($("transport-state"),switchResult(state,transportJob,Date.now()).message);
       sheet.close();
     } catch (e) {
@@ -666,7 +667,10 @@ function chooseExit(mode) {
     for (const b of sheet.querySelectorAll("button")) b.disabled = true;
     try {
       const answer = await request("/api",{action:"select_exit",mode,expected});
-      if (answer?.applied && scope === generation) sheet.close();
+      if (answer?.applied && scope === generation) {
+        renderSpeeds(null,null,false);
+        sheet.close();
+      }
     } catch (e) { message($("sheet-error"),e.message); }
     finally {
       pending = false;
