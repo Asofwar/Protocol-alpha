@@ -1,4 +1,4 @@
-import {escape as esc, size, platforms, platformOf} from "./model.mjs";
+import {escape as esc, size, date, platforms, platformOf} from "./model.mjs";
 import {clientsAtHop} from "./limits.mjs";
 
 const number = new Intl.NumberFormat("ru-RU",{maximumFractionDigits:2});
@@ -586,11 +586,20 @@ export function exitComparison(state,input) {
     `IP совпадает у нескольких узлов — ${names.join(", ")}. По общему адресу нельзя определить выход.`;
 }
 
+function validRevision(sha) {
+  return typeof sha === "string" && /^[a-f0-9]{40}$/.test(sha);
+}
+
+function validPackage(pack) {
+  return pack && validRevision(pack.base) && validRevision(pack.target) && pack.base !== pack.target &&
+    typeof pack.id === "string" && /^[a-f0-9]{64}$/.test(pack.id);
+}
+
 export function releaseView(data,values,live = true) {
   if (!data) return "";
   const title = "<h2>Версия и откат</h2>";
   if (!live) return title + '<div class="group line">Нет свежих данных о сборке.</div>';
-  const short = sha => typeof sha === "string" && /^[a-f0-9]{40}$/.test(sha) ? sha.slice(0,12) : null;
+  const short = sha => validRevision(sha) ? sha.slice(0,12) : null;
   const version = typeof data.version === "string" && /^\d+\.\d+\.\d+$/.test(data.version) ? data.version : null;
   const copy = data.rollback === "copy" && short(data.previous);
   const status = data.rollback === "pending" ? "Обновление не завершено" :
@@ -623,10 +632,8 @@ export function releaseTarget(state,index) {
 export function preparedUpdate(state,live) {
   const pack = state?.prepared;
   const data = state?.release;
-  const valid = sha => typeof sha === "string" && /^[a-f0-9]{40}$/.test(sha);
-  if (!live || !pack || !data || !state.endpoint || data.rollback === "pending" ||
-      !valid(pack.base) || data.revision !== pack.base || !valid(pack.target) ||
-      pack.base === pack.target || typeof pack.id !== "string" || !/^[a-f0-9]{64}$/.test(pack.id)) return null;
+  if (!live || !validPackage(pack) || !data || !state.endpoint || data.rollback === "pending" ||
+      data.revision !== pack.base) return null;
   return {endpoint:state.endpoint,id:pack.id,base:pack.base,target:pack.target};
 }
 
@@ -636,12 +643,41 @@ export function sameUpdate(item,state,live) {
     current.base === item.base && current.target === item.target;
 }
 
+const outcomes = new Map([
+  ["started","Обновление началось. Итог пока неизвестен."],
+  ["installed","Сервер подтвердил установку."],
+  ["rolled_back","Сервер автоматически вернул прежнюю сборку."],
+  ["rejected","Установка не началась."],
+  ["recovery","Потребовалось ручное восстановление."]
+]);
+
+export function updateReceipt(item,state) {
+  const last = state?.last_update;
+  if (!validPackage(last) || Object.keys(last).length !== 5 || !outcomes.has(last.outcome) ||
+      !Number.isSafeInteger(last.at) || last.at < 1000000000 || last.at > 9999999999 ||
+      !Number.isSafeInteger(state.at) || last.at > state.at) return null;
+  if (item && (state.endpoint !== item.endpoint || item.id !== last.id || item.base !== last.base ||
+      item.target !== last.target || last.at <= (item.after ?? 0))) return null;
+  return last;
+}
+
 export function updateProgress(item,state,live) {
+  const last = live && updateReceipt(item,state);
+  if (last) {
+    const revision = state.release?.revision;
+    const current = !validRevision(revision) ? "Текущая сборка неизвестна." :
+      revision === last.target ? "Сейчас на сервере эта сборка." :
+      "Сейчас на сервере сборка " + revision.slice(0,12) + ".";
+    const result = last.outcome === "recovery" && state.release?.rollback === "pending" ?
+      "Требуется ручное восстановление." : outcomes.get(last.outcome);
+    return "Последняя попытка обновления до " + last.target.slice(0,12) + " — " + date(last.at) + ". " +
+      result + " " + current;
+  }
   if (!item || state?.endpoint !== item.endpoint) return "";
   const data = state.release;
   if (!live || !data) return "Связь с панелью прервалась. После входа сверьте сборку на сервере.";
   if (data.rollback === "pending") return "Обновление ещё не завершено.";
-  if (data.revision === item.target && data.rollback === "copy" && data.previous === item.base)
+  if (state.last_update == null && data.revision === item.target && data.rollback === "copy" && data.previous === item.base)
     return "Установлена сборка " + item.target.slice(0,12) + ". Предыдущая сохранена для отката.";
   return (item.queued ? "Запрос принят." : "Не удалось подтвердить запуск.") +
     " Целевая сборка " + item.target.slice(0,12) + ". Если версия не меняется, проверьте sudo journalctl -u alpha-upgrade на сервере.";
