@@ -6,6 +6,7 @@ mod ndm;
 mod register;
 mod server;
 mod store;
+mod supervisor;
 mod tool;
 
 use std::{
@@ -24,6 +25,18 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum Action {
+    /// Supervise enabled profiles, without any HTTP listener.
+    Service,
+    /// Configure startup for a saved link while the service is stopped.
+    Autostart {
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=15))]
+        slot: u8,
+        #[arg(long, action = clap::ArgAction::Set)]
+        enabled: bool,
+        /// Use a persistent TUN already configured in KeeneticOS.
+        #[arg(long)]
+        registered: bool,
+    },
     /// Create a server with an independent key pair and subnet.
     Server {
         #[arg(long, value_parser = clap::value_parser!(u8).range(0..=15))]
@@ -98,6 +111,20 @@ pub(crate) enum Action {
 
 pub(crate) fn run(root: &Path, action: Action) -> Result<()> {
     match action {
+        Action::Service => supervisor::run(root),
+        Action::Autostart {
+            slot,
+            enabled,
+            registered,
+        } => {
+            let _store = store::Store::open(root)?;
+            let dir = store::directory(root, slot)?;
+            let _lease = server::lease(&dir)?;
+            let mut entry = store::Entry::load(&dir)?;
+            entry.enabled = enabled;
+            entry.registered = registered;
+            entry.save(&dir)
+        }
         Action::Server {
             slot,
             name,

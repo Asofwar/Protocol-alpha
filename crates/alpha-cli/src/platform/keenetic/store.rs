@@ -28,6 +28,10 @@ pub(super) struct Store {
 pub(super) struct Entry {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub registered: bool,
     pub source: Source,
 }
 
@@ -133,6 +137,8 @@ impl Store {
         let entry = Entry {
             name: label(name)?,
             id: format!("{:016x}", OsRng.next_u64()),
+            enabled: false,
+            registered: false,
             source,
         };
         let dir = directory(&self.root, slot)?;

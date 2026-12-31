@@ -20,7 +20,7 @@ pub(in crate::platform) struct Session {
     pub dropped: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub(super) struct Snapshot {
     pub rx: Option<u64>,
     pub tx: Option<u64>,
