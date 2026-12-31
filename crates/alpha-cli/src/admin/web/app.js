@@ -5,7 +5,7 @@ import {securityView, enrollmentView, factorRequest, loginBody, pauseText, codeN
 import {sessionsView, confirmRevoke} from "./access.mjs";
 import {installPanel, instructions} from "./install.mjs";
 import {clientLink} from "./invite.mjs";
-import {fieldsFor, limitSummary, limitView} from "./limits.mjs";
+import {clientPath, fieldsFor, limitSummary, limitView} from "./limits.mjs";
 import {active, activity, exhausted, matching, groups, termNote, escape as esc, initials, size, total, transfer, date, csv, profileFiles, shareProfile} from "./model.mjs";
 
 import {speedTarget, speedCommand, speedView, exitNames, selectAllowed, exitRows, pathChange, canSwitch, switchResult, commandFor,
@@ -613,7 +613,16 @@ function render() {
   if (page === "usage") usage();
   if (page === "host") host();
   const stats = $("client-stats");
-  if (stats) stats.innerHTML = clientStats(state.clients.find(c => c.id === selected?.id));
+  if (stats) {
+    const current = state.clients.find(c => c.id === selected?.id);
+    stats.innerHTML = clientStats(current);
+    const route = $("client-route");
+    if (route) {
+      const path = clientPath(current,state,verified);
+      route.hidden = !path;
+      if (path) route.querySelector("span").innerHTML = path.summary;
+    }
+  }
 }
 function graph(points) {
   const chart = $("chart");
@@ -691,6 +700,14 @@ function clientStats(c) {
     ...rates.map(({name,volume,rate}) => [name,rate ? volume+" · "+rate : volume])]);
 }
 
+function showClientPath() {
+  const path = clientPath(state.clients.find(c => c.id === selected?.id),state,verified);
+  if (!path) return;
+  sheet.close();
+  navigate("path");
+  if (path.hop !== null) $("stations").querySelector(`[data-hop="${path.hop}"]`)?.focus();
+}
+
 function details(c) {
   selected = {...c, revision:state.revision};
   const rows = [
@@ -700,7 +717,10 @@ function details(c) {
     ["IPv4",c.ip], ["IPv6",c.ipv6],
     ["Профиль выдан",date(c.issued)]
   ];
-  openSheet(c.name,values(rows) + `<h2>Трафик</h2><div id="client-stats">${clientStats(c)}</div><div class="group">` +
+  const path = clientPath(c,state,verified);
+  const route = path ? `<div class="group"><button class="line setting" id="client-route">
+    ${icon("network")}<span>${path.summary}</span>${icon("right","chev")}</button></div>` : "";
+  openSheet(c.name,values(rows) + route + `<h2>Трафик</h2><div id="client-stats">${clientStats(c)}</div><div class="group">` +
     button("limits",state.role === "entry" ? "Маршрут и лимиты" : "Лимиты","network") +
     button("history","История трафика","traffic") +
     (state.domain && c.enabled ? button("offer",c.offered_until ? "Управлять ссылкой" : "Пригласить по ссылке","key") : "") +
@@ -1275,6 +1295,7 @@ document.addEventListener("click",event => {
   if (key.end) { sessions(key.end); return; }
   if (key.copy) { copy(key.copy,button); return; }
   if (!state) return;
+  if (button.id === "client-route") { showClientPath(); return; }
   if (button.id === "chain-test") { testLink("chain"); return; }
   if (button.id === "speed-test") { testLink(Number(sheet.dataset.hop)); return; }
   if (button.id === "link-readings") {
