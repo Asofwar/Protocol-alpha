@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import {date} from "../../crates/alpha-cli/src/admin/web/model.mjs";
 import {releaseView, hopDetails, releaseTarget, preparedUpdate, sameUpdate, updateProgress} from "../../crates/alpha-cli/src/admin/web/topology.mjs";
 
 const release = {version:"0.1.6",revision:"a".repeat(40),rollback:"copy",previous:"b".repeat(40)};
@@ -118,4 +119,55 @@ test("a queued update and a lost answer never count as a completed installation"
   assert.doesNotMatch(updateProgress(item,{...state,release:{...release,revision:item.target}},true),/установлена/i);
   assert.equal(updateProgress(item,{...installed,endpoint:"other"},true),"");
   assert.equal(updateProgress(null,state,true),"");
+});
+
+const receipt = {id:"d".repeat(64),base:release.revision,target:"c".repeat(40),at:1800000000,outcome:"installed"};
+const current = {...release,revision:receipt.target,previous:receipt.base};
+const server = {endpoint:"host",at:receipt.at+3600,release:current,last_update:receipt};
+
+test("a fresh server snapshot reports the dated outcome separately from the current build", () => {
+  const show = (outcome,data) => updateProgress(null,{...server,release:data,last_update:{...receipt,outcome}},true);
+  const installed = show("installed",current);
+  assert.ok(installed.includes(date(receipt.at)));
+  assert.match(installed,/последняя попытка.*c{12}.*подтвердил установку/iu);
+  assert.match(installed,/сейчас.*эта сборка/iu);
+  assert.doesNotMatch(installed,/d{12}|c{13}/);
+  const later = show("installed",{...release,revision:"e".repeat(40)});
+  assert.match(later,/c{12}.*сейчас.*e{12}/iu);
+  assert.match(show("rolled_back",release),/автоматически.*вернул.*сейчас.*a{12}/iu);
+  assert.match(show("rejected",release),/установка не началась/iu);
+  assert.match(show("started",current),/итог.*неизвестен/iu);
+  assert.match(show("recovery",{...release,rollback:"pending"}),/требуется ручное восстановление/iu);
+  // A manual rollback clears the pending marker, not the historical receipt.
+  for (const data of [release, {...release,rollback:"none"}, {...release,rollback:"unknown"}, null]) {
+    const past = show("recovery",data);
+    assert.match(past,/потребовалось ручное восстановление/iu);
+    assert.doesNotMatch(past,/требуется|выполните|сервер автоматически вернул/iu);
+  }
+  assert.match(show("installed",null),/текущая сборка неизвестна/iu);
+});
+
+test("offline, future, missing or malformed server receipts never produce historical claims", () => {
+  assert.equal(updateProgress(null,server,false),"");
+  for (const last_update of [undefined,null,{},["installed"],{...receipt,extra:"unexpected"},
+    ...[{outcome:"ok"},{outcome:["installed"]},{outcome:"constructor"},{at:String(receipt.at)},
+      {at:NaN},{at:receipt.at+.5},{at:999999999},{at:server.at+1},{base:receipt.target},
+      {id:"D".repeat(64)},{id:[receipt.id]},{id:receipt.id.slice(1)},{base:[receipt.base]},
+      {target:"C".repeat(40)},{target:"<script>"}].map(patch => ({...receipt,...patch}))])
+    assert.equal(updateProgress(null,{...server,last_update},true),"");
+});
+
+test("a new request can only use a newer receipt for that exact package", () => {
+  const item = {endpoint:"host",queued:true,id:receipt.id,base:receipt.base,target:receipt.target,after:receipt.at};
+  const progress = patch => updateProgress(item,{...server,last_update:{...receipt,at:receipt.at+1,...patch}},true);
+  for (const patch of [{at:receipt.at},{at:receipt.at-1},{id:"f".repeat(64)},
+    {base:"f".repeat(40)},{target:"f".repeat(40)}]) {
+    assert.match(progress(patch),/запрос принят/iu);
+    assert.doesNotMatch(progress(patch),/подтвердил установку|установлена сборка/iu);
+  }
+  assert.match(progress({}),/подтвердил установку/iu);
+  assert.doesNotMatch(progress({}),/запрос принят|установлена сборка/iu);
+  assert.match(progress({outcome:"started"}),/итог.*неизвестен/iu);
+  assert.doesNotMatch(progress({outcome:"rolled_back"}),/подтвердил установку|установлена сборка/iu);
+  assert.equal(updateProgress({...item,endpoint:"another"},server,true),"");
 });

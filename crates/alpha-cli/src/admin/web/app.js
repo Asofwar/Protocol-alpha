@@ -9,7 +9,7 @@ import {clientPath, clientsAtHop, fieldsFor, limitSummary, limitView} from "./li
 import {active, activity, exhausted, matching, groups, termNote, platforms, platformOf, escape as esc, initials, size, total, transfer, date, csv, profileFiles, shareProfile} from "./model.mjs";
 
 import {speedTarget, sameSpeedTarget, speedCommand, speedView, speedHistory, exitNames, selectAllowed, exitRows, pathChange, canSwitch, switchResult, commandFor,
-  pendingLink, checkRoute, routeMap, exits, hopDetails, releaseView, releaseTarget, preparedUpdate, sameUpdate, updateProgress, changes, sampleLinks, linkReadings, slowLinks, exitComparison} from "./topology.mjs";
+  pendingLink, checkRoute, routeMap, exits, hopDetails, releaseView, releaseTarget, preparedUpdate, sameUpdate, updateReceipt, updateProgress, changes, sampleLinks, linkReadings, slowLinks, exitComparison} from "./topology.mjs";
 
 import {summarize, dailyCsv, historyView} from "./history.mjs";
 
@@ -232,6 +232,10 @@ async function refresh() {
       slowdown = slowLinks();
     }
     state = next;
+    if (installJob) {
+      const last = updateReceipt(installJob,state);
+      if (last && last.outcome !== "started") installJob = null;
+    }
     if (measuring && !sameSpeedTarget(state,measuring.target)) measuring.changed = true;
     linkHistory = sampleLinks(linkHistory,next.network);
     verified = true;
@@ -389,6 +393,8 @@ function host() {
   ];
   for (const iface of state.interfaces) info.push([iface.name,iface.up ? "Запущен" : "Остановлен",iface.up]);
   let html = values(info) + releaseView(state.release,values,verified);
+  const progress = updateProgress(installJob,state,verified);
+  if (progress) html += '<p class="foot" role="status">' + esc(progress) + '</p>';
   const focused = document.activeElement?.id === "review-package";
   const item = preparedUpdate(state,verified);
   if (item && item.id !== installJob?.id) {
@@ -396,8 +402,6 @@ function host() {
       '<button id="review-package" class="wide soft"' + (measuring || transportJob ? " disabled" : "") +
       '>Посмотреть обновление</button>';
   }
-  const progress = updateProgress(installJob,state,verified);
-  if (progress) html += '<p class="foot" role="status">' + esc(progress) + '</p>';
   if (next) {
     const reach = state.reachable;
     html += "<h2>Каскад</h2>" + values([
@@ -447,6 +451,8 @@ async function installPackage() {
   if (!item || pending || !sheet.open) return;
   const scope = ++generation;
   const until = Date.now()+300000;
+  // The server records whole seconds. Exclude a receipt already seen in this second.
+  const after = Math.max(state.at-1,updateReceipt(item,state)?.at ?? 0);
   pending = true;
   reviewedPackage = null;
   const button = $("install-package");
@@ -455,7 +461,7 @@ async function installPackage() {
   try {
     const result = await request("/api",{action:"apply_prepared",id:item.id});
     if (scope !== generation) return;
-    installJob = {...item,until,queued:result?.queued === true};
+    installJob = {...item,until,after,queued:result?.queued === true};
   } catch (error) {
     if (scope !== generation) return;
     if (error.code === "prepared_changed") {
@@ -465,7 +471,7 @@ async function installPackage() {
     }
     // A restart can close the connection before the response arrives.
     // Never repeat this operation automatically.
-    installJob = {...item,until,queued:false};
+    installJob = {...item,until,after,queued:false};
   } finally {
     pending = false;
     if (scope === generation) {
