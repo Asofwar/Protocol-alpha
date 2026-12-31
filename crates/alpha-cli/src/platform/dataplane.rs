@@ -445,6 +445,19 @@ impl Shared {
         }
     }
 
+    /// Identify the actual open TUN only while its sole peer has a session.
+    #[cfg(any(feature = "openwrt", feature = "keenetic"))]
+    pub(super) fn active_client_tun(&self) -> Option<u32> {
+        if !self
+            .endpoint()
+            .handshake_status(self.now(), PeerId(0))?
+            .has_session
+        {
+            return None;
+        }
+        self.queues.first()?.dev.if_index().ok()
+    }
+
     /// A local management snapshot, in configuration order. Do not expose
     /// remote IPs, peer keys or endpoints to the router web application.
     #[cfg(feature = "keenetic")]

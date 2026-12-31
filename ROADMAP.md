@@ -797,7 +797,7 @@ keepalive = 25
 | ID | Задача | Зависит от | Файлы | Статус |
 |---|---|---|---|---|
 | T-36.1 | Сверить IP устройства с адресами узлов в единой панели | T-35.2 | `admin/web`, `deploy/tests`, `docs/console.md` | done (PR #467) |
-| T-36.2 | Проверить выход активного клиента OpenWrt и Keenetic по команде на роутере | T-36.1 | `platform`, `docs` | todo |
+| T-36.2 | Проверить выход активного клиента OpenWrt и Keenetic по команде на роутере | T-36.1 | `platform`, `docs` | done (PR #468) |
 | T-36.3 | Запустить проверку выхода роутера из LuCI | T-36.2 | `openwrt`, `platform/openwrt`, `docs/openwrt.md` | todo |
 | T-36.4 | Запустить проверку выхода роутера из панели Keenetic | T-36.2 | `platform/keenetic`, `keenetic/tests`, `docs/keenetic.md` | todo |
 
