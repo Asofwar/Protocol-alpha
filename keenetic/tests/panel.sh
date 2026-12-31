@@ -56,6 +56,9 @@ for page in / /style.css /app.js /icon.svg; do
     test -s answer
     if grep -qFf store/admin.key answer; then exit 1; fi
 done
+# #login and #panel set their own display, which would beat a plain [hidden] rule.
+code "$base/style.css" >/dev/null
+grep -Fxq '[hidden] { display:none !important }' answer
 test "$(code -H 'Host: other.invalid' "$base/")" = 421
 test "$(code -H 'Origin: http://other.invalid' "$base/app.js")" = 403
 test "$(code "$base/admin.key")" = 401

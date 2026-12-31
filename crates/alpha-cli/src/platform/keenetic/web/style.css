@@ -13,7 +13,8 @@
   }
 }
 * { box-sizing:border-box }
-[hidden],.symbols,#return { display:none }
+[hidden] { display:none !important }
+.symbols,#return { display:none }
 body,h1,h2,p { margin:0 }
 h1 { font-size:2rem; line-height:1.15; letter-spacing:-.04em; overflow-wrap:anywhere }
 h2,label { display:block; color:var(--muted); font-size:.9rem; font-weight:500; margin:25px 14px 7px }
