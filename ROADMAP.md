@@ -788,7 +788,7 @@ keepalive = 25
 | ID | Задача | Зависит от | Файлы | Статус |
 |---|---|---|---|---|
 | T-35.1 | Показать на графике долю запросов ICMP без ответа | T-34.4 | `admin/web/topology.mjs`, `deploy/tests`, `docs/console.md` | done (PR #465) |
-| T-35.2 | Уведомлять о падении скорости при признаках проблем со связью | T-35.1 | `admin/web`, `deploy/tests`, `docs/console.md` | todo |
+| T-35.2 | Уведомлять о падении скорости при признаках проблем со связью | T-35.1 | `admin/web`, `deploy/tests`, `docs/console.md` | done (PR #466) |
 
 ## После версии 0.1
 

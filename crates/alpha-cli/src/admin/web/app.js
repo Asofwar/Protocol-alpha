@@ -9,7 +9,7 @@ import {clientPath, clientsAtHop, fieldsFor, limitSummary, limitView} from "./li
 import {active, activity, exhausted, matching, groups, termNote, platforms, platformOf, escape as esc, initials, size, total, transfer, date, csv, profileFiles, shareProfile} from "./model.mjs";
 
 import {speedTarget, sameSpeedTarget, speedCommand, speedView, speedHistory, exitNames, selectAllowed, exitRows, pathChange, canSwitch, switchResult, commandFor,
-  pendingLink, checkRoute, routeMap, exits, hopDetails, changes, sampleLinks, linkReadings} from "./topology.mjs";
+  pendingLink, checkRoute, routeMap, exits, hopDetails, changes, sampleLinks, linkReadings, slowLinks} from "./topology.mjs";
 
 import {summarize, dailyCsv, historyView} from "./history.mjs";
 
@@ -152,6 +152,8 @@ function locked(reason = "") {
   generation++;
   alerts = false;
   transition = changes();
+  slowdown = slowLinks();
+  quietUntil = 0;
   state = null;
   linkHistory = [];
   renderSpeeds();
@@ -218,7 +220,10 @@ async function refresh() {
     const opening = !state;
     const notice = pathChange(state?.exits,next.exits);
     if (notice) announce(notice,"alpha-path");
-    if (state && (state.endpoint !== next.endpoint || state.next !== next.next)) linkHistory = [];
+    if (state && (state.endpoint !== next.endpoint || state.next !== next.next)) {
+      linkHistory = [];
+      slowdown = slowLinks();
+    }
     state = next;
     if (measuring && !sameSpeedTarget(state,measuring.target)) measuring.changed = true;
     linkHistory = sampleLinks(linkHistory,next.network);
@@ -230,7 +235,11 @@ async function refresh() {
       if (progress.done) { transportJob = null; toast(progress.message); }
       message($("transport-state"),progress.message);
     }
-    observe(checkRoute(next));
+    const issue = checkRoute(next);
+    observe(issue);
+    const track = alerts && !notice && !issue && !measuring && !transportJob && Date.now() >= quietUntil;
+    const warning = slowdown(track ? linkHistory : [],next.at);
+    if (warning) announce(warning,"alpha-speed");
     if (opening) {
       discoverKeys(true);
       navigate("clients",false);
@@ -242,6 +251,7 @@ async function refresh() {
     else {
       if (measuring) measuring.changed = true;
       verified = false;
+      slowdown([]);
       observe("Нет связи с панелью.");
       render();
     }
@@ -388,6 +398,8 @@ function host() {
 
 let alerts = false;
 let transition = changes();
+let slowdown = slowLinks();
+let quietUntil = 0;
 function observe(issue) {
   const note = transition(issue);
   if (note) announce(note,"alpha-health");
@@ -470,7 +482,12 @@ function testLink(hop) {
       run.removeAttribute("aria-busy");
       run.textContent = "Повторить";
     } finally {
-      if (measuring === job) measuring = null;
+      if (measuring === job) {
+        measuring = null;
+        // Do not compare ordinary traffic to the tail of the manual test.
+        quietUntil = Date.now()+12000;
+        slowdown([]);
+      }
       refreshLinkButtons();
     }
   };
@@ -616,7 +633,7 @@ function network() {
   $("notify").setAttribute("aria-checked",String(alerts));
   $("notify-note").textContent = !permission ? "Браузер не поддерживает уведомления." :
     permission === "denied" ? "Уведомления отключены в настройках сайта." :
-    "Пока вкладка открыта, браузер сообщит об обрыве, восстановлении связи и смене выхода.";
+    "Пока вкладка открыта, браузер сообщит об обрыве, восстановлении связи, смене выхода и резком снижении скорости.";
 }
 
 $("notify").onclick = async () => {
@@ -625,6 +642,7 @@ $("notify").onclick = async () => {
       alerts = await Notification.requestPermission() === "granted" && !!state;
     } catch { toast("Проверьте разрешения браузера."); }
   } else alerts = false;
+  slowdown([]);
   if (state) network();
 };
 
@@ -1436,6 +1454,7 @@ window.addEventListener("pagehide",() => {
 document.addEventListener("visibilitychange",() => {
   if (!document.hidden && state) refresh();
 });
-setInterval(() => { if (document.hidden && state && alerts) refresh(); },15000);
+// Allow two observer intervals while staying inside the 12-second comparison window.
+setInterval(() => { if (document.hidden && state && alerts) refresh(); },8000);
 setInterval(() => { if (!document.hidden && state) refresh(); },3000);
 refresh();

@@ -327,7 +327,7 @@ const counters = [["queue_drops","Сбросы HTTPS"],["tcp_retrans","Повт�
 function diagnose(p,i,points) {
   const prior = points[i-1];
   const before = prior && p.at-prior.at <= maxGap ? prior : null;
-  const stats = [], signs = [], changes = [];
+  const stats = [], signs = [], changes = [], dips = [];
   const now = p.proc, old = before?.proc;
   let increased = false;
   if (p.cpu != null) stats.push("CPU узла "+percent(p.cpu));
@@ -355,11 +355,43 @@ function diagnose(p,i,points) {
       signs.push("Задержка выросла с "+latency(before.rtt_us)+" до "+latency(p.rtt_us));
     if (p.reached && (increased || signs.length)) {
       for (const [key,label] of [["rx_bps","Приём снизился"],["tx_bps","Отправка снизилась"]])
-        if (p[key] > 0 && p[key] <= before[key]/2)
+        if (p[key] > 0 && p[key] <= before[key]/2) {
           changes.push(label+" с "+bits(before[key])+" до "+bits(p[key]));
+          dips.push([key,before[key]/2]);
+        }
     }
   }
-  return {p,stats:stats.join(" · "),event:changes.length ? [...changes,...signs].join(". ") : ""};
+  return {p,dips,stats:stats.join(" · "),event:changes.length ? [...changes,...signs].join(". ") : ""};
+}
+
+// Keep only the latest confirmation per link. sampleLinks reuses a sample
+// while the observer's timestamp is unchanged, even across repeated polls.
+export function slowLinks() {
+  // A gap invalidates a pending dip, not the throttle for this session.
+  const until = [];
+  let watches = [];
+  return (history,at) => {
+    const affected = [];
+    watches = history.map((points,index) => {
+      const p = points.at(-1), prior = points.at(-2), watch = watches[index];
+      if (!p?.reached || Math.abs(at-p.at) > maxGap) return null;
+      if (watch?.last === p) return watch;
+      if (!watch || watch.last !== prior || p.at-prior.at > maxGap ||
+        p.uptime < prior.uptime || (p.proc?.generation != null && prior.proc?.generation != null &&
+        p.proc.generation !== prior.proc.generation)) return {last:p};
+      const next = {last:p};
+      if (at >= (until[index] ?? 0) && watch.dips?.some(([key,limit]) => p[key] > 0 && p[key] <= limit)) {
+        affected.push(`${index+1} → ${index+2}`);
+        until[index] = at+60;
+      } else {
+        next.dips = diagnose(p,points.length-1,points).dips;
+      }
+      return next;
+    });
+    if (!affected.length) return "";
+    const where = affected.length === 1 ? "на участке" : "на участках";
+    return `Снизилась скорость ${where} ${affected.join(", ")}. Проверьте замеры в разделе «Сеть».`;
+  };
 }
 
 export function linkReadings(points,index) {
