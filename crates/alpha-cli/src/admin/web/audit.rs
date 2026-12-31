@@ -103,6 +103,9 @@ impl Event {
             | Action::History { .. }
             | Action::Metrics {}
             | Action::ReleaseStatus { .. } => return None,
+            // Logged without identifiers by the local agent. A new on-disk
+            // event would prevent an older panel from opening its audit log.
+            Action::ApplyPrepared { .. } => return None,
             Action::TakeInvite { hop } => Self::TakeInvite(hop),
             Action::LabelNode { hop, .. } => Self::LabelNode(hop),
             Action::SelectExit { mode, .. } => match mode {

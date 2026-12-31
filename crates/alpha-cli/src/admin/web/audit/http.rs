@@ -66,6 +66,77 @@ async fn events(app: &State, key: &str) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn apply_prepared_requires_a_session_and_only_reports_acceptance() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let tmp = Temp::new();
+    let app = fixture_in(DOMAIN, &tmp.0);
+    let listener = tokio::net::UnixListener::bind(&app.agent_socket).unwrap();
+    let action = format!(r#"{{"action":"apply_prepared","id":"{}"}}"#, "d".repeat(64));
+    assert_eq!(
+        send(&app, "", "/api", Some(&action)).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let key = cookie(send(&app, "", "/login", Some(&app.admin)).await);
+    let before = events(&app, &key).await;
+    let wrong = action.replace('}', r#","hop":1}"#);
+    assert_eq!(
+        send(&app, &key, "/api", Some(&wrong)).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let queued = r#"{"queued":true}"#;
+    let changed = r#"{"error":"prepared_changed"}"#;
+    let unavailable = r#"{"error":"unavailable"}"#;
+    let failed = StatusCode::SERVICE_UNAVAILABLE;
+    for (data, status, expected) in [
+        (queued, StatusCode::ACCEPTED, queued),
+        (changed, StatusCode::CONFLICT, changed),
+        (unavailable, failed, unavailable),
+        (r#"{"queued":true,"done":true}"#, failed, unavailable),
+        (r#"{"error":"private"}"#, failed, unavailable),
+        ("123456789012345678901234567890123", failed, unavailable),
+    ] {
+        let stub = async {
+            let (mut conn, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let mut cmd = String::new();
+            conn.read_to_string(&mut cmd).await.unwrap();
+            assert_eq!(cmd, action);
+            conn.write_all(data.as_bytes()).await.unwrap();
+        };
+        let (reply, ()) = tokio::join!(send(&app, &key, "/api", Some(&action)), stub);
+        assert_eq!(reply.status(), status);
+        assert_eq!(value(reply.headers(), "cache-control"), "no-store");
+        assert_eq!(
+            reply.into_body().collect().await.unwrap().to_bytes(),
+            expected
+        );
+    }
+    assert_eq!(events(&app, &key).await, before);
+    // Revoke after HTTP authentication but before the privileged write.
+    let mut headers = HeaderMap::new();
+    headers.insert("cookie", key.parse().unwrap());
+    assert!(app.authorize(&headers, false));
+    read(send(&app, &key, "/logout", Some("{}")).await).await;
+    let cmd = crate::system::request::parse(action.as_bytes()).unwrap();
+    let reply = tokio::time::timeout(
+        Duration::from_secs(2),
+        super::super::rpc(cmd, &app, &headers),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+    let (mut conn, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(conn.read(&mut [0; 1]).await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn release_status_is_private_and_never_reuses_another_nodes_reply() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let tmp = Temp::new();

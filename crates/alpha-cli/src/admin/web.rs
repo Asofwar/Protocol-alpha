@@ -179,15 +179,18 @@ fn qr(profile: &str) -> Option<Zeroizing<String>> {
     Some(Zeroizing::new(STANDARD.encode(png.as_slice())))
 }
 
-async fn rpc(action: Action, app: &State) -> Result<Reply> {
+async fn rpc(action: Action, app: &State, headers: &HeaderMap) -> Result<Reply> {
     let mut socket = UnixStream::connect(&app.agent_socket).await?;
+    if matches!(action, Action::ApplyPrepared { .. }) && !app.authorize(headers, false) {
+        return Ok(fail(StatusCode::UNAUTHORIZED, "login"));
+    }
     socket.write_all(&serde_json::to_vec(&action)?).await?;
     socket.shutdown().await?;
     let mut bytes = Zeroizing::new(Vec::new());
-    let limit = if matches!(action, Action::ReleaseStatus { .. }) {
-        request::RELEASE_LIMIT
-    } else {
-        524288
+    let limit = match action {
+        Action::ReleaseStatus { .. } => request::RELEASE_LIMIT,
+        Action::ApplyPrepared { .. } => 32,
+        _ => 524288,
     };
     socket
         .take(limit as u64 + 1)
@@ -195,6 +198,13 @@ async fn rpc(action: Action, app: &State) -> Result<Reply> {
         .await?;
     if bytes.is_empty() || bytes.len() > limit {
         return Err("invalid reply".into());
+    }
+    if matches!(action, Action::ApplyPrepared { .. }) {
+        return Ok(match bytes.as_slice() {
+            br#"{"queued":true}"# => respond(StatusCode::ACCEPTED, JSON, Bytes::from_owner(bytes)),
+            br#"{"error":"prepared_changed"}"# => fail(StatusCode::CONFLICT, "prepared_changed"),
+            _ => fail(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        });
     }
     if let Action::ReleaseStatus { hop } = action {
         return Ok(match bytes.as_slice() {
@@ -610,7 +620,7 @@ where
     let event = Event::request(&action);
     let release = matches!(action, Action::ReleaseStatus { .. });
     let budget = Duration::from_secs(if release { 10 } else { 45 });
-    let reply = match timeout(budget, rpc(action, app)).await {
+    let reply = match timeout(budget, rpc(action, app, h)).await {
         _ if release && !app.authorize(h, false) => return auth(),
         Ok(Ok(reply)) => reply,
         _ => fail(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
