@@ -13,6 +13,10 @@
 mod mtu;
 #[cfg(target_os = "linux")]
 pub use mtu::tunnel_mtu;
+#[cfg(target_os = "linux")]
+mod transit;
+#[cfg(target_os = "linux")]
+pub use transit::TransitBuffers;
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};

@@ -18,6 +18,7 @@ use alpha_cli::{
     client::{udp_batch, HTTPS_INBOUND_DEPTH},
     clock::TunnelClock,
     transport::https::{start_server, HttpsHub, HttpsServerSettings},
+    udp_family::TransitBuffers,
 };
 use alpha_core::{constants::MAX_WS_MESSAGE, Action, PeerAddr, Tai64n};
 use nix::sys::socket::{recvmmsg, MsgFlags, MultiHeaders, SockaddrIn};
@@ -41,8 +42,13 @@ struct Server {
     stopping: AtomicBool,
 }
 
-pub(super) fn run(port: u16, settings: HttpsServerSettings, bridge: Bridge) -> Result<(), Error> {
-    let udp = bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))?;
+pub(super) fn run(
+    port: u16,
+    buffers: TransitBuffers,
+    settings: HttpsServerSettings,
+    bridge: Bridge,
+) -> Result<(), Error> {
+    let udp = bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)), buffers)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -62,13 +68,11 @@ pub(super) fn run(port: u16, settings: HttpsServerSettings, bridge: Bridge) -> R
     })
 }
 
-fn bind(addr: SocketAddr) -> std::io::Result<UdpSocket> {
+fn bind(addr: SocketAddr, buffers: TransitBuffers) -> std::io::Result<UdpSocket> {
     let udp = UdpSocket::bind(addr)?;
     udp.set_read_timeout(Some(READ_TIMEOUT))?;
     udp.set_write_timeout(Some(Duration::from_millis(10)))?;
-    let socket = socket2::SockRef::from(&udp);
-    let _ = socket.set_recv_buffer_size(4 << 20);
-    let _ = socket.set_send_buffer_size(4 << 20);
+    buffers.apply(&udp);
     Ok(udp)
 }
 

@@ -33,6 +33,7 @@ impl Files {
 
     fn args(&self) -> Args {
         Args {
+            buffers: Default::default(),
             udp_bind: "127.0.0.1:48001".parse().unwrap(),
             udp_peer: "127.0.0.1:48002".parse().unwrap(),
             https_peer: "[::1]:48003".parse().unwrap(),
@@ -204,7 +205,12 @@ async fn carries_opaque_messages_only_between_the_fixed_peers() {
     args.udp_bind = bind;
     args.udp_peer = router.local_addr().unwrap();
     args.https_peer = server.local_addr();
-    let relay = tokio::spawn(relay::forward(udp, args.udp_peer, args.settings().unwrap()));
+    let relay = tokio::spawn(relay::forward(
+        udp,
+        args.udp_peer,
+        args.settings().unwrap(),
+        args.buffers,
+    ));
     // Retry as UDP would while the TLS handshake is in progress.
     timeout(Duration::from_secs(5), async {
         loop {
