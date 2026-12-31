@@ -387,7 +387,9 @@ header:has(#add:not([hidden])) { flex-wrap:wrap; }
 #path>div>h2:first-child { margin-top:0; }
 #path-choice:not([hidden]) h2 { margin-top:0; }
 #path-choice .segments button { min-width:0; padding-inline:6px; }
-#path-status,#add-reserve { margin-top:12px; }
+#path-status,#add-reserve,#compare-exit,#assigned-exit+form,#compare-address .wide { margin-top:12px; }
+#comparison-result:not(:empty) { color:var(--ink); font-size:1rem; }
+#comparison-result,#assigned-exit { overflow-wrap:anywhere; }
 #stations { --inset:22px; --port:44px; padding:9px 0; }
 .station { display:flex; align-items:center; padding:13px var(--inset); gap:14px; width:100%; text-align:left; font-weight:450; justify-content:flex-start; }
 .station-icon { display:grid; place-items:center; width:var(--port); height:var(--port); border-radius:26%; background:linear-gradient(170deg,#3e98fc,#0663d9); color:white; flex:none; }
