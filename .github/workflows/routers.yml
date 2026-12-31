@@ -23,6 +23,9 @@ on:
 permissions:
   contents: read
 
+env:
+  ALPHA_ROUTER_MIRROR: cicku
+
 jobs:
   platforms:
     runs-on: ubuntu-24.04

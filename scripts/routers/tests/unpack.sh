@@ -17,6 +17,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with open(root / "requests", "a") as log:
             print(self.path, file=log)
         body = (root / "body").read_bytes()
+        if self.path.startswith("/openwrt/") and (root / "bad-mirror").exists():
+            body = b"wrong file"
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -43,15 +45,17 @@ cat >"$root/path/curl" <<EOF
 for arg do
     shift
     case "\$arg" in
-        =https) arg==http ;;
+        =https) arg='=http' ;;
+        https://mirrors.cicku.me/openwrt/*) arg=http://127.0.0.1:$(cat "$root/port")/\${arg#https://*/} ;;
         https://downloads.openwrt.org/*) arg=http://127.0.0.1:$(cat "$root/port")/\${arg#https://*/} ;;
+        *://*) exit 2 ;;
     esac
     set -- "\$@" "\$arg"
 done
 exec "$curl" --noproxy '*' "\$@"
 EOF
 chmod 700 "$root/path/curl"
-unset ALPHA_ROUTER_CACHE
+unset ALPHA_ROUTER_CACHE ALPHA_ROUTER_MIRROR
 sha=$(sha256sum "$root/body")
 file=releases/1/targets/x/y/sdk.tar.zst
 PATH="$root/path:$PATH" sh scripts/routers/unpack.sh "${file#releases/}" "${sha%% *}" "$root/out" \
@@ -60,3 +64,24 @@ test "$(cat "$root/out/bin/tool")" = tool
 test ! -e "$root/out/archive.tar.zst"
 printf '/%s\n/%s\n' "$file" "$file" | cmp - "$root/requests"
 echo 'Interrupted download is repeated OK'
+
+export ALPHA_ROUTER_MIRROR=cicku
+export PATH="$root/path:$PATH"
+check_fetch() {
+    sh scripts/routers/unpack.sh "${file#releases/}" "${sha%% *}" "$root/$1" \
+        >"$root/log" 2>&1 || { cat "$root/log" >&2; exit 1; }
+    test "$(cat "$root/$1/bin/tool")" = tool
+}
+check_fetch mirror
+test "$(tail -n 1 "$root/requests")" = "/openwrt/$file"
+touch "$root/bad-mirror"
+check_fetch fallback
+tail -n 2 "$root/requests" >"$root/last"
+printf '/openwrt/%s\n/%s\n' "$file" "$file" | cmp - "$root/last"
+test "$(wc -l <"$root/requests")" -eq 5
+if sh scripts/routers/unpack.sh "${file#releases/}" "$(printf '%064d' 0)" "$root/reject" >"$root/log" 2>&1; then
+    echo "Unverified archive accepted" >&2
+    exit 1
+fi
+test ! -e "$root/reject/bin/tool"
+echo 'Verified mirror, fallback and rejection before extraction OK'
