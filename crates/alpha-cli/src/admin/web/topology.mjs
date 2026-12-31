@@ -12,7 +12,9 @@ export function bits(value) {
   return number.format(value) + "\u00a0" + ["бит/с","Кбит/с","Мбит/с","Гбит/с","Тбит/с"][unit];
 }
 const latency = us => us == null ? "Нет замера" : number.format(us/1000) + "\u00a0мс";
-const loss = link => link.attempts ? number.format(100*link.missed/link.attempts) + "\u00a0%" : "—";
+const percent = value => value == null ? "—" : number.format(value)+"\u00a0%";
+const lossRate = link => link.attempts ? 100*link.missed/link.attempts : null;
+const loss = link => percent(lossRate(link));
 
 export const exitNames = {auto:"Автоматический выбор",primary:"Основной маршрут",reserve:"Резервный выход"};
 export function selectAllowed(state,choice) {
@@ -246,7 +248,6 @@ export function speedHistory() {
 // Three four-second observer intervals, also the lifetime of a process sample.
 const maxGap = 12;
 const hostCpu = cpu => Number.isInteger(cpu) && cpu >= 0 && cpu <= 100 ? cpu : null;
-const percent = value => value == null ? "—" : number.format(value)+"\u00a0%";
 
 // Reports arrive independently at each hop. Never stitch two transports
 // together. A terminal server can still report its own CPU utilization.
@@ -309,7 +310,9 @@ function linkView(index,link,points) {
     ${row("rx",symbol("down")+"Приём","rx_bps",bits)}
     ${row("tx",symbol("up")+"Отправка","tx_bps",bits)}
     ${row("latency","Задержка","rtt_us",latency)}
-    <div class="line">Потери ICMP<span>${link.attempts ? `${loss(link)} · ${link.missed} из ${link.attempts}` : "Нет замеров"}</span></div>
+    <div class="line">
+      <div class="rate"><span>Потери ICMP</span><strong>${loss(link)}</strong>${link.attempts ? `<small>${link.missed} из ${link.attempts}</small>` : ""}</div>
+      ${trend(points.map(p => ({at:p.at,loss:lossRate(p)})),"loss",percent,100)}</div>
     ${link.reached && link.attempts && link.missed === link.attempts
       ? '<div class="line">Узел передаёт отчёты, но не отвечает на запросы ICMP.</div>' : ""}
     ${points.length < 2 ? "" : `<button class="line" id="link-readings">Все замеры

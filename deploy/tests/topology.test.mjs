@@ -352,6 +352,34 @@ test("optional process metrics are distinct from host utilization and unrelated 
   assert.doesNotMatch(hopDetails(state,0,JSON.stringify)[1],/Процессы Alpha|Сбросы|Повторы TCP/);
 });
 
+function lossChart(...links) {
+  const hops = links.map(([at,missed,attempts]) => reading(at,{missed,attempts}));
+  const history = hops.reduce((log,hop) => sampleLinks(log,[hop]),[]);
+  const view = {...state,network:[hops.at(-1),exit]};
+  const html = hopDetails(view,0,JSON.stringify,history)[1];
+  return html.slice(html.indexOf("Потери ICMP")).split("</section>")[0];
+}
+
+test("ICMP loss shows the actual fraction on a fixed zero to 100 percent scale", () => {
+  const html = lossChart([100,0,3],[104,1,2],[108,1,3]);
+  assert.match(html,/33,33\s%.+1 из 3/);
+  assert.match(html,/M0\.0 40\.0h0L100\.0 22\.0L200\.0 28\.0/);
+  assert.match(html,/Пик 50\s%/);
+  assert.match(lossChart([100,10,10],[104,0,10]),/Пик 100\s%/);
+});
+
+test("missing attempts and gaps do not manufacture successful ICMP checks", () => {
+  const empty = lossChart([100,0,0],[104,0,0]);
+  assert.match(empty,/Нет замеров/);
+  assert.doesNotMatch(empty,/Пик|0 из 0|class="trend"|NaN|Infinity/);
+  const gaps = lossChart([100,1,4],[104,0,0],[108,1,10],[121,0,10],[125,0,0]);
+  assert.match(gaps,/Пик 25\s%/);
+  const path = gaps.match(/<path d="([^"]+)"/)[1];
+  assert.equal(path.match(/M/g).length,3);
+  assert.doesNotMatch(path,/L|NaN|Infinity/);
+  assert.doesNotMatch(lossChart([100,0,10]),/Пик|class="trend"/);
+});
+
 test("a reporting peer can miss every ICMP echo", () => {
   const silent = {...node,next:{...node.next,rtt_us:null,missed:10}};
   const report = {...state,network:[silent,exit]};
