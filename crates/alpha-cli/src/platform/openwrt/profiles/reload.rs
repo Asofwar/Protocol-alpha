@@ -7,6 +7,11 @@ use super::super::{check_config_files, settings};
 use super::stage::Change;
 use super::{json, ubus, Value, Vault};
 
+const CHANGE_TIMEOUT: Duration = Duration::from_secs(3);
+// A cold start includes netifd setup and can still be pending when the
+// first status reply arrives. Never treat pending as proof of activation.
+const START_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn status(object: &str) -> Option<Value> {
     ubus(object, "status", &json!({})).ok()
 }
@@ -18,8 +23,8 @@ fn ready(data: &Value, count: usize) -> bool {
         && data["data"]["peers"] == count
 }
 
-fn wait_for(object: &str, condition: impl Fn(&Value) -> bool) -> bool {
-    let until = Instant::now() + Duration::from_secs(3);
+fn wait_for(object: &str, timeout: Duration, condition: impl Fn(&Value) -> bool) -> bool {
+    let until = Instant::now() + timeout;
     while Instant::now() < until {
         if status(object).as_ref().is_some_and(&condition) {
             return true;
@@ -59,11 +64,14 @@ pub(super) fn activate(vault: &Vault<'_>, name: &str, count: usize) -> bool {
     {
         return false;
     }
-    if super::super::status::reload(name) && wait_for(&object, |s| ready(s, count)) {
+    if super::super::status::reload(name) && wait_for(&object, CHANGE_TIMEOUT, |s| ready(s, count))
+    {
         return true;
     }
     ubus(&object, "down", &json!({})).is_ok()
-        && wait_for(&object, |s| s["up"] == false && s["pending"] == false)
+        && wait_for(&object, CHANGE_TIMEOUT, |s| {
+            s["up"] == false && s["pending"] == false
+        })
         && ubus(&object, "up", &json!({})).is_ok()
-        && wait_for(&object, |s| ready(s, count))
+        && wait_for(&object, START_TIMEOUT, |s| ready(s, count))
 }
