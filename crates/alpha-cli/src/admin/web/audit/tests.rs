@@ -71,6 +71,28 @@ fn map_only_mutations_without_request_payloads() {
 }
 
 #[test]
+fn client_platform_preserves_legacy_audit_entries_and_stores_only_the_id() {
+    let dir = Temp::new();
+    let legacy = json!({"at":1,"event":{"action":"rename","number":4},"outcome":"ok"});
+    save_json(&dir.0.join("audit.json"), &[&legacy]).unwrap();
+    let mut audit = Audit::open(&dir.0);
+    assert!(!audit.warning);
+    let action = crate::system::request::parse(
+        br#"{"action":"client_platform","revision":20,"id":3,"platform":"keenetic"}"#,
+    )
+    .unwrap();
+    assert!(audit.record(Event::request(&action).unwrap(), Outcome::Ok));
+    audit.flush();
+    let report = json!(Audit::open(&dir.0).list());
+    assert_eq!(report["warning"], false);
+    assert_eq!(
+        report["entries"][0]["event"],
+        json!({"action":"terms","number":3})
+    );
+    assert_eq!(report["entries"][1], legacy);
+}
+
+#[test]
 fn full_log_with_widest_entries_fits_and_reopens_newest_first() {
     let dir = Temp::new();
     let mut audit = Audit::open(&dir.0);

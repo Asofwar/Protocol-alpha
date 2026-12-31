@@ -72,6 +72,10 @@ async fn only_active_sessions_read_the_log_and_routine_requests_never_append() {
     for (path, body) in [
         ("/audit", None),
         ("/api", Some(r#"{"action":"speedtest_chain","hops":2}"#)),
+        (
+            "/api",
+            Some(r#"{"action":"client_platform","id":2,"revision":3,"platform":"openwrt"}"#),
+        ),
         ("/sessions", Some("\"others\"")),
         ("/security", Some(r#"{"op":"begin","key":"private"}"#)),
         ("/logout", Some("{}")),
@@ -95,6 +99,11 @@ async fn only_active_sessions_read_the_log_and_routine_requests_never_append() {
         );
     }
     let first = cookie(send(&app, "", "/login", Some(&app.admin)).await);
+    let invalid = r#"{"action":"client_platform","id":2,"revision":3,"platform":"other"}"#;
+    assert_eq!(
+        send(&app, &first, "/api", Some(invalid)).await.status(),
+        StatusCode::BAD_REQUEST
+    );
     let second = cookie(send(&app, "", "/login", Some(&app.admin)).await);
     let invitation = read(send(&app, &first, "/issue", Some("2")).await).await;
     read(send(&app, &first, "/cancel", Some("{}")).await).await;

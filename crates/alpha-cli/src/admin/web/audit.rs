@@ -115,7 +115,8 @@ impl Event {
             Action::Rate { id, .. } => Self::Rate(id),
             Action::Quota { id, .. } => Self::Quota(id),
             Action::ClientPath { id, .. } => Self::ClientPath(id),
-            Action::Terms { id, .. } => Self::Terms(id),
+            // Keep the on-disk event readable by panels predating router labels.
+            Action::Terms { id, .. } | Action::ClientPlatform { id, .. } => Self::Terms(id),
             Action::Rename { id, .. } => Self::Rename(id),
             Action::Access {
                 id, enabled: true, ..

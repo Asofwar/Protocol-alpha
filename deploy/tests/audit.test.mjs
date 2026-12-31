@@ -20,6 +20,12 @@ test("show newest first with local times, public targets and distinct outcomes",
   assert.match(auditView({entries:[{at,event:{action:"speedtest",number:9}}]}),/Замер скорости · Резерв/);
 });
 
+test("client platform changes identify only the profile in the clients log", () => {
+  const entries = [{at,event:{action:"terms",number:17},outcome:"ok"}];
+  assert.match(auditView({entries},"clients"),/Изменение группы, срока или платформы · Профиль №17/);
+  assert.doesNotMatch(auditView({entries},"network"),/Профиль №17/);
+});
+
 test("each filter is a native button with a single pressed state", () => {
   for (const [filter,expected] of [["access","Вход"],["clients","Профиль №57"],["network","Участок 2–3"]]) {
     const html = auditView(report,filter);
