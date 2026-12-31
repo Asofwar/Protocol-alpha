@@ -43,7 +43,7 @@ https://github.com/Asofwar/Protocol-alpha/releases/download/updates/clients-v1
 ```bash
 alpha update check                       # есть ли версия новее этой
 alpha update verify clients-v1           # проверить подпись файла ключом из программы
-alpha update verify clients-v1 --package dist/ProtocolAlpha-0.1.5-windows-x64.msi  # один файл
+alpha update verify clients-v1 --package dist/ProtocolAlpha-0.1.6-windows-x64.msi  # один файл
 alpha update verify clients-v1 --packages dist   # все пакеты из списка
 ```
 
