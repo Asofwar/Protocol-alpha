@@ -1,0 +1,8 @@
+x86_64	x86_64-unknown-linux-musl	native	d34d210785e45b3a06460397f3c350d33644fe5660fb7d92d529bf6c47669037	25.12.5/targets/x86/64/openwrt-toolchain-25.12.5-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+aarch64_cortex-a53	aarch64-unknown-linux-musl	aarch64	39d1965bb6307e70a3b78847bb043dff6ea6e6b4b139b27e75bb003c3c7abf74	25.12.5/targets/mediatek/filogic/openwrt-toolchain-25.12.5-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+aarch64_generic	aarch64-unknown-linux-musl	aarch64	65975c8d7f700aa0610ac65ea6c878be3446980b8fa6b7d6147023a0b3eb6c79	25.12.5/targets/armsr/armv8/openwrt-toolchain-25.12.5-armsr-armv8_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+aarch64_cortex-a72	aarch64-unknown-linux-musl	aarch64	2989ce600cc22f3ba76b01a585679e0347b2872c886f32606666fabf0fe0d8fd	25.12.5/targets/bcm27xx/bcm2711/openwrt-toolchain-25.12.5-bcm27xx-bcm2711_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+arm_cortex-a7_neon-vfpv4	armv7-unknown-linux-musleabihf	arm	2284afb56cbeef040372b02b721f1657ce1eee8e1c024fb1a0188374b472ae51	25.12.5/targets/ipq40xx/generic/openwrt-toolchain-25.12.5-ipq40xx-generic_gcc-14.3.0_musl_eabi.Linux-x86_64.tar.zst
+arm_cortex-a9	armv7-unknown-linux-musleabi	arm	79ce8143304de300dba8b66cce77388cc33caac0fda558509618da9e54c5b3b0	25.12.5/targets/bcm53xx/generic/openwrt-toolchain-25.12.5-bcm53xx-generic_gcc-14.3.0_musl_eabi.Linux-x86_64.tar.zst
+mips_24kc	mips-unknown-linux-musl	mips	3903d0069c4833f45cd1fc5dfa7714e04a216476c32ec90b660477aa98826b6e	25.12.5/targets/ath79/generic/openwrt-toolchain-25.12.5-ath79-generic_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+mipsel_24kc	mipsel-unknown-linux-musl	mipsel	04316e081dcaea0394d3a8eca761500c91d7d54e9d49ccb8f855ae257ea4f995	25.12.5/targets/ramips/mt7621/openwrt-toolchain-25.12.5-ramips-mt7621_gcc-14.3.0_musl.Linux-x86_64.tar.zst
