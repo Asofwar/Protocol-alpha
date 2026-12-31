@@ -99,3 +99,21 @@ test("node scope tracks profile routes through a switch without dropping paused 
   state.network.pop();
   assert.equal(clientsAtHop(state,2),null);
 });
+
+test("set and clear a router label independently of routes and grants",()=>{
+  for (const platform of ["openwrt","routeros","keenetic","unknown"]) {
+    const html = limitView("client_platform",{...client,platform},entry);
+    assert.match(html,/data-action="client_platform"/);
+    assert.match(html,/select [^>]*name="platform"/);
+    assert.match(html,new RegExp('value="'+platform+'" selected'));
+    assert.match(html,/id="daily-back"/);
+    assert.doesNotMatch(html,/name="(?:route|mib|group|term)"/);
+    assert.deepEqual(fieldsFor("client_platform",{platform,route:"local",mib:"0"},entry),{platform});
+  }
+  const html = limitView("client_platform",client,{role:"server"});
+  assert.match(html,/value="unknown" selected/);
+  assert.match(html,/0\.1\.5/);
+  for (const platform of ["","linux","toString","Keenetic",undefined,null,["openwrt"]]) {
+    assert.throws(()=>fieldsFor("client_platform",{platform},entry),/платформ/i);
+  }
+});

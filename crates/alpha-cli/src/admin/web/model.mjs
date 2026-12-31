@@ -43,20 +43,34 @@ export function groups(clients) {
   return [...new Set(clients.map(c => c.group).filter(Boolean))].sort((a,b) => a.localeCompare(b,"ru"));
 }
 
+export const platforms = Object.freeze({
+  unknown:"Без метки", openwrt:"OpenWrt", keenetic:"Keenetic", routeros:"MikroTik RouterOS"
+});
+
+export function platformOf(c) {
+  return typeof c.platform === "string" && Object.hasOwn(platforms,c.platform) ? c.platform : "unknown";
+}
+
+function platformLabel(c) {
+  const key = platformOf(c);
+  return key === "unknown" ? "" : platforms[key];
+}
+
 const shortDate = new Intl.DateTimeFormat("ru-RU",{day:"numeric",month:"short"});
 export function termNote(c) {
   const until = c.expires_at && !c.expired ? "до " + shortDate.format(c.expires_at*1000) : "";
-  return [until,c.group].filter(Boolean).join(" · ");
+  return [platformLabel(c),until,c.group].filter(Boolean).join(" · ");
 }
 
-export function matching(state, filter, query, group = "") {
+export function matching(state, filter, query, group = "", platform = "") {
   const needle = query.trim().toLowerCase();
   return state.clients.filter(c => {
     if (filter === "active" && (!state.ok || !active(c, state.at))) return false;
     if (filter === "paused" && (c.enabled || c.expired)) return false;
     if (filter === "expired" && !c.expired) return false;
     if (group && c.group !== group) return false;
-    return !needle || [c.name, c.ip, c.ipv6, c.group || ""].some(text => text.toLowerCase().includes(needle));
+    if (platform && platformOf(c) !== platform) return false;
+    return !needle || [c.name, c.ip, c.ipv6, c.group || "", platformLabel(c)].some(text => text.toLowerCase().includes(needle));
   });
 }
 
@@ -113,11 +127,11 @@ function field(value) {
 
 export function csv(data) {
   const iso = value => value ? new Date(value * 1000).toISOString() : "";
-  const rows = [["ID","Клиент","IPv4","IPv6","Доступ","Принято, байт","Отправлено, байт","Последняя активность, UTC","Начало сбора, UTC","Время выгрузки, UTC","Группа","Доступ до, UTC","Срок истёк","Маршрут","Квота в МиБ","Из квоты, байт","Загрузка, Мбит/с","Отправка, Мбит/с"]];
+  const rows = [["ID","Клиент","IPv4","IPv6","Доступ","Принято, байт","Отправлено, байт","Последняя активность, UTC","Начало сбора, UTC","Время выгрузки, UTC","Группа","Доступ до, UTC","Срок истёк","Маршрут","Квота в МиБ","Из квоты, байт","Загрузка, Мбит/с","Отправка, Мбит/с","Платформа роутера"]];
   for (const c of data.clients) {
     rows.push([c.id, c.name, c.ip, c.ipv6, c.enabled && !exhausted(c) ? "Да" : "Нет", c.traffic?.received ?? "",
       c.traffic?.sent ?? "", iso(c.traffic?.last), iso(data.since), iso(data.at),c.group || "",iso(c.expires_at),c.expired ? "Да" : "Нет",
-      c.route || "default",c.quota_mib || 0,c.used_bytes || 0,c.down_mbps || 0,c.up_mbps || 0]);
+      c.route || "default",c.quota_mib || 0,c.used_bytes || 0,c.down_mbps || 0,c.up_mbps || 0,platformLabel(c)]);
   }
   return "\uFEFF" + rows.map(row => row.map(field).join(";")).join("\r\n") + "\r\n";
 }
