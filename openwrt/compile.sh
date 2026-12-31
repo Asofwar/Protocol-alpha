@@ -5,7 +5,7 @@
 set -eu
 work=$1
 platform=${2:-openwrt}
-case "$platform" in openwrt|keenetic) ;; *) echo 'Invalid router integration' >&2; exit 1 ;; esac
+case "$platform" in openwrt|keenetic|routeros) ;; *) echo 'Invalid router integration' >&2; exit 1 ;; esac
 tool=$(cd "${OPENWRT_TOOLCHAIN:-$OPENWRT_SDK}" && pwd)
 if [ -d "$tool/staging_dir" ]; then tool=$tool/staging_dir; fi
 export STAGING_DIR="$tool"
@@ -87,7 +87,12 @@ fi
 export CARGO_PROFILE_RELEASE_STRIP=symbols CARGO_PROFILE_RELEASE_OPT_LEVEL=s
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 echo "OpenWrt $arch -> $target"
-set -- --release --locked -p alpha-cli --features "$platform" --bin alpha
+set -- --release --locked -p alpha-cli --bin alpha
+if [ "$platform" = routeros ]; then
+	[ "$cpu" = aarch64 ] || { echo 'Expected ARM64 for RouterOS' >&2; exit 1; }
+else
+	set -- "$@" --features "$platform"
+fi
 if [ "$nightly" = 0 ]; then
 	case "$cpu" in
 		riscv64|loongarch64)

@@ -237,6 +237,7 @@
 | ID | Задача | Зависит от | Файлы | Статус |
 |---|---|---|---|---|
 | T-32.1 | Собирать и проверять образы клиента и сервера MikroTik ARM64 | T-07 | `routeros`, `docs/routeros.md` | done (PR #444) |
+| T-32.2 | Собирать бинарные файлы для восьми архитектур OpenWrt, трёх платформ Entware и RouterOS ARM64 | T-32.1 | `scripts/routers`, `openwrt/compile.sh` | done (PR #445) |
 
 ## Задачи
 
