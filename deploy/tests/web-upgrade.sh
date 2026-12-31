@@ -16,6 +16,13 @@ state=$root/var/private/alpha-web
 cat >"$root/bin/systemctl" <<'SERVICE'
 #!/bin/sh
 echo "$*" >>"$guard_root/actions"
+if [ "$*" = "stop alpha-web.service" ] && [ -f "$guard_root/change-during-stop" ]; then
+    echo changed >>"$guard_root/releases/$(cat "$guard_root/releases/pending")/prepared/alpha"
+fi
+if [ "$*" = "start alpha-web.service" ] && [ -f "$guard_root/fail-once" ]; then
+    rm "$guard_root/fail-once"
+    exit 1
+fi
 if [ "$*" = 'stop alpha-web.service' ] && [ -f "$guard_root/during-stop" ]; then
     touch "$guard_root/var/alpha-web/totp.json"
 fi
@@ -64,7 +71,7 @@ build_admin() {
     {
         cat <<'ADMIN'
 #!/bin/sh
-if [ "$1" = check-archive ]; then exit 0; fi
+if [ "$1" = check-archive ]; then test ! -f "$guard_root/invalid-archive"; exit; fi
 if [ "$1" = swap-archive ]; then touch "$guard_root/swap"; exit 0; fi
 [ "$1" = web-capabilities ] || exit 2
 ADMIN
@@ -75,7 +82,7 @@ ADMIN
 seal() { (cd "$1" && sha256sum alpha alpha-admin ./*.sh version units/*.service >SHA256SUMS); }
 build_admin "$lib" totp-v1 passkeys-v1
 cp -a "$lib" "$root/current"
-printf 'b%.0s' {1..40} >"$root/current/version"
+printf '%040d\n' 2 >"$root/current/version"
 echo '# newer binary' >>"$root/current/alpha-admin"
 seal "$root/current"
 cp -a "$root/current" "$root/legacy"
@@ -89,6 +96,123 @@ reject() {
     grep -Fq 'панел' "$root/output" || { cat "$root/output"; exit 1; }
     test ! -s "$root/actions"
 }
+
+# Preparation is separate from previous and pending. Only the approved files
+# and exact generation may be applied, even if the original directory moves.
+prepared=$store/prepared
+upgrade() { "$lib/upgrade.sh" "$@"; }
+refuse() {
+    : >"$root/actions"
+    if upgrade "$@" >"$root/output" 2>&1; then echo "Unexpected success: $*" >&2; exit 1; fi
+    test ! -s "$root/actions"
+}
+stage() {
+    : >"$root/actions"
+    upgrade stage-package "$root/current" >"$root/output"
+    test ! -s "$root/actions"
+    read -r id base target checksum <"$prepared/metadata"
+    [[ $id =~ ^[a-f0-9]{64}$ && $base == "$(<"$lib/version")" && $target == "$(<"$root/current/version")" ]]
+    [[ $(stat -c %a "$prepared") == 700 && $(stat -c %a "$prepared/metadata") == 600 ]]
+    [[ $(stat -c %s "$prepared/metadata") == 212 && $(sha256sum "$prepared/SHA256SUMS") == "$checksum  "* ]]
+    grep -Fq "$id" "$root/output"
+}
+refuse apply-prepared "$(printf '0%.0s' {1..64})"
+touch "$root/current/not-part-of-software"
+stage
+[[ ! -e $prepared/not-part-of-software && ! -e $store/pending && ! -e $store/previous ]]
+first=$id
+refuse update "$prepared"
+printf '%s\n\n' "$target" >"$root/current/version"
+seal "$root/current"
+refuse stage-package "$root/current"
+printf '\n%s' "$target" >"$root/current/version"
+seal "$root/current"
+refuse stage-package "$root/current"
+printf '%s' "$target" >"$root/current/version"
+seal "$root/current"
+ln -s "$root/current" "$root/alias"
+refuse stage-package "$root/alias"
+chmod g+w "$root/current/units"
+refuse stage-package "$root/current"
+chmod g-w "$root/current/units"
+echo broken >>"$root/current/alpha"
+refuse stage-package "$root/current"
+: >"$root/current/alpha"
+touch "$root/invalid-archive"
+refuse stage-package "$root/current"
+rm "$root/invalid-archive"
+grep -Fq "$first" "$prepared/metadata"
+stage
+[[ $id != "$first" ]]
+refuse apply-prepared "$first"
+refuse apply-prepared "$id" extra
+(exec 8>"$root/lock"; flock -n 8; refuse apply-prepared "$id")
+touch "$store/pending"
+refuse unstage-package
+refuse apply-prepared "$id"
+rm "$store/pending"
+grep -Fq "$id" "$prepared/metadata"
+upgrade unstage-package >/dev/null
+[[ ! -e $prepared && ! -s $root/actions ]]
+refuse apply-prepared "$id"
+stage
+printf 'c%.0s' {1..40} >"$lib/version"
+refuse apply-prepared "$id"
+printf 'a%.0s' {1..40} >"$lib/version"
+refuse apply-prepared "$id"
+stage
+echo broken >>"$prepared/alpha"
+refuse apply-prepared "$id"
+stage
+echo broken >>"$prepared/alpha"
+seal "$prepared"
+refuse apply-prepared "$id"
+stage
+touch "$root/invalid-archive"
+refuse apply-prepared "$id"
+rm "$root/invalid-archive"
+mv "$lib/alpha" "$root/installed-alpha"
+ln -s "$root/installed-alpha" "$lib/alpha"
+refuse stage-package "$root/current"
+rm "$lib/alpha"
+mv "$root/installed-alpha" "$lib/alpha"
+touch "$state/totp.json"
+refuse stage-package "$root/legacy"
+rm "$state/totp.json"
+upgrade stage-package "$root/legacy" >/dev/null
+read -r legacy_id _ <"$prepared/metadata"
+touch "$state/totp.json"
+refuse apply-prepared "$legacy_id"
+rm "$state/totp.json"
+stage
+chmod o+w "$prepared/alpha"
+refuse apply-prepared "$id"
+stage
+echo extra >>"$prepared/metadata"
+refuse apply-prepared "$id"
+stage
+touch "$root/change-during-stop"
+if upgrade apply-prepared "$id" >"$root/output" 2>&1; then exit 1; fi
+rm "$root/change-during-stop"
+[[ $(<"$lib/version") == "$base" && ! -e $store/pending && ! -e $prepared ]]
+stage
+touch "$root/fail-once"
+if upgrade apply-prepared "$id" >"$root/output" 2>&1; then exit 1; fi
+[[ $(<"$lib/version") == "$base" && ! -e $store/pending && ! -e $prepared ]]
+[[ $(grep -c '^start alpha-web.service$' "$root/actions") == 2 ]]
+refuse apply-prepared "$id"
+stage
+mv "$root/current" "$root/moved"
+upgrade apply-prepared "$id" >/dev/null
+mv "$root/moved" "$root/current"
+cmp "$lib/version" "$root/current/version"
+[[ ! -e $prepared && ! -e $store/pending && $(<"$store/previous/version") == "$base" ]]
+refuse apply-prepared "$id"
+upgrade stage-package "$store/previous" >/dev/null
+upgrade rollback >/dev/null
+[[ ! -e $prepared && $(<"$lib/version") == "$base" ]]
+mv "$store/previous" "$root/saved"
+echo 'Isolated preparation, stale approvals, cancellation, replacement and automatic rollback OK'
 
 "$root/current/upgrade.sh" check-web
 touch "$state/totp.json"

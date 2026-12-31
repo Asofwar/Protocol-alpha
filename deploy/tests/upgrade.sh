@@ -45,7 +45,7 @@ printf 'a%.0s' {1..40} >"$root/version"
 touch "$root/install.sh"
 chmod 700 "$root/install.sh"
 sed -e "s|^conf=.*|conf=$root|" -e "s|^lib=.*|lib=$root|" \
-    -e '/^((EUID==0))/d' -e '/^export PATH=/d' \
+    -e "s|/run/lock/alpha-console.lock|$root/lock|g" -e '/^((EUID==0))/d' -e '/^export PATH=/d' \
     -e '/^confirm() {/,/^}/c confirm() { return 0; }' deploy/alphactl.sh >"$root/cli"
 printf '#!/bin/sh\necho "$@" >>"%s/build"\n' "$root" >"$root/systemd-run"
 chmod 700 "$root/systemd-run"
@@ -59,6 +59,23 @@ sha=$(printf 'b%.0s' {1..40})
 cmd update "$sha"
 grep -Fq -- "--unit=alpha-build $root/install.sh $sha --update" "$root/build"
 echo 'Pinned commit, no-op, invalid revisions OK'
+# Only the local staging command accepts a path. The worker gets just the ID.
+printf '#!/bin/bash\nprintf "%%s\\n" "$@" >"%s/stage"\n' "$root" >"$root/upgrade.sh"
+chmod 700 "$root/upgrade.sh"
+for arg in relative 'https://example.org/build' --help; do
+    if cmd stage-package "$arg" >/dev/null 2>&1; then exit 1; fi
+done
+if cmd unstage-package extra >/dev/null 2>&1; then exit 1; fi
+if cmd apply-prepared "$sha" >/dev/null 2>&1; then exit 1; fi
+test ! -e "$root/stage"
+cmd stage-package "$root/new bundle"
+printf '%s\n' stage-package "$root/new bundle" | cmp - "$root/stage"
+cmd unstage-package
+echo unstage-package | cmp - "$root/stage"
+id=$(printf 'd%.0s' {1..64})
+cmd apply-prepared "$id"
+grep -Fq -- "--unit=alpha-upgrade $root/upgrade.sh apply-prepared $id" "$root/build"
+echo 'Local preparation and exact apply ID OK'
 # Isolation of the legacy format conversion from the live configuration.
 sed -n '/^convert() {/,/^}/p' deploy/migrate.sh >"$root/converter"
 # shellcheck source=/dev/null
