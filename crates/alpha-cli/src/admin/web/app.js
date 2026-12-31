@@ -9,7 +9,7 @@ import {clientPath, clientsAtHop, fieldsFor, limitSummary, limitView} from "./li
 import {active, activity, exhausted, matching, groups, termNote, platforms, platformOf, escape as esc, initials, size, total, transfer, date, csv, profileFiles, shareProfile} from "./model.mjs";
 
 import {speedTarget, sameSpeedTarget, speedCommand, speedView, speedHistory, exitNames, selectAllowed, exitRows, pathChange, canSwitch, switchResult, commandFor,
-  pendingLink, checkRoute, routeMap, exits, hopDetails, releaseView, changes, sampleLinks, linkReadings, slowLinks, exitComparison} from "./topology.mjs";
+  pendingLink, checkRoute, routeMap, exits, hopDetails, releaseView, releaseTarget, changes, sampleLinks, linkReadings, slowLinks, exitComparison} from "./topology.mjs";
 
 import {summarize, dailyCsv, historyView} from "./history.mjs";
 
@@ -130,6 +130,7 @@ function showLoginCode(visible) {
 }
 
 function clearSheet() {
+  releaseRequest = null;
   auditReport = null;
   currentKeys = null;
   devicePrompt?.abort();
@@ -588,6 +589,42 @@ function chooseExit(mode) {
   };
 }
 
+let releaseRequest = null;
+
+function checkReleaseView() {
+  const view = releaseRequest;
+  if (!view) return;
+  if (!view.box.isConnected) { releaseRequest = null; return; }
+  if (verified && view.valid(state) && Date.now() < view.until) return;
+  releaseRequest = null;
+  view.box.textContent = "Данные устарели. Откройте узел и повторите проверку.";
+}
+
+async function inspectRelease(index) {
+  const valid = verified && releaseTarget(state,index);
+  if (!valid) return;
+  delete sheet.dataset.hop;
+  openSheet(`Сборка узла ${index+1}`,`
+    <div id="release-result" role="status">Запрашиваем сведения о сборке…</div>
+    <button class="wide plain" data-hop="${index}">К узлу ${index+1}</button>`);
+  const box = $("release-result");
+  const view = {box,valid,until:Date.now()+60000};
+  releaseRequest = view;
+  try {
+    const reply = await request("/api",{action:"release_status",hop:index});
+    checkReleaseView();
+    if (view !== releaseRequest) return;
+    if (reply?.target === index && reply.release)
+      box.innerHTML = releaseView(reply.release,values);
+    else box.textContent = "Нет данных о сборке. Проверьте связь и версию Alpha на каждом узле пути.";
+  } catch (error) {
+    checkReleaseView();
+    if (view === releaseRequest) box.textContent = error.code === "release_busy"
+      ? "Дождитесь окончания предыдущей проверки и повторите запрос."
+      : "Не удалось узнать версию. Проверьте связь с узлом и повторите запрос.";
+  }
+}
+
 function network() {
   const target = $("stations");
   // Keep controls attached while rates change, including during a long press.
@@ -607,7 +644,7 @@ function network() {
   if (sheet.open && sheet.dataset.hop != null) {
     const [title, html] = hopDetails(state,Number(sheet.dataset.hop),values,linkHistory,verified) ||
       ["Узел недоступен",'<p>Нет свежего отчёта об этом узле.</p>'];
-    const restore = ["change-link","name-node","speed-test","link-readings","node-clients"].find(id => document.activeElement?.id === id);
+    const restore = ["change-link","name-node","speed-test","link-readings","inspect-release","node-clients"].find(id => document.activeElement?.id === id);
     $("sheet-title").textContent = title;
     $("sheet-inner").innerHTML = html;
     if (restore) ($(restore) || $("close-sheet")).focus({preventScroll:true});
@@ -676,6 +713,7 @@ function render() {
   if (page === "path") network();
   if (page === "usage") usage();
   if (page === "host") host();
+  checkReleaseView();
   updateComparison();
   const stats = $("client-stats");
   if (stats) {
@@ -743,6 +781,7 @@ function usage() {
 }
 
 function openSheet(title,html) {
+  releaseRequest = null;
   clearProfile();
   $("sheet-title").textContent = title;
   $("sheet-inner").innerHTML = html;
@@ -1407,6 +1446,7 @@ document.addEventListener("click",event => {
   if (button.id === "show-client-path") { showClientPath(); return; }
   if (button.id === "chain-test") { testLink("chain"); return; }
   if (button.id === "speed-test") { testLink(Number(sheet.dataset.hop)); return; }
+  if (button.id === "inspect-release") { inspectRelease(Number(sheet.dataset.hop)); return; }
   if (button.id === "link-readings") {
     const index = Number(sheet.dataset.hop);
     delete sheet.dataset.hop;
