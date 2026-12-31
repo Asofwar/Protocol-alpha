@@ -70,7 +70,8 @@ package() { # file name: its entry in `files`
 # scripts in the signing job. The keyless job compares this list with catalog.sh.
 router_files() {
     local arch formats ext
-    while read -r arch _ _ _ _ formats; do
+    [[ -s scripts/routers/targets.tsv ]] || { echo 'Empty router target table' >&2; return 1; }
+    while read -r arch _ _ _ _ formats || [[ -n "$arch" ]]; do
         [[ "$arch" =~ ^[a-z0-9_][a-z0-9_.-]+$ && "$formats" =~ ^(apk,ipk|apk|ipk)$ ]] || return 1
         for ext in apk ipk; do
             if [[ ",$formats," == *",$ext,"* ]]; then
@@ -91,8 +92,9 @@ router_files() {
 while IFS=$'\t' read -r target name; do
     package "$name" | jq -c --arg target "$target" '{key: $target, value: .}'
 done < "$work/list" > "$work/files"
-jq -se --arg version "$version" --argjson automatic "$automatic" '
-    select(length > 5 and (map(.key) | unique | length) == length and
+expected=$(wc -l < "$work/list")
+jq -se --arg version "$version" --argjson automatic "$automatic" --argjson expected "$expected" '
+    select(length == $expected and (map(.key) | unique | length) == length and
         (map(.value.url) | unique | length) == length) |
     {format: 1, version: $version, automatic: $automatic, files: from_entries}
     ' "$work/files" > "$work/clients.json"

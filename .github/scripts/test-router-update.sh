@@ -26,6 +26,27 @@ for change in 'del(.files.keenetic)' '.files.keenetic.url=.files["routeros-arm64
     { head -n1 "$dir/clients-v1"; tail -n +2 "$dir/clients-v1" | jq "$change"; } >"$dir/bad"
     if "${check[@]}" "$dir/bad" >/dev/null; then exit 1; fi
 done
+# Reject malformed tags, empty target tables and manifests beyond the client limit.
+signer="$PWD/.github/scripts/sign-update.sh"
+if bash "$signer" --test-key "$dist" "v$version-rc1" false "$dir/new" 2>"$dir/log"; then exit 1; fi
+grep -Fq 'Invalid release tag' "$dir/log"
+(
+    cd "$dir"
+    mkdir -p scripts/routers
+    sign_local=(bash "$signer" --test-key "$dist" "v$version" false "$dir/new")
+    : >scripts/routers/targets.tsv
+    if "${sign_local[@]}" 2>log; then exit 1; fi
+    grep -Fq 'Empty router target table' log
+    for i in {1..150}; do
+        printf 'test_%s\trust\tcpu\tdigest\tpath\tapk,ipk\n' "$i" >>scripts/routers/targets.tsv
+        for ext in apk ipk; do
+            echo "$i" >"$dist/alpha-openwrt-$version-r1.test_$i.$ext.tar.gz"
+        done
+    done
+    if "${sign_local[@]}" 2>log; then exit 1; fi
+    grep -Fq 'Manifest too long' log
+    [[ ! -e $dir/new ]]
+)
 mv "$dist/alpha-server-arm64.tar" "$dir/held"
 if "${sign[@]}" "$dir/new" 2>"$dir/log"; then exit 1; fi
 grep -Fq 'alpha-server-arm64.tar' "$dir/log"
