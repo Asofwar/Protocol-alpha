@@ -14,19 +14,16 @@ stage=$(mktemp -d "$out.work.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 work=$(cd "$stage" && pwd -P)
 mkdir "$work/dist"
-sh scripts/routers/build.sh list >"$work/list"
-jq -r '.[]' "$work/list" >"$work/arches"
-while read -r arch; do
+sh scripts/routers/build.sh platforms >"$work/pairs"
+while read -r arch ext; do
     build="$in/$arch/openwrt"
     [ "$(cat "$build/arch")" = "$arch" ] || { echo "Mismatched build: $arch" >&2; exit 1; }
-    for ext in apk ipk; do
-        OPENWRT_SDK="$tools/$ext" OUTPUT_DIR="$work/$arch" sh openwrt/package.sh "$build"
-        set -- "$work/$arch/$ext/"*.tar.gz
-        [ "$#" = 1 ]
-        (cd "$work/$arch/$ext" && sha256sum -c "${1##*/}.sha256")
-        install -m644 "$1" "$work/dist/"
-    done
-done <"$work/arches"
+    OPENWRT_SDK="$tools/$ext" OUTPUT_DIR="$work/$arch" sh openwrt/package.sh "$build"
+    set -- "$work/$arch/$ext/"*.tar.gz
+    [ "$#" = 1 ]
+    (cd "$work/$arch/$ext" && sha256sum -c "${1##*/}.sha256")
+    install -m644 "$1" "$work/dist/"
+done <"$work/pairs"
 arm="$in/aarch64_cortex-a53"
 sh keenetic/bundle.sh "$work/entware" "$in/mips_24kc/keenetic" "$in/mipsel_24kc/keenetic" "$arm/keenetic"
 install -m644 "$work/entware/"alpha-keenetic-*.tar.gz "$work/dist/"

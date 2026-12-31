@@ -4,7 +4,10 @@
 set -eu
 export LC_ALL=C
 version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml)
-printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
+if ! printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+    echo 'Expected a numeric workspace version in Cargo.toml' >&2
+    exit 1
+fi
 out=${1:-}
 item() {
     if [ -n "$out" ] && { [ ! -f "$out/$2" ] || [ ! -s "$out/$2" ] || [ -L "$out/$2" ]; }; then
@@ -13,12 +16,12 @@ item() {
     fi
     printf '%s\t%s\n' "$1" "$2"
 }
-while read -r arch rest; do
-    [ -n "$rest" ]
-    for ext in ipk apk; do
-        item "openwrt-$arch-$ext" "alpha-openwrt-$version-r1.$arch.$ext.tar.gz"
-    done
-done <scripts/routers/targets.tsv
+pairs=$(sh scripts/routers/build.sh platforms)
+while read -r arch ext; do
+    item "openwrt-$arch-$ext" "alpha-openwrt-$version-r1.$arch.$ext.tar.gz"
+done <<EOF
+$pairs
+EOF
 item keenetic "alpha-keenetic-$version-3.tar.gz"
 item routeros-arm64-client alpha-client-arm64.tar
 item routeros-arm64-server alpha-server-arm64.tar
