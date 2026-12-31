@@ -1,4 +1,5 @@
-import {escape as esc, size} from "./model.mjs";
+import {escape as esc, size, platforms, platformOf} from "./model.mjs";
+import {clientsAtHop} from "./limits.mjs";
 
 const number = new Intl.NumberFormat("ru-RU",{maximumFractionDigits:2});
 const subnets = new Intl.PluralRules("ru");
@@ -400,7 +401,19 @@ function processes(hop) {
     <p class="foot">100 % CPU соответствует одному логическому ядру. Панель показывает повторы TCP и сбросы с запуска процесса.</p>` : "";
 }
 
-export function hopDetails(state, index, values, history = []) {
+function routerProfiles(state,index,live) {
+  if (!state.clients?.length) return "";
+  const counts = new Map();
+  for (const c of clientsAtHop(state,index,live)?.clients || []) {
+    const key = platformOf(c);
+    if (key !== "unknown") counts.set(key,(counts.get(key) || 0)+1);
+  }
+  if (!counts.size) return "";
+  const rows = Object.keys(platforms).filter(key => counts.has(key)).map(key => platforms[key]+" · "+counts.get(key));
+  return '<h2>Профили роутеров</h2><p class="foot">'+rows.join(" / ")+"</p>";
+}
+
+export function hopDetails(state, index, values, history = [], live = true) {
   const spare = index === 9 && state.reserve;
   const hop = spare ? {index:9,at:state.exits?.at,internet:state.exits?.reserve_exit} : state.network?.[index];
   if (!hop) return null;
@@ -427,7 +440,7 @@ export function hopDetails(state, index, values, history = []) {
   const speed = speedTarget(state,index)
     ? '<button class="wide soft" id="speed-test">'+symbol("traffic")+'Измерить скорость</button>' : "";
   const body = link ? chart+speed+control+html : html+speed;
-  return [label(state,hop),body+
+  return [label(state,hop),body+routerProfiles(state,index,live)+
     '<button class="wide soft" id="node-clients">'+symbol("people")+'Профили на маршруте</button>'+
     '<button class="plain wide" id="name-node">Изменить название</button>'];
 }

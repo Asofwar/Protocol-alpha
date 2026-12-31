@@ -91,9 +91,10 @@
         <div class="client-search">
           <label class="field search">
             <svg aria-hidden="true"><use href="#search"/></svg>
-            <input type="search" id="query" autocomplete="off" placeholder="Поиск" aria-label="Имя, IP или группа">
+            <input type="search" id="query" autocomplete="off" placeholder="Поиск" aria-label="Имя, IP, группа или платформа">
           </label>
           <select id="groups" aria-label="Группа клиентов" hidden><option value="">Все группы</option></select>
+          <select id="platform-filter" aria-label="Платформа роутера" hidden></select>
         </div>
         <div class="segments" role="group" aria-label="Фильтр клиентов">
           <button data-filter="all" aria-pressed="true">Все</button>

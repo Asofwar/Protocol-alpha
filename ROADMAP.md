@@ -779,7 +779,7 @@ keepalive = 25
 | T-34.3 | Сравнить ручные замеры скорости на участках, основном и резервном маршрутах | T-33.2 | `admin/web`, `deploy/tests`, `docs/console.md` | done (PR #461) |
 | T-34.4 | Показать историю загрузки процессора каждого узла | T-33.2 | `admin/web`, `deploy/tests`, `docs/console.md` | done (PR #462) |
 | T-34.5 | Сохранить в реестре платформу роутера отдельно от группы | T-33.2 | `admin`, `deploy/tests`, `docs/console.md` | done (PR #463) |
-| T-34.6 | Связать профили OpenWrt, Keenetic и MikroTik со схемой сети и управлением доступом | T-34.2, T-34.5 | `admin/web`, `deploy/tests`, `docs/console.md` | todo |
+| T-34.6 | Связать профили OpenWrt, Keenetic и MikroTik со схемой сети и управлением доступом | T-34.2, T-34.5 | `admin/web`, `deploy/tests`, `docs/console.md` | done |
 
 ## После версии 0.1
 

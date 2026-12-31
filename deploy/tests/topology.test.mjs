@@ -421,3 +421,26 @@ test("an outage is reported once, even without counters, and recent episodes are
   assert.equal(all.split("<details")[0].match(/Узел не ответил/g).length,3);
   assert.doesNotMatch(all,/undefined|NaN|CPU|RSS/);
 });
+
+test("router counts follow the assigned path and do not imply connected devices", () => {
+  const clients = [
+    {platform:"openwrt",route:"primary",enabled:false},
+    {platform:"openwrt",route:"default"},
+    {platform:"routeros",route:"reserve"},
+    {platform:"keenetic",route:"local"},
+    {name:"Keenetic",group:"OpenWrt",route:"primary"},
+  ];
+  const live = {...state,role:"entry",clients,reserve:true,exits:{active:"primary"}};
+  const body = (index,s = live,ok = true) => hopDetails(s,index,() => "",[],ok)[1];
+  assert.match(body(0),/OpenWrt · 2/);
+  assert.match(body(0),/Keenetic · 1/);
+  assert.match(body(1),/OpenWrt · 2/);
+  assert.doesNotMatch(body(1),/Keenetic|MikroTik/);
+  assert.match(body(9),/MikroTik RouterOS · 1/);
+  assert.doesNotMatch(body(9),/OpenWrt/);
+  const switched = {...live,exits:{active:"reserve"}};
+  assert.match(body(9,switched),/OpenWrt · 1/);
+  assert.match(body(1,switched),/OpenWrt · 1/);
+  assert.doesNotMatch(body(9,switched,false),/OpenWrt/);
+  assert.doesNotMatch(body(0,{...live,clients:[clients[4]]}),/OpenWrt|Профили роутеров/);
+});

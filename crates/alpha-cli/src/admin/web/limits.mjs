@@ -1,4 +1,4 @@
-import {escape as esc, exhausted} from "./model.mjs";
+import {escape as esc, exhausted, platforms, platformOf} from "./model.mjs";
 
 const mib = new Intl.NumberFormat("ru-RU",{maximumFractionDigits:1});
 const main = {default:"Как у сервера",primary:"Основной каскад"};
@@ -96,6 +96,17 @@ function field(name,label,value,unit) {
 }
 
 export function limitView(action,c,state) {
+  if (action === "client_platform") {
+    const current = platformOf(c);
+    return `<form class="limits" data-action="client_platform">
+      <label for="client-platform">Платформа роутера</label>
+      <select id="client-platform" name="platform">${Object.entries(platforms).map(([key,text])=>
+        `<option value="${key}"${key === current ? " selected" : ""}>${text}</option>`).join("")}</select>
+      <p class="foot">Метка помогает найти профиль на схеме сети. Доступ, маршрут и ключи останутся прежними.</p>
+      <p class="foot">Перед откатом панели на 0.1.5 снимите все метки платформ.</p>
+      <button class="wide primary">Сохранить</button>
+      <button type="button" class="wide plain" id="daily-back">К профилю</button></form>`;
+  }
   let html;
   if (action === "quota") {
     html = `<p>Сейчас · ${state.ok ? quotaText(c) : "нет данных"}</p>
@@ -124,6 +135,12 @@ function number(value,limit) {
   return Number(value);
 }
 export function fieldsFor(action,fields,state) {
+  if (action === "client_platform") {
+    if (typeof fields.platform !== "string" || !Object.hasOwn(platforms,fields.platform)) {
+      throw new Error("Выберите платформу из списка.");
+    }
+    return {platform:fields.platform};
+  }
   if (action === "quota") return {mib:number(fields.mib,104857600)};
   if (action === "rate") return {up_mbps:number(fields.up,10000),down_mbps:number(fields.down,10000)};
   if (action === "client_path" && Object.hasOwn(clientLinks(state),fields.route)) return {route:fields.route};

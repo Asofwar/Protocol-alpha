@@ -136,3 +136,36 @@ test("groups, deadlines and manual pauses are separate", () => {
   assert.equal(termNote(client),"");
   assert.ok(csv({...data,clients:[{...grouped,group:"=formula"}]}).includes("\"'=formula\""));
 });
+
+test("router labels are explicit and intersect group, search and access filters", () => {
+  const home = {...client,platform:"openwrt",group:"Дом"};
+  const old = {...client,id:10,group:"OpenWrt",name:"Keenetic"};
+  const paused = {...client,id:11,platform:"routeros",group:"Дом",enabled:false};
+  const other = {...client,id:12,platform:"keenetic",expired:true,enabled:false};
+  const snapshot = {...data,clients:[old,home,paused,other]};
+  assert.deepEqual(matching(snapshot,"all","","","unknown"),[old]);
+  assert.deepEqual(matching(snapshot,"all","","","openwrt"),[home]);
+  assert.deepEqual(matching(snapshot,"active","10.84","Дом","openwrt"),[home]);
+  assert.deepEqual(matching(snapshot,"paused","mikrotik","Дом","routeros"),[paused]);
+  assert.deepEqual(matching(snapshot,"expired","","","keenetic"),[other]);
+  assert.deepEqual(matching(snapshot,"paused","","Дом","openwrt"),[]);
+  assert.deepEqual(matching(snapshot,"all","","OpenWrt","openwrt"),[]);
+  assert.deepEqual(matching(snapshot,"all","no match","","routeros"),[]);
+  assert.equal(termNote(home),"OpenWrt · Дом");
+  assert.match(termNote(paused),/MikroTik/);
+  assert.match(termNote(other),/Keenetic/);
+});
+
+test("only recognized platforms appear in rows and traffic exports", () => {
+  const text = csv({...data,clients:[{...client,platform:"routeros"},client]});
+  const [head,router,legacy] = text.trim().split("\r\n");
+  assert.match(head,/;"Платформа роутера"$/);
+  assert.match(router,/;"MikroTik RouterOS"$/);
+  assert.match(legacy,/;""$/);
+  for (const platform of ["unknown",null,"constructor","<unlisted>",["openwrt"]]) {
+    const c = {...client,platform};
+    assert.equal(termNote(c),"");
+    assert.deepEqual(matching({...data,clients:[c]},"all","","","unknown"),[c]);
+    assert.equal(csv({...data,clients:[c]}).trim().split("\r\n")[1],legacy);
+  }
+});

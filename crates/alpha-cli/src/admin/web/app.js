@@ -6,7 +6,7 @@ import {sessionsView, confirmRevoke} from "./access.mjs";
 import {installPanel, instructions} from "./install.mjs";
 import {clientLink} from "./invite.mjs";
 import {clientPath, clientsAtHop, fieldsFor, limitSummary, limitView} from "./limits.mjs";
-import {active, activity, exhausted, matching, groups, termNote, escape as esc, initials, size, total, transfer, date, csv, profileFiles, shareProfile} from "./model.mjs";
+import {active, activity, exhausted, matching, groups, termNote, platforms, platformOf, escape as esc, initials, size, total, transfer, date, csv, profileFiles, shareProfile} from "./model.mjs";
 
 import {speedTarget, sameSpeedTarget, speedCommand, speedView, speedHistory, exitNames, selectAllowed, exitRows, pathChange, canSwitch, switchResult, commandFor,
   pendingLink, checkRoute, routeMap, exits, hopDetails, changes, sampleLinks, linkReadings} from "./topology.mjs";
@@ -172,6 +172,8 @@ function locked(reason = "") {
   $("scope-name").textContent = "";
   $("groups").replaceChildren(new Option("Все группы",""));
   $("groups").hidden = true;
+  $("platform-filter").value = "";
+  $("platform-filter").hidden = true;
   page = "clients";
   document.title = "Protocol Alpha";
   needsCode = false;
@@ -263,9 +265,11 @@ function navigate(key, focus = true) {
 }
 
 function person(c) {
+  const note = termNote(c);
+  const device = platformOf(c) === "unknown" ? "" : icon("devices")+'<span class="sr">Платформа роутера </span>';
   return `<span class="person">
     <span aria-hidden="true" class="avatar h${(c.id - 1) % 6}">${esc(initials(c.name))}</span>
-    <span class="name"><strong>${esc(c.name)}</strong><small>${esc(c.ip)}</small>${termNote(c) ? `<small class="client-term">${esc(termNote(c))}</small>` : ""}</span>
+    <span class="name"><strong>${esc(c.name)}</strong><small>${esc(c.ip)}</small>${note ? `<small class="client-term">${device}${esc(note)}</small>` : ""}</span>
   </span>`;
 }
 
@@ -273,6 +277,7 @@ function resetFilters(node = null) {
   nodeFilter = node;
   filter = "all";
   $("groups").value = "";
+  $("platform-filter").value = "";
   $("query").value = "";
 }
 
@@ -293,7 +298,9 @@ function list() {
     if (names.includes(prev)) group.value = prev;
   }
   group.hidden = !names.length;
-  const items = matching({...state,clients:all},filter,$("query").value,group.value);
+  const platform = $("platform-filter");
+  platform.hidden = !platform.value && !all.some(c => platformOf(c) !== "unknown");
+  const items = matching({...state,clients:all},filter,$("query").value,group.value,platform.value);
   for (const item of document.querySelectorAll("[data-filter]")) {
     item.setAttribute("aria-pressed",String(item.dataset.filter === filter));
   }
@@ -316,7 +323,7 @@ function list() {
     row.classList.toggle("paused",!c.enabled);
     const [details,toggle] = row.querySelectorAll("button");
     const who = details.querySelector(".identity");
-    const identity = JSON.stringify([c.name,c.ip,termNote(c)]);
+    const identity = JSON.stringify([c.name,c.ip,platformOf(c),termNote(c)]);
     if (who.dataset.identity !== identity) {
       who.dataset.identity = identity;
       who.innerHTML = person(c);
@@ -340,9 +347,10 @@ function list() {
     $("empty").querySelector("p").textContent = empty ? "Создайте профиль и передайте его владельцу устройства файлом или через QR-код." : "Измените запрос или сбросьте фильтр.";
     $("empty-action").textContent = empty ? "Создать профиль" : "Показать всех";
   }
-  const enabled = all.filter(c => c.enabled && !exhausted(c)).length;
-  const live = all.filter(c => active(c,state.at)).length;
-  const summary = "С доступом " + enabled + " из " + all.length +
+  const enabled = items.filter(c => c.enabled && !exhausted(c)).length;
+  const live = items.filter(c => active(c,state.at)).length;
+  const summary = (items.length < all.length ? "Показано "+items.length+" из "+all.length+" · С доступом "+enabled :
+    "С доступом "+enabled+" из "+all.length) +
     (verified && state.ok ? " · Активных за минуту — " + live : "");
   if ($("summary").textContent !== summary) $("summary").textContent = summary;
   $("summary").hidden = !all.length;
@@ -580,7 +588,7 @@ function network() {
   });
   while (target.children.length > items.length) target.lastElementChild.remove();
   if (sheet.open && sheet.dataset.hop != null) {
-    const [title, html] = hopDetails(state,Number(sheet.dataset.hop),values,linkHistory) ||
+    const [title, html] = hopDetails(state,Number(sheet.dataset.hop),values,linkHistory,verified) ||
       ["Узел недоступен",'<p>Нет свежего отчёта об этом узле.</p>'];
     const restore = ["change-link","name-node","speed-test","link-readings","node-clients"].find(id => document.activeElement?.id === id);
     $("sheet-title").textContent = title;
@@ -723,7 +731,7 @@ function openSheet(title,html) {
   if (!sheet.open) sheet.showModal();
   sheet.scrollTo(0,0);
   const input = $("sheet-inner").querySelector("input");
-  (input || $("close-sheet")).focus({preventScroll:true});
+  (input || $("client-platform") || $("close-sheet")).focus({preventScroll:true});
   if (input) input.select();
 }
 
@@ -759,6 +767,7 @@ function details(c) {
   const route = path ? `<div class="group"><button class="line setting" id="show-client-path">
     ${icon("network")}<span>${path.summary}</span><span class="sr">Показать на схеме</span>${icon("right","chev")}</button></div>` : "";
   openSheet(c.name,values(rows) + route + `<h2>Трафик</h2><div id="client-stats">${clientStats(c)}</div><div class="group">` +
+    `<button class="line setting" data-edit="client_platform">${icon("devices")}<span>Платформа роутера<small>${platforms[platformOf(c)]}</small></span>${icon("right","chev")}</button>` +
     button("limits",state.role === "entry" ? "Маршрут и лимиты" : "Лимиты","network") +
     button("history","История трафика","traffic") +
     (state.domain && c.enabled ? button("offer",c.offered_until ? "Управлять ссылкой" : "Пригласить по ссылке","key") : "") +
@@ -844,7 +853,7 @@ function offered(reply) {
   },reply.ttl*1000);
 }
 
-const policy = {rate:"Скорость",quota:"Лимит трафика",client_path:"Маршрут"};
+const policy = {rate:"Скорость",quota:"Лимит трафика",client_path:"Маршрут",client_platform:"Метка профиля"};
 function edit(action) {
   const c = selected;
   if (action === "offer") { offer(c); return; }
@@ -1295,6 +1304,9 @@ $("clear-node").onclick = () => {
   $("query").focus();
 };
 $("groups").onchange = list;
+$("platform-filter").replaceChildren(new Option("Все платформы",""),
+  ...Object.entries(platforms).map(([key,text]) => new Option(text,key)));
+$("platform-filter").onchange = list;
 $("query").oninput = list;
 installPanel(window,$("install-panel"),() => {
   if (state && page === "host" && !sheet.open) openSheet("Установить панель",instructions(!state.domain));
@@ -1364,7 +1376,7 @@ document.addEventListener("click",event => {
   if (key.route) { chooseExit(key.route); return; }
   if (key.transport) { chooseLink(key.transport); return; }
   if (key.hop != null) {
-    const info = hopDetails(state,Number(key.hop),values,linkHistory);
+    const info = hopDetails(state,Number(key.hop),values,linkHistory,verified);
     if (info) {
       sheet.dataset.hop = key.hop;
       openSheet(...info);
