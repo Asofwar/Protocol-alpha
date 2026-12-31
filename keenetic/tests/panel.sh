@@ -5,6 +5,7 @@ if [ "$1" != --inside ]; then
     exec unshare -mn sh "$0" --inside "$(realpath "$1")"
 fi
 alpha=$2
+tests=$(dirname "$(realpath "$0")")
 umask 077
 d=$(mktemp -d)
 cd "$d"
@@ -57,6 +58,7 @@ jq -e '.links[0].stats==null and .links[1].peers[0].name=="Phone" and .links[1].
 grep -iq 'cache-control: no-store' headers
 grep -iq 'frame-ancestors' headers
 if grep -qE 'private|public_key|https_path|https_ca|psk' answer || grep -qFf store/admin.key log answer; then exit 1; fi
+sh "$tests/actions.sh" "$base"
 stop_panel
 openssl req -newkey rsa:2048 -x509 -nodes -days 1 -subj '/CN=router.test' \
     -addext 'subjectAltName=DNS:router.test' -keyout tls.key -out cert.pem 2>ssl.log
