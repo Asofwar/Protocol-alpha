@@ -49,6 +49,18 @@ open_panel() {
 }
 stop_panel() { kill "$pid"; wait "$pid"; pid=; }
 open_panel
+for page in / /style.css /app.js /icon.svg; do
+    test "$(code "$base$page")" = 200
+    grep -iq 'frame-ancestors' headers
+    grep -iq 'no-store' headers
+    test -s answer
+    if grep -qFf store/admin.key answer; then exit 1; fi
+done
+test "$(code -H 'Host: other.invalid' "$base/")" = 421
+test "$(code -H 'Origin: http://other.invalid' "$base/app.js")" = 403
+test "$(code "$base/admin.key")" = 401
+test "$(code -X POST "$base/")" = 401
+test "$(code "$base/?key=sample")" = 421
 test "$(stat -c %a store/admin.key)" = 600
 printf 'Authorization: Bearer %s\n' "$(cat store/admin.key)" >auth
 test "$(code -H 'Authorization: Bearer invalid' "$base/api/status")" = 401
