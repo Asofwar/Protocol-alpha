@@ -40,6 +40,8 @@ jobs:
           bash -n scripts/bench-cascade.sh
           bash scripts/bench-cascade.test.sh
           bash scripts/bench-cascade-pair.test.sh
+          shellcheck scripts/transit-smoke{,.test}.sh
+          bash scripts/transit-smoke.test.sh
           node --check scripts/bench-cascade.mjs
           node --check scripts/compare-cascade.mjs
           node --test scripts/bench-cascade.test.mjs scripts/compare-cascade.test.mjs
