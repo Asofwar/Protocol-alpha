@@ -3,9 +3,16 @@
 
 mod ndm;
 mod register;
+mod store;
 mod tool;
 
-use std::path::PathBuf;
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+use alpha_cli::profile::MAX_PROFILE_LEN;
+use zeroize::Zeroizing;
 
 use crate::config::{load_and_check_config, Config};
 
@@ -15,6 +22,20 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum Action {
+    /// Import an app profile from standard input into an empty slot.
+    Import {
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=15))]
+        slot: u8,
+        #[arg(long)]
+        name: String,
+    },
+    /// Start a saved profile in the foreground.
+    Start {
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=15))]
+        slot: u8,
+        #[arg(long)]
+        registered: bool,
+    },
     /// Run a client or server in the foreground without installing peer routes.
     Run {
         /// CLI configuration with keys in separate files.
@@ -40,22 +61,27 @@ pub(crate) enum Action {
     },
 }
 
-pub(crate) fn run(action: Action) -> Result<()> {
+pub(crate) fn run(root: &Path, action: Action) -> Result<()> {
     match action {
+        Action::Import { slot, name } => {
+            let mut input = Zeroizing::new(String::with_capacity(MAX_PROFILE_LEN + 1));
+            std::io::stdin()
+                .take(MAX_PROFILE_LEN as u64 + 1)
+                .read_to_string(&mut input)?;
+            store::Store::open(root)?.import(slot, &name, &input)?;
+            println!("Saved client for OpkgTun{slot}");
+            Ok(())
+        }
+        Action::Start { slot, registered } => {
+            let dir = store::directory(root, slot)?;
+            let cfg = store::Entry::load(&dir)?.config(&dir)?;
+            start(cfg, slot, registered)
+        }
         Action::Run {
             file,
             slot,
             registered,
-        } => {
-            let mut cfg = load_and_check_config(&file)?;
-            prepare(&mut cfg)?;
-            let name = format!("opkgtun{slot}");
-            // A second multiqueue opener must not join another application's TUN.
-            if !registered && nix::net::if_::if_nametoindex(name.as_str()).is_ok() {
-                return Err(format!("{name} already exists").into());
-            }
-            run_up(cfg, &name, Network::Keenetic { registered })
-        }
+        } => start(load_and_check_config(&file)?, slot, registered),
         Action::Ndm {
             file,
             slot,
@@ -78,6 +104,16 @@ pub(crate) fn run(action: Action) -> Result<()> {
 }
 
 pub(super) use ndm::attach;
+
+fn start(mut cfg: Config, slot: u8, registered: bool) -> Result<()> {
+    prepare(&mut cfg)?;
+    let name = format!("opkgtun{slot}");
+    // A second multiqueue opener must not join another application's TUN.
+    if !registered && nix::net::if_::if_nametoindex(name.as_str()).is_ok() {
+        return Err(format!("{name} already exists").into());
+    }
+    run_up(cfg, &name, Network::Keenetic { registered })
+}
 
 fn prepare(cfg: &mut Config) -> Result<()> {
     if cfg.interface.listen_port.is_none() {
