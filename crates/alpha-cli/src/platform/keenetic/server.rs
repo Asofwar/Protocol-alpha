@@ -224,3 +224,144 @@ impl Server {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A private store that exists only during the test.
+    struct Lab(std::path::PathBuf);
+
+    impl Lab {
+        fn new() -> Self {
+            let name = format!("alpha-keenetic-{:016x}", OsRng.next_u64());
+            Self(std::env::temp_dir().join(name))
+        }
+
+        fn server(&self, address: &str) -> (std::path::PathBuf, Entry) {
+            settings(address, "192.0.2.1:27141")
+                .create(&Store::open(&self.0).unwrap(), 1, "Home")
+                .unwrap();
+            let dir = store::directory(&self.0, 1).unwrap();
+            let entry = Entry::load(&dir).unwrap();
+            (dir, entry)
+        }
+    }
+
+    impl Drop for Lab {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn settings(address: &str, endpoint: &str) -> Settings {
+        Settings {
+            address: address.parse().unwrap(),
+            endpoint: endpoint.parse().unwrap(),
+            port: None,
+            dns: None,
+        }
+    }
+
+    fn issue(entry: &mut Entry, dir: &Path, name: &str) -> Result<Zeroizing<String>> {
+        entry.server()?.issue(dir, name)
+    }
+
+    fn addresses(entry: &mut Entry) -> Vec<String> {
+        let peers = &entry.server().unwrap().peers;
+        peers.iter().map(|p| p.ip.to_string()).collect()
+    }
+
+    #[test]
+    fn accepts_private_subnets_with_a_reachable_endpoint() {
+        for (address, endpoint) in [
+            ("10.76.0.1/24", "192.0.2.1:27141"),
+            ("192.168.77.1/30", "[2001:db8::1]:27141"),
+        ] {
+            settings(address, endpoint).validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn negative_refuses_unusable_subnets_endpoints_ports_and_resolvers() {
+        for address in [
+            "192.0.2.1/24",   // Not a private subnet.
+            "10.0.0.1/7",     // Reaches past the private range.
+            "10.76.0.1/31",   // No room for a client.
+            "10.76.0.0/24",   // The network address.
+            "10.76.0.255/24", // The broadcast address.
+        ] {
+            let checked = settings(address, "192.0.2.1:27141").validate();
+            assert!(checked.is_err(), "{address}");
+        }
+        for endpoint in [
+            "192.0.2.1:0",
+            "0.0.0.0:27141",
+            "[::]:27141",
+            "224.0.0.1:27141",
+            "255.255.255.255:27141",
+            "10.76.0.9:27141", // Inside the tunnel.
+        ] {
+            let checked = settings("10.76.0.1/24", endpoint).validate();
+            assert!(checked.is_err(), "{endpoint}");
+        }
+        let mut zero_port = settings("10.76.0.1/24", "192.0.2.1:27141");
+        zero_port.port = Some(0);
+        assert!(zero_port.validate().is_err());
+        for dns in ["0.0.0.0", "224.0.0.1", "255.255.255.255"] {
+            let mut bad = settings("10.76.0.1/24", "192.0.2.1:27141");
+            bad.dns = Some(dns.parse().unwrap());
+            assert!(bad.validate().is_err(), "{dns}");
+        }
+    }
+
+    #[test]
+    fn issues_unique_clients_until_the_subnet_is_full_and_reuses_revoked_addresses() {
+        let lab = Lab::new();
+        let (dir, mut entry) = lab.server("10.76.0.1/29");
+        for name in ["a", "b", "c", "d", "e"] {
+            issue(&mut entry, &dir, name).unwrap();
+        }
+        let issued = addresses(&mut entry);
+        assert_eq!(issued.first().unwrap(), "10.76.0.2");
+        assert_eq!(issued.last().unwrap(), "10.76.0.6");
+        assert!(issue(&mut entry, &dir, "f").is_err());
+
+        let server = entry.server().unwrap();
+        let old = server.peers[2].id.clone();
+        server.revoke(&old).unwrap();
+        assert!(issue(&mut entry, &dir, "a").is_err());
+        assert_eq!(addresses(&mut entry).len(), 4);
+        issue(&mut entry, &dir, "f").unwrap();
+        assert_eq!(addresses(&mut entry).last().unwrap(), "10.76.0.4");
+
+        // The old ID must not revoke the client that took over its address.
+        assert!(entry.server().unwrap().revoke(&old).is_err());
+        assert!(entry.server().unwrap().revoke("").is_err());
+        assert_eq!(addresses(&mut entry).len(), 5);
+        assert_eq!(entry.config(&dir).unwrap().peers.len(), 5);
+    }
+
+    #[test]
+    fn stored_server_never_holds_the_private_keys_of_a_client() {
+        let lab = Lab::new();
+        let (dir, mut entry) = lab.server("10.76.0.1/24");
+        let toml = issue(&mut entry, &dir, "Phone").unwrap();
+        entry.save(&dir).unwrap();
+        let stored = std::fs::read_to_string(dir.join("profile.json")).unwrap();
+        let secrets: Vec<_> = toml
+            .lines()
+            .filter_map(|line| line.split_once(" = "))
+            .filter(|(key, _)| key.ends_with("private_key"))
+            .map(|(_, value)| value.trim_matches('"'))
+            .collect();
+        assert_eq!(secrets.len(), 2);
+        // Do not print the keys when one of these checks fails.
+        assert!(secrets.iter().all(|s| s.len() > 40 && !stored.contains(s)));
+        assert!(!stored.contains("private_key"));
+
+        let peers = &Entry::load(&dir).unwrap().config(&dir).unwrap().peers;
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].allowed_ips[0].to_string(), "10.76.0.2/32");
+    }
+}
