@@ -162,8 +162,27 @@ fn state(service: &Service) -> Value {
 
 impl Web {
     async fn answer(&self, req: Request<Incoming>) -> Reply {
-        if let Err(e) = self.access.check(&req, true) {
+        let asset = match (req.method(), req.uri().path()) {
+            (&Method::GET, "/") => {
+                Some(("text/html; charset=utf-8", include_str!("web/index.html")))
+            }
+            (&Method::GET, "/style.css") => {
+                Some(("text/css; charset=utf-8", include_str!("web/style.css")))
+            }
+            (&Method::GET, "/app.js") => {
+                Some(("text/javascript; charset=utf-8", include_str!("web/app.js")))
+            }
+            (&Method::GET, "/icon.svg") => Some((
+                "image/svg+xml",
+                include_str!("../../../../../apps/desktop/icons/protocol-alpha.svg"),
+            )),
+            _ => None,
+        };
+        if let Err(e) = self.access.check(&req, asset.is_none()) {
             return error(e);
+        }
+        if let Some((kind, body)) = asset {
+            return reply(StatusCode::OK, kind, body);
         }
         if req.method() == Method::POST && req.uri().path() == "/api/change" {
             return change::handle(self, req).await;
