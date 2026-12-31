@@ -44,6 +44,8 @@ mod observer;
 mod passkeys;
 #[path = "policy.rs"]
 mod policy;
+#[path = "prepared.rs"]
+mod prepared;
 #[path = "recovery.rs"]
 mod recovery;
 #[path = "release.rs"]

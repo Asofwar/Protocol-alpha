@@ -9,9 +9,11 @@ use std::{
 pub(super) use super::request::Release;
 use super::request::{valid_revision, Rollback};
 
+pub(super) const STORE: &str = "/var/lib/alpha-releases";
+
 /// Describe the installed revision and any saved copy without executing it.
 pub(super) fn local(dir: &Path) -> Release {
-    read(dir, Path::new("/var/lib/alpha-releases"))
+    read(dir, Path::new(STORE))
 }
 
 fn read(dir: &Path, store: &Path) -> Release {
@@ -28,7 +30,7 @@ fn trusted(md: &fs::Metadata) -> bool {
     md.uid() == nix::unistd::Uid::effective().as_raw() && md.mode() & 0o022 == 0
 }
 
-fn revision(dir: &Path) -> Option<String> {
+pub(super) fn revision(dir: &Path) -> Option<String> {
     let md = dir.symlink_metadata().ok()?;
     if !md.is_dir() || !trusted(&md) {
         return None;

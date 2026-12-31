@@ -657,10 +657,12 @@ fn handle(
                 #[serde(flatten)]
                 snapshot: super::metrics::Snapshot<'a>,
                 release: super::release::Release,
+                prepared: Option<super::prepared::Prepared>,
             }
             serde_json::to_vec(&PanelSnapshot {
                 snapshot: meter.snapshot(node, &state.clients, state.revision),
                 release: super::release::local(dir),
+                prepared: super::prepared::local(dir, node.role),
             })
         }
         Request::Metrics {} => serde_json::to_vec(
@@ -874,6 +876,7 @@ mod tests {
         assert!(snapshot["network"].is_array());
         assert_eq!(snapshot["release"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(snapshot["release"]["revision"], revision);
+        assert_eq!(snapshot.get("prepared"), Some(&serde_json::Value::Null));
         let metrics = request(Request::Metrics {});
         assert!(!metrics.as_str().unwrap().contains(&revision));
     }
