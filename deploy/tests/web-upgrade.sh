@@ -16,6 +16,10 @@ state=$root/var/private/alpha-web
 cat >"$root/bin/systemctl" <<'SERVICE'
 #!/bin/sh
 echo "$*" >>"$guard_root/actions"
+if [ "$*" = "is-active --quiet alpha-web.service" ]; then
+    if [ -f "$guard_root/unhealthy" ]; then exit 1; fi
+    if [ -f "$guard_root/releases/last-update" ]; then cp "$guard_root/releases/last-update" "$guard_root/observed"; fi
+fi
 if [ "$*" = "stop alpha-web.service" ] && [ -f "$guard_root/change-during-stop" ]; then
     echo changed >>"$guard_root/releases/$(cat "$guard_root/releases/pending")/prepared/alpha"
 fi
@@ -100,6 +104,16 @@ reject() {
 # Preparation is separate from previous and pending. Only the approved files
 # and exact generation may be applied, even if the original directory moves.
 prepared=$store/prepared
+receipt=$store/last-update
+expect_result() {
+    local file=${2:-$receipt} stamp
+    [[ -f $file && ! -L $file && $(stat -c %u:%a "$file") == "$EUID:600" ]] || {
+        echo "Missing or unsafe update result: $1" >&2; exit 1
+    }
+    read -r _ _ _ stamp _ <"$file"
+    [[ $stamp =~ ^[0-9]{10}$ ]]
+    printf '%s %s %s %s %s\n' "$id" "$base" "$target" "$stamp" "$1" | cmp - "$file"
+}
 upgrade() { "$lib/upgrade.sh" "$@"; }
 refuse() {
     : >"$root/actions"
@@ -155,14 +169,19 @@ grep -Fq "$id" "$prepared/metadata"
 upgrade unstage-package >/dev/null
 [[ ! -e $prepared && ! -s $root/actions ]]
 refuse apply-prepared "$id"
+test ! -e "$receipt"
 stage
 printf 'c%.0s' {1..40} >"$lib/version"
 refuse apply-prepared "$id"
+expect_result rejected
+ln "$receipt" "$root/first-result"
 printf 'a%.0s' {1..40} >"$lib/version"
 refuse apply-prepared "$id"
 stage
 echo broken >>"$prepared/alpha"
 refuse apply-prepared "$id"
+expect_result rejected
+test ! "$receipt" -ef "$root/first-result"
 stage
 echo broken >>"$prepared/alpha"
 seal "$prepared"
@@ -189,7 +208,9 @@ chmod o+w "$prepared/alpha"
 refuse apply-prepared "$id"
 stage
 echo extra >>"$prepared/metadata"
+cp "$receipt" "$root/unchanged"
 refuse apply-prepared "$id"
+cmp "$receipt" "$root/unchanged"
 stage
 touch "$root/change-during-stop"
 if upgrade apply-prepared "$id" >"$root/output" 2>&1; then exit 1; fi
@@ -200,10 +221,32 @@ touch "$root/fail-once"
 if upgrade apply-prepared "$id" >"$root/output" 2>&1; then exit 1; fi
 [[ $(<"$lib/version") == "$base" && ! -e $store/pending && ! -e $prepared ]]
 [[ $(grep -c '^start alpha-web.service$' "$root/actions") == 2 ]]
+expect_result rolled_back
 refuse apply-prepared "$id"
+expect_result rolled_back
+# Running services are insufficient if the health check fails on both builds.
+stage
+touch "$root/unhealthy"
+if upgrade apply-prepared "$id" >"$root/output" 2>&1; then exit 1; fi
+test -s "$store/pending"
+expect_result recovery
+rm "$root/unhealthy"
+upgrade rollback >/dev/null
+expect_result recovery
+# A failed result write must not interrupt the rollback trap.
+rm "$receipt"
+mkdir "$receipt"
+stage
+touch "$root/fail-once"
+if upgrade apply-prepared "$id" >"$root/output" 2>&1; then exit 1; fi
+[[ $(<"$lib/version") == "$base" && ! -e $store/pending && ! -e $root/fail-once ]]
+rmdir "$receipt"
+rm -f "$root/observed"
 stage
 mv "$root/current" "$root/moved"
 upgrade apply-prepared "$id" >/dev/null
+expect_result started "$root/observed"
+expect_result installed
 mv "$root/moved" "$root/current"
 cmp "$lib/version" "$root/current/version"
 [[ ! -e $prepared && ! -e $store/pending && $(<"$store/previous/version") == "$base" ]]
@@ -211,6 +254,7 @@ refuse apply-prepared "$id"
 upgrade stage-package "$store/previous" >/dev/null
 upgrade rollback >/dev/null
 [[ ! -e $prepared && $(<"$lib/version") == "$base" ]]
+expect_result installed
 mv "$store/previous" "$root/saved"
 echo 'Isolated preparation, stale approvals, cancellation, replacement and automatic rollback OK'
 

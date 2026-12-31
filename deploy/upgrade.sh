@@ -198,6 +198,17 @@ stage_package() {
     mv -T -- "$dir" "$prepared"
     printf 'Подготовлен пакет %s. Идентификатор %s\n' "$rev" "$id"
 }
+# A receipt describes only the last claimed approval. Never let reporting
+# errors abort a running transaction or its rollback.
+record_update() {
+    local stamp tmp
+    [[ -n $approval ]] || return 0
+    if stamp=$(date +%s) && [[ $stamp =~ ^[0-9]{10}$ ]] &&
+        tmp=$(mktemp "$work/last-update.XXXXXXXXXX") &&
+        printf '%s %s %s\n' "$approval" "$stamp" "$1" >"$tmp"; then
+        mv -fT -- "$tmp" "$store/last-update" || :
+    fi
+}
 claim_prepared() {
     local metadata=$prepared/metadata id base
     [[ $# == 1 && $1 =~ ^[0-9a-f]{64}$ ]] || fail 'Укажите полный идентификатор подготовленного пакета.'
@@ -212,6 +223,9 @@ claim_prepared() {
     fi
     retire_prepared
     target=$work/prepared
+    [[ -d $target ]] || fail 'Нет доступного подготовленного пакета.'
+    approval="$id $base $approved_rev"
+    record_update started
     [[ $base == "$(<"$conf/version")" && $base != "$approved_rev" ]] || fail 'Версия на узле изменилась. Подготовьте пакет заново.'
 }
 verify_prepared() {
@@ -228,17 +242,22 @@ finish() {
     trap - EXIT
     trap '' HUP INT TERM
     if ! $changing && [[ -f $store/pending && $(<"$store/pending") == "${work##*/}" ]]; then
+        record_update recovery
         echo 'Обновление было прервано. Выполните sudo alphactl rollback.' >&2
         exit 2
     fi
     if $changing; then
-        if ! (web_compatible "$before" "$before/units/alpha-web.service" && stop && apply "$before" && start); then
+        if ! (web_compatible "$before" "$before/units/alpha-web.service" && stop && apply "$before" && start) ||
+            ! rm -f -- "$store/pending"; then
+            record_update recovery
             echo 'Не удалось запустить прежнюю сборку. Проверьте журнал и выполните sudo alphactl rollback.' >&2
             exit 2
         fi
-        rm -f -- "$store/pending"
+        record_update rolled_back
         echo 'Обновление отменено. Вновь работает прежняя версия.' >&2
         rc=1
+    else
+        record_update "$outcome"
     fi
     if [[ $work == "$store"/work.?????????? && ! -L $work ]]; then rm -rf --one-file-system -- "$work"; fi
     exit "$rc"
@@ -264,6 +283,8 @@ fi
 work=$(mktemp -d "$store/work.XXXXXXXXXX")
 before=$work/before
 changing=false
+approval=
+outcome=rejected
 trap finish EXIT
 trap 'exit 1' HUP INT TERM
 case "$1" in
@@ -313,5 +334,5 @@ cp -al "$before" "$work/candidate"
 if [[ -e $store/previous ]]; then mv -T "$store/previous" "$work/retired"; fi
 mv -T "$work/candidate" "$store/previous"
 rm -f -- "$store/pending"
-changing=false
+changing=false outcome=installed
 echo "Работает версия $(cut -c1-12 "$conf/version"). Для проверки каскада выполните sudo alphactl doctor."
