@@ -130,3 +130,14 @@ h2+.actions { margin-top:0 }
 canvas { display:block; margin:14px auto; width:min(100%,384px); height:auto; image-rendering:pixelated; border-radius:9px }
 .line button { min-width:72px }
 .line .grow { overflow-wrap:anywhere }
+#journal[aria-current=true] { background:var(--tint) }
+#detail>.explanation { font-size:.94rem; max-width:62ch; line-height:1.5 }
+#detail>.status,#detail>.live { font-size:1rem; font-weight:500 }
+#detail>.live::before { content:""; display:inline-block; width:.55em; height:.55em; margin-right:7px;
+  background:var(--good); border-radius:50%; vertical-align:.08em }
+@media (max-width:360px) {
+  nav h1 { font-size:1.46rem }
+  nav,article { padding-left:12px; padding-right:12px }
+  header { gap:8px }
+  header strong { font-size:.94rem }
+}
