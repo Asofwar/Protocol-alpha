@@ -17,6 +17,18 @@ sha256sum -c protocol-alpha_*.ipk.sha256 && opkg install ./protocol-alpha_*.ipk
 alpha keenetic --help
 ```
 
+### Запуск вместе с Entware
+
+После установки панель доступна только на самом роутере через `127.0.0.1:9473`. Для первого входа [подключитесь по SSH](#управление-с-компьютера-и-телефона). Скрипт `/opt/etc/init.d/S99protocol-alpha` запускает службу через Entware. Убедитесь, что в разделе OPKG настроен запуск `/opt/etc/init.d/rc.unslung`.
+
+```sh
+/opt/etc/init.d/S99protocol-alpha status
+/opt/etc/init.d/S99protocol-alpha stop
+/opt/etc/init.d/S99protocol-alpha start
+```
+
+Остановите службу перед редактированием профилей через командную строку. Для работы через веб-панель остановка не нужна. Файл `/opt/etc/alpha-keenetic/disabled` отключает автоматический запуск. Чтобы снова разрешить его, уберите этот файл и запустите службу. При удалении через `opkg remove protocol-alpha` сохраняются ключи, профили и настройки в `/opt/etc/alpha-keenetic`. Не передавайте этот каталог посторонним.
+
 ### Сборка на Linux
 
 Используйте Rust из проекта, Cargo, GNU tar, binutils, gzip, jq и musl toolchain OpenWrt. Корневая система OpenWrt на роутере не нужна. Для MIPS также нужны `nightly-2026-09-01` и компонент `rust-src`. Для ARM64 добавьте цель `aarch64-unknown-linux-musl`. Запускайте из корня проекта, указав путь к распакованному комплекту инструментов для своей архитектуры.
@@ -159,6 +171,14 @@ ssh -N -L 127.0.0.1:9473:127.0.0.1:9473 -p 222 root@192.168.1.1
 ```sh
 alpha keenetic panel --listen 192.168.1.1:9473 --domain alpha.example.org \
   --cert /opt/etc/alpha-keenetic/fullchain.pem --key /opt/etc/alpha-keenetic/tls.key
+```
+
+Для запуска из Entware запишите в `/opt/etc/alpha-keenetic/panel.https` две строки. Первая задаёт локальный адрес с портом, вторая — имя из сертификата. Если сертификат выдан на IP, опустите вторую строку. Служба использует файлы `fullchain.pem` и `tls.key` из этого же каталога. При ошибке она не переходит на открытый HTTP. Для возврата к SSH уберите `panel.https` и перезапустите службу.
+
+```sh
+umask 077
+printf '%s\n' '192.168.1.1:9473' 'alpha.example.org' >/opt/etc/alpha-keenetic/panel.https
+/opt/etc/init.d/S99protocol-alpha restart
 ```
 
 Адрес панели — `https://alpha.example.org:9473/`. Разрешите доступ только с доверенных устройств. Не перенаправляйте порт панели из интернета. Для смены ключа остановите службу, переместите `admin.key` в закрытый резервный каталог и запустите службу снова.

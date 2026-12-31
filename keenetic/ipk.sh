@@ -30,7 +30,7 @@ if printf '%s\n' "$headers" | grep -Eq 'INTERP|NEEDED'; then
 fi
 version=$(cargo metadata --locked --no-deps --format-version 1 |
     jq -er '.packages[] | select(.name=="alpha-cli") | .version')
-release=${KEENETIC_REVISION:-1}
+release=${KEENETIC_REVISION:-2}
 case $release in *[!0-9]*|'') echo 'Invalid package revision' >&2; exit 1 ;; esac
 version=$version-$release
 pkg="protocol-alpha_${version}_${feed}.ipk"
@@ -38,6 +38,10 @@ tmp=$(mktemp -d "$work/ipk.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/control" "$tmp/data/opt/bin"
 install -m 755 "$bin" "$tmp/data/opt/bin/alpha"
+mkdir -p "$tmp/data/opt/etc/init.d"
+chmod 755 "$tmp/data/opt/etc" "$tmp/data/opt/etc/init.d"
+install -m 755 keenetic/S99protocol-alpha "$tmp/data/opt/etc/init.d/"
+install -m 755 keenetic/postinst keenetic/prerm "$tmp/control/"
 chmod 755 "$tmp/data" "$tmp/data/opt" "$tmp/data/opt/bin" "$tmp/control"
 size=$(du -sb "$tmp/data" | cut -f1)
 cat >"$tmp/control/control" <<EOF

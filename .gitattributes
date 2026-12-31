@@ -1,2 +1,5 @@
 *.sh text eol=lf
 apps/gradlew text eol=lf
+keenetic/S99protocol-alpha text eol=lf
+keenetic/postinst text eol=lf
+keenetic/prerm text eol=lf

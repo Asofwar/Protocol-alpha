@@ -36,6 +36,9 @@ use super::{
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Options {
+    /// Publish the PID for the Entware init script after successful startup.
+    #[arg(long)]
+    managed: bool,
     /// Bind a specific loopback or private address.
     #[arg(long, default_value = "127.0.0.1:9473")]
     listen: SocketAddr,
@@ -230,6 +233,28 @@ async fn connection<T: AsyncRead + AsyncWrite + Unpin>(io: T, app: Arc<Web>) {
     .await;
 }
 
+struct Published(PathBuf);
+
+impl Published {
+    // Called only by the process that owns the exclusive store lock. A
+    // previous hard shutdown can leave the old PID here.
+    fn new(root: &Path) -> Result<Self> {
+        let path = root.join("service.pid");
+        if path.try_exists()? {
+            check_private(&path, false)?;
+            std::fs::remove_file(&path)?;
+        }
+        alpha_cli::keys::write_secret_file(&path, &std::process::id().to_string())?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Published {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 async fn serve(root: &Path, options: Options) -> Result<()> {
     use tokio::signal::unix::{signal, SignalKind};
     let (host, tls) = options.listener()?;
@@ -237,6 +262,7 @@ async fn serve(root: &Path, options: Options) -> Result<()> {
     let mut term = signal(SignalKind::terminate())?;
     let service = Arc::new(Mutex::new(Service::open(root)?));
     let access = auth::Access::open(root, host, tls.is_some())?;
+    let _published = options.managed.then(|| Published::new(root)).transpose()?;
     let app = Arc::new(Web {
         access,
         service: service.clone(),
