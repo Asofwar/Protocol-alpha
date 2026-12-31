@@ -252,6 +252,16 @@ struct Request {
     profile: Zeroizing<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExitRequest {
+    interface: String,
+    family: String,
+    // The HTTP-to-ubus bridge can supply session metadata. rpcd enforces the ACL.
+    #[serde(default, rename = "ubus_rpc_session")]
+    _session: Option<serde::de::IgnoredAny>,
+}
+
 fn rpc(vault: &Vault<'_>, operation: &str, method: Option<&str>) -> Result<()> {
     if operation == "list" {
         println!(
@@ -259,6 +269,7 @@ fn rpc(vault: &Vault<'_>, operation: &str, method: Option<&str>) -> Result<()> {
             json!({
                 "store":{"kind":"","value":""}, "public":{"id":""}, "import":{"profile":""},
                 "psk":{}, "status":{}, "profiles":{},
+                "check_exit":{"interface":"","family":""},
                 "issue":{"interface":"","name":"","transport":"","access":""},
                 "revoke":{"interface":"","id":""}
             })
@@ -272,6 +283,23 @@ fn rpc(vault: &Vault<'_>, operation: &str, method: Option<&str>) -> Result<()> {
     let mut input = Zeroizing::new(String::new());
     const LIMIT: u64 = 128 * 1024;
     io::stdin().take(LIMIT + 1).read_to_string(&mut input)?;
+    if method == Some("check_exit") && input.len() <= LIMIT as usize {
+        use clap::ValueEnum;
+        if let Ok(r) = serde_json::from_str::<ExitRequest>(&input) {
+            if let (Ok(()), Ok(family)) = (
+                linux::validate_ifname(&r.interface),
+                super::router_exit::Family::from_str(&r.family, false),
+            ) {
+                // The CLI prints only the validated result on success.
+                if super::router_exit::run("openwrt", &r.interface, family).is_err() {
+                    println!(r#"{{"error":"EXIT_UNAVAILABLE"}}"#);
+                }
+                return Ok(());
+            }
+        }
+        println!(r#"{{"error":"BAD_REQUEST"}}"#);
+        return Ok(());
+    }
     let req = if input.len() <= LIMIT as usize {
         serde_json::from_str::<Request>(&input).ok()
     } else {

@@ -6,8 +6,13 @@
 'require rpc';
 'require ui';
 'require poll';
+'require validation';
 
 const status = rpc.declare({ object: 'luci.alpha', method: 'status', reject: true, expect: { interfaces: {} } });
+// Do not hold a five-second status poll behind a check that can take twelve seconds.
+const checkExit = rpc.declare({
+	object: 'luci.alpha', method: 'check_exit', params: [ 'interface', 'family' ], reject: true, nobatch: true
+});
 
 function text(value) {
 	return document.createTextNode(String(value));
@@ -15,6 +20,37 @@ function text(value) {
 
 function cell(title, value) {
 	return E('td', { 'class': 'td', 'data-title': title, 'style': 'overflow-wrap:anywhere' }, [ text(value) ]);
+}
+
+function clearExit(panel) {
+	panel.exit?.remove();
+	panel.exit = null;
+}
+
+function exitControls(panel, name) {
+	const result = E('span', { role: 'status', 'style': 'overflow-wrap:anywhere' });
+	const buttons = [ 'v4', 'v6' ].map(family => E('button', {
+		type: 'button', 'class': 'cbi-button cbi-button-action',
+		click: async event => {
+			if (!event.isTrusted || panel.exit !== controls || buttons[0].disabled || !L.hasViewPermission()) return;
+			for (const button of buttons) button.disabled = true;
+			result.textContent = _('Checking…');
+			const reply = await checkExit(name, family).catch(() => null);
+			if (panel.exit !== controls) return;
+			if (!L.hasViewPermission()) return clearExit(panel);
+			const valid = !reply?.error && typeof reply?.ip == 'string' && typeof reply.country == 'string'
+				&& /^[A-Z]{2}$/.test(reply.country)
+				&& (family == 'v4' ? validation.parseIPv4(reply.ip) : validation.parseIPv6(reply.ip));
+			result.textContent = valid ? 'IP' + family + ' · ' + reply.ip + ' · ' + reply.country
+				: _('Check unavailable. Verify the connection, IP family and Alpha version.');
+			for (const button of buttons) button.disabled = false;
+		}
+	}, family == 'v4' ? _('Check IPv4') : _('Check IPv6')));
+	const controls = E('div', {}, [
+		E('p', {}, _('Cloudflare will see the public IP of this tunnel. This checks the router. LAN devices may use a different route.')),
+		E('div', { 'style': 'display:flex;flex-wrap:wrap;align-items:center;gap:.5em' }, [ ...buttons, result ])
+	]);
+	return controls;
 }
 
 return view.extend({
@@ -59,10 +95,16 @@ return view.extend({
 		const body = E('div');
 		const empty = E('p', {}, _('No Protocol Alpha interfaces. Add one under Network → Interfaces.'));
 		const panels = new Map();
+		let revision = 0;
+		window.addEventListener('pagehide', () => {
+			revision++;
+			panels.forEach(clearExit);
+		});
 		const update = ([ nets, sessions ]) => {
 			empty.hidden = nets.length != 0;
 			for (const [name, panel] of panels) {
 				if (!nets.some(n => n.getName() == name)) {
+					clearExit(panel);
 					panel.node.remove();
 					panels.delete(name);
 				}
@@ -74,8 +116,12 @@ return view.extend({
 					const toggle = E('button', {
 						type: 'button', 'class': 'cbi-button cbi-button-action',
 						'click': ui.createHandlerFn(this, async () => {
+							panel.changing = true;
+							clearExit(panel);
 							const command = toggle.dataset.up == '1' ? '/sbin/ifdown' : '/sbin/ifup';
 							const result = await fs.exec(command, [ name ]).catch(() => null);
+							panel.changing = false;
+							revision++;
 							if (!result || result.code)
 								ui.addNotification(null, E('p', _('Interface action failed. Check the system log.')));
 						})
@@ -90,13 +136,29 @@ return view.extend({
 				const running = net.isUp() || net.isPending();
 				panel.toggle.dataset.up = running ? '1' : '0';
 				panel.toggle.textContent = running ? _('Stop') : _('Start');
-				dom.content(panel.details, this.details(net, sessions?.[name]?.peers));
+				const peers = sessions?.[name]?.peers;
+				dom.content(panel.details, this.details(net, peers));
+				const ready = !panel.changing && L.hasViewPermission() && net.isUp() && !net.isPending() && !net.getErrors()?.length
+					&& (net.get('role') ?? 'client') == 'client' && !net.get('transit_port')
+					&& peers?.length == 1 && peers[0].connected;
+				// Keep controls outside the refreshed details. A new session gets a fresh node,
+				// so an old RPC response cannot populate it even after a quick reconnect.
+				if (!ready || panel.uptime > net.getUptime() || panel.endpoint !== peers[0].endpoint)
+					clearExit(panel);
+				if (ready && !panel.exit) {
+					panel.exit = exitControls(panel, name);
+					panel.node.append(panel.exit);
+				}
+				panel.uptime = net.getUptime();
+				panel.endpoint = peers?.[0]?.endpoint;
 			}
 		};
 		update(data);
 		poll.add(async () => {
+			const current = ++revision;
 			await network.flushCache();
-			update(await this.load());
+			const latest = await this.load();
+			if (current == revision) update(latest);
 		}, 5);
 		return E('div', {}, [
 			E('h2', {}, 'Protocol Alpha'), empty, body,

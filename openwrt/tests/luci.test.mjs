@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { File } from 'node:buffer';
+import { isIP } from 'node:net';
 
 function load(file, globals) {
 	const src = readFileSync(new URL('../files/www/luci-static/resources/' + file, import.meta.url), 'utf8');
@@ -287,6 +288,161 @@ test('a failed RPC still shows only Alpha interfaces and reports missing session
 	assert.deepEqual(page.details(net).children, [ 'Session data unavailable' ]);
 });
 
+test('only LuCI network administrators can ask a client to check its public IP', () => {
+	const acl = JSON.parse(readFileSync(new URL('../files/usr/share/rpcd/acl.d/luci-proto-alpha.json', import.meta.url)));
+	assert.deepEqual(Object.entries(acl).flatMap(([group, rule]) =>
+		['read', 'write'].filter(mode => rule[mode].ubus['luci.alpha'].includes('check_exit')).map(mode => [group, mode])
+	), [['luci-proto-alpha', 'write']]);
+});
+
+async function statusPage(check, overrides = {}) {
+	const state = { name: 'alpha0', write: true, up: true, role: 'client', connected: true, uptime: 50, ...overrides };
+	const calls = [], window = new EventTarget();
+	let refresh;
+	function E(tag, attrs = {}, children = []) {
+		return {
+			tag, attrs, children: [children].flat().filter(Boolean), dataset: {},
+			append(...nodes) { this.children.push(...nodes); },
+			remove() { this.removed = true; },
+			click(isTrusted = true) { return attrs.click({ isTrusted }); }
+		};
+	}
+	const page = load('view/status/alpha.js', {
+		_: String, E, window, view: { extend: v => v }, document: { createTextNode: String },
+		validation: { parseIPv4: ip => isIP(ip) == 4, parseIPv6: ip => isIP(ip) == 6 },
+		fs: { exec: () => state.stop() },
+		L: { hasViewPermission: () => state.write, url: String },
+		ui: { createHandlerFn: (ctx, action) => action }, poll: { add(fn) { refresh = fn; } },
+		dom: { content(node, children) { node.children = [children].flat().filter(Boolean); } },
+		network: { flushCache() {}, getNetworks: async () => state.name ? [{
+			getProtocol: () => 'alpha', getName: () => state.name, get: key => state[key],
+			getL3Device: () => null, isUp: () => state.up, isPending: () => state.pending,
+			getErrors: () => state.errors || [], getUptime: () => state.uptime
+		}] : [] },
+		rpc: { declare(opts) {
+			if (opts.method == 'status') return async () => {
+				const reply = state.unavailable ? null : {
+					[state.name]: { peers: [{ connected: state.connected, endpoint: 'udp://192.0.2.3:2345' }] }
+				};
+				await state.hold;
+				return reply;
+			};
+			assert.equal(opts.object, 'luci.alpha');
+			assert.equal(opts.method, 'check_exit');
+			assert.deepEqual(opts.params, ['interface', 'family']);
+			assert.ok(opts.reject && opts.nobatch);
+			return async (...args) => { calls.push(args); return check(...args); };
+		} }
+	});
+	const root = page.render(await page.load());
+	const walk = el => el.hidden || el.removed ? [] : [el, ...(el.children || []).flatMap(walk)];
+	const text = el => el.hidden || el.removed ? '' : el.textContent ?? (el.children ? el.children.map(text).join(' ') : el);
+	const button = family => walk(root).find(el => el.tag == 'button' && text(el).includes(family));
+	return { state, calls, button, window, refresh, text: () => text(root) };
+}
+
+test('public IP is an explicit choice on a connected client with write access', async () => {
+	for (const opts of [{ write: false }, { up: false }, { pending: true }, { errors: ['error'] },
+		{ role: 'server' }, { connected: false }, { unavailable: true }, { transit_port: '1234' }]) {
+		const p = await statusPage(null, opts);
+		assert.ok(!p.button('IPv4') && !p.button('IPv6'));
+		assert.deepEqual(p.calls, []);
+	}
+	const p = await statusPage(() => ({ ip: '2001:db8::7', country: 'DE' }));
+	assert.match(p.text(), /Cloudflare/);
+	assert.match(p.text(), /router/i);
+	assert.match(p.text(), /LAN/);
+	await p.refresh();
+	await p.button('IPv4').click(false);
+	assert.deepEqual(p.calls, []);
+	await p.button('IPv6').click();
+	assert.deepEqual(p.calls, [['alpha0', 'v6']]);
+	assert.match(p.text(), /2001:db8::7.*DE/);
+	p.state.write = false;
+	await p.button('IPv4').click();
+	await p.refresh();
+	assert.equal(p.calls.length, 1);
+	assert.doesNotMatch(p.text(), /2001:db8::7/);
+});
+
+test('a slow check survives polling, cannot overlap and expires with its session', async () => {
+	let finish;
+	const p = await statusPage(() => new Promise(resolve => { finish = resolve; }));
+	const pending = p.button('IPv4').click();
+	p.state.uptime += 5;
+	await p.refresh();
+	assert.ok(p.button('IPv4').disabled && p.button('IPv6').disabled);
+	await p.button('IPv6').click();
+	assert.deepEqual(p.calls, [['alpha0', 'v4']]);
+	finish({ ip: '192.0.2.8', country: 'NL' });
+	await pending;
+	await p.refresh();
+	assert.match(p.text(), /192\.0\.2\.8.*NL/);
+	assert.ok(!p.button('IPv6').disabled);
+	const second = p.button('IPv6').click();
+	assert.doesNotMatch(p.text(), /192\.0\.2\.8/);
+	p.state.connected = false;
+	await p.refresh();
+	p.state.connected = true;
+	await p.refresh();
+	finish({ ip: '2001:db8::2', country: 'NL' });
+	await second;
+	assert.doesNotMatch(p.text(), /2001:db8::2/);
+	assert.ok(!p.button('IPv6').disabled);
+});
+
+test('neither an old poll nor a pending stop can bring back a stale check', async () => {
+	let release, stopped;
+	const p = await statusPage(() => ({ ip: '192.0.2.22', country: 'FR' }), {
+		stop: () => new Promise(resolve => { stopped = resolve; })
+	});
+	p.state.hold = new Promise(resolve => { release = resolve; });
+	const old = p.refresh();
+	await Promise.resolve();
+	p.state.hold = null;
+	p.state.connected = false;
+	await p.refresh();
+	release();
+	await old;
+	assert.ok(!p.button('IPv4'));
+	p.state.connected = true;
+	await p.refresh();
+	await p.button('IPv4').click();
+	const stop = p.button('Stop').click();
+	await p.refresh();
+	assert.ok(!p.button('IPv4'));
+	assert.doesNotMatch(p.text(), /192\.0\.2\.22/);
+	stopped({ code: 0 });
+	await stop;
+});
+
+test('a restarted or removed interface and pagehide discard late responses', async () => {
+	for (const change of [p => { p.state.uptime = 1; }, p => { p.state.name = ''; },
+		p => { p.state.role = 'server'; }, p => p.window.dispatchEvent(new Event('pagehide'))]) {
+		let finish;
+		const p = await statusPage(() => new Promise(resolve => { finish = resolve; }));
+		const pending = p.button('IPv4').click();
+		change(p);
+		await p.refresh();
+		finish({ ip: '192.0.2.44', country: 'NL' });
+		await pending;
+		assert.doesNotMatch(p.text(), /192\.0\.2\.44/);
+	}
+});
+
+test('old rpcd, invalid replies and wrong address family do not show raw data or retry', async () => {
+	for (const result of [null, {}, { error: 'EXIT_UNAVAILABLE' }, { ip: '2001:db8::42', country: 'NL' },
+		{ ip: '<bad>', country: 'NL' }, { ip: '192.0.2.20', country: '<bad>' }, new Error('secret')]) {
+		const p = await statusPage(() => { if (result instanceof Error) throw result; return result; });
+		await p.button('IPv4').click();
+		await p.refresh();
+		assert.match(p.text(), /unavailable|could not/i);
+		assert.doesNotMatch(p.text(), /secret|<bad>|2001:db8|192\.0\.2\.20/);
+		assert.ok(!p.button('IPv4').disabled);
+		assert.deepEqual(p.calls, [['alpha0', 'v4']]);
+	}
+});
+
 const profilesPath = 'view/network/alpha-profiles.js';
 const peer = { id: 'ap1234567890123456', name: 'Анна', address: '10.7.0.6', transport: 'https', access: 'internet' };
 const issued = { ...peer, id: 'apfedcba9876543210', name: 'Лена', address: '10.7.0.7', profile: 'secret TOML' };
@@ -353,7 +509,8 @@ test('profile menu uses its own ACL and all view strings have a Russian translat
 	const po = read('po/ru/alpha.po');
 	const view = read('files/www/luci-static/resources/' + profilesPath);
 	assert.doesNotMatch(view, /innerHTML|localStorage|sessionStorage|fetch\(|console\./);
-	for (const [, msg] of view.matchAll(/_\('([^']+)'\)/g))
+	const statusView = read('files/www/luci-static/resources/view/status/alpha.js');
+	for (const [, msg] of (view + statusView).matchAll(/_\('([^']+)'\)/g))
 		assert.equal(po.split('msgid "' + msg + '"\nmsgstr "').length, 2, msg);
 });
 

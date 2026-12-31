@@ -34,6 +34,10 @@ fn rpcd_can_discover_the_methods_and_parameter_types() {
     assert!(methods["store"]["kind"].is_string());
     assert!(methods["import"]["profile"].is_string());
     assert!(methods["status"].is_object());
+    assert_eq!(
+        methods["check_exit"],
+        serde_json::json!({"interface":"", "family":""})
+    );
     assert_eq!(methods["profiles"], serde_json::json!({}));
     assert!(methods["public"]["id"].is_string());
     assert_eq!(
@@ -46,6 +50,34 @@ fn rpcd_can_discover_the_methods_and_parameter_types() {
         methods["revoke"],
         serde_json::json!({"interface":"", "id":""})
     );
+}
+
+#[test]
+fn exit_check_only_accepts_an_interface_and_an_explicit_ip_family() {
+    for input in [
+        r#"{"interface":"../DO_NOT_PRINT","family":"v4"}"#,
+        r#"{"interface":"test","family":"DO_NOT_PRINT"}"#,
+        r#"{"interface":"test"}"#,
+        r#"{"family":"v6"}"#,
+        r#"{"interface":"test","family":"v6","target":"DO_NOT_PRINT"}"#,
+    ] {
+        let out = alpha(&["rpc", "call", "check_exit"], input);
+        assert!(out.status.success() && out.stderr.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+            serde_json::json!({"error":"BAD_REQUEST"})
+        );
+    }
+    // A missing local client must not trigger a lookup through another route.
+    for family in ["v4", "v6"] {
+        let input = format!(r#"{{"interface":"no_such_alpha","family":"{family}"}}"#);
+        let out = alpha(&["rpc", "call", "check_exit"], &input);
+        assert!(out.status.success() && out.stderr.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+            serde_json::json!({"error":"EXIT_UNAVAILABLE"})
+        );
+    }
 }
 
 #[test]
