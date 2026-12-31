@@ -168,33 +168,50 @@ function chainTarget(state,route) {
     // Match the observer's clock skew and report expiry.
     if (hop?.index !== i || !Number.isSafeInteger(hop.at) || hop.at > state.at+5 || state.at-hop.at > 45) return null;
     if (i === hops) break;
-    if (!hop.next?.reached || typeof hop.next.tcp !== "boolean" || (i && !hop.managed)) return null;
+    if (hop.next?.reached !== true || typeof hop.next.tcp !== "boolean" || (i && !hop.managed)) return null;
     modes.push(hop.next.tcp ? "TCP" : "UDP");
   }
-  return {hops,title:label(state,route[0])+" → "+label(state,route[hops]),
+  return {hops,entry:state.endpoint,first:state.next,title:label(state,route[0])+" → "+label(state,route[hops]),
     transport:modes.join(" → "),allow:!route[hops].managed};
 }
 export function speedTarget(state, index) {
   const route = state?.network;
   if (!route?.length) return null;
   if (index === "chain") return chainTarget(state,route);
-  if (index === 9 && state.reserve && state.exits?.reserve_connected)
-    return {hop:index, title:label(state,route[0])+" → "+label(state,{index}), transport:"TCP", allow:true};
+  if (index === 9 && state.reserve === true && state.exits?.reserve_connected === true)
+    return {hop:index,entry:state.endpoint,title:label(state,route[0])+" → "+label(state,{index}),transport:"TCP",allow:true};
   if (!Number.isInteger(index) || index < 0 || index >= 8 || !route[index+1] ||
-      !route.slice(0,index+1).every((hop,i) => hop.next?.reached && (!i || hop.managed))) return null;
-  return {hop:index,title:label(state,route[index])+" → "+label(state,route[index+1]),
+      typeof route[index]?.next?.tcp !== "boolean" ||
+      !route.slice(0,index+1).every((hop,i) => hop.next?.reached === true && (!i || hop.managed))) return null;
+  return {hop:index,entry:state.endpoint,first:state.next,title:label(state,route[index])+" → "+label(state,route[index+1]),
     transport:route[index].next.tcp ? "TCP" : "UDP", allow:!route[index+1].managed};
 }
 
-export function speedView(report,target) {
-  if (!target || !report || typeof report !== "object") return null;
+// Recheck the route both at confirmation and when the reply arrives.
+export function sameSpeedTarget(state,target) {
+  const current = speedTarget(state,target.hops ? "chain" : target.hop);
+  return !!current && current.entry === target.entry && current.first === target.first &&
+    current.transport === target.transport && current.hops === target.hops &&
+    current.title === target.title && current.allow === target.allow;
+}
+
+function speedSamples(report,target) {
+  if (!target || !report || typeof report !== "object" || "error" in report || "status" in report) return null;
   const chain = target.hops != null;
   if (chain ? report.hops !== target.hops || "hop" in report :
       report.hop !== target.hop || "hops" in report) return null;
   const samples = [report.up,report.down];
   if (samples.some(s => !Number.isInteger(s?.bytes) || s.bytes <= 0 || s.bytes > 64*1024**2 ||
       s.bytes%32768 || !Number.isInteger(s.us) || s.us < 1 || s.us > 15000000)) return null;
-  const rate = s => s.bytes*8000000/s.us;
+  return samples;
+}
+
+const rate = s => s.bytes*8000000/s.us;
+
+export function speedView(report,target) {
+  const samples = speedSamples(report,target);
+  if (!samples) return null;
+  const chain = target.hops != null;
   return '<p>'+esc(target.title)+' · '+esc(target.transport)+'</p><div class="group speed-result">' +
     samples.map((s,i) => '<div class="line"><div class="rate">'+
       '<span class="'+(i ? 'rx' : 'tx')+'">'+symbol(i ? "down" : "up")+(i ? "Обратно" : chain ? "К выходу" : "К соседу")+
@@ -202,6 +219,27 @@ export function speedView(report,target) {
       ' МиБ<br>за '+number.format(s.us/1000000)+' с</small></div>').join("") +
       '</div><p class="foot">'+(chain ? "Скорость одного потока от входа до основного выхода." :
         "Результат одного TCP-потока внутри туннеля.")+" Повторить проверку можно через минуту.</p>";
+}
+
+// Keep completed manual tests separate from observer traffic. Only the
+// rendered values survive a refresh, never the entire reply or snapshot.
+export function speedHistory() {
+  let entry, rows = [];
+  return (state,now,target,report) => {
+    if (!state?.endpoint || state.endpoint !== entry) rows = [];
+    entry = state?.endpoint;
+    rows = rows.filter(row => row.at <= now && now-row.at < 3600000);
+    const samples = speedSamples(report,target);
+    if (entry && samples && sameSpeedTarget(state,target)) {
+      const kind = target.hops ? "Каскад" : target.hop === 9 ? "Резерв" : "Участок";
+      const html = `<tr><th scope="row">${kind} · ${clock.format(now)}
+        <small>${esc(target.title)} · ${esc(target.transport)}</small></th>
+        <td class="tx">${number.format(rate(samples[0])/1e6)}</td>
+        <td class="rx">${number.format(rate(samples[1])/1e6)}</td></tr>`;
+      rows = [{at:now,html},...rows.slice(0,11)];
+    }
+    return rows.map(row => row.html).join("");
+  };
 }
 
 // Three four-second observer intervals, also the lifetime of a process sample.

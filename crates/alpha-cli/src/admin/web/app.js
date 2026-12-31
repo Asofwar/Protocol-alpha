@@ -8,7 +8,7 @@ import {clientLink} from "./invite.mjs";
 import {clientPath, clientsAtHop, fieldsFor, limitSummary, limitView} from "./limits.mjs";
 import {active, activity, exhausted, matching, groups, termNote, escape as esc, initials, size, total, transfer, date, csv, profileFiles, shareProfile} from "./model.mjs";
 
-import {speedTarget, speedCommand, speedView, exitNames, selectAllowed, exitRows, pathChange, canSwitch, switchResult, commandFor,
+import {speedTarget, sameSpeedTarget, speedCommand, speedView, speedHistory, exitNames, selectAllowed, exitRows, pathChange, canSwitch, switchResult, commandFor,
   pendingLink, checkRoute, routeMap, exits, hopDetails, changes, sampleLinks, linkReadings} from "./topology.mjs";
 
 import {summarize, dailyCsv, historyView} from "./history.mjs";
@@ -50,6 +50,7 @@ const messages = {
 };
 let state = null;
 let linkHistory = [];
+const manualSpeeds = speedHistory();
 let page = "clients";
 let filter = "all";
 let nodeFilter = null;
@@ -153,6 +154,7 @@ function locked(reason = "") {
   transition = changes();
   state = null;
   linkHistory = [];
+  renderSpeeds();
   if (sheet.open) sheet.close();
   clearSheet();
   for (const id of ["rows","breakdown","chart","rates","details","stations","egress","path-status"]) $(id).replaceChildren();
@@ -215,6 +217,7 @@ async function refresh() {
     const notice = pathChange(state?.exits,next.exits);
     if (notice) announce(notice,"alpha-path");
     state = next;
+    if (measuring && !sameSpeedTarget(state,measuring.target)) measuring.changed = true;
     linkHistory = sampleLinks(linkHistory,next.network);
     verified = true;
     $("boot").hidden = $("gate").hidden = true;
@@ -233,7 +236,12 @@ async function refresh() {
   } catch (e) {
     if (scope !== generation) return;
     if (!state) locked(e.message);
-    else {verified = false; observe("Нет связи с панелью."); render();}
+    else {
+      if (measuring) measuring.changed = true;
+      verified = false;
+      observe("Нет связи с панелью.");
+      render();
+    }
   } finally { updating = false; }
 }
 
@@ -401,6 +409,13 @@ function refreshLinkButtons() {
   }
 }
 
+function renderSpeeds(target,report) {
+  const html = manualSpeeds(state,Date.now(),target,report);
+  const rows = $("speed-rows");
+  if (rows.innerHTML !== html) rows.innerHTML = html;
+  $("speed-history").hidden = !html;
+}
+
 function testLink(hop) {
   const chain = hop === "chain";
   const target = speedTarget(state,hop);
@@ -417,13 +432,14 @@ function testLink(hop) {
   const run = $("run-speed");
   run.onclick = async () => {
     if (measuring || transportJob) return;
-    const current = speedTarget(state,hop);
-    if (!verified || !current || current.transport !== target.transport || current.hops !== target.hops ||
-        current.title !== target.title || current.allow !== target.allow) {
-      message($("sheet-error"),"Маршрут изменился или связь прервалась. Начните проверку заново.");
+    const changed = "Маршрут изменился или связь прервалась. Начните проверку заново.";
+    if (!verified || !sameSpeedTarget(state,target)) {
+      message($("sheet-error"),changed);
       return;
     }
-    measuring = target;
+    const job = {target}, scope = generation;
+    const active = () => measuring === job && scope === generation && sheet.open && run.isConnected;
+    measuring = job;
     refreshLinkButtons();
     run.disabled = true;
     run.textContent = "Измеряем скорость…";
@@ -432,18 +448,20 @@ function testLink(hop) {
     $("cancel").textContent = "Закрыть";
     try {
       const report = await request("/api",speedCommand(target));
-      if (measuring !== target || !sheet.open || !run.isConnected) return;
+      if (!active()) return;
+      if (job.changed || !verified || !sameSpeedTarget(state,target)) throw new Error(changed);
       const html = speedView(report,target);
       if (!html) throw new Error(chain ? messages.chain : messages.speedtest);
+      renderSpeeds(target,report);
       openSheet(chain ? "Скорость каскада" : "Скорость участка",html+'<button class="wide primary" id="cancel">Готово</button>');
     } catch (e) {
-      if (measuring !== target || !sheet.open || !run.isConnected) return;
+      if (!active()) return;
       message($("sheet-error"),chain && e.code === "speedtest" ? messages.chain : e.message);
       run.disabled = false;
       run.removeAttribute("aria-busy");
       run.textContent = "Повторить";
     } finally {
-      if (measuring === target) measuring = null;
+      if (measuring === job) measuring = null;
       refreshLinkButtons();
     }
   };
@@ -603,6 +621,7 @@ $("notify").onclick = async () => {
 
 function render() {
   if (!state) return;
+  renderSpeeds();
   const up = state.interfaces.every(item => item.up);
   const problems = [];
   if (!verified) problems.push("Нет связи с панелью. На экране последние полученные данные.");

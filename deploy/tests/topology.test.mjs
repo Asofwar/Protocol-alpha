@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {speedTarget, speedCommand, speedView, exitRows, pathChange, selectAllowed, canSwitch, switchResult, bits, commandFor,
+import {speedTarget, speedCommand, speedView, speedHistory, exitRows, pathChange, selectAllowed, canSwitch, switchResult, bits, commandFor,
   pendingLink, checkRoute, routeMap, exits, hopDetails, changes, sampleLinks, linkReadings} from "../../crates/alpha-cli/src/admin/web/topology.mjs";
 
 const node = {index:0, at:99, next:{tcp:true,reached:true,rtt_us:2300,attempts:10,missed:1,tx_bps:1200000,rx_bps:null}};
@@ -179,6 +179,57 @@ test("confirmed goodput uses bits per second and rejects stale or incomplete sam
       {...data,down:{bytes:128*1024**2,us:20000}}]) {
     assert.equal(speedView(bad,target),null);
   }
+});
+
+const measured = {...state,role:"entry",ok:true,next:"peer",reserve:true,
+  exits:{active:"reserve",reserve_connected:true},labels:["<in>","Выход"]};
+const transfer = {up:{bytes:1048576,us:1000000},down:{bytes:2097152,us:1000000}};
+const measuredAt = new Date(2026,11,31,18,3,2).getTime();
+
+test("manual measurements retain both directions, time, names and distinct test paths", () => {
+  const history = speedHistory();
+  assert.equal(history(measured,measuredAt),"");
+  history(measured,measuredAt,speedTarget(measured,"chain"),{hops:1,...transfer});
+  history(measured,measuredAt+60000,speedTarget(measured,0),{hop:0,...transfer});
+  const html = history(measured,measuredAt+120000,speedTarget(measured,9),{hop:9,...transfer});
+  assert.match(html,/Резерв.*18:05:02.*Участок.*18:04:02.*Каскад.*18:03:02/s);
+  assert.match(html,/&lt;in&gt;.*Выход.*TCP.*8,39.*16,78/s);
+  assert.doesNotMatch(html,/<in>|Узел 10|%|\[2001:db8/);
+  const udp = {...measured,network:[{...node,next:{...node.next,tcp:false}},exit]};
+  const changed = history(udp,measuredAt+180000,speedTarget(udp,0),{hop:0,...transfer});
+  assert.match(changed,/UDP.*TCP/s);
+  assert.doesNotMatch(changed,/%/);
+});
+
+test("a failed, unknown or late measurement never displaces a confirmed result", () => {
+  const history = speedHistory(), target = speedTarget(measured,0);
+  const valid = {hop:0,...transfer};
+  const first = history(measured,measuredAt,target,valid);
+  for (const bad of [null,{error:"speedtest"},{...valid,status:"unknown"},{...valid,down:null},
+      {...valid,hop:1},{...valid,hops:1}])
+    assert.equal(history(measured,measuredAt+1000,target,bad),first);
+  for (const changed of [{...measured,network:[]},{...measured,next:"other"},
+      {...measured,network:[{...node,next:{...node.next,tcp:false}},exit]}])
+    assert.equal(history(changed,measuredAt+1000,target,valid),first);
+  assert.equal(speedTarget({...measured,network:[{...node,next:{reached:true}},exit]},0),null);
+  assert.equal(speedTarget({...measured,exits:{reserve_connected:"unknown"}},9),null);
+});
+
+test("speed history expires, is capped and cannot cross entries or signed-out sessions", () => {
+  const history = speedHistory(), target = speedTarget(measured,0);
+  const add = time => history(measured,time,target,{hop:0,...transfer});
+  for (let i=0; i<14; i++) add(measuredAt+i*60000);
+  const latest = measuredAt+13*60000;
+  const html = history(measured,latest);
+  assert.equal(html.match(/<tr>/g).length,12);
+  assert.doesNotMatch(html,/18:03:02|18:04:02/);
+  assert.equal(history(measured,latest+3600000),"");
+  add(latest);
+  assert.equal(history({...measured,endpoint:"other"},latest+1000,target,{hop:0,...transfer}),"");
+  assert.equal(history(measured,latest+2000),"");
+  add(latest+3000);
+  assert.equal(history(null,latest+4000),"");
+  assert.equal(history(measured,latest+5000),"");
 });
 
 test("link charts use a distinct, bounded series per segment and transport", () => {

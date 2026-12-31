@@ -431,6 +431,9 @@ header:has(#add:not([hidden])) { flex-wrap:wrap; }
 #relay-endpoint { display:block; padding:14px 18px; border-top:1px solid var(--line); color:var(--muted); font-size:.875rem; }
 #next-address { display:block; padding:10px 12px; background:var(--bg); color:var(--ink); font-size:1rem; margin-top:6px; border-radius:10px; }
 #speed-test + #change-link { margin-top:10px; }
+#speed-history tbody th { width:52%; overflow-wrap:anywhere; }
+#speed-history small { display:block; margin-top:3px; color:var(--muted); font-size:.8rem; }
+#speed-history td { font-weight:600; overflow-wrap:anywhere; }
 .link-stats .line { flex-wrap:wrap; }
 .link-stats .rate { min-width:min-content; width:41%; }
 .link-stats .rate strong { font-size:1.06rem; color:var(--ink); }

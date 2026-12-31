@@ -125,6 +125,16 @@
         <p class="foot">Выберите узел, чтобы увидеть задержку, потери и скорость передачи.</p>
         <button class="wide soft" id="chain-test" hidden>Проверить весь каскад</button>
         <p class="foot" id="chain-note" hidden></p>
+        <div id="speed-history" hidden>
+          <h2 id="speed-title">Замеры скорости, Мбит/с</h2>
+          <div class="group daily-list">
+            <table aria-labelledby="speed-title">
+              <thead><tr><th scope="col">Маршрут</th><th scope="col">Туда</th><th scope="col">Обратно</th></tr></thead>
+              <tbody id="speed-rows"></tbody>
+            </table>
+          </div>
+          <p class="foot">До 12 ручных замеров за последний час в этой вкладке. Время местное.</p>
+        </div>
       </div>
       <div>
         <div id="path-choice" hidden>
