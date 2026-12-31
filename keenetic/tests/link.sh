@@ -2,8 +2,9 @@
 # Root only. Both ends live in a disposable network namespace, never on the host.
 set -eu
 if [ "${1:-}" != --inside ]; then
-    exec unshare -n sh "$0" --inside "$(realpath "${1:-target/debug/alpha}")"
+    exec unshare -mn sh "$0" --inside "$(realpath "${1:-target/debug/alpha}")"
 fi
+mount -t sysfs sysfs /sys
 alpha=$2
 umask 077
 d=$(mktemp -d)
@@ -36,6 +37,7 @@ EOF
 cat >client.toml <<EOF
 [interface]
 private_key_file = "client.key"
+mtu = 1380
 address = ["10.71.9.2/24", "fd77:71::2/64"]
 [[peer]]
 public_key = "$(cat server.pub)"
@@ -75,4 +77,45 @@ for ifname in opkgtun0 opkgtun1; do
 done
 routes >after
 cmp before after
-echo "Keenetic: both roles, collision and original routes OK"
+"$alpha" keenetic ndm client.toml --slot 0 >commands
+grep -Fxq 'interface OpkgTun0 ip address 10.71.9.2 255.255.255.255' commands
+grep -Fxq 'interface OpkgTun0 ipv6 address fd77:71::2/128' commands
+if grep -Eq 'default|global|configuration|key' commands; then exit 1; fi
+"$alpha" keenetic ndm client.toml --slot 0 --policy | grep -Fxq 'ip route default OpkgTun0'
+if "$alpha" keenetic ndm server.toml --slot 1 --policy 2>error; then exit 1; fi
+"$alpha" keenetic ndm server.toml --slot 1 | grep -Fxq 'interface OpkgTun1 ip address 10.71.9.1 255.255.255.0'
+
+refuse() {
+    if timeout 4 "$alpha" keenetic run client.toml --slot 0 --registered >error 2>&1; then exit 1; fi
+    grep -Fq "$1" error
+}
+refuse 'not found'
+ip tuntap add dev opkgtun0 mode tap
+refuse 'single-queue TUN'
+ip tuntap del dev opkgtun0 mode tap
+ip tuntap add dev opkgtun0 mode tun
+refuse 'MTU differs'
+ip link set dev opkgtun0 mtu 1380 up
+ip addr add 10.71.9.2/32 dev opkgtun0
+refuse 'addresses differ'
+ip addr add fd77:71::2/128 dev opkgtun0 nodad
+ip addr add 10.8.8.8/32 dev opkgtun0
+refuse 'unexpected address'
+ip addr del 10.8.8.8/32 dev opkgtun0
+ip -o address show dev opkgtun0 scope global >original
+"$alpha" keenetic run client.toml --slot 0 --registered >client.log 2>&1 &
+pids=$!
+for _ in $(seq 1 80); do
+    if grep -qx 1 /sys/class/net/opkgtun0/carrier; then break; fi
+    sleep 0.1
+done
+grep -qx 1 /sys/class/net/opkgtun0/carrier
+kill "$pids"
+wait "$pids" || :
+pids=
+ip -o address show dev opkgtun0 scope global >remaining
+cmp original remaining
+ip tuntap del dev opkgtun0 mode tun
+routes >after
+cmp before after
+echo "Keenetic: both roles, routing, registration and persistent device ownership OK"
