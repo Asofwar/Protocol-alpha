@@ -8,6 +8,7 @@
 <link rel="icon" href="/icon.svg">
 <link rel="stylesheet" href="/style.css">
 <script defer src="/app.js"></script>
+<script defer src="/editor.js"></script>
 </head>
 <body>
 <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
@@ -19,6 +20,7 @@
     <path d="M7 6.5h.1M7 17.5h.1M11 6.5h6M11 17.5h6"/>
   </symbol>
   <symbol id="history" viewBox="0 0 24 24"><path d="M4 8a9 9 0 1 1-.6 6M4 3v5h5m3-1v5l3 2"/></symbol>
+  <symbol id="plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
   <symbol id="back" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></symbol>
   <symbol id="down" viewBox="0 0 24 24"><path d="M12 4v16m-7-7 7 7 7-7"/></symbol>
   <symbol id="up" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
@@ -43,7 +45,9 @@
       <div class="grow"><strong>Protocol Alpha</strong><small id="version"></small></div>
       <button id="logout">Выйти</button>
     </header>
-    <div class="bar"><h1 class="grow">Подключения</h1></div>
+    <div class="bar"><h1 class="grow">Подключения</h1>
+      <button id="add" aria-label="Добавить подключение"><svg aria-hidden="true"><use href="#plus"/></svg></button>
+    </div>
     <div id="links"></div>
     <button id="journal" class="bar group"><svg aria-hidden="true"><use href="#history"/></svg>Журнал событий</button>
   </nav>
@@ -53,6 +57,14 @@
     <div id="detail"></div>
   </article>
 </main>
+<dialog id="sheet" aria-labelledby="heading">
+  <form id="edit" method="post" autocomplete="off">
+    <div class="bar"><h1 class="grow" id="heading"></h1><button id="close" type="button">Закрыть</button></div>
+    <div id="body"></div>
+    <p id="problem" role="alert" hidden></p>
+    <button class="primary" id="save"></button>
+  </form>
+</dialog>
 <div id="alert" role="alert" hidden></div>
 <template id="row">
   <div class="bar row">
