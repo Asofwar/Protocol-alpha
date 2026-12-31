@@ -18,8 +18,14 @@ if ! printf '%s\n' "$headers" | grep -Eq 'Machine: *AArch64$' ||
     echo 'Expected a static ARM64 binary' >&2
     exit 1
 fi
-if [ "$("${QEMU_AARCH64:-qemu-aarch64-static}" "$bin" --version)" != "alpha $version" ]; then
+qemu=${QEMU_AARCH64:-qemu-aarch64-static}
+if [ "$("$qemu" "$bin" --version)" != "alpha $version" ]; then
     echo 'Binary version does not match Cargo.toml' >&2
+    exit 1
+fi
+if ! "$qemu" "$bin" routeros client --help >/dev/null ||
+    ! "$qemu" "$bin" routeros check-exit --help >/dev/null; then
+    echo 'Expected a binary built with --features routeros' >&2
     exit 1
 fi
 [ ! -e "$out" ] || { echo 'Use a new output directory' >&2; exit 1; }

@@ -47,6 +47,8 @@ fn pinned(socket: &impl std::os::fd::AsFd, name: &str, ip: IpAddr) -> bool {
 
 fn platform(network: &Network) -> Option<&'static str> {
     match network {
+        #[cfg(feature = "routeros")]
+        Network::RouterOsClient => Some("routeros"),
         #[cfg(feature = "openwrt")]
         Network::Netifd(link) if link.transit.is_none() => Some("openwrt"),
         #[cfg(feature = "keenetic")]

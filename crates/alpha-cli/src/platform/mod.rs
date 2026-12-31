@@ -17,10 +17,15 @@ pub(crate) mod managed;
 pub(crate) mod openwrt;
 #[cfg(all(target_os = "linux", any(feature = "openwrt", feature = "keenetic")))]
 mod qr;
-#[cfg(all(target_os = "linux", any(feature = "openwrt", feature = "keenetic")))]
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "openwrt", feature = "keenetic", feature = "routeros")
+))]
 mod router_exit;
 #[cfg(all(target_os = "linux", any(feature = "openwrt", feature = "keenetic")))]
 mod router_tool;
+#[cfg(all(target_os = "linux", feature = "routeros"))]
+pub(crate) mod routeros;
 // Pure helpers of the macOS client, built everywhere so that their tests
 // run on Linux CI too.
 mod macos_net;

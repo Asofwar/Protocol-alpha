@@ -75,6 +75,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Check the running client inside a MikroTik RouterOS container.
+    #[cfg(all(target_os = "linux", feature = "routeros"))]
+    Routeros {
+        #[command(subcommand)]
+        action: platform::routeros::Action,
+    },
     /// KeeneticOS integration for Entware.
     #[cfg(all(target_os = "linux", feature = "keenetic"))]
     Keenetic {
@@ -215,6 +221,11 @@ fn init_logging() {
 
 fn run(cmd: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
     match cmd {
+        #[cfg(all(target_os = "linux", feature = "routeros"))]
+        Command::Routeros { action } => {
+            init_logging();
+            platform::routeros::run(action)?;
+        }
         #[cfg(all(target_os = "linux", feature = "keenetic"))]
         Command::Keenetic { root, action } => {
             init_logging();

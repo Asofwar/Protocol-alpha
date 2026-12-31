@@ -21,6 +21,27 @@
 
 Для отката остановите новый контейнер, верните прежнюю привязку профиля и запустите сохранённый экземпляр. До проверки соединения оставьте автоматический запуск выключенным.
 
+## Проверка внешнего адреса клиента
+
+В терминале RouterOS найдите запущенный клиент в списке и [откройте его оболочку](https://manual.mikrotik.com/docs/containers/). Вместо `0` укажите номер клиентского контейнера.
+
+```routeros
+/container/print
+/container/shell 0
+```
+
+Внутри контейнера от имени root выполните команду для нужной версии IP, затем выйдите из оболочки.
+
+```sh
+/usr/local/bin/alpha routeros check-exit v4
+/usr/local/bin/alpha routeros check-exit v6
+exit
+```
+
+Каждая команда делает отдельный HTTPS-запрос к Cloudflare через активный сеанс `alpha0`. Сервис увидит адрес выхода. Для IPv4 нужен адрес на интерфейсе и разрешение на `1.1.1.1` в `allowed_ips`, для IPv6 — на `2606:4700:4700::1111`. Если сеанса ещё нет, сначала отправьте обычный трафик через туннель. На сервере проверка отключена.
+
+В ответе JSON поле `ip` содержит внешний адрес, `country` — оценку страны. Сравните `ip` с адресами узлов в [панели](console.md). Результат относится к запросу из контейнера. Устройства в локальной сети могут использовать другие маршруты.
+
 ## Локальная сборка
 
 Запустите из корня чистого репозитория в Linux x86-64. Нужны Docker Buildx, Python 3, GNU binutils, кросс-компилятор AArch64, QEMU user и версия Rust из `rust-toolchain.toml`. Укажите путь к GCC из распакованного инструментария musl для ARM64.
@@ -36,7 +57,7 @@ export AR_aarch64_unknown_linux_musl="${1%gcc}ar"
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$1"
 export CARGO_PROFILE_RELEASE_STRIP=symbols
 rustup target add aarch64-unknown-linux-musl
-cargo build --release --locked -p alpha-cli --bin alpha --target aarch64-unknown-linux-musl
+cargo build --release --locked -p alpha-cli --bin alpha --features routeros --target aarch64-unknown-linux-musl
 sh routeros/build.sh target/aarch64-unknown-linux-musl/release/alpha target/routeros
 (cd target/routeros && sha256sum -c SHA256SUMS)
 ```

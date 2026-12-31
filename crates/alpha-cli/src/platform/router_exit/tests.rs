@@ -1,6 +1,28 @@
 use super::*;
 use clap::Parser;
 
+#[cfg(feature = "routeros")]
+#[test]
+fn routeros_checks_only_the_current_container_and_one_family() {
+    let accepts = |args: &[&str]| {
+        crate::Cli::try_parse_from(["alpha", "routeros"].iter().chain(args)).is_ok()
+    };
+    assert!(accepts(&["client"]));
+    assert!(accepts(&["check-exit", "v4"]));
+    assert!(accepts(&["check-exit", "v6"]));
+    assert!(!accepts(&["server"]));
+    assert!(!accepts(&["client", "server.toml"]));
+    assert!(!accepts(&["check-exit"]));
+    assert!(!accepts(&["check-exit", "both"]));
+    assert!(!accepts(&["check-exit", "v4", "--interface", "eth0"]));
+    assert!(!accepts(&[
+        "check-exit",
+        "v6",
+        "--url",
+        "https://example.invalid"
+    ]));
+}
+
 #[cfg(feature = "openwrt")]
 #[test]
 fn openwrt_exit_requires_a_specific_interface_and_one_family() {
@@ -171,6 +193,11 @@ fn only_root_at_both_ends_and_an_active_client_may_probe() {
     assert!(!permitted(0, Some(1000)));
     assert!(!permitted(1000, Some(0)));
     assert!(platform(&super::super::linux::Network::Standalone).is_none());
+    #[cfg(feature = "routeros")]
+    assert_eq!(
+        platform(&super::super::linux::Network::RouterOsClient),
+        Some("routeros")
+    );
     #[cfg(feature = "keenetic")]
     assert_eq!(
         platform(&super::super::linux::Network::Keenetic {

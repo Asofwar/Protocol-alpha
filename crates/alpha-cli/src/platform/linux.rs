@@ -362,6 +362,8 @@ pub fn down(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
 /// The owner of the interface addresses, routes and process lifetime.
 pub(super) enum Network {
     Standalone,
+    #[cfg(feature = "routeros")]
+    RouterOsClient,
     Managed(super::managed::Pool),
     #[cfg(feature = "keenetic")]
     Keenetic {
@@ -373,6 +375,15 @@ pub(super) enum Network {
 }
 
 impl Network {
+    // The RouterOS container owns its own routes exactly like a Linux client.
+    fn standalone(&self) -> bool {
+        #[cfg(feature = "routeros")]
+        if matches!(self, Self::RouterOsClient) {
+            return true;
+        }
+        matches!(self, Self::Standalone)
+    }
+
     fn https_addresses(&self, addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
         #[cfg(feature = "openwrt")]
         if let Self::Netifd(link) = self {
@@ -434,7 +445,7 @@ fn run_link(
         if let Some(mut settings) = https_client_settings(peer, &public_key)? {
             settings.addrs = network.https_addresses(settings.addrs);
             server_endpoints.extend(settings.addrs.iter().map(SocketAddr::ip));
-            if matches!(&network, Network::Standalone) {
+            if network.standalone() {
                 late = settings.wait_for_addrs();
             }
             https_peer = Some((PeerId(idx), mode, peer.endpoint, settings));
@@ -457,7 +468,7 @@ fn run_link(
 
     // Resolve every affected endpoint before assigning even a connected TUN
     // prefix. netifd owns its routes and must not be altered here.
-    let follow_network = matches!(&network, Network::Standalone) && role == EndpointRole::Initiator;
+    let follow_network = network.standalone() && role == EndpointRole::Initiator;
     let routes = if follow_network {
         plan_client_routes(
             ifname,
@@ -597,22 +608,21 @@ fn run_link(
 
     let _pid_guard;
     let installed = Arc::new(Mutex::new(InstalledRoutes::new()));
-    match &network {
-        #[cfg(feature = "keenetic")]
-        Network::Keenetic { registered, .. } => {
-            // NDM owns policies. In particular a peer's /0 never installs /1 routes.
-            if !registered {
-                configure_interface(&config, ifname)?;
-            }
+    // netifd configures the link after startup. NDM owns its own policies.
+    if network.standalone() || matches!(network, Network::Managed(_)) {
+        configure_interface(&config, ifname)?;
+        _pid_guard = PidFile::acquire(pid_file_path(ifname))?;
+        install_client_routes(routes, &mut lock_routes(&installed))?;
+    }
+    #[cfg(feature = "keenetic")]
+    if matches!(
+        network,
+        Network::Keenetic {
+            registered: false,
+            ..
         }
-        Network::Standalone | Network::Managed(_) => {
-            configure_interface(&config, ifname)?;
-            _pid_guard = PidFile::acquire(pid_file_path(ifname))?;
-            install_client_routes(routes, &mut lock_routes(&installed))?;
-        }
-        // netifd owns the process and configures the link after startup.
-        #[cfg(feature = "openwrt")]
-        Network::Netifd(_) => (),
+    ) {
+        configure_interface(&config, ifname)?;
     }
 
     let offload = devs.first().is_some_and(|dev| dev.tcp_gso());
@@ -674,7 +684,7 @@ fn run_link(
     } else {
         None
     };
-    #[cfg(any(feature = "openwrt", feature = "keenetic"))]
+    #[cfg(any(feature = "openwrt", feature = "keenetic", feature = "routeros"))]
     let exit_check = super::router_exit::Service::new(&network, &config, ifname, &shared);
     #[cfg(feature = "openwrt")]
     let _status = match network {
@@ -721,7 +731,7 @@ fn run_link(
     wait_for_shutdown(
         stopped,
         observer,
-        #[cfg(any(feature = "openwrt", feature = "keenetic"))]
+        #[cfg(any(feature = "openwrt", feature = "keenetic", feature = "routeros"))]
         exit_check,
         #[cfg(feature = "keenetic")]
         parent,
@@ -903,7 +913,7 @@ fn plan_client_routes(
 fn wait_for_shutdown(
     stopped: std::sync::mpsc::Receiver<&'static str>,
     observer: Option<observer::Observer>,
-    #[cfg(any(feature = "openwrt", feature = "keenetic"))] exit_check: Option<
+    #[cfg(any(feature = "openwrt", feature = "keenetic", feature = "routeros"))] exit_check: Option<
         super::router_exit::Service,
     >,
     #[cfg(feature = "keenetic")] parent: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -916,7 +926,7 @@ fn wait_for_shutdown(
         if let Some(observer) = observer {
             tokio::spawn(observer.run());
         }
-        #[cfg(any(feature = "openwrt", feature = "keenetic"))]
+        #[cfg(any(feature = "openwrt", feature = "keenetic", feature = "routeros"))]
         if let Some(probe) = exit_check {
             tokio::spawn(probe.run());
         }
