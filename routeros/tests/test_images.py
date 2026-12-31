@@ -247,7 +247,9 @@ class Build(Scratch):
             self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
 
     def test_wrong_binaries_are_rejected(self):
-        self.rejected(self.build(binary=elf(machine=0x3E)))
+        wrong_arch = self.build(binary=elf(machine=0x3E))
+        self.rejected(wrong_arch)
+        self.assertIn("Expected a static ARM64 binary", wrong_arch.stderr)
         self.rejected(self.build(reported="0.0.0"))
         self.assertFalse((self.dir / "packed").exists(), "stop before Docker")
 

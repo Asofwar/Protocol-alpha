@@ -13,8 +13,8 @@ case $revision in *[!a-f0-9]*) exit 2 ;; esac
 [ "${#revision}" = 40 ]
 printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
 headers=$(readelf -Whld "$bin")
-printf '%s\n' "$headers" | grep -Eq 'Machine: *AArch64$'
-if printf '%s\n' "$headers" | grep -Eq 'INTERP|NEEDED'; then
+if ! printf '%s\n' "$headers" | grep -Eq 'Machine: *AArch64$' ||
+    printf '%s\n' "$headers" | grep -Eq 'INTERP|NEEDED'; then
     echo 'Expected a static ARM64 binary' >&2
     exit 1
 fi

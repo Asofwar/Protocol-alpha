@@ -9,7 +9,7 @@ r=scripts/routers
 sh "$r/catalog.sh" >"$tmp/list"
 for col in 1 2; do
     cut -f"$col" "$tmp/list" | sort -u >"$tmp/col"
-    [ "$(wc -l <"$tmp/col")" -eq 19 ]
+    [ "$(wc -l <"$tmp/col")" -eq 70 ]
 done
 mkdir "$tmp/in"
 while read -r target file; do
@@ -26,7 +26,7 @@ for role in client server; do
     rm "$file"
     mv "$tmp/saved" "$file"
 done
-first=$(awk 'NR==1 {print $1}' scripts/routers/targets.tsv)
+first=$(sh "$r/build.sh" platforms | awk 'NR==1 {print $1}')
 mkdir -p "$tmp/in/$first/openwrt"
 echo wrong >"$tmp/in/$first/openwrt/arch"
 if sh "$r/assemble.sh" "$tmp" "$tmp/in" "$tmp/out" >"$tmp/log" 2>&1; then exit 1; fi
