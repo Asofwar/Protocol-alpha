@@ -16,14 +16,17 @@ use crate::platform::router_tool;
 const SHOW: &str = "show running-config";
 type Reply = Zeroizing<Vec<u8>>;
 
+pub(super) fn tool() -> Option<&'static str> {
+    ["/bin/ndmc", "/sbin/ndmc", "/usr/bin/ndmc", "/usr/sbin/ndmc"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+}
+
 pub(super) fn create(cfg: &Config, slot: u8) -> Result<()> {
     if nix::net::if_::if_nametoindex(format!("opkgtun{slot}").as_str()).is_ok() {
         return Err("stop the link and choose an unused OpkgTun".into());
     }
-    let path = ["/bin/ndmc", "/sbin/ndmc", "/usr/bin/ndmc", "/usr/sbin/ndmc"]
-        .into_iter()
-        .find(|p| Path::new(p).is_file())
-        .ok_or("ndmc not installed")?;
+    let path = tool().ok_or("ndmc not installed")?;
     let deadline = Instant::now() + Duration::from_secs(8);
     register(&ndm::commands(cfg, slot, false)?, slot, |line| {
         // The firmware utility must use firmware libraries, not Entware's.
