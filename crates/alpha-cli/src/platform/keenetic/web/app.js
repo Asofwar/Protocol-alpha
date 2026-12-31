@@ -56,7 +56,8 @@ async function api(change) {
   try {
     const res = await fetch(change ? '/api/change' : '/api/status', {
       method:change ? 'POST' : 'GET', headers, body:JSON.stringify(change),
-      redirect:'error', credentials:'omit', signal:controller.signal
+      redirect:'error', credentials:'omit', mode:'same-origin',
+      referrerPolicy:'same-origin', signal:controller.signal
     });
     const result = await res.json();
     if (!res.ok) throw new Error(errors[result.error] || 'Роутер отклонил запрос. Проверьте настройки.');
@@ -65,12 +66,14 @@ async function api(change) {
     if (error instanceof TypeError || controller.signal.aborted) {
       throw new Error(change ? 'Ответ потерян. Проверьте результат перед повтором.' : 'Нет связи с роутером. Повторяем запрос…');
     }
+    if (error instanceof SyntaxError) throw new Error('Роутер вернул неполный ответ. Обновите страницу.');
     throw error;
   } finally { clearTimeout(timer); }
 }
 async function refresh() {
   if (!key || reading || writing) return;
   const at = generation;
+  const signingIn = !$('login').hidden;
   reading = true;
   try {
     const status = await api();
@@ -84,7 +87,7 @@ async function refresh() {
   } catch (error) {
     if (at !== generation) return;
     if (!$('login').hidden || error.message === errors[401]) logout();
-    alertText(error.message);
+    alertText(signingIn && error.message.startsWith('Нет связи') ? 'Нет связи с роутером. Проверьте адрес или SSH-подключение.' : error.message);
   } finally { reading = false; }
 }
 async function change(link, action, done) {
@@ -120,12 +123,6 @@ window.addEventListener('pagehide', logout);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 setInterval(() => { if (!document.hidden && $('login').hidden) refresh(); }, 5000);
 
-function state(link) {
-  if (!link.enabled) return 'Выключено';
-  if (!link.stats) return 'Ожидает запуска';
-  if (link.role === 'server') return 'В сети ' + link.stats.sessions.filter(s => s.connected).length + ' из ' + link.peers.length;
-  return link.stats.sessions[0]?.connected ? 'Подключено' : 'Подключение…';
-}
 function bytes(n) {
   if (n == null) return '—';
   const i = Math.min(4, Math.floor(Math.log(Math.max(1,n)) / Math.log(1024)));
@@ -151,6 +148,7 @@ function openDetail(id) {
   selected = id;
   $('panel').classList.add('open');
   render();
+  if (matchMedia('(max-width:760px)').matches) window.scrollTo(0,0);
   $('title').focus();
 }
 $('journal').onclick = () => openDetail(null);
@@ -190,10 +188,12 @@ function detail(link) {
   group.append(line('Интерфейс','OpkgTun' + link.slot),line('Адрес',link.addresses.join(', ')),line('Транспорт',transport));
   const session = link.stats?.sessions[0];
   if (link.role === 'client' && session) {
-    if (session.age != null) group.append(line('Сеанс',Math.floor(session.age / 60) + ' мин ' + session.age % 60 + ' с'));
+    if (session.age != null) group.append(line('Сеанс',duration(session.age)));
     group.append(line('Попытки подключения',session.attempts),line('Потери до подключения',session.dropped));
   }
-  return [el('p',live ? 'live' : '',state(link)), totals, group];
+  const status = el('p',live ? 'live' : 'status',state(link));
+  const hint = explanation(link,data.events);
+  return hint ? [status,el('p','explanation',hint),totals,group] : [status,totals,group];
 }
 function render() {
   const focus = $('detail').contains(document.activeElement) && document.activeElement.id;
@@ -221,12 +221,14 @@ function render() {
   for (const node of list.querySelectorAll('.row')) {
     const link = links.find(l => l.id === node.dataset.id);
     node.classList.toggle('active', link.id === selected);
+    node.querySelector('.pick').setAttribute('aria-current',link.id === selected ? 'true' : 'false');
     node.querySelector('b').textContent = link.name;
     node.querySelector('small').textContent = state(link);
     const toggle = node.querySelector('.switch');
     toggle.setAttribute('aria-label',link.name + ' и автозапуск');
     toggle.setAttribute('aria-checked',String(link.enabled));
   }
+  $('journal').setAttribute('aria-current',selected === null ? 'true' : 'false');
   const current = links.find(l => l.id === selected);
   $('title').textContent = selected === null ? 'Журнал событий' : current?.name || 'Первое подключение';
   $('detail').replaceChildren(...(current ? [...detail(current), ...controls(current)] :

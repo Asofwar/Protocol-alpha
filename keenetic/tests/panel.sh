@@ -52,7 +52,7 @@ printf '123\n' >store/service.pid
 open_panel --managed
 test "$(cat store/service.pid)" = "$pid"
 test "$(stat -c %a store/service.pid)" = 600
-for page in / /style.css /app.js /editor.js /native.js /devices.js /icon.svg; do
+for page in / /style.css /app.js /editor.js /native.js /devices.js /status.js /icon.svg; do
     test "$(code "$base$page")" = 200
     grep -iq 'frame-ancestors' headers
     grep -iq 'no-store' headers
