@@ -26,6 +26,9 @@ pub(super) async fn forward(
     udp.connect(peer)?;
     udp.set_nonblocking(true)?;
     buffers.apply(&udp);
+    if let Some(stats) = &stats {
+        stats.capture_buffers(&udp);
+    }
     let reader = tokio::net::UdpSocket::from_std(udp.try_clone()?)?;
     // The descriptors share a receive queue. Tokio handles readiness while
     // recv_coalesced reads the kernel's UDP_GRO control message.

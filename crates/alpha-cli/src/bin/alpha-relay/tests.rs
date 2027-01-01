@@ -204,6 +204,7 @@ async fn relay_roundtrip(stats: Option<Arc<super::stats::Stats>>) {
     let router = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let observed = udp.try_clone().unwrap();
     // Exercise already-enabled GRO as well as kernels without that option.
     let _ = udp_batch::enable_gro(&udp);
     let bind = udp.local_addr().unwrap();
@@ -215,7 +216,7 @@ async fn relay_roundtrip(stats: Option<Arc<super::stats::Stats>>) {
         args.udp_peer,
         args.settings().unwrap(),
         args.buffers,
-        stats,
+        stats.clone(),
     ));
     // Retry as UDP would while the TLS handshake is in progress.
     timeout(Duration::from_secs(5), async {
@@ -269,6 +270,18 @@ async fn relay_roundtrip(stats: Option<Arc<super::stats::Stats>>) {
     }
     relay.abort();
     assert!(relay.await.unwrap_err().is_cancelled());
+    if let Some(stats) = stats {
+        let socket = socket2::SockRef::from(&observed);
+        let sample = stats.snapshot(0);
+        assert_eq!(
+            sample["udp_rcvbuf_bytes"],
+            socket.recv_buffer_size().unwrap()
+        );
+        assert_eq!(
+            sample["udp_sndbuf_bytes"],
+            socket.send_buffer_size().unwrap()
+        );
+    }
 }
 
 #[tokio::test]

@@ -1,9 +1,10 @@
 //! Optional, process-local counters. Each direction has exactly one writer.
 
 use std::io::{self, Write};
+use std::net::UdpSocket;
 use std::os::fd::AsFd;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,7 @@ use alpha_cli::client::udp_batch;
 #[cfg(not(target_has_atomic = "64"))]
 use portable_atomic::AtomicU64;
 use serde_json::{json, Value};
+use socket2::SockRef;
 #[cfg(target_has_atomic = "64")]
 use std::sync::atomic::AtomicU64;
 
@@ -24,6 +26,7 @@ pub(super) struct Stats {
     udp_read_invalid: AtomicU64,
     udp_read_transient: AtomicU64,
     down: Download,
+    buffers: OnceLock<(Option<usize>, Option<usize>)>,
 }
 
 // The UDP writer must not share a cache line with the reader's counters.
@@ -48,6 +51,9 @@ impl Stats {
             .spawn(move || loop {
                 thread::sleep(Duration::from_secs(secs));
                 let Some(stats) = weak.upgrade() else { break };
+                if stats.buffers.get().is_none() {
+                    continue;
+                }
                 let ms = start.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
                 let line = format!("{}\n", stats.snapshot(ms));
                 if stderr.write_all(line.as_bytes()).is_err() {
@@ -57,7 +63,18 @@ impl Stats {
         Ok(stats)
     }
 
+    pub(super) fn capture_buffers(&self, udp: &UdpSocket) {
+        self.buffers.get_or_init(|| {
+            let socket = SockRef::from(udp);
+            (
+                socket.recv_buffer_size().ok(),
+                socket.send_buffer_size().ok(),
+            )
+        });
+    }
+
     pub(super) fn snapshot(&self, elapsed_ms: u64) -> Value {
+        let (rcvbuf, sndbuf) = self.buffers.get().copied().unwrap_or_default();
         let queued = self.https_queued.load(Relaxed);
         let rejected = self.https_rejected.load(Relaxed);
         let filtered = self.udp_filtered.load(Relaxed);
@@ -65,6 +82,8 @@ impl Stats {
         json!({
             "event": "alpha_relay_stats",
             "elapsed_ms": elapsed_ms,
+            "udp_rcvbuf_bytes": rcvbuf,
+            "udp_sndbuf_bytes": sndbuf,
             "udp_reads": self.udp_reads.load(Relaxed),
             "udp_datagrams": queued.saturating_add(rejected).saturating_add(filtered),
             "gro_reads": self.gro_reads.load(Relaxed),
@@ -150,6 +169,7 @@ mod tests {
             stats.snapshot(1250),
             json!({
                 "event": "alpha_relay_stats", "elapsed_ms": 1250,
+                "udp_rcvbuf_bytes": null, "udp_sndbuf_bytes": null,
                 "udp_reads": 3, "udp_datagrams": 7, "gro_reads": 2,
                 "https_queued": 1, "https_rejected": 1, "udp_filtered": 5,
                 "udp_read_invalid": 1, "udp_read_transient": 1,
