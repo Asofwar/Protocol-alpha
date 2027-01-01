@@ -326,3 +326,40 @@ fn stats_interval_is_optional_and_bounded() {
         assert_eq!(parse(n).unwrap().stats_interval_secs, n.parse().ok());
     }
 }
+
+#[tokio::test]
+async fn stats_distinguish_no_session_from_a_full_queue() {
+    use alpha_cli::transport::https_client::start_client;
+    use alpha_core::constants::WS_SEND_QUEUE;
+
+    let stats = super::stats::Stats::start(1).unwrap();
+    let files = Files::new();
+    let (server, _rx) = files.server(true).await;
+    let mut args = files.args();
+    args.https_peer = server.local_addr();
+    let (tx, _inbound) = sync_channel(1);
+    let client = start_client(args.settings().unwrap(), tx);
+    let packet = [1; 30];
+    stats.enqueued(Some(client.send(&packet)));
+    let offline = stats.snapshot(0);
+    assert_eq!(offline["https_rejected"], 1);
+    assert_eq!(offline["https_queue_full"], 0);
+
+    client.set_enabled(true);
+    timeout(Duration::from_secs(5), async {
+        while !client.is_connected() {
+            sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // On this single-threaded runtime no drain can run until the next await.
+    for _ in 0..WS_SEND_QUEUE {
+        assert!(client.send(&packet));
+    }
+    stats.enqueued(Some(client.send(&packet)));
+    let full = stats.snapshot(1);
+    assert_eq!(full["https_rejected"], 2);
+    assert_eq!(full["https_queue_full"], 1);
+    assert!(full["outer_tcp_retransmits"].is_u64());
+}

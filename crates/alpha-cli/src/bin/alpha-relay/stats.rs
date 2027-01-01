@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use alpha_cli::client::udp_batch;
+use alpha_cli::transport::HttpsCounters;
 #[cfg(not(target_has_atomic = "64"))]
 use portable_atomic::AtomicU64;
 use serde_json::{json, Value};
@@ -27,6 +28,7 @@ pub(super) struct Stats {
     udp_read_transient: AtomicU64,
     down: Download,
     buffers: OnceLock<(Option<usize>, Option<usize>)>,
+    transport: Option<&'static HttpsCounters>,
 }
 
 // The UDP writer must not share a cache line with the reader's counters.
@@ -42,7 +44,11 @@ struct Download {
 impl Stats {
     pub(super) fn start(secs: u64) -> io::Result<Arc<Self>> {
         let mut stderr = std::fs::File::from(io::stderr().as_fd().try_clone_to_owned()?);
-        let stats = Arc::new(Self::default());
+        let stats = Arc::new(Self {
+            // Only the opt-in path runs here, before the first TCP connection.
+            transport: Some(HttpsCounters::enable()),
+            ..Self::default()
+        });
         let weak = Arc::downgrade(&stats);
         let start = Instant::now();
         // A full stderr pipe must never stall TLS, UDP, or runtime shutdown.
@@ -79,6 +85,11 @@ impl Stats {
         let rejected = self.https_rejected.load(Relaxed);
         let filtered = self.udp_filtered.load(Relaxed);
         let transient = self.down.transient.load(Relaxed);
+        // The process counters and individual relay counters are sampled independently.
+        let (full, retransmits) = self.transport.map_or((None, None), |counters| {
+            let (full, retransmits) = counters.snapshot();
+            (Some(full), retransmits)
+        });
         json!({
             "event": "alpha_relay_stats",
             "elapsed_ms": elapsed_ms,
@@ -89,6 +100,8 @@ impl Stats {
             "gro_reads": self.gro_reads.load(Relaxed),
             "https_queued": queued,
             "https_rejected": rejected,
+            "https_queue_full": full,
+            "outer_tcp_retransmits": retransmits,
             "udp_filtered": filtered,
             "udp_read_invalid": self.udp_read_invalid.load(Relaxed),
             "udp_read_transient": self.udp_read_transient.load(Relaxed),
@@ -170,6 +183,7 @@ mod tests {
             json!({
                 "event": "alpha_relay_stats", "elapsed_ms": 1250,
                 "udp_rcvbuf_bytes": null, "udp_sndbuf_bytes": null,
+                "https_queue_full": null, "outer_tcp_retransmits": null,
                 "udp_reads": 3, "udp_datagrams": 7, "gro_reads": 2,
                 "https_queued": 1, "https_rejected": 1, "udp_filtered": 5,
                 "udp_read_invalid": 1, "udp_read_transient": 1,
