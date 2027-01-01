@@ -9,6 +9,9 @@ mod settings;
 #[cfg(target_os = "linux")]
 mod relay;
 
+#[cfg(target_os = "linux")]
+mod stats;
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 
@@ -19,7 +22,11 @@ async fn main() -> Result<(), alpha_cli::client::ClientError> {
     let args = settings::Args::parse();
     let https = args.settings()?;
     let udp = std::net::UdpSocket::bind(args.udp_bind)?;
-    relay::forward(udp, args.udp_peer, https, args.buffers).await
+    let stats = args
+        .stats_interval_secs
+        .map(stats::Stats::start)
+        .transpose()?;
+    relay::forward(udp, args.udp_peer, https, args.buffers, stats).await
 }
 
 #[cfg(not(target_os = "linux"))]

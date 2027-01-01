@@ -44,6 +44,9 @@ pub(super) struct Args {
     /// Request BBR on this connection only.
     #[arg(long)]
     pub tcp_bbr: bool,
+    /// Write cumulative JSON counters to stderr every 1..=3600 seconds (off by default).
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=3600))]
+    pub stats_interval_secs: Option<u64>,
 }
 
 impl Args {
