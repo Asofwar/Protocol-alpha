@@ -4,7 +4,9 @@
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::Arc;
 
+use super::stats::Stats;
 use alpha_cli::client::{udp_batch, ClientError, HTTPS_INBOUND_DEPTH};
 use alpha_cli::transport::https_client::{start_client, HttpsClient, HttpsClientSettings};
 use alpha_core::constants::{AEAD_TAG_LEN, MAX_WS_MESSAGE};
@@ -16,6 +18,7 @@ pub(super) async fn forward(
     peer: SocketAddr,
     settings: HttpsClientSettings,
     buffers: alpha_cli::udp_family::TransitBuffers,
+    stats: Option<Arc<Stats>>,
 ) -> Result<(), ClientError> {
     let &[exit] = settings.addrs.as_slice() else {
         return Err("expected one fixed HTTPS address".into());
@@ -34,9 +37,10 @@ pub(super) async fn forward(
     client.set_enabled(true);
     // The HTTPS transport delivers to a bounded synchronous channel. Its
     // consumer must never block the thread driving TLS and HTTP/2.
-    let writer = tokio::task::spawn_blocking(move || download(udp, exit, rx));
+    let down = stats.clone();
+    let writer = tokio::task::spawn_blocking(move || download(udp, exit, rx, down.as_deref()));
     tokio::select! {
-        end = upload(reader, gro, peer, &client) => end?,
+        end = upload(reader, gro, peer, &client, stats.as_deref()) => end?,
         end = writer => end??,
     }
     Err("relay stopped".into())
@@ -52,6 +56,7 @@ async fn upload(
     gro: Option<UdpSocket>,
     peer: SocketAddr,
     client: &HttpsClient,
+    stats: Option<&Stats>,
 ) -> io::Result<()> {
     // One kernel read can hold multiple complete Alpha messages.
     let mut buf = vec![0; 64 * 1024];
@@ -70,21 +75,34 @@ async fn upload(
         };
         match read {
             // Also check datagrams the kernel queued between bind and connect.
-            Ok((n, from, segment)) if from == peer => {
+            Ok((n, from, segment)) => {
+                if let Some(stats) = stats {
+                    stats.read(n, segment, from == peer);
+                }
+                if from != peer {
+                    continue;
+                }
                 for range in udp_batch::segments(n, segment) {
                     // Preserve one cooperative scheduling unit per packet.
                     // The first already counted in async_io.
                     if range.start != 0 {
                         tokio::task::consume_budget().await;
                     }
-                    if let Some(packet) = buf.get(range).filter(|p| valid_size(p.len())) {
-                        client.send(packet);
+                    let queued = buf
+                        .get(range)
+                        .filter(|p| valid_size(p.len()))
+                        .map(|p| client.send(p));
+                    if let Some(stats) = stats {
+                        stats.enqueued(queued);
                     }
                 }
             }
-            Ok(_) => {}
             // Drop truncated reads whole, including truncated control data.
-            Err(e) if e.kind() == io::ErrorKind::InvalidData || transient(&e) => {}
+            Err(e) if e.kind() == io::ErrorKind::InvalidData || transient(&e) => {
+                if let Some(stats) = stats {
+                    stats.read_error(&e);
+                }
+            }
             Err(e) => return Err(e),
         }
     }
@@ -94,13 +112,16 @@ fn download(
     udp: UdpSocket,
     exit: SocketAddr,
     rx: Receiver<(SocketAddr, Vec<u8>)>,
+    stats: Option<&Stats>,
 ) -> io::Result<()> {
     for (from, packet) in rx {
-        if from == exit && valid_size(packet.len()) {
-            if let Err(e) = udp.send(&packet) {
-                if !transient(&e) {
-                    return Err(e);
-                }
+        let sent = (from == exit && valid_size(packet.len())).then(|| udp.send(&packet));
+        if let Some(stats) = stats {
+            stats.download(sent.as_ref());
+        }
+        if let Some(Err(e)) = sent {
+            if !transient(&e) {
+                return Err(e);
             }
         }
     }
@@ -108,7 +129,7 @@ fn download(
 }
 
 // A connected UDP socket can report ICMP errors on either a read or a write.
-fn transient(error: &io::Error) -> bool {
+pub(super) fn transient(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
         Some(

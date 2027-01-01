@@ -41,6 +41,7 @@ impl Files {
             path_file: self.0.join("path"),
             ca_file: self.0.join("ca"),
             tcp_bbr: false,
+            stats_interval_secs: None,
         }
     }
 
@@ -193,6 +194,10 @@ async fn fails_closed_on_untrusted_ca_wrong_name_bad_path_or_missing_h2() {
 
 #[tokio::test]
 async fn carries_opaque_messages_only_between_the_fixed_peers() {
+    relay_roundtrip(None).await;
+}
+
+async fn relay_roundtrip(stats: Option<Arc<super::stats::Stats>>) {
     let files = Files::new();
     let mut args = files.args();
     let (server, rx) = files.server(true).await;
@@ -210,6 +215,7 @@ async fn carries_opaque_messages_only_between_the_fixed_peers() {
         args.udp_peer,
         args.settings().unwrap(),
         args.buffers,
+        stats,
     ));
     // Retry as UDP would while the TLS handshake is in progress.
     timeout(Duration::from_secs(5), async {
@@ -263,4 +269,47 @@ async fn carries_opaque_messages_only_between_the_fixed_peers() {
     }
     relay.abort();
     assert!(relay.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn stats_cover_both_directions_without_changing_the_payload() {
+    let stats = Arc::new(super::stats::Stats::default());
+    relay_roundtrip(Some(stats.clone())).await;
+    let sample = stats.snapshot(0);
+    assert_eq!(sample["udp_sent"], 1);
+    assert_eq!(sample["udp_send_failed"], 0);
+    // Empty, oversized, and the short final GRO segment.
+    assert_eq!(sample["udp_filtered"], 3);
+    assert!(sample["https_queued"].as_u64().unwrap() >= 5);
+}
+
+#[test]
+fn stats_interval_is_optional_and_bounded() {
+    use clap::Parser;
+    let args = [
+        "alpha-relay",
+        "--udp-bind",
+        "127.0.0.1:1",
+        "--udp-peer",
+        "127.0.0.1:2",
+        "--https-peer",
+        "[::1]:3",
+        "--tls-name",
+        "exit.test",
+        "--ca-file",
+        "ca",
+        "--path-file",
+        "path",
+    ];
+    assert!(Args::try_parse_from(args)
+        .unwrap()
+        .stats_interval_secs
+        .is_none());
+    let parse = |n| Args::try_parse_from(args.into_iter().chain(["--stats-interval-secs", n]));
+    for n in ["0", "3601", "-1", "1.5"] {
+        assert!(parse(n).is_err());
+    }
+    for n in ["1", "3600"] {
+        assert_eq!(parse(n).unwrap().stats_interval_secs, n.parse().ok());
+    }
 }
